@@ -579,11 +579,13 @@ describe('交接安全点与委派等待', () => {
     const r = h.startSession(SID);
     const switching = h.manager.switchSessionAccount(SID, 'acc-b');
     await vi.waitFor(() => expect(r.draining).toBe(true));
+    const run = vi.spyOn(h.manager.coordinator, 'run');
     expect(await h.manager.startHandoff(SID, PREF)).toEqual({ ok: true, wrapping: 0 });
     expect(h.jobs.wrapping).toBe(true);
     r.finish();
     expect(await switching).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(h.started).toHaveLength(1));
+    expect(run.mock.calls.filter(([cmd]) => cmd.type === 'switch-account')).toEqual([]);
     expect(h.accounts.boundAccount(SID)).toBe(PREF.organize.account);
     expect(h.manager.handoffs.active.get(SID)?.pending ?? null).toEqual(PREF.target);
     expect(h.mailbox.entries(SID).filter(m => m.state === 'held')).toEqual([]);
@@ -889,6 +891,7 @@ describe('交接安全点与委派等待', () => {
     const child = finishNote(h).targetS!;
     await vi.waitFor(() => expect(h.states().at(-1)).toEqual({ state: 'done', newSessionId: child }));
     expect(h.handoffOrigins[child]).toBe(SID);
+    expect(vi.mocked(h.sessionStore.setOrigin).mock.calls.filter(([kind, id]) => kind === 'handoff' && id === child)).toHaveLength(1);
     expect(h.accounts.boundAccount(child)).toBe('acc-c');
     expect(h.configs.get(child)).toMatchObject({ model: 'haiku', effort: 'low' });
     expect(h.jobs.pendingNotifications()).toHaveLength(0);
@@ -1331,6 +1334,7 @@ describe('deliverSessionMessage：新会话按交接设置绑号设模型', () =
       createCwd: dir,
       sendFrom: SID,
     });
+    expect(h.sendOrigins[NEW2]).toBe(SID);
     expect(decisions.list(NEW2)).toEqual([]);
     expect(promptStore.read(NEW2).notes).toEqual([]);
   });

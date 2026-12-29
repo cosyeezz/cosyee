@@ -539,6 +539,68 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   }
 });
 
+it('旧整理意图中断时清除对应的待发送指令', () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const writer = M(1);
+  h.store.intent(SID, 'send', 'pending', { engine: 'claude', accountId: 'a', isNew: false, cwd: h.cwd,
+    args: [HANDOFF_INSTRUCTION, h.sessionStore.configOf(SID), writer, 'next', null, 'system'] }, writer);
+  h.store.intent(SID, 'handoff', 'writing', { cwd: h.cwd, writer });
+  expect(h.store.intents('send', SID)).toHaveLength(1);
+  h.manager.handoffs.recoverHandoff(SID);
+  expect(h.store.intents('send', SID)).toEqual([]);
+  expect(shown(h)).toBe('lost');
+});
+
+it('旧交接忽略其他编号的失败，新建目标后按原编号收尾', async () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const toId = M(2), msgId = M(3);
+  h.store.intent(SID, 'handoff', 'sending', { cwd: h.cwd, msgId, toId });
+  h.manager.handoffs.mail = id => id === msgId ? 'pending' : undefined;
+  h.manager.handoffs.recoverHandoff(SID);
+  const active = h.manager.handoffs.active.get(SID)!;
+  await h.manager.handoffs.handoffDelivery(SID, M(4), toId, '其他信件失败');
+  expect(h.manager.handoffs.active.get(SID)).toBe(active);
+  expect(h.store.intents('handoff', SID)).toHaveLength(1);
+  await h.manager.deliverSessionMessage({ toId, msgId, text: LETTER, mode: 'next', source: 'peer',
+    createCwd: h.cwd, handoffFrom: SID, handoff: REQ.target });
+  expect(active.info).toMatchObject({ state: 'done', newSessionId: toId });
+  expect(h.store.intents('handoff', SID)).toEqual([]);
+  expect(shown(h)).toBeNull();
+});
+
+it('补确认先等目标登记落盘，失去接管权后不确认委派结果', async () => {
+  const { h, handoffs, record } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  jobs['notifications'].enqueue(NOTE, true);
+  const ack = vi.spyOn(jobs, 'ackNotification');
+  const idle = vi.spyOn(h.sessionStore, 'idle');
+  h.manager.handoffs.recoverSaved();
+  expect(idle).toHaveBeenCalledOnce();
+  h.manager.handoffs.endHandoff(SID, h.manager.handoffs.active.get(SID)!);
+  expect(h.manager.handoffs.active.has(SID)).toBe(false);
+  await idle.mock.results[0]!.value;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(ack).not.toHaveBeenCalled();
+  expect(jobs.hasPendingNotification(NOTE)).toBe(true);
+  expect(handoffs.unfinished()).toEqual([record]);
+});
+
+it.each(['原账号', '另绑账号'])('补登记目标已绑定%s时只给原账号恢复原件配置', async mode => {
+  const { h, child, messageId, handoffs } = delivered();
+  const config = { engine: 'claude', model: 'opus', effort: 'high' } as const;
+  h.store.reject(child, messageId);
+  h.store.enqueue(child, { messageId, content: [{ type: 'text', text: LETTER }], mode: 'queue', at: Date.now(), meta: { config } });
+  const accountId = mode === '原账号' ? REQ.target.account : 'a';
+  h.sessionStore.bind(child, { engine: 'claude', accountId });
+  expect(h.sessionStore.configOf(child)).toBeFalsy();
+  h.manager.handoffs.recoverSaved();
+  await until(() => !shown(h));
+  expect(handoffs.unfinished()).toEqual([]);
+  expect(h.sessionStore.boundClaudeAccount(child)).toBe(accountId);
+  if (mode === '原账号') expect(h.sessionStore.configOf(child)).toMatchObject({ model: config.model, effort: config.effort });
+  else expect(h.sessionStore.configOf(child)).toBeFalsy();
+});
+
 it('新会话受理后抛错，断电重启只补确认', async () => {
   const h = await hello();
   await start(h);
