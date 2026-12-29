@@ -1053,6 +1053,79 @@ it.each([0, 1])('未决组身份反向查询 %i：混合类型或插话缺回合
   for (const id of bad) expect.soft(h.dual.local.mailbox.isIsolated(id)).toBe(true);
 });
 
+it.each(['成功', '写入失败', '受理撤回', '未受理'])('历史交接%s只更新旧记录，不覆盖较新中断或再次提醒', async mode => {
+  const h = boot(), s = h.dual.local.handoffs, flow = h.manager.handoffs;
+  const row = s.prepare(s.begin(source, 'old'), 'note', target, 't')!;
+  if (mode !== '未受理') {
+    accepted(h, row);
+    s.advance(row, 'delivered');
+  }
+  s.interruptLegacy(source, true, () => {});
+  h.manager['cwdOf'].set(source, h.cwd);
+  const events = handoffEvents(h), unread = vi.spyOn(h.dots, 'markHandoffUnread');
+  if (mode === '写入失败') s['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
+  flow.recoverSaved();
+  const latest = flow.progress(source);
+  expect(latest?.state).toBe('failed');
+  if (mode === '受理撤回') s['db'].prepare('DELETE FROM delivery_receipts WHERE s=?').run(row.targetS);
+  await until(() => !flow.active.size);
+  const old = s.begin(source, 'old');
+  expect(old.state).toBe(mode === '成功' ? 'done' : mode === '写入失败' ? 'delivered' : 'prepared');
+  if (mode === '写入失败') expect(old.error).toBeTruthy();
+  expect(flow.progress(source)).toEqual(latest);
+  expect(events).toEqual(['failed']);
+  expect(unread).not.toHaveBeenCalled();
+});
+
+it('提醒记账失败后同宿主可补记，已查看的中断不再点亮', async () => {
+  const h = boot(), s = h.dual.local.handoffs;
+  s.interruptLegacy(source, false, () => {});
+  s['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN json_extract(NEW.data,'$.notified')=1 BEGIN SELECT RAISE(ABORT,'disk'); END");
+  h.manager.handoffs.recoverSaved();
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(s.interrupted()[0].notified).toBe(false);
+  expect(h.dots.viewed(source)).toBe(true);
+  s['db'].exec('DROP TRIGGER refuse');
+  h.manager.handoffs.recoverSaved();
+  await h.sessionStore.idle();
+  await new Promise(resolve => setImmediate(resolve));
+  expect(s.interrupted()[0].notified).toBe(true);
+  expect(h.state.state.unread[source]).toBeUndefined();
+});
+
+it('错峰占用期间仍立即隔离缺首的未决回执，不结清原件', async () => {
+  const h = boot(), recovery = h.manager.coordinator.recovery;
+  await recovery.openMailbox();
+  h.dual.local.handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'writer','a',1,2,'reserved')").run(source);
+  const timer = setTimeout(() => {}, 60_000);
+  recovery['pendingResume'].set(source, timer);
+  try {
+    expect(recovery.busy(source)).toBe(true);
+    await h.mainMailbox.start();
+    expect(h.dual.local.mailbox.isIsolated(source)).toBe(true);
+    expect(h.store.receipts.stateOf(source, 'writer')?.state).toBe('reserved');
+  } finally {
+    clearTimeout(timer);
+    recovery['pendingResume'].delete(source);
+  }
+});
+
+it('同页旧发送迁移时后项已被替换，不投旧正文也不删除新意图', async () => {
+  const h = boot(), db = h.dual.local.handoffs['db'];
+  const first = { ...legacy, cwd: h.cwd, args: ['first', CONFIG, 'first', 'next'] };
+  const next = { ...legacy, cwd: h.cwd, args: ['new', CONFIG, 'm', 'next'] };
+  h.store.intent(source, 'send', 'waiting', first, 'first');
+  h.store.intent(source, 'send', 'waiting', { ...next, args: ['old', CONFIG, 'm', 'next'] }, 'm');
+  // 分页扫描已读出两项，第一项提交前改写同页第二项。
+  db.exec(`CREATE TEMP TRIGGER replace_send AFTER DELETE ON operations WHEN OLD.kind='send' AND OLD.id='first' BEGIN
+    UPDATE operations SET data=json_set(data,'$.args[0]','new') WHERE s=OLD.s AND kind='send' AND id='m'; END`);
+  await h.manager.coordinator.recovery.openMailbox();
+  expect(h.store.inputState(source, 'first').item).toBeTruthy();
+  expect(h.store.seen(source, 'm')).toBe(false);
+  expect(h.store.intents('send', source)).toMatchObject([{ id: 'm', data: next }]);
+});
+
 it('扫描后截断和未受理交接跨重启各只提醒一次', async () => {
   let h = boot();
   const { handoffs } = h.dual.local;

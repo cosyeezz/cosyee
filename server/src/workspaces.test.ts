@@ -573,6 +573,11 @@ describe('StateStore persistence', () => {
     expect(reloaded.boundSessionCount(key.id)).toBe(1);
   });
 
+  it('读盘只保留字符串交接提醒编号，丢弃损坏值', () => {
+    fs.writeFileSync(file, JSON.stringify({ handoffNotice: { valid: 'record:1', number: 1, flag: true, empty: null, list: [], bad: {} } }));
+    expect(openStore(file).state.handoffNotice).toEqual({ valid: 'record:1' });
+  });
+
   it('F01 retries EBUSY', () => {
     vi.spyOn(fs, 'readFileSync').mockImplementationOnce(() => { throw Object.assign(new Error(), { code: 'EBUSY' }); });
     expect(openStore(file).state.current).toBe('before');
