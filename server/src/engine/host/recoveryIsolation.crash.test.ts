@@ -45,8 +45,8 @@ it.each(['prepared', 'delivering', 'delivered', '空数组', '空文字', '来�
     const { mailbox, handoffs } = h.dual.local;
     const unread = vi.spyOn(h.dots, 'markUnread');
     const send = vi.spyOn(h.manager, 'deliverSessionMessage');
-    await h.mainMailbox.start();
-    await h.mainMailbox.start();
+    await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+    await expect(h.mainMailbox.start()).resolves.toBeUndefined();
     h.manager.handoffs.recoverSaved();
     if (!i) await chat(h);
     if (broken) {
@@ -164,7 +164,8 @@ it.each(['放行', '中断', '整理'] as const)('开闸后%s读到损坏数据�
     const get = h.store.get.bind(h.store);
     vi.spyOn(h.store, 'get').mockImplementation(id => { if (id === source) throw new SyntaxError(); return get(id); });
   }
-  await h.mainMailbox.start();
+  await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+  expect(h.dual.local.mailbox.isIsolated(source)).toBe(true);
   expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
   await chat(h);
 });

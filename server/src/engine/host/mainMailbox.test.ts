@@ -195,7 +195,9 @@ it.each([
   if (table === 'sessions') db.prepare('INSERT INTO sessions(id,data,version) VALUES(?,?,1)').run(SID, '{broken');
   if (table === 'operations') db.prepare('INSERT INTO operations(s,kind,id,step,data) VALUES(?,?,?,?,?)').run(SID, 'handoff', key, 'writing', '{broken');
   if (flow) h.store.intent(SID, flow, 'preparing', { from: 'a', target: 'b', cwd: h.cwd });
-  await start();
+  await expect(start()).resolves.toBeUndefined();
+  expect(box.isIsolated(SID)).toBe(true);
+  expect(box.isIsolated(second)).toBe(false);
   await until(() => f.received().includes('正常'));
   expect(f.received()).toEqual(['正常']);
   expect(h.stop?.state).toBe('stopped');

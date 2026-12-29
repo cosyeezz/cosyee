@@ -152,7 +152,7 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
       h.sendTo(normal, `normal${round}`, undefined, true);
       await until(() => h.store.pending(normal).length === 1);
       if (!round) {
-        await h.manager.coordinator.recovery.openMailbox();
+        await expect(h.manager.coordinator.recovery.openMailbox()).resolves.toBeUndefined();
         for (const { id, field, label } of cases) {
           if (field === 'handoffs') {
             const saved = db.prepare('SELECT data FROM handoffs WHERE s=?').get(id)!;
@@ -160,8 +160,8 @@ it('启动持久字段矩阵：坏数据不阻塞同宿主正常收件，崩溃�
           }
         }
       }
-      await h.mainMailbox.start();
-      await h.mainMailbox.start();
+      await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+      await expect(h.mainMailbox.start()).resolves.toBeUndefined();
       await until(() => f.received().includes(`normal${round}`) && h.manager['runners'].get(normal)?.status === 'idle', `正常会话 ${round}`);
       const { mailbox, handoffs } = h.dual.local;
       for (const { id, field, label, child } of cases) {
@@ -209,8 +209,8 @@ it('未决扫描不依赖零号：普通与系统头、越界、空位置和缺�
   for (let round = 0; round < 2; round++) {
     const r = h.store.receipts;
     expect.soft(r.pendingSessions().map(x => x.sessionId).sort()).toEqual(ids.sort());
-    await h.mainMailbox.start();
-    await h.mainMailbox.start();
+    await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+    await expect(h.mainMailbox.start()).resolves.toBeUndefined();
     await until(() => f.received().includes('normal'));
     for (const id of ids) {
       expect.soft(h.dual.local.mailbox.sessionError(id)).toContain('会话数据损坏');
@@ -243,8 +243,8 @@ it('重复位置不结清整理回执', async () => {
   db.prepare("INSERT INTO inputs VALUES(?,'other',?)").run(source, JSON.stringify({ ...item, messageId: 'other' }));
   db.prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'other','a',0,2,'reserved')").run(source);
   expect.soft(() => h.store.receipts.blocked(source)).toThrow('未决投递记录不完整');
-  await h.mainMailbox.start();
-  await h.mainMailbox.start();
+  await expect(h.mainMailbox.start()).resolves.toBeUndefined();
+  await expect(h.mainMailbox.start()).resolves.toBeUndefined();
   await until(() => f.received().includes('normal'));
   expect(h.dual.local.mailbox.sessionError(source)).toContain('会话数据损坏');
   expect(db.prepare("SELECT count(*) n FROM delivery_receipts WHERE s=? AND state='reserved'").get(source)?.n).toBe(2);
@@ -445,13 +445,13 @@ it('文件系统错误上抛，参数绑定失败保留业务处理，无处理�
   expect(() => recovery.isolate(source, missing, handle)).toThrow(missing as Error);
   const range = failure(() => db.prepare('SELECT ?').get(1, 2));
   expect(range).toMatchObject({ code: 'ERR_SQLITE_ERROR', errcode: 25 });
-  recovery.isolate(source, range, handle);
+  expect(() => recovery.isolate(source, range, handle)).not.toThrow();
   expect(handle).toHaveBeenCalledOnce();
   expect(h.dual.local.mailbox.isIsolated(source)).toBe(false);
   const { mailbox } = h.dual.local;
   const isolate = vi.spyOn(mailbox, 'isolate');
-  recovery.isolate(source, range);
-  recovery.isolate(source, range);
+  expect(() => recovery.isolate(source, range)).not.toThrow();
+  expect(() => recovery.isolate(source, range)).not.toThrow();
   expect(isolate).toHaveBeenCalledOnce();
   expect(mailbox.isIsolated(source)).toBe(true);
   h.store.intent(SID, 'switch', 'pending', { ...intents.switch, target: 1 });
