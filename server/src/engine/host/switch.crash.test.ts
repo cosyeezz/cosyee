@@ -99,9 +99,13 @@ it('额度压缩切出和切回时只占用额度压缩，不重复占用手动�
   });
   const task = h.manager['executeQuotaCompact'](SID, h.stop!, { account: B, model: 'sonnet' });
   await until(() => f.received().includes('/compact'));
+  // 临时账号上的强度已变化，切回时应只写一次完整原配置。
+  h.sessionStore.setConfig(SID, { ...CONFIG, effort: 'high' });
+  const writes = vi.spyOn(h.sessionStore, 'setConfig');
   f.release();
   expect(await task).toEqual({ ok: true });
   expect(moves).toEqual([{ to: B, held: ['quota-compact'] }, { to: A, held: ['quota-compact'] }]);
+  expect(writes.mock.calls.filter(([id]) => id === SID)).toEqual([[SID, CONFIG]]);
 });
 
 it('目标绑定写入后，等待落盘完成才清除迁移意图', async () => {
@@ -289,6 +293,22 @@ it.each(['取消', '强制'])('等待工具时重复换号再%s：同一个结�
   f.release();
 });
 
+it('已受理的换号请求重叠：异目标拒绝，同目标合并并升级为强制', async () => {
+  const h = await hello();
+  const events = vi.spyOn(h.manager, 'emitAccountSwitch');
+  const accepted = (account: string, force = false) => h.manager.coordinator.run(
+    { type: 'switch-account', sessionId: SID, account, force }, { by: 'user' }, { accepted: true });
+  const first = accepted(B);
+  const other = accepted(A);
+  const joined = accepted(B, true);
+  expect(joined).toBe(first);
+  expect(await other).toMatchObject({ ok: false, code: 409 });
+  expect(await first).toEqual({ ok: true });
+  expect(events.mock.calls.map(([event]) => event)).toMatchObject([
+    { state: 'waiting', to: B }, { state: 'done', to: B, forced: true },
+  ]);
+});
+
 it('排空前未取得账号租约，只发一次失败', async () => {
   const h = await hello();
   const events = vi.spyOn(h.manager, 'emitAccountSwitch');
@@ -392,6 +412,24 @@ describe('互斥', () => {
     f.release();
     expect(await first).toEqual({ ok: true });
     await settled(h, B, 'TOOL 进行中');
+  });
+
+  it('交接改用另一账号整理时，不重复占用手动换号', async () => {
+    const h = await hello();
+    const move = h.dual.switchAccount.bind(h.dual);
+    const held: ReturnType<typeof h.manager.coordinator.occupants>[] = [];
+    vi.spyOn(h.dual, 'switchAccount').mockImplementation((...params) => {
+      held.push(h.manager.coordinator.occupants(SID));
+      return move(...params);
+    });
+    await h.manager.startHandoff(SID, { organize: PREF.target, target: PREF.organize });
+    try {
+      expect(held).toEqual([['handoff']]);
+      expect([account(h), bound(h)]).toEqual([B, B]);
+    } finally {
+      h.manager.cancelHandoff(SID);
+      f.release();
+    }
   });
 
   it('交接期间：拒绝换号、回退、永久删除，分支照常', async () => {
