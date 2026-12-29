@@ -88,6 +88,22 @@ it.each(['stopAccounts', 'resetAll'] as const)('原生压缩等待中 %s 清除�
   await until(() => log().includes('下一条'));
 });
 
+it('额度压缩切出和切回时只占用额度压缩，不重复占用手动换号', async () => {
+  const h = await hello();
+  h.stops.set(SID, { kind: 'rate_limit', reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting', at: Date.now() });
+  const moves: { to: string; held: ReturnType<typeof h.manager.coordinator.occupants> }[] = [];
+  const move = h.dual.switchAccount.bind(h.dual);
+  vi.spyOn(h.dual, 'switchAccount').mockImplementation((id, from, to, recorded) => {
+    moves.push({ to, held: h.manager.coordinator.occupants(id) });
+    return move(id, from, to, recorded);
+  });
+  const task = h.manager['executeQuotaCompact'](SID, h.stop!, { account: B, model: 'sonnet' });
+  await until(() => f.received().includes('/compact'));
+  f.release();
+  expect(await task).toEqual({ ok: true });
+  expect(moves).toEqual([{ to: B, held: ['quota-compact'] }, { to: A, held: ['quota-compact'] }]);
+});
+
 it('空闲会话：换完用新账号接着聊', async () => {
   const h = await hello();
   expect(await swap(h, B, false)).toEqual({ ok: true });
