@@ -67,6 +67,147 @@ async function clean(h: Host) {
   await idle(h);
 }
 
+it('旧整理意图转为持久中断提示，空闲来源解除占用后唤醒恢复', () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  h.store.intent(SID, 'handoff', 'writing', { cwd: h.cwd, writer: M(1) });
+  const release = vi.spyOn(h.manager.coordinator.recovery, 'releaseRecovery');
+  h.manager.handoffs.recoverHandoff(SID);
+  expect(h.store.intents('handoff')).toEqual([]);
+  expect(h.dual.local.handoffs.interrupted()).toMatchObject([{ s: SID, notified: false }]);
+  expect(shown(h)).toBe('lost');
+  expect(release).toHaveBeenCalledWith(SID);
+});
+
+it('整理回执损坏时隔离来源，保留原整理编号等待修复', () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const { handoffs, mailbox } = h.dual.local;
+  const writing = handoffs.begin(SID, 'request', M(1));
+  vi.spyOn(h.store.receipts, 'blocked').mockImplementationOnce(() => { throw new SyntaxError('回执损坏'); });
+  h.manager.handoffs.recoverSaved();
+  expect(mailbox.isIsolated(SID)).toBe(true);
+  expect(handoffs.unfinished()).toEqual([writing]);
+  expect(handoffs.interrupted()).toEqual([]);
+});
+
+it('来源已隔离时不把旧中断发布为可重试的交接失败', () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const { handoffs, mailbox } = h.dual.local;
+  handoffs.failWriting(handoffs.begin(SID, 'request'), 'interrupted');
+  mailbox.isolate(SID);
+  h.manager.handoffs.recoverSaved();
+  expect(h.manager.handoffs.progress(SID)).toBeNull();
+  expect(handoffs.interrupted()).toHaveLength(1);
+});
+
+/** 只有目标原件，没有首次打开记录；关闸期间单独推进补确认。 */
+function delivered(withCwd = true) {
+  const h = f.boot(undefined, { manualMailbox: true });
+  if (!withCwd) h.manager['cwdOf'].delete(SID);
+  const { handoffs, mailbox } = h.dual.local;
+  const prepared = handoffs.prepare(handoffs.begin(SID, 'request'), LETTER, { ...REQ.target, engine: 'claude' }, 'turn', [NOTE])!;
+  const child = prepared.targetS!, messageId = prepared.messageId!;
+  const enqueue = () => h.store.enqueue(child, { messageId, content: [{ type: 'text', text: LETTER }], mode: 'queue', at: Date.now() });
+  enqueue();
+  const record = handoffs.advance(prepared, 'delivered')!;
+  return { h, handoffs, mailbox, record, child, messageId, enqueue };
+}
+
+it('缺工作区：记录已被另一方忽略，迟到的失败写入不能再发布旧快照', () => {
+  const { h, handoffs } = delivered(false);
+  const fail = handoffs.confirmationFailed.bind(handoffs);
+  vi.spyOn(handoffs, 'confirmationFailed').mockImplementationOnce((record, error) => {
+    handoffs.dismissConfirmation(record);
+    return fail(record, error);
+  });
+  const unread = vi.spyOn(h.dots, 'markHandoffUnread');
+  h.manager.handoffs.recoverSaved();
+  expect(handoffs.unfinished()[0]?.dismissed).toBe(true);
+  expect(unread).not.toHaveBeenCalled();
+  expect(shown(h)).toBeNull();
+});
+
+it('缺工作区：已提醒的确认失败恢复快照但不再次标未读', () => {
+  const { h, handoffs, record } = delivered(false);
+  handoffs.notified(handoffs.confirmationFailed(record, '工作区缺失')!);
+  const unread = vi.spyOn(h.dots, 'markHandoffUnread');
+  h.manager.handoffs.recoverSaved();
+  expect(h.manager.handoffs.progress(SID)).toEqual({ state: 'failed', error: '工作区缺失' });
+  expect(unread).not.toHaveBeenCalled();
+});
+
+it('登记时读不到目标原件，立即隔离目标；后续核对恢复也不重投', async () => {
+  const { h, mailbox, child, handoffs } = delivered();
+  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  vi.spyOn(h.store, 'inputState').mockImplementationOnce(() => { throw new SyntaxError('原件损坏'); });
+  h.manager.handoffs.recoverSaved();
+  expect(mailbox.isIsolated(child)).toBe(true);
+  expect(mailbox.isIsolated(SID)).toBe(false);
+  await until(() => !shown(h));
+  expect(handoffs.unfinished()).toEqual([]);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('接管占用失败回滚委派收尾，保留待确认记录', () => {
+  const { h, mailbox, handoffs, record } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  vi.spyOn(h.manager.coordinator, 'takeFlow').mockImplementationOnce(() => { throw new SyntaxError('来源队列损坏'); });
+  h.manager.handoffs.recoverSaved();
+  expect(mailbox.isIsolated(SID)).toBe(true);
+  expect(jobs.wrapping).toBe(false);
+  expect(h.manager.handoffs.active.has(SID)).toBe(false);
+  expect(handoffs.unfinished()).toEqual([record]);
+});
+
+it('已隔离来源只补登记，接管和收尾都不重算其队列暂扣', async () => {
+  const { h, mailbox, handoffs, child } = delivered();
+  mailbox.isolate(SID);
+  const take = vi.spyOn(h.manager.coordinator, 'takeFlow');
+  const sync = vi.spyOn(h.manager.coordinator, 'syncFlowHolds');
+  h.manager.handoffs.recoverSaved();
+  await until(() => !shown(h));
+  expect(handoffs.unfinished()).toEqual([]);
+  expect(h.sessionStore.originOf(child)).toEqual({ kind: 'handoff', sessionId: SID });
+  expect(take).not.toHaveBeenCalledWith(SID, 'handoff');
+  expect(sync).not.toHaveBeenCalledWith(SID);
+});
+
+it.each(['受理恢复', '原件撤回', '版本变化'])('补确认期间%s，不能误报交接完成', async point => {
+  const { h, handoffs, child, messageId, record, enqueue } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  jobs['notifications'].enqueue(NOTE, true);
+  const ack = vi.spyOn(jobs, 'ackNotification');
+  h.manager.handoffs.recoverSaved();
+  const active = h.manager.handoffs.active.get(SID)!;
+  // 登记等待落盘期间撤回；第一次核对后恢复原件，事务内再次核对时已重新受理。
+  if (point === '受理恢复') {
+    h.store.reject(child, messageId);
+    const accepted = handoffs.accepted.bind(handoffs);
+    vi.spyOn(handoffs, 'accepted').mockImplementationOnce(saved => {
+      const result = accepted(saved);
+      enqueue();
+      return result;
+    });
+  } else {
+    const flush = jobs.flushPersist.bind(jobs);
+    vi.spyOn(jobs, 'flushPersist').mockImplementationOnce(async () => {
+      await flush();
+      if (point === '原件撤回') h.store.reject(child, messageId);
+      else handoffs.dismissConfirmation(record);
+    });
+  }
+  await until(() => !h.manager.handoffs.active.has(SID));
+  expect(active.info.state).toBe('failed');
+  const saved = handoffs.unfinished()[0]!;
+  expect(saved).toMatchObject({ state: point === '原件撤回' ? 'prepared' : 'delivered', description: LETTER });
+  if (point === '原件撤回') expect(active.record).toMatchObject({ id: saved.id, version: saved.version, state: 'prepared' });
+  else if (point === '版本变化') expect(saved.dismissed).toBe(true);
+  else {
+    expect(ack).not.toHaveBeenCalled();
+    expect(jobs.hasPendingNotification(NOTE)).toBe(true);
+    expect(handoffs.accepted(saved)).toBe(true);
+  }
+});
+
 it('空闲会话：整理后只建一个新会话，用目标账号', async () => {
   const h = await hello();
   await start(h);
