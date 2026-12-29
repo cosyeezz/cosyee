@@ -753,6 +753,48 @@ it('换进程时分支立即拒绝，手动压缩等退出并在关闭后放弃'
   }
 });
 
+it('同账号改模型不排空，通知目录时仍暂扣，提交后不等收尾就解扣且不发换号事件', async () => {
+  const { manager, dual, sessionStore, dir } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'gpt-5.2', effort: 'medium' });
+    manager['cwdOf'].set(id, dir);
+    const drain = vi.spyOn(manager.coordinator, 'drainSession');
+    const event = vi.spyOn(manager, 'emitAccountSwitch');
+    const notices: unknown[] = [];
+    vi.spyOn(manager.changes, 'session').mockImplementation((sid, cwd) => {
+      notices.push([sid, cwd, sessionStore.configOf(sid)?.model, [...mailbox.holdReasons(sid)]]);
+    });
+    // 已知目录时同步提交，Promise 收尾还没机会兜底解扣。
+    const result = manager.switchSessionAccount(id, 'dev', { model: 'gpt-5.3-codex' });
+    const committed = [...mailbox.holdReasons(id)];
+    await expect(result).resolves.toEqual({ ok: true });
+    expect(notices).toEqual([[id, dir, 'gpt-5.3-codex', ['switch']]]);
+    expect(committed).toEqual([]);
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(drain).not.toHaveBeenCalled();
+    expect(event).not.toHaveBeenCalled();
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
+it('同账号查不到会话时解除验证暂扣，只发布一次失败终态', async () => {
+  const { manager, dual, sessionStore } = fixture(false, true);
+  const { mailbox } = dual.local;
+  try {
+    sessionStore.bind(id, { engine: 'codex', accountId: 'dev' });
+    sessionStore.setConfig(id, { engine: 'codex', model: 'gpt-5.2', effort: 'medium' });
+    vi.spyOn(manager['sessions'], 'findCwd').mockResolvedValue(null);
+    const event = vi.spyOn(manager, 'emitAccountSwitch');
+    const result = manager.switchSessionAccount(id, 'dev', { model: 'gpt-5.3-codex' });
+    expect(mailbox.holdReasons(id)).toEqual(['switch']);
+    await expect(result).resolves.toEqual({ ok: false, code: 404, error: '会话不存在' });
+    expect(mailbox.holdReasons(id)).toEqual([]);
+    expect(sessionStore.configOf(id)?.model).toBe('gpt-5.2');
+    expect(event.mock.calls).toEqual([[{ sessionId: id, from: 'dev', to: 'dev', state: 'failed', error: '会话不存在' }]]);
+  } finally { await manager.shutdown(); await dual.dispose(); }
+});
+
 it('分支开始时已受理原件挂重启扣，失败退出也解除', async () => {
   const { manager, dual, sessionStore, dir } = fixture(true, true);
   const { mailbox } = dual.local;
