@@ -171,12 +171,18 @@ it('目标绑定写入后，等待落盘完成才清除迁移意图', async () =
   try {
     expect(await Promise.race([waiting.then(() => '写盘中'), result.then(() => '已结束')])).toBe('写盘中');
     expect(h.store.intents('switch', SID)[0]?.step).toBe('migrate');
+    expect(h.manager.cancelSessionSwitch(SID)).toBe(false);
+    const recovery = h.manager.coordinator.recovery;
+    recovery.answeredPrompts.set(SID, 'answered-during-switch');
+    recovery.releaseRecovery(SID);
+    expect(recovery.answeredPrompts.has(SID)).toBe(true);
   } finally {
     pause.mockRestore();
     release();
     await result;
   }
   expect(await result).toEqual({ ok: true });
+  expect(h.manager.coordinator.recovery.answeredPrompts.has(SID)).toBe(false);
   expect(h.store.intents('switch', SID)).toEqual([]);
 });
 

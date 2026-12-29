@@ -299,6 +299,12 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
         expect((await post(p, {})).status, p).toBe(404);
       }
 
+      // 独立请求不支持该模型；合并请求不再用它校验已受理的换号。
+      const unsupported = { account: 'acca', model: 'glm-4.6' };
+      const invalid = await post(`/api/sessions/${sid}/account`, unsupported);
+      expect(invalid.status).toBe(400);
+      expect((await invalid.json() as { error: string }).error).toContain('该账号不支持模型');
+
       // 202：切到不同账号，不阻塞等待安全点
       const swRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(swRes.status).toBe(202);
@@ -316,6 +322,8 @@ describe('HTTP 路由：单会话切换 / 取消 / 强停 / 已删路由 / quota
       // 202：进行中再切同一账号幂等返回 202
       const samePendingRes = await post(`/api/sessions/${sid}/account`, { account: 'acca' });
       expect(samePendingRes.status).toBe(202);
+      expect((await post(`/api/sessions/${sid}/account`, unsupported)).status).toBe(202);
+      expect(drainSpy).toHaveBeenCalledTimes(1);
 
       // DELETE：取消等待中的切换
       const cancelRes = await fetch(`${base}/api/sessions/${sid}/account`, { method: 'DELETE' });
@@ -687,6 +695,21 @@ describe('HTTP 换号：model / effort / run 校验与执行', () => {
       expect(running.status).toBe(400);
       expect(((await running.json()) as { error: string }).error).toContain('执行中');
       runners.delete(sid);
+      expect(t.retrySpy).not.toHaveBeenCalled();
+    } finally {
+      await t.srv.close();
+    }
+  });
+
+  it('run:true 有停止记录但排空时仍在等用户答复：换号后恢复待答，不重试', async () => {
+    const t = await setup();
+    try {
+      t.setStop();
+      vi.mocked(t.manager.coordinator.drainSession).mockResolvedValueOnce('waiting-user');
+      const res = await t.post({ account: 'acca', run: true, wait: true });
+      expect(res.status).toBe(200);
+      expect(t.accounts.boundAccount(sid)).toBe('acca');
+      expect(t.manager.coordinator.recovery.resumeSession).toHaveBeenCalledWith(sid, 'waiting-user', 'account', expect.anything());
       expect(t.retrySpy).not.toHaveBeenCalled();
     } finally {
       await t.srv.close();
