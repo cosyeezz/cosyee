@@ -78,6 +78,41 @@ it('旧整理意图转为持久中断提示，空闲来源解除占用后唤醒�
   expect(release).toHaveBeenCalledWith(SID);
 });
 
+it('丢弃断电整理轮只结清对应整理指令的在途标记', async () => {
+  const h = await hello();
+  await start(h);
+  await wrapping(h);
+  const writer = h.dual.local.handoffs.unfinished()[0]!.writer!;
+  const turn = h.store.inflightTurnId(SID)!;
+  expect(h.store.turnInput(SID, turn).map(item => item.id)).toContain(writer);
+  h.manager.handoffs.dropHandoffTurn(SID, M(6));
+  expect(h.store.inflightTurnId(SID)).toBe(turn);
+  h.manager.handoffs.dropHandoffTurn(SID, writer);
+  expect(h.store.hasAnyInflight(SID)).toBe(false);
+});
+
+it('说明复用后等待进程替换，来源回合变化必须作废而非投递旧说明', async () => {
+  const h = await hello();
+  const { handoffs } = h.dual.local;
+  let release!: () => void;
+  h.manager['replacingRunner'].set(SID, new Promise<void>(resolve => { release = resolve; }));
+  const saved = handoffs.prepare(handoffs.begin(SID, 'retry'), LETTER, { ...REQ.target, engine: 'claude' }, handoffs.lastTurn(SID)!)!;
+  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const retry = h.manager.handoffSession(SID, REQ);
+  try {
+    expect(h.manager.handoffs.active.get(SID)?.record?.id).toBe(saved.id);
+    const turn = { turnId: M(5), startedBy: 'message' as const, startedAt: Date.now(), messageIds: [M(6)] };
+    h.store.start(SID, turn);
+    h.store.end(SID, turn, { outcome: 'ok' }, Date.now());
+  } finally {
+    h.manager['replacingRunner'].delete(SID);
+    release();
+  }
+  expect(await retry).toMatchObject({ ok: false });
+  expect(send).not.toHaveBeenCalled();
+  expect(handoffs.begin(SID, saved.requestId).state).toBe('interrupted');
+});
+
 it('整理回执损坏时隔离来源，保留原整理编号等待修复', () => {
   const h = f.boot(undefined, { manualMailbox: true });
   const { handoffs, mailbox } = h.dual.local;
@@ -111,6 +146,18 @@ function delivered(withCwd = true) {
   const record = handoffs.advance(prepared, 'delivered')!;
   return { h, handoffs, mailbox, record, child, messageId, enqueue };
 }
+
+it('补确认只转移原结果编号，不误认同一委派的后续结果', async () => {
+  const { h, child } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  const other = { ...NOTE, resultId: M(6) };
+  jobs['notifications'].enqueue(other, true);
+  expect(jobs.hasPendingNotification(other)).toBe(true);
+  const ack = vi.spyOn(jobs, 'ackNotification');
+  h.manager.handoffs.recoverSaved();
+  await until(() => !h.manager.handoffs.active.has(SID));
+  expect(ack).toHaveBeenCalledWith([], child);
+});
 
 it('缺工作区：记录已被另一方忽略，迟到的失败写入不能再发布旧快照', () => {
   const { h, handoffs } = delivered(false);

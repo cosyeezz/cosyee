@@ -336,8 +336,11 @@ describe('Manager.handoffSession', () => {
     const r = h.startSession(SID, '第一条');
     r.finish();
     h.stops.set(SID, h.waitingStop());
+    const changes: string[] = [];
+    h.stops.onChange((id, stop) => { if (id === SID && stop) changes.push(stop.state); });
     const res = await h.manager.handoffSession(SID, PREF);
     expect(res).toEqual({ ok: true });
+    expect(changes).toContain('stopped');
     expect(h.accounts.boundAccount(SID)).toBe('acc-b');
     expect(h.configs.get(SID)).toMatchObject({ model: 'opus', effort: 'high' });
     // 原请求不会被自动重试：记录已清除，且没有「自动重试」文案的消息
@@ -351,6 +354,23 @@ describe('Manager.handoffSession', () => {
     expect(h.started).toEqual([{ from: 'default', pref: PREF }]);
     // 待交接记录可消费一次
     expect(h.manager.handoffs.active.get(SID)?.pending ?? null).toEqual(PREF.target);
+  });
+
+  it('停止重试时整理账号失效，换号失败结束交接并放行来源', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    h.subscribe();
+    h.stops.set(SID, h.waitingStop());
+    h.stops.onChange((id, stop) => {
+      if (id === SID && stop?.state === 'stopped') h.accounts.valid.delete('acc-b');
+    });
+    const result = await h.manager.handoffSession(SID, PREF);
+    expect(result.ok).toBe(false);
+    expect(h.manager.handoffs.active.has(SID)).toBe(false);
+    expect(h.jobs.wrapping).toBe(false);
+    expect(h.states().at(-1)?.state).toBe('failed');
+    expect(h.mailbox.holdReasons(SID)).not.toContain('handoff');
+    expect(h.started).toEqual([]);
   });
 
   it('同账号只改模型，不换绑定', async () => {
@@ -401,6 +421,34 @@ describe('交接安全点与委派等待', () => {
       expect(h.started).toHaveLength(0);
       expect(h.mailbox.messageState(SID, MSG)).toBe('unknown');
     } finally { h.manager['replacingRunner'].delete(SID); release(); await h.store.idle(); }
+  });
+
+  it('待接管的交接尚无活跃对象，重复请求只并入不另起整理', async () => {
+    const h = makeHarness();
+    h.startSession(SID).finish();
+    const { coordinator, handoffs } = h.manager;
+    const store = h.host.dual.local.handoffs;
+    const saved = store.begin(SID, 'pending');
+    coordinator.pendingFlows.set(SID, new Set(['handoff']));
+    coordinator.syncFlowHolds(SID);
+    expect(await h.manager.handoffSession(SID, SAME_ACCOUNT)).toEqual({ ok: true });
+    expect(handoffs.active.has(SID)).toBe(false);
+    expect(store.unfinished()).toEqual([saved]);
+    expect(h.started).toEqual([]);
+  });
+
+  it('取消等待保留取消终态，解除交接后唤醒来源恢复', async () => {
+    const h = wrapHarness();
+    h.startSession(SID);
+    await h.manager.startHandoff(SID, SAME_ACCOUNT);
+    const store = h.host.dual.local.handoffs;
+    const saved = store.unfinished()[0]!;
+    expect(saved.state).toBe('writing');
+    const release = vi.spyOn(h.manager.coordinator.recovery, 'releaseRecovery');
+    expect(h.manager.cancelHandoff(SID)).toBe(true);
+    expect(store.begin(SID, saved.requestId)).toMatchObject({ id: saved.id, state: 'cancelled' });
+    expect(release).toHaveBeenCalledWith(SID);
+    expect(h.mailbox.holdReasons(SID)).not.toContain('handoff');
   });
 
   it('整理换号只投影交接，不再叠加外部换号', async () => {
@@ -610,6 +658,41 @@ describe('交接安全点与委派等待', () => {
     await h.store.idle();
   });
 
+  it('整理编号不能绑定到其他来源的交接记录', () => {
+    const h = wrapHarness();
+    const record = h.host.dual.local.handoffs.begin(NEW_SID, 'other');
+    const active = { record, cwd: dir, jobs: h.jobs, info: { state: 'preparing' as const } };
+    expect(() => h.manager.handoffs.beginWriting(SID, active, MSG)).toThrow('交接已取消');
+    expect(active.record).toBe(record);
+  });
+
+  it('换号前的旧进程迟到结束不能中断当前整理轮', async () => {
+    const h = makeHarness();
+    const old = h.startSession(SID);
+    old.finish();
+    await h.manager.handoffSession(SID, PREF);
+    const flow = h.manager.handoffs;
+    const active = flow.active.get(SID)!;
+    expect(active.writer).not.toBe(old);
+    flow.handoffTurnEnded(SID, old);
+    expect(flow.active.has(SID)).toBe(true);
+    expect(active.writerEnded).not.toBe(true);
+    expect(h.host.dual.local.handoffs.unfinished()).toMatchObject([{ state: 'writing' }]);
+  });
+
+  it('目标目录不可用且信箱未受理，保留说明并提示投递失败而非确认失败', async () => {
+    const h = wrapHarness();
+    h.startSession(SID).finish();
+    await h.manager.handoffSession(SID, SAME_ACCOUNT);
+    const active = h.manager.handoffs.active.get(SID)!;
+    active.cwd = path.join(dir, 'missing-workspace');
+    const saved = finishNote(h);
+    await vi.waitFor(() => expect(h.manager.handoffs.active.has(SID)).toBe(false));
+    expect(h.handoffOrigins[saved.targetS!]).toBeUndefined();
+    expect(h.host.dual.local.handoffs.unfinished()).toMatchObject([{ state: 'prepared', description: '交接说明', error: expect.any(String) }]);
+    expect(active.info).toEqual({ state: 'failed', error: '交接说明投递失败，请重试。' });
+  });
+
   it('交接说明写库及失败标记均失败，重复轮末只失败一次并放行', async () => {
     const h = wrapHarness();
     h.startSession(SID).finish();
@@ -747,6 +830,8 @@ describe('交接安全点与委派等待', () => {
     const saved = finishNote(h);
     await vi.waitFor(() => expect(flush).toHaveBeenCalled());
     const store = h.host.dual.local.handoffs;
+    const active = h.manager.handoffs.active.get(SID)!;
+    h.manager.handoffs.endHandoff(SID, active, { state: 'done', newSessionId: saved.targetS! });
     const before = h.states().at(-1)?.state;
     if (mode === '目标被清理') store.purge(saved.targetS!);
     if (mode === '完成写库失败') store['db'].exec("CREATE TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
