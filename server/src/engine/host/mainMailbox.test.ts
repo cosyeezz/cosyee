@@ -1523,6 +1523,17 @@ it('同账号提交即放行 validating 期间受理的消息，无需再发一�
   expect(f.received()).toEqual(['第一条', '第二条']);
 });
 
+it('借号压缩缺少目标时提示选择账号和模型，不启动普通压缩', async () => {
+  const { manager, h, f } = await idleHost();
+  h.stops.set(SID, { ...dueStop, cwd: h.cwd });
+  // retry.compact 缺少 compact 时，转交的命令仍带 target 字段。
+  const result = await manager.coordinator.run({ type: 'compact', sessionId: SID, target: undefined }, { by: 'user' });
+  expect(result).toEqual({ status: 'failed', code: 409, error: '请选择压缩账号和模型' });
+  expect(h.stop).toMatchObject({ kind: 'rate_limit', state: 'waiting', error: '请选择压缩账号和模型' });
+  expect(h.store.readCompaction(SID)).toBeUndefined();
+  expect(f.received()).toEqual(['首条']);
+});
+
 it.each(['重试', '压缩'])('%s遇到已完成但未撤登记的替换，不空转、不投递', async kind => {
   const { manager, h, f } = await idleHost();
   const c = manager.coordinator;
@@ -1533,10 +1544,11 @@ it.each(['重试', '压缩'])('%s遇到已完成但未撤登记的替换，不�
   // 即使护栏被删除，也让错误循环在有限次内结束。
   let remaining = 8;
   const guard = vi.spyOn(c, 'replacement').mockImplementation(() => {
-    if (!remaining--) throw new Error('重复等待相同的替换');
+    expect(remaining--, '重复等待相同的替换').toBeGreaterThan(0);
     return pending;
   });
   try {
+    expect(await c.waitReplacement(SID), '同一替换仍在登记，等待后不能继续').toBe(false);
     if (kind === '重试') expect(await c.retry.now(SID)).toEqual({ ok: false, error: '会话状态已变更' });
     else expect(await c.run({ type: 'compact', sessionId: SID }, { by: 'user' })).toEqual({ status: 'failed', code: 409, error: '会话状态已变更' });
     expect(h.stop).toEqual(stop);
