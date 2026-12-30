@@ -182,11 +182,14 @@ export class Mailbox {
   }
 
   /** 注册某类邮件的接收处理器（每个类型一个处理器） */
-  registerHandler(type: MailType, handler: MailHandler): void {
+  registerHandler(type: MailType, handler: MailHandler): () => void {
     this.handlers.set(type, handler);
     if (this.started && !this.stopped) {
       this.scheduleDispatch();
     }
+    return () => {
+      if (this.handlers.get(type) === handler) this.handlers.delete(type);
+    };
   }
 
   /** 订阅邮件成功送达事件 */
@@ -276,9 +279,23 @@ export class Mailbox {
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
   receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
+    if (!envelope.type.startsWith('session.')) return this.storeIncoming(envelope, envelope.from);
+    const peer = this.peers.resolve(envelope.from)?.name ?? envelope.from;
+    // 网络别名解析成本机时不能取得本机交接权限；真正的本机邮件走 receiveLocal。
+    if (this.isSelfPeer(peer)) {
+      return this.db.transaction(() => {
+        const result = this.storeIncoming(envelope, peer);
+        if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(), '远端消息来源与本机同名');
+        return result;
+      });
+    }
+    return this.storeIncoming(envelope, peer);
+  }
+
+  private storeIncoming(envelope: MailEnvelope, peer: string): { ok: true; dup: boolean } {
     const { inserted } = this.db.insertMailIn({
       id: envelope.id,
-      peer: envelope.type === 'session.create.accepted' ? this.peers.resolve(envelope.from)?.name ?? envelope.from : envelope.from,
+      peer,
       type: envelope.type,
       task_id: envelope.taskId,
       turn: envelope.turn,
@@ -302,7 +319,8 @@ export class Mailbox {
     turn: number,
     payload: Record<string, unknown>,
   ): { ok: true; dup: boolean } {
-    return this.receive({ id, from: this.peers.selfName(), type, taskId, turn, payload, createdAt: this.now() });
+    const from = this.peers.selfName();
+    return this.storeIncoming({ id, from, type, taskId, turn, payload, createdAt: this.now() }, from);
   }
 
   /** 本机名（与 CollabPeers.selfName 一致） */
@@ -498,7 +516,15 @@ export class Mailbox {
 
   private markFailed(row: MailOutRow, error: string): MailOutRow {
     const failedAt = this.now();
-    this.db.markMailOutFailed(row.id, failedAt, error);
+    if (row.type === 'session.msg' || row.type === 'session.create.bound') {
+      // 永久失败和本机通知一起提交，避免进程退出后既不再发信也没有通知。
+      this.db.transaction(() => {
+        this.db.markMailOutFailed(row.id, failedAt, error);
+        this.receiveLocal(randomUUID(), 'session.delivery.failed', row.id, 1, { msgId: row.id });
+      });
+    } else {
+      this.db.markMailOutFailed(row.id, failedAt, error);
+    }
     return { ...row, failed_at: failedAt, last_error: error };
   }
 
@@ -541,6 +567,9 @@ export class Mailbox {
       }
     }
     if (this.isSelfPeer(row.peer)) {
+      if (row.type === 'session.create.bound' || row.type === 'session.msg.failed') {
+        return { kind: 'failed', error: '跨机会话邮件不能改投本机' };
+      }
       // 本机目标：直接入本机收件箱（与远端收件同一 receive），不走 HTTP / 来源 IP 校验
       let local: Record<string, unknown> = {};
       try {
@@ -558,12 +587,17 @@ export class Mailbox {
     if (!target?.url) {
       return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };
     }
+    // 会话发件入箱时已记录规范机器名；重试时同名别名可能已指向另一台机器。
+    if (row.type.startsWith('session.') && target.name.toLowerCase() !== row.peer.toLowerCase()) {
+      return { kind: 'retry', error: `机器 ${row.peer} 解析为其他机器，等待原机器恢复` };
+    }
     const baseUrl = target.url.replace(/\/+$/, '');
     try {
       const res = await this.fetchFn(`${baseUrl}/api/collab/mail`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: this.serializeEnvelope(row),
+        ...(row.type.startsWith('session.') ? { redirect: 'error' as const } : {}),
         signal: AbortSignal.timeout(this.sendTimeoutMs),
       });
       if (res.status === 413) {

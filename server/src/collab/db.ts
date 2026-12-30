@@ -14,6 +14,7 @@ export type MailType =
   | 'session.create.bound'
   | 'session.create.accepted'
   | 'session.msg.failed'
+  | 'session.delivery.failed' // 仅本机入箱，不接受网络投递
   | 'vault.change'
   | 'vault.key.request'
   | 'vault.key.grant';

@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { posix, win32 } from 'node:path';
 import { appendSessionMsgFooter, CODEX_EFFORTS, isSafeEffortValue, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../paths.js';
-import type { CollabDb, MailInRow, MailOutRow } from './db.js';
+import type { CollabDb, MailInRow } from './db.js';
 import type { Mailbox } from './mailbox.js';
 
 export const SESSION_SEND_TOOL_NAME = 'session_send';
@@ -203,7 +203,7 @@ export class SessionMessenger {
     this.mailbox.registerHandler('session.msg', (mail, payload) => this.handleMsg(mail, payload));
     this.mailbox.registerHandler('session.create.accepted', (mail, payload) => this.handleAccepted(mail, payload));
     this.mailbox.registerHandler('session.msg.failed', (mail, payload) => this.handleFailed(mail, payload));
-    this.unsubFailed = this.mailbox.onDeliveryFailed((mail, error) => this.handleDeliveryFailed(mail, error));
+    this.unsubFailed = this.mailbox.registerHandler('session.delivery.failed', (mail, payload) => this.handleFailed(mail, payload));
   }
 
   dispose(): void {
@@ -382,36 +382,30 @@ export class SessionMessenger {
     if (result === 'retry') return 'retry';
   }
 
-  /** 来源机器收到 session.msg.failed：给发送方会话插入失败通知 */
-  private async handleFailed(_mail: MailInRow, raw: Record<string, unknown>): Promise<void | 'retry'> {
-    const notice = {
-      msgId: asStr(raw.msgId),
-      toSession: asStr(raw.toSession),
-      reason: asStr(raw.reason) || '未知原因',
-    };
-    const fromSession = asStr(raw.fromSession);
-    if (!isSafeId(fromSession)) return;
-    const res = await this.notifySender(fromSession, notice);
-    if (res === 'retry') return 'retry';
-  }
-
-  /** 发件箱里的 session.msg 永久失败（对端 404 版本过旧）：给发送方会话插入失败通知 */
-  private handleDeliveryFailed(mail: MailOutRow, error: string): void {
-    if (mail.type !== 'session.msg' && mail.type !== 'session.create.bound') return;
-    let fromSession = '';
-    let toSession = '';
-    try {
-      const p = JSON.parse(mail.payload) as unknown;
-      if (isObj(p)) {
-        fromSession = asStr(p.fromSession);
-        toSession = asStr(p.toSession);
-      }
-    } catch { /* 载荷损坏：只能记日志 */ }
-    if (!isSafeId(fromSession)) {
-      this.log(`消息 ${mail.id} 送达失败且找不到发送方会话：${error}`);
-      return;
+  /** 本机拒收通知与远端失败回执都只按发件记录定位会话。 */
+  private async handleFailed(mail: MailInRow, raw: Record<string, unknown>): Promise<void | 'retry'> {
+    const msgId = asStr(raw.msgId);
+    const sent = isSessionUuid(msgId) && this.db.getMailOut(msgId);
+    if (!sent || (sent.type !== 'session.msg' && sent.type !== 'session.create.bound') ||
+        sent.task_id !== msgId || mail.task_id !== msgId || sent.turn !== 1 || mail.turn !== 1) {
+      throw new Error('失败回执与原信不符');
     }
-    void this.notifySender(fromSession, { msgId: mail.id, toSession, reason: error });
+    const local = mail.type === 'session.delivery.failed';
+    const sourceMatches = local
+      ? sent.failed_at != null
+      : sent.failed_at == null && !this.mailbox.isSelfPeer(mail.peer) && mail.peer.toLowerCase() === sent.peer.toLowerCase();
+    if (!sourceMatches) {
+      throw new Error('失败回执来源与原信不符');
+    }
+    const original = JSON.parse(sent.payload) as SessionMsgPayload;
+    const { fromSession, toSession } = original;
+    if (original.msgId !== msgId || !isSafeId(fromSession) || !isSafeId(toSession) ||
+        (!local && (raw.fromSession !== fromSession || raw.toSession !== toSession))) {
+      throw new Error('失败回执会话与原信不符');
+    }
+    const reason = (local ? sent.last_error : asStr(raw.reason)) || '未知原因';
+    const result = await this.notifySender(fromSession, { msgId, toSession, reason });
+    if (result === 'retry') return 'retry';
   }
 
   /** 接收方永久失败：本机来源直接通知发送方会话，跨机来源回发 session.msg.failed */
