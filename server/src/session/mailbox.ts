@@ -286,8 +286,21 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   private readonly credentials = new Map<string, symbol>();
   private readonly earlyUsers = new Set<string>();
 
+  private readonly boundReceipts;
+
   constructor(deps: MailboxDeps) {
     super(deps.store, deps.env && ((id, openingOf) => deps.env!.needsWait(id, openingOf)));
+    // 确认后 inputs.item 会清空；同事务保留首发指纹，随去重键一起清理。
+    this.boundReceipts = deps.store.attach(db => {
+      db.exec(`CREATE TABLE IF NOT EXISTS bound_openings(id TEXT PRIMARY KEY, s TEXT NOT NULL, fingerprint TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS bound_openings_clear AFTER DELETE ON inputs BEGIN
+          DELETE FROM bound_openings WHERE id=OLD.id AND s=OLD.s;
+        END`);
+      return {
+        read: db.prepare('SELECT fingerprint FROM bound_openings WHERE id=?'),
+        add: db.prepare('INSERT INTO bound_openings(id,s,fingerprint) VALUES(?,?,?)'),
+      };
+    });
     this.closed = !!deps.startClosed;
     this.delivery = deps.delivery;
     this.deliveryGuard = deps.deliveryGuard;
@@ -704,6 +717,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     };
   }
 
+  boundFingerprint(messageId: string) {
+    return this.boundReceipts.read.get(messageId)?.fingerprint;
+  }
+
   messageState(id: string, messageId: string): MailboxEntry['state'] | 'absent' | 'confirmed' | 'withdrawn' | 'discarded' | 'resent' {
     const { state, attempt, item } = this.store.inputState(id, messageId);
     if (state === 'reserved') return this.isDelivering(String(attempt)) ? 'delivering' : 'unknown';
@@ -912,8 +929,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const baseItem = this.inputItem(m);
     const inserted = this.store.transaction(() => {
       if (this.store.seen(m.sessionId, m.messageId) || this.store.receipts.stateOf(m.sessionId, m.messageId) !== undefined) {
+        if (this.boundFingerprint(m.messageId) !== m.bound?.fingerprint) throw fault('CONFLICT', '同号消息与显式首发不符');
         return false;
       }
+      if (m.bound) this.boundReceipts.add.run(m.messageId, m.sessionId, m.bound.fingerprint);
       this.ensureOpening(m, baseItem.at);
       if (resume && (this.store.receipts.hasPending(m.sessionId) || this.holdReasons(m.sessionId).includes('binding'))) {
         throw new Error('有投递或绑定尚未确认');
@@ -948,7 +967,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       meta.configBoot = boot;
       meta.configOrder = configOrder.next();
     }
-    if (m.bound) meta.boundOpening = { ...m.bound, cwd: m.opening?.cwd };
+    if (m.bound) meta.boundOpening = { engine: m.bound.engine, accountId: m.bound.accountId, model: m.bound.model, cwd: m.opening?.cwd };
     if (m.origin !== undefined) meta.origin = m.origin;
     if (m.auto === true) meta.auto = true;
     if (m.external === true) meta.external = true;

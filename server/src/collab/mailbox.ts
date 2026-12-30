@@ -191,11 +191,14 @@ export class Mailbox {
   }
 
   /** 注册某类邮件的接收处理器（每个类型一个处理器） */
-  registerHandler(type: MailType, handler: MailHandler): void {
+  registerHandler(type: MailType, handler: MailHandler): () => void {
     this.handlers.set(type, handler);
     if (this.started && !this.stopped) {
       this.scheduleDispatch();
     }
+    return () => {
+      if (this.handlers.get(type) === handler) this.handlers.delete(type);
+    };
   }
 
   /** 订阅邮件成功送达事件 */
@@ -285,7 +288,7 @@ export class Mailbox {
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
   receive(envelope: MailEnvelope, verifiedPeer?: string): { ok: true; dup: boolean } {
-    const sessionMail = envelope.type === 'session.msg' || envelope.type.startsWith('session.create.');
+    const sessionMail = envelope.type.startsWith('session.');
     if (!envelope.type.startsWith('task.') && !sessionMail) return this.storeIncoming(envelope, envelope.from);
     const peer = verifiedPeer ?? this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
     // 远端别名可以恰好等于本机名，但解析后的机器不能冒充自投。
@@ -545,7 +548,15 @@ export class Mailbox {
 
   private markFailed(row: MailOutRow, error: string): MailOutRow {
     const failedAt = this.now();
-    this.db.markMailOutFailed(row.id, failedAt, error);
+    // 永久失败与本机回执一起提交，避免断电或通知暂时失败丢失回执。回执自身不再生成回执。
+    if (row.type === 'session.msg' || row.type === 'session.create.bound') {
+      this.db.transaction(() => {
+        this.db.markMailOutFailed(row.id, failedAt, error);
+        this.receiveLocal(randomUUID(), 'session.msg.failed', row.task_id, row.turn, { msgId: row.id });
+      });
+    } else {
+      this.db.markMailOutFailed(row.id, failedAt, error);
+    }
     return { ...row, failed_at: failedAt, last_error: error };
   }
 
@@ -587,7 +598,10 @@ export class Mailbox {
         return { kind: 'failed', error: '本机不自投 vault 邮件' };
       }
     }
+    const sessionRemote = row.type.startsWith('session.create.') || row.type === 'session.msg.failed';
     if (this.isSelfPeer(row.peer)) {
+      // 显式创建和回执的本机路径直接入箱，跨机发件不能因改名变成本机自投。
+      if (sessionRemote) return { kind: 'retry', error: '远端消息目标与本机同名' };
       // 本机目标：直接入本机收件箱（与远端收件同一 receive），不走 HTTP / 来源 IP 校验
       let local: Record<string, unknown> = {};
       try {
@@ -602,7 +616,7 @@ export class Mailbox {
       }
     }
     const resolved = this.peers.resolve(row.peer);
-    const target = row.type.startsWith('task.') ? taskTarget(row.peer, resolved) : resolved;
+    const target = row.type.startsWith('task.') || sessionRemote ? taskTarget(row.peer, resolved) : resolved;
     if (!target?.url) {
       return { kind: 'retry', error: `机器 ${row.peer} 离线或未发现` };
     }

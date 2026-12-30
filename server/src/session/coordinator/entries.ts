@@ -1,10 +1,12 @@
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type SessionConfig } from '@cosyee/shared';
 import type { Manager, PeerTurnStartParams } from '../../claude/manager.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
 import { effortAllowedForEngine, pickPiEffort } from '../../engine/validate.js';
 import { isAcpEngine } from '../../engine/types.js';
 import type { SessionMsgDelivery } from '../../collab/sessionMsg.js';
-import { isExistingDir, normalizeDir } from '../../paths.js';
+import { isExistingDir, normalizeDir, pathKey } from '../../paths.js';
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { HttpError } from '../../workspaces.js';
 import type { SessionEngineBinding } from '../store.js';
@@ -80,16 +82,30 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       if (bound !== undefined && (!bound || bound.engine !== 'pi' || typeof bound.accountId !== 'string' || !bound.accountId.trim() ||
           typeof bound.model !== 'string' || !bound.model.trim() || p.handoff !== undefined || p.handoffFrom !== undefined ||
           p.notesBundle !== undefined || p.permissionMode !== undefined || (p.source && p.source !== 'peer'))) return 'bad_binding';
-      const replay = () => {
-        if (!port.replayExternal(p.toId, p.msgId)) return false;
+      if (bound && (typeof p.createCwd !== 'string' || !path.isAbsolute(p.createCwd) ||
+          (process.platform === 'win32' && path.parse(p.createCwd).root.length < 3))) return 'bad_cwd';
+      // 正文含发送方会话页脚；另外核对受信来源，不能只凭目标和消息编号唤醒。
+      const opening = bound && { ...bound, fingerprint: createHash('sha256').update(JSON.stringify([
+        p.toId, p.msgId, p.trigger?.by, p.trigger?.by === 'peer' ? p.trigger.machine : p.trigger?.by === 'tool' ? p.trigger.sessionId : undefined,
+        p.sendFrom, pathKey(normalizeDir(p.createCwd!)), bound.engine, bound.accountId, bound.model, p.mode, p.text,
+      ])).digest('hex') };
+      const replay = (): 'ok' | 'bad_binding' | undefined => {
+        const mailbox = port.dual.local.mailbox;
+        const saved = mailbox.boundFingerprint(p.msgId);
+        if (saved !== opening?.fingerprint) {
+          if (saved !== undefined || mailbox.messageState(p.toId, p.msgId) !== 'absent') return 'bad_binding';
+          return;
+        }
+        if (!port.replayExternal(p.toId, p.msgId)) return saved === undefined ? undefined : 'bad_binding';
         if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
-        return true;
+        return 'ok';
       };
-      if (replay()) return 'ok';
+      let prior = replay();
+      if (prior) return prior;
       let cwd = port.cwdOf.get(p.toId);
       if (!cwd) {
         cwd = await port.sessions.findCwd(p.toId) ?? undefined;
-        if (replay()) return 'ok';
+        if ((prior = replay())) return prior;
       }
       p.signal?.throwIfAborted();
       let explicit: SessionConfig | undefined;
@@ -99,7 +115,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         if (!workspace) return 'bad_cwd';
         // 模型查询会让出执行权；同号已受理优先，其他请求不能接管已有会话。
         explicit = await port.boundPiConfig(bound.accountId, bound.model);
-        if (replay()) return 'ok';
+        if ((prior = replay())) return prior;
         p.signal?.throwIfAborted();
         if (!explicit || !port.canCreateBound(p.toId)) return 'bad_binding';
         if (port.openWorkspace(p.createCwd) !== workspace) return 'bad_cwd';
@@ -123,7 +139,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       if (!config) {
         // 只有异步读取历史模型才会让出执行权，需要再核对同号受理。
         config = await port.resolveConfig(p.toId, cwd!);
-        if (replay()) return 'ok';
+        if ((prior = replay())) return prior;
       }
       if (creating && p.handoff) {
         const engine = p.handoff.engine ?? (p.handoffFrom ? port.engineIdOf(p.handoffFrom) : 'claude');
@@ -158,7 +174,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       }
       p.signal?.throwIfAborted();
       const result = await port.send(p.toId, cwd!, p.text, config, {
-        isNew: creating, bound,
+        isNew: creating, bound: opening,
         msgId: p.msgId,
         mode: p.mode,
         source: p.source ?? 'peer', external: 'session',

@@ -6,7 +6,7 @@ import { isAbsolute, posix, win32 } from 'node:path';
 import type { NoteFile } from '../notes/index.js';
 import { appendSessionMsgFooter, isMainEffort, isMainEngineId, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
-import type { CollabDb, MailInRow, MailOutRow } from './db.js';
+import type { CollabDb, MailInRow } from './db.js';
 import type { Mailbox, MailOutcome } from './mailbox.js';
 
 export const SESSION_SEND_TOOL_NAME = 'session_send';
@@ -202,9 +202,8 @@ export class SessionMessenger {
     this.log = opts.log ?? ((m) => console.warn(`[session_send] ${m}`));
     this.mailbox.registerHandler('session.msg', (mail, payload) => this.handleMsg(mail, payload));
     this.mailbox.registerHandler('session.create.bound', (mail, payload) => this.handleMsg(mail, payload));
-    this.mailbox.registerHandler('session.create.accepted', (mail, payload) => this.handleAccepted(mail, payload));
-    this.mailbox.registerHandler('session.msg.failed', (mail, payload) => this.handleFailed(mail, payload));
-    this.unsubFailed = this.mailbox.onDeliveryFailed((mail, error) => this.handleDeliveryFailed(mail, error));
+    this.mailbox.registerHandler('session.create.accepted', (mail, payload) => this.handleReceipt(mail, payload));
+    this.unsubFailed = this.mailbox.registerHandler('session.msg.failed', (mail, payload) => this.handleReceipt(mail, payload));
   }
 
   dispose(): void {
@@ -319,7 +318,7 @@ export class SessionMessenger {
     const rawCwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
     const explicit = mail.type === 'session.create.bound';
     const bound = explicit ? parseBinding(raw.bound) : undefined;
-    if (explicit && (!bound || !creating || !isAbsolute(rawCwd) || raw.handoff !== undefined || raw.session_id !== undefined ||
+    if (explicit && (!bound || !creating || mail.task_id !== mail.id || mail.turn !== 1 || !isAbsolute(rawCwd) || raw.handoff !== undefined || raw.session_id !== undefined ||
         raw.notesBundle !== undefined || !isSessionUuid(toSession) || !isSafeId(fromSession) || raw.msgId !== mail.id)) {
       const reason = '显式新建会话的绑定、目录或消息格式无效';
       await this.reportFailure(mail, { msgId: mail.id, toSession, reason, fromSession });
@@ -390,52 +389,32 @@ export class SessionMessenger {
     return { error: reason };
   }
 
-  private async handleAccepted(mail: MailInRow, raw: Record<string, unknown>): Promise<MailOutcome> {
-    // 只按本机原信定位来源和目标，不允许回执指定要通知的会话。
+  private async handleReceipt(mail: MailInRow, raw: Record<string, unknown>): Promise<MailOutcome> {
     const msgId = asStr(raw.msgId);
     const sent = isSessionUuid(msgId) && this.db.getMailOut(msgId);
-    if (!sent || sent.type !== 'session.create.bound' || !this.mailbox.matchesTaskPeer(mail, sent.peer)) {
-      return { error: '受理回执与原信不符' };
-    }
-    const { fromSession, toSession } = JSON.parse(sent.payload) as SessionMsgPayload;
-    return this.notifyAccepted(fromSession, msgId, toSession);
+    const accepted = mail.type === 'session.create.accepted';
+    const local = this.mailbox.isSelfPeer(mail.peer);
+    const invalid = { error: '会话回执与原信不符' };
+    if (!sent || sent.task_id !== msgId || mail.task_id !== sent.task_id || sent.turn !== 1 || mail.turn !== sent.turn) return invalid;
+    if (sent.type !== 'session.create.bound' && (accepted || sent.type !== 'session.msg')) return invalid;
+    // 只有本机发件箱能为已永久失败的原信生成失败通知。远端回执可能先于 HTTP 确认到达。
+    if (local) {
+      if (accepted || sent.failed_at === null) return invalid;
+    } else if (sent.failed_at !== null || !this.mailbox.matchesTaskPeer(mail, sent.peer)) return invalid;
+    let original: unknown;
+    try { original = JSON.parse(sent.payload); } catch { return invalid; }
+    if (!isObj(original) || original.msgId !== msgId || !isSafeId(original.fromSession) || !isSafeId(original.toSession)) return invalid;
+    const { fromSession, toSession } = original;
+    if ((raw.fromSession !== undefined && raw.fromSession !== fromSession) ||
+        (raw.toSession !== undefined && raw.toSession !== toSession)) return invalid;
+    if (accepted) return this.notifyAccepted(fromSession, msgId, toSession);
+    const reason = (local ? sent.last_error : asStr(raw.reason)) || '未知原因';
+    if (await this.notifySender(fromSession, { msgId, toSession, reason }) === 'retry') return 'retry';
   }
 
   private async notifyAccepted(fromSession: string, msgId: string, toSession: string): Promise<MailOutcome> {
     const result = await this.notifySender(fromSession, { msgId, toSession });
     if (result === 'retry') return 'retry';
-  }
-
-  /** 来源机器收到 session.msg.failed：给发送方会话插入失败通知 */
-  private async handleFailed(_mail: MailInRow, raw: Record<string, unknown>): Promise<void | 'retry'> {
-    const notice = {
-      msgId: asStr(raw.msgId),
-      toSession: asStr(raw.toSession),
-      reason: asStr(raw.reason) || '未知原因',
-    };
-    const fromSession = asStr(raw.fromSession);
-    if (!isSafeId(fromSession)) return;
-    const res = await this.notifySender(fromSession, notice);
-    if (res === 'retry') return 'retry';
-  }
-
-  /** 发件箱里的 session.msg 永久失败（对端 404 版本过旧）：给发送方会话插入失败通知 */
-  private handleDeliveryFailed(mail: MailOutRow, error: string): void {
-    if (mail.type !== 'session.msg' && mail.type !== 'session.create.bound') return;
-    let fromSession = '';
-    let toSession = '';
-    try {
-      const p = JSON.parse(mail.payload) as unknown;
-      if (isObj(p)) {
-        fromSession = asStr(p.fromSession);
-        toSession = asStr(p.toSession);
-      }
-    } catch { /* 载荷损坏：只能记日志 */ }
-    if (!isSafeId(fromSession)) {
-      this.log(`消息 ${mail.id} 送达失败且找不到发送方会话：${error}`);
-      return;
-    }
-    void this.notifySender(fromSession, { msgId: mail.id, toSession, reason: error });
   }
 
   /** 接收方永久失败：本机来源直接通知发送方会话，跨机来源回发 session.msg.failed */
@@ -474,7 +453,7 @@ export class SessionMessenger {
         mode: 'next',
         source: 'system',
       });
-      if (res === 'not_found') this.log(`通知送不到发送方会话 ${fromSession}（会话不存在）：消息 ${n.msgId}，${n.reason ?? '新建已受理'}`);
+      if (res === 'not_found') this.log(`${n.reason === undefined ? '受理' : '失败'}通知送不到发送方会话 ${fromSession}（会话不存在）：消息 ${n.msgId}，${n.reason ?? '新建已受理'}`);
       return 'done';
     } catch (e) {
       this.log(`通知送不到发送方会话 ${fromSession}：${errMsg(e)}`);
