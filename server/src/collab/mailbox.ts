@@ -26,6 +26,8 @@ const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
   'task.status',
   'task.result',
   'session.msg',
+  // 本版本只发送 bound，不接收显式新建；让对端收到 HTTP 400，不能降级为普通新建。
+  'session.create.accepted',
   'session.msg.failed',
   'vault.change',
   'vault.key.request',
@@ -276,7 +278,7 @@ export class Mailbox {
   receive(envelope: MailEnvelope): { ok: true; dup: boolean } {
     const { inserted } = this.db.insertMailIn({
       id: envelope.id,
-      peer: envelope.from,
+      peer: envelope.type === 'session.create.accepted' ? this.peers.resolve(envelope.from)?.name ?? envelope.from : envelope.from,
       type: envelope.type,
       task_id: envelope.taskId,
       turn: envelope.turn,
