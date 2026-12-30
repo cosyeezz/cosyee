@@ -1,5 +1,6 @@
 ---
 paths:
+  - server/src/promptEngineering/
   - server/src/capabilities/skills.ts
   - server/src/capabilities/skillMode.ts
   - server/src/capabilities/files.ts
@@ -19,6 +20,8 @@ paths:
 ---
 
 ## 概要
+
+内置 `cosyee:prompt-engineering` 默认开启，入口 `server/src/promptEngineering/assets/SKILL.md`。开发本应用能力涉及模型行为时按 `docs/architecture/prompt-authoring-standard.md` 设计、编写、审查和分析迁移；实际写入须等 `docs/architecture/prompt-engineering.md` 的能力开发契约落地。技能先区分已定约束、示例和待决项，新增交付可评审文案，修改只给最小差异，审查迁移核对反例和正反场景。不要把技能正文当作另一份标准。
 
 Cosyee 只从当前执行环境的 `~/.agents/skills/` 和 `<项目>/.agents/skills/` 加载外部技能，保留内置插件及管理包。加载目录与原生扫描目录分离。未接入的远端和沙箱不能复用本机路径。
 

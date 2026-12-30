@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
-import { mkdir, open, opendir, unlink } from 'node:fs/promises';
+import { mkdir, open, opendir, readFile, unlink } from 'node:fs/promises';
 import type { EngineModel, QuotaWindow } from '@cosyee/shared';
 import { fault, type DriverAccount, type DriverContext, type DriverMessage, type DriverStart } from '../../contract.js';
 import { childEnv, locate, Rpc, type Cli, type Json } from '../codex/common/rpc.js';
@@ -297,8 +297,18 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc): Pro
     try { await f.read(data, 0, data.length, 0); } finally { await f.close(); }
     const port = Number(/listening on random port at (\d{2,5}) for HTTP\b/.exec(data.toString())?.[1]);
     if (!port || port > 65535 || rpc.closed) return null;
+    const daemon = JSON.parse(await readFile(path.join(a.home, 'daemon', 'cli_' + port + '.json'), 'utf8')) as Json;
+    const csrfToken = daemon?.pid === rpc.proc.pid && daemon?.httpPort === port && typeof daemon?.csrfToken === 'string'
+      ? daemon.csrfToken.trim()
+      : '';
+    if (!csrfToken || rpc.closed) return null;
     const res = await ctx.fetch('http://127.0.0.1:' + port + '/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary', {
-      method: 'POST', headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': csrfToken,
+      },
       body: JSON.stringify({ metadata: { ideName: 'antigravity', extensionName: 'antigravity', locale: 'en' } }),
       signal: AbortSignal.timeout(4000), redirect: 'error',
     });

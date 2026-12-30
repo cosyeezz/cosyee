@@ -24,7 +24,7 @@ import { mergeObservation, type AccountObservation, type ObservationSample } fro
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './agy-env.js';
 import { agyQuotaToSnapshot } from './agy-reset-probe.js';
 import { readResetSample, ResetProbeScheduler } from './reset-probe.js';
-import { type AgyStatus, fetchAgyStatus, findLsPort } from './agy-status.js';
+import { type AgyStatus, fetchAgyStatus, findLsCsrfToken, findLsPort } from './agy-status.js';
 import { hashEmail, lstat, mkdirPrivate, AuthFileRollbackError, replaceAuthFiles, retrySilently, cleanupEmptyAccountDirs, safeRemoveAccountDir, safeRemoveTreeSync } from './fs.js';
 import { allocateStagingDir, cleanupStagingDirs, commitStagedAccount, discardStagingDir, hasStagingMarker, type LoginCommit } from './loginStaging.js';
 import { stripAnsi, type VmLogin } from './index.js';
@@ -1260,7 +1260,9 @@ export class AgyAccounts {
     if (this.deps.probeStatus) return this.deps.probeStatus(logDir, pid).catch(() => null);
     const port = findLsPort(logDir, pid);
     if (port === null) return null;
-    return fetchAgyStatus(port, STATUS_TIMEOUT_MS, this.now()).catch(() => null);
+    const csrfToken = findLsCsrfToken(path.join(path.dirname(logDir), 'daemon'), port, pid);
+    if (!csrfToken) return null;
+    return fetchAgyStatus(port, csrfToken, STATUS_TIMEOUT_MS, this.now()).catch(() => null);
   }
 
   private rowQuota(row: AccountRecord): AgyQuota | null {

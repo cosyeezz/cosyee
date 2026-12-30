@@ -1,0 +1,75 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1728" height="1040" viewBox="0 0 1728 1040" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">Context Fork   ·   独立请求与提交边界</title><desc id="desc">同点保留有效前缀，后台请求只追加尾部任务。宿主禁止工具执行，服务校验、发布并保护并发新增。</desc>
+<defs>
+<marker id="arr164AA6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#164AA6"/></marker>
+<marker id="arr006A67" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#006A67"/></marker>
+</defs>
+<rect width="1728" height="1040" fill="#F5F9FF"/>
+<path d="M48 102H1680" stroke="#B8CCE6" stroke-width="2"/>
+<text x="48" y="65" font-size="26" font-weight="700" text-anchor="start" fill="#164AA6">COSYEE   /   ENGINE V2</text>
+<text x="405" y="65" font-size="35" font-weight="700" text-anchor="start" fill="#102844">Context Fork   ·   独立请求与提交边界</text>
+<text x="1680" y="64" font-size="21" font-weight="400" text-anchor="end" fill="#435D78">目标设计     /     同一业务回合</text>
+<text x="48" y="155" font-size="22" font-weight="700" text-anchor="start" fill="#164AA6">01</text>
+<text x="110" y="155" font-size="25" font-weight="700" text-anchor="start" fill="#102844">固定分叉点</text>
+<text x="1680" y="155" font-size="21" font-weight="400" text-anchor="end" fill="#435D78">同点正常续发是对照基准；原生分叉成功不等于缓存命中</text>
+<g>
+<rect x="48" y="182" width="504" height="142" fill="#FFFFFF" rx="18" stroke="#C5D6EB" stroke-width="2"/>
+<text x="73" y="223" font-size="25" font-weight="700" text-anchor="start" fill="#164AA6">当前绑定</text>
+<text x="73" y="264" font-size="21" font-weight="400" text-anchor="start" fill="#102844">S1 · 同一业务回合，独立请求</text>
+<text x="73" y="297" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">主会话继续收发、追加，不切走上下文</text>
+</g>
+<g>
+<rect x="612" y="182" width="504" height="142" fill="#FFFFFF" rx="18" stroke="#C5D6EB" stroke-width="2"/>
+<text x="637" y="223" font-size="25" font-weight="700" text-anchor="start" fill="#164AA6">纪要服务准备快照</text>
+<text x="637" y="264" font-size="21" font-weight="400" text-anchor="start" fill="#102844">原件、分界、已读范围和相关详情版本</text>
+<text x="637" y="297" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">核对授权、预算和隔离能力；每份只跑一项</text>
+</g>
+<path d="M562 253h40" fill="none" stroke="#164AA6" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr164AA6)"/>
+<g>
+<rect x="1176" y="182" width="504" height="142" fill="#EBF9F7" rx="18" stroke="#AADBD4" stroke-width="2"/>
+<text x="1201" y="223" font-size="25" font-weight="700" text-anchor="start" fill="#006A67">Runtime / Driver   ·   分叉即发</text>
+<text x="1201" y="264" font-size="21" font-weight="400" text-anchor="start" fill="#102844">继承账号、模型、推理配置和有效历史</text>
+<text x="1201" y="297" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">不改系统段、工具定义与顺序，不另设角色</text>
+</g>
+<path d="M1126 253h40" fill="none" stroke="#164AA6" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr164AA6)"/>
+<path d="M1428 326V365H1143V422" fill="none" stroke="#006A67" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr006A67)"/>
+<text x="48" y="391" font-size="22" font-weight="700" text-anchor="start" fill="#164AA6">02</text>
+<text x="110" y="391" font-size="25" font-weight="700" text-anchor="start" fill="#102844">请求组成</text>
+<text x="1680" y="391" font-size="21" font-weight="400" text-anchor="end" fill="#435D78">只在尾部增加整理任务及数据；禁止产生业务副作用</text>
+<rect x="48" y="426" width="1030" height="149" fill="#E7F0FF" rx="18" stroke="#B3CEF4" stroke-width="2"/>
+<text x="78" y="470" font-size="24" font-weight="700" text-anchor="start" fill="#164AA6">沿用原请求前缀</text>
+<text x="78" y="511" font-size="23" font-weight="400" text-anchor="start" fill="#102844">系统指引    +    工具声明    +    原生有效消息、工具调用和结果</text>
+<text x="78" y="548" font-size="20" font-weight="400" text-anchor="start" fill="#435D78">保留引擎支持的缓存键；不通过普通新会话复制历史，不向主信箱投递。</text>
+<rect x="1106" y="426" width="574" height="149" fill="#E4F7F3" rx="18" stroke="#97D5CA" stroke-width="2"/>
+<text x="1136" y="470" font-size="24" font-weight="700" text-anchor="start" fill="#006A67">唯一增量   /   任务 + 快照</text>
+<text x="1136" y="511" font-size="21" font-weight="400" text-anchor="start" fill="#102844">按重查代价整理核心与详情，只返回候选。</text>
+<text x="1136" y="548" font-size="20" font-weight="400" text-anchor="start" fill="#435D78">工具仍可见，执行层一律拒绝调用。</text>
+<path d="M1392 577V621H299V696" fill="none" stroke="#006A67" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr006A67)"/>
+<text x="48" y="667" font-size="22" font-weight="700" text-anchor="start" fill="#164AA6">03</text>
+<text x="110" y="667" font-size="25" font-weight="700" text-anchor="start" fill="#102844">返回与发布</text>
+<text x="1680" y="667" font-size="21" font-weight="400" text-anchor="end" fill="#435D78">费用按实际请求去重，不重计分叉前历史；回执不明先对账</text>
+<g>
+<rect x="48" y="700" width="504" height="142" fill="#FFFFFF" rx="18" stroke="#C5D6EB" stroke-width="2"/>
+<text x="73" y="741" font-size="25" font-weight="700" text-anchor="start" fill="#164AA6">独立接收候选</text>
+<text x="73" y="782" font-size="21" font-weight="400" text-anchor="start" fill="#102844">核对来源、权限、已读前缀和详情版本</text>
+<text x="73" y="815" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">过期或冲突则拒绝，不改变主回合</text>
+</g>
+<g>
+<rect x="612" y="700" width="504" height="142" fill="#EBF9F7" rx="18" stroke="#AADBD4" stroke-width="2"/>
+<text x="637" y="741" font-size="25" font-weight="700" text-anchor="start" fill="#006A67">纪要服务发布</text>
+<text x="637" y="782" font-size="21" font-weight="400" text-anchor="start" fill="#102844">先验证详情，再建立稳定编号和正文引用</text>
+<text x="637" y="815" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">成功才移动分界，保留并发追加</text>
+</g>
+<path d="M562 771h40" fill="none" stroke="#164AA6" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr164AA6)"/>
+<g>
+<rect x="1176" y="700" width="504" height="142" fill="#FFFFFF" rx="18" stroke="#C5D6EB" stroke-width="2"/>
+<text x="1201" y="741" font-size="25" font-weight="700" text-anchor="start" fill="#164AA6">回收请求资源</text>
+<text x="1201" y="782" font-size="21" font-weight="400" text-anchor="start" fill="#102844">独立处理超时、取消和费用回执</text>
+<text x="1201" y="815" font-size="21" font-weight="400" text-anchor="start" fill="#435D78">失败保留旧正文、详情和分界；不唤醒主会话</text>
+</g>
+<path d="M1126 771h40" fill="none" stroke="#164AA6" stroke-width="3" stroke-linejoin="round" marker-end="url(#arr164AA6)"/>
+<text x="48" y="894" font-size="22" font-weight="700" text-anchor="start" fill="#435D78">逐家核对    /    Claude     ·     Codex     ·     Pi     ·     Agy     ·     CodeBuddy     ·     Kiro     ·     DeepSeek Harness</text>
+<rect x="48" y="932" width="1632" height="76" fill="#102D55" rx="16" stroke="#102D55" stroke-width="2"/>
+<text x="79" y="979" font-size="24" font-weight="700" text-anchor="start" fill="white">不能安全隔离就不发</text>
+<text x="1648" y="979" font-size="21" font-weight="400" text-anchor="end" fill="#D5EBFF">明确标为受限，不换子代理，不退回主会话整理。缓存、延迟与费用以实测为准。</text>
+</svg>

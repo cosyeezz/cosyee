@@ -40,7 +40,7 @@
 
 ## 提问与卡片
 
-- 引擎只产生两类请求：提问、计划审批。确认意图、保险箱、浏览器接管等卡片由宿主机的 Cosyee 工具产生，属于上层，不进引擎契约。
+- 引擎交互请求只保留提问。意图确认、重要决定和交付由[管家](../architecture/fleet.md)编排；保险箱、浏览器接管等卡片也属于宿主，不进引擎契约。
 - 倒计时、暂停、重设由上层做，到期后上层调用答复。
 
 ## 一问一答
@@ -59,7 +59,7 @@
 | 引擎 | 底座 | 必须保留 |
 |---|---|---|
 | Claude | `Runner` | 四种投递、后台任务续轮、空闲回收、热改工具与 Skill、压缩前后提醒、交接 |
-| Codex | 委派侧 `CodexProc` / `CodexPool` | 主会话：提问、计划审批、工具可见性、插话、回退、按轮分叉、压缩重点；委派：多线程复用、文本专用池、超时排空、用量基线 |
+| Codex | 委派侧 `CodexProc` / `CodexPool` | 主会话：提问、工具可见性、插话、回退、按轮分叉、压缩重点；委派：多线程复用、文本专用池、超时排空、用量基线 |
 | Agy | 委派侧 `AcpProc` / `AcpPool` | 主会话：提问、专用 hook、并发 prompt 插话、模式同步；委派：模型档位映射、白名单、同 ID 重试、单任务进程隔离 |
 
 - Agy 原生工具的禁用目前只在执行时拦截，没有证据证明模型看不到。C 组必须实测并找到移除办法，做不到要汇报。
@@ -159,7 +159,7 @@
 ## 契约增补（2026-12-17，版本 1 只增）
 
 以下全部为可选字段、可选方法、注释或等价类型整理，不改变既有调用形状：
-- `ToolPolicy.unattended?: true`（`shared/src/engine/contract.ts`）：解析器写入最终策略，驱动不得只凭 only/disable/disableCategories 推断无人值守；判断顺序为 only → unattended 移除 ask/plan（不受 locked 豁免）→ locked → disable/disableCategories。`server/src/engine/resources/tools.ts` 保留 `EffectiveToolPolicy = ToolPolicy` 别名。
+- `ToolPolicy.unattended?: true`（`shared/src/engine/contract.ts`）：解析器写入最终策略，驱动不得只凭 only/disable/disableCategories 推断无人值守；判断顺序为 only → unattended 移除 ask（不受 locked 豁免）→ locked → disable/disableCategories。`server/src/engine/resources/tools.ts` 保留 `EffectiveToolPolicy = ToolPolicy` 别名。
 - `ResolvedResources.disabledSkills?: { id; name }[]`（`server/src/engine/contract.ts`）：解析器把所有最终为 off 的 Skill 显式列出，`skills` 不再包含它们；驱动所有启动路径（含 Claude 普通/压缩/恢复进程）都要写入 `off`，避免沿用驱动默认值。该列表进入 resources revision。
 - `REQUIRED_CAPS` 注释：每个引擎都必须声明；暂不支持或版本受限时用 `CapabilityDecl.disabledReason` 声明，接口测试跳过依赖用例，缺声明才是失败。
 - `Placement.forwardLogin?(account, port)`（`server/src/engine/contract.ts`）：把宿主 `127.0.0.1:port` 转发到沙箱内同号端口并返回撤销函数；方向与 `AccountSite.loopback`（沙箱 → 宿主）相反，不可混用，Codex ChatGPT 登录固定用 1455。`AccountSite.loopback` 注释补充同 Namespace 多沙箱同号端口由沙箱宿主按槽位隔离、端口列表 open 后冻结。

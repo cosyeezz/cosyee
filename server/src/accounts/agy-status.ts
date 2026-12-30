@@ -1,10 +1,11 @@
 // 从 agy acp 进程内置的 language server 读登录邮箱与额度。
 // agy acp 启动后会在 localhost 上开一个随机端口的 HTTP 服务（Connect 协议，JSON），端口写在它自己的日志
-// <数据目录>/log/acp-server-<时间>-<pid>.log 里：「Language server listening on random port at 53868 for HTTP」。
+// <数据目录>/log/acp-server-<时间>-<pid>.log 里：「Language server listening on random port at 53868 for HTTP」，
+// 并在 <数据目录>/daemon/cli_<httpPort>.json 写入 { pid, httpsPort, httpPort, lsVersion, csrfToken, subclientType }。
 // - GetUserStatus → userStatus.email
 // - RetrieveUserQuotaSummary → response.groups[].buckets[]（remainingFraction + resetTime）
-// 只连 127.0.0.1、只读这两个接口；令牌由 agy 自己持有，这里拿不到也不碰。
-// 读不到（日志还没写、端口不通、接口变了）一律返回 null，不影响登录状态的判断。
+// 只连 127.0.0.1、只读这两个接口，请求头带 x-codeium-csrf-token（校验 daemon 文件的 pid 与 httpPort）；OAuth 令牌由 agy 自己持有，这里拿不到也不碰。
+// 读不到（日志或 daemon 文件未就绪、pid/端口不匹配、端口不通、接口变了）一律返回 null，不影响登录状态的判断。
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AgyQuota, AgyQuotaBucket, AgyQuotaGroup } from '@cosyee/shared';
@@ -40,6 +41,28 @@ export function findLsPort(logDir: string, pid: number | undefined): number | nu
   const m = /listening on random port at (\d{2,5}) for HTTP\s*$/m.exec(txt);
   const port = m ? Number(m[1]) : NaN;
   return Number.isInteger(port) && port > 0 && port < 65536 ? port : null;
+}
+
+/** 从 daemon/cli_<httpPort>.json 读出对应进程的 CSRF token；须同时匹配 pid 与 httpPort 以排除残留旧文件 */
+export function findLsCsrfToken(daemonDir: string, port: number, pid: number | undefined): string | null {
+  if (!pid || !Number.isInteger(port) || port <= 0 || port >= 65536) return null;
+  let raw: string;
+  try {
+    raw = fs.readFileSync(path.join(daemonDir, `cli_${port}.json`), 'utf8');
+  } catch {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  const rec = parsed as Record<string, unknown>;
+  if (rec.pid !== pid || rec.httpPort !== port || typeof rec.csrfToken !== 'string') return null;
+  const token = rec.csrfToken.trim();
+  return token || null;
 }
 
 const time = (v: unknown): number | null => {
@@ -80,11 +103,15 @@ export function parseQuota(j: Json, at: number): AgyQuota | null {
   return out.length ? { groups: out, at } : null;
 }
 
-async function call(port: number, method: string, signal: AbortSignal): Promise<Json | null> {
+async function call(port: number, csrfToken: string, method: string, signal: AbortSignal): Promise<Json | null> {
   try {
     const r = await fetch(`http://127.0.0.1:${port}/${SERVICE}/${method}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Connect-Protocol-Version': '1' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-codeium-csrf-token': csrfToken,
+      },
       body: JSON.stringify({ metadata: METADATA }),
       signal,
     });
@@ -98,14 +125,16 @@ async function call(port: number, method: string, signal: AbortSignal): Promise<
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,255}$/;
 
 /** 并行读邮箱和额度；总时长不超过 timeoutMs */
-export async function fetchAgyStatus(port: number, timeoutMs: number, now: number): Promise<AgyStatus> {
+export async function fetchAgyStatus(port: number, csrfToken: string, timeoutMs: number, now: number): Promise<AgyStatus> {
+  const token = csrfToken.trim();
+  if (!token) return { email: null, quota: null };
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs);
   timer.unref?.();
   try {
     const [user, quota] = await Promise.all([
-      call(port, 'GetUserStatus', ctl.signal),
-      call(port, 'RetrieveUserQuotaSummary', ctl.signal),
+      call(port, token, 'GetUserStatus', ctl.signal),
+      call(port, token, 'RetrieveUserQuotaSummary', ctl.signal),
     ]);
     const email = user?.userStatus?.email;
     return {

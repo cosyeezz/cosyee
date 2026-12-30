@@ -99,6 +99,7 @@ import { ensureVideoPlugin } from './video/skill.js';
 import { ensureDelegateProbePlugin } from './delegateProbe/skill.js';
 import { ensureBuiltinSkillCreatorPlugin } from './builtinSkillCreator/skill.js';
 import { ensureEngineOnboardingPlugin } from './engineOnboarding/skill.js';
+import { ensurePromptEngineeringPlugin } from './promptEngineering/skill.js';
 import { ensureUiDesignPlugin } from './uiDesign/skill.js';
 import { ensureSketchPlugin } from './sketchSkill/skill.js';
 import { createCodexAdapter } from './components/codex.js';
@@ -807,6 +808,9 @@ async function assembleServer(
       renderSafely('sketch', () => ensureSketchPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:sketch') }));
       renderSafely('builtin-skill-creator', () =>
         ensureBuiltinSkillCreatorPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:builtin-skill-creator') }),
+      );
+      renderSafely('prompt-engineering', () =>
+        ensurePromptEngineeringPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:prompt-engineering') }),
       );
       renderSafely('engine-onboarding', () =>
         ensureEngineOnboardingPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:engine-onboarding') }),

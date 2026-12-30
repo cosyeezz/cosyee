@@ -46,7 +46,7 @@
 **会话**
 - 打开会话只传：引擎类型、账号（可选）、项目目录、模型与思考强度、系统提示词、工具和 Skill 设置。继续会话只传会话 ID。
 - 没传账号时由 Engine 按现有默认规则选，并返回实际账号。指定的账号不可用就报错，不换号。
-- 权限一律放行；引擎仍弹出权限请求时由适配器直接放行。
+- 由宿主在执行前按[管家协作方案](../architecture/fleet.md)复核角色、阶段、资源、写入边界和有效契约。引擎不能自行扩大授权；无法执行限制时停止该操作。
 - 提问由打开会话的一方答复。委派和自动化通过系统提示词约束，并禁用提问类工具。
 
 **机器**
@@ -78,7 +78,7 @@
 
 现有默认规则保留：内置 skill 默认打开，部分内置和新发现的外部 skill 默认手动。
 
-**可选**：中途插话、回退、分叉、手动压缩、图片输入、提问卡片、计划模式。引擎未声明时界面不显示入口，调用时返回"不支持"。
+**可选**：中途插话、回退、分叉、手动压缩、图片输入、提问卡片。引擎未声明时界面不显示入口，调用时返回"不支持"。
 
 **以后加能力**：每项能力有 ID 和版本号。新能力先作为可选项加入，旧字段只增不改；不认识的能力直接忽略。
 
@@ -148,7 +148,7 @@
 1. d1A 三修 → held 队列（d2-held）→ JournalIdentity → Receipt。
 2. held 与额度、Codex 压缩、ACP 关闭、主机会话启动 → 运行时压缩与 prompt 排空；Claude 原生预压缩依赖 Claude 关停；到点动作接手手动重试、改期、取消、换号与压缩的 HTTP/WS 入口；最后主会话一次集成。
 3. W3（Windows CLI 解析）→ 七引擎宿主 cliResolver；W2（Windows 进程与 Job）→ Windows 宿主 `server/src/engine/runtime/process.ts`；POSIX 监护原生件 → 打包与 Node 控制协议 → Linux 宿主、guest 托管与 systemd 示例。改同一文件的工作串行。
-4. 主会话等待、Bridge 全帧与错误、模式与倒计时、长历史分页、计划模式、描述与资源目录、历史导入、旧状态迁移；用量元数据 → 原生用量 → 消费方；委派路由、自动化、翻译、邮件、一次性后端、跨机；账号切换与 Kiro 兼容；MCP 与会话生命周期。
+4. 主会话等待、Bridge 全帧与错误、意图确认与重要决定、长历史分页、管家分流与契约复审、描述与资源目录、历史导入、旧状态迁移；用量元数据 → 原生用量 → 消费方；委派路由、自动化、翻译、邮件、一次性后端、跨机；账号切换与 Kiro 兼容；MCP 与会话生命周期。
 5. 前端按 cursor → resume → pending → choose → resources；服务拓扑与出站代理；更新、邮件、语音、视频、下载；浏览器 runtime、binding、owner、routes、UI；最后在 `server/src/engine/host/assemble.ts` 一次切换，并同步 `docs/hello`。
 6. 会在 `consumers/main.ts`、`runtime/session.ts`、`consumers/bridge.ts` 上冲突的接线必须串行。
 
@@ -250,7 +250,7 @@ export interface EngineDescriptor {
 
 export interface ToolInfo {
   id: string; name: string; source: 'builtin' | 'mcp' | 'cosyee';
-  category?: 'ask' | 'plan' | 'shell' | 'edit' | 'read' | 'web' | 'agent' | string;
+  category?: 'ask' | 'shell' | 'edit' | 'read' | 'web' | 'agent' | string;
   server?: string; locked?: boolean; enabled: boolean;
 }
 export interface SkillInfo { id: string; name: string; source: 'cosyee' | 'user' | 'project' | 'plugin'; mode: SkillMode }
@@ -311,7 +311,7 @@ interface EngineSession {
   interrupt(): Promise<void>;
   configure(p: { model?: string; effort?: string; account?: AccountRef; resources?: ResourcePolicy; systemPrompt?: string }): Promise<{ effective: 'now' | 'next-turn' }>;
   reply(requestId: string, r: PromptReply): Promise<{ ok: boolean; reason?: string }>;
-  invoke(cap: string, op: string, payload: unknown): Promise<unknown>;          // steer / rewind / fork / compact / plan …
+  invoke(cap: string, op: string, payload: unknown): Promise<unknown>;          // steer / rewind / fork / compact …
   close(): Promise<void>;
 }
 ```
@@ -361,7 +361,7 @@ interface EngineSession {
 - 会话里选择直连或代理：用户否决。
 - 原生与代理分开登录：会多处存放登录态、互相踢下线。
 - 前台、后台两种运行方式：都是同一种流式会话。
-- 权限确认：统一放行。
+- 权限确认：按宿主有效授权执行，不因进入调试模式而扩权。
 - 不支持禁用工具的引擎只靠提示词：工具和 Skill 管理是必备能力。
 - 在旧 `MainEngine` 外包一层：它依赖函数回调和同步返回值，不能跨网络。
 - 继续修旧内置代理：已放弃。
