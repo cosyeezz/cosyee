@@ -466,7 +466,7 @@ export class SkillOptStore {
     return true;
   }
 
-  /** 阶段会话派生接续会话（plan handoff / handoff / send 新建）时把阶段指针与活跃跟踪切到新会话 */
+  /** 阶段会话派生接续会话（handoff / send 新建）时把阶段指针与活跃跟踪切到新会话 */
   adoptContinuedSession(
     fromId: string,
     toId: string,

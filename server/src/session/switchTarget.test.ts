@@ -204,7 +204,7 @@ describe('分类、降级与确认后复核', () => {
 
   it('只报告源实际使用且目标缺少的能力', () => {
     const f = fixture('kirocli');
-    f.request.source.using = ['plan', 'images', 'fork', 'rewind', 'subagents', 'background', 'images'];
+    f.request.source.using = ['images', 'fork', 'rewind', 'subagents', 'background', 'images'];
     expect(f.preview().losses).toEqual([
       { capability: 'rewind' }, { capability: 'fork' }, { capability: 'images' }, { capability: 'subagents' },
     ]);

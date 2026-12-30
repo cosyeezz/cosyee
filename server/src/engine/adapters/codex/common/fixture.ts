@@ -13,8 +13,8 @@ import type { Family } from './resources.js';
 import type { Json } from './rpc.js';
 import type { Limits } from './session.js';
 
-export const tools = ['Read', 'Write', 'ExitPlanMode', 'AskUserQuestion'].map((name, i) => ({
-  name, category: ['read', 'edit', 'plan', 'ask'][i], inputSchema: { type: 'object' }, description: name,
+export const tools = ['Read', 'Write', 'AskUserQuestion'].map((name, i) => ({
+  name, category: ['read', 'edit', 'ask'][i], inputSchema: { type: 'object' }, description: name,
 }));
 
 export function message(text: string): DriverMessage {

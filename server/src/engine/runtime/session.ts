@@ -1,4 +1,4 @@
-import { hostPolicy, storageFor } from '../adapters/declarations.js';
+import { storageFor } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -15,7 +15,7 @@ import { hubAttempt, restrictHub, type HubRunner } from './hubAttempt.js';
 import { mainCalls, retireCalls, type BoundStart } from '../shared/mainCalls.js';
 import { bindPiReminder } from '../shared/piReminder.js';
 import type { SessionSpec } from '../spec.js';
-import { formatCardReply } from '../shared/planReply.js';
+import { formatCardReply } from '../shared/questionReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
 import type { EnginePort } from './deliveryLane.js';
@@ -155,21 +155,6 @@ export class Session implements EngineSession {
   private interruptedTurn?: string;
   /** 为停止回合而退出，随后会自己重启并续发排队消息，不算会话结束 */
   resuming = false;
-  /** 驱动为一条无人值守消息（meta.auto）临时退出了计划模式。本轮公开显示 auto，回合结束/失败/退出时恢复 plan */
-  private autoTurn = false;
-  /** 记录临时自动权限切入/恢复发布的 settings 事件序号，供宿主区分不落盘的界面同步 */
-  private readonly temporaryModeSeqs = new Set<number>();
-  /** 驱动当前按临时自动权限执行，宿主按本轮实际模式判断计划模式限制 */
-  get autoPermission() { return this.autoTurn; }
-  /** 该序号的 settings 事件是否属于临时自动权限切入或恢复（宿主据此只同步界面、不改保存配置） */
-  isTemporaryModeEvent(seq: number) { return this.temporaryModeSeqs.has(seq); }
-  private recordTemporaryModeSeq(seq: number) {
-    this.temporaryModeSeqs.add(seq);
-    if (this.temporaryModeSeqs.size > 64) {
-      const oldest = this.temporaryModeSeqs.values().next().value;
-      if (oldest !== undefined) this.temporaryModeSeqs.delete(oldest);
-    }
-  }
   private hostClosing = false;
   private suspended?: string;
   private readonly compaction: CompactionWatchdog;
@@ -186,12 +171,10 @@ export class Session implements EngineSession {
   private launchSourceOverride?: string;
   /** 会话属性快照；在构造、配置变更、父身份变更与启动/换进程时更新，事件热路径直接读取。 */
   spec: SessionSpec;
-  private readonly autoTurnExitPlan: boolean;
 
   constructor(readonly engine: LocalEngine, public record: RecordData,
       private readonly recoveryHint = '当前需重新打开服务才能继续。') {
     this.registry = engine.registry;
-    this.autoTurnExitPlan = !!hostPolicy(engine.type).autoTurnExitPlan;
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
     this.spec = engine.specFor(record);
@@ -319,13 +302,7 @@ export class Session implements EngineSession {
     if (this.staleRecovery) throw fault('SESSION_CLOSED', this.staleRecovery);
   }
 
-  // 显式关闭后同一句柄可能只剩持久快照；新轮回执不能替用户清掉计划。
-  private planPending() {
-    return this.current.requests.some(r => r.kind === 'plan') || !!this.record.requests?.some(r => r.kind === 'plan');
-  }
-
-  private checkDelivery(answeringLiveQuestion = false) {
-    if (!answeringLiveQuestion && this.planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
+  private checkDelivery() {
     if (this.suspended) throw fault('CONFLICT', '会话已暂停，未发送');
   }
 
@@ -648,7 +625,7 @@ export class Session implements EngineSession {
     if (!known) {
       const messageIds = items.map(item => item.messageId);
       const storage = storageFor(record.account.type);
-      // 补记不能用核对时钟覆盖断电前的发送意图，否则规划证据会落到恢复窗口之前。
+      // 补记仍按断电前的发送时间记录开轮。
       store.start(sessionId, { turnId: turn.turnId, messageIds, startedAt: items[0].at, startedBy: 'message' },
         storage && 'anchor' in storage ? storage.anchor(messageIds) : undefined, true);
     }
@@ -995,7 +972,6 @@ export class Session implements EngineSession {
     this.stream.publish('turn.end', data, ts);
     if (exitHostClosing !== undefined) return; // 退出统一在 closed 后通知，不再泵送。
     this.changed();
-    if (this.autoTurn) this.restorePlanSoon();
     if (!this.stopping) {
       this.wake();
     }
@@ -1082,7 +1058,7 @@ export class Session implements EngineSession {
     }
     if (claim) this.finishClaim(claim);
     if (this.failedStart) {
-      // 先隔离旧代回调，再通知观察者。保留原 inflight，不用 closed 撤掉旧计划。
+      // 先隔离旧代回调，再通知观察者。保留原 inflight，不用 closed 撤掉旧提问。
       this.releaseDriver();
       this.publishPersisted(() => {
         if (this.current.background.length) this.stream.publish('background', { tasks: [] });
@@ -1179,14 +1155,8 @@ export class Session implements EngineSession {
       const held = this.current.requests.filter(r => r.stale && ids.has(r.requestId));
       this.replacements = held.length ? new Map(held.map(r => [r, undefined] as const)) : undefined;
     }
-    const wasAutoTurn = this.autoTurn;
     this.live = undefined;
     this.activeResources = undefined;
-    this.autoTurn = false;
-    if (wasAutoTurn && this.current.settings.permissionMode !== 'plan') {
-      const published = this.stream.publish('settings', { permissionMode: 'plan' });
-      this.recordTemporaryModeSeq(published.seq);
-    }
     this.tools.clear();
     const leave = this.leave!;
     this.leave = undefined;
@@ -1227,13 +1197,8 @@ export class Session implements EngineSession {
       }
       return;
     }
-    if (event.kind === 'settings' && this.autoTurn && fromDriver && event.data.permissionMode !== undefined) {
-      // 临时自动期间的权限模式变动对外公开以便同步界面，同时记下序号避免宿主改写保存配置。
-      const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
-      const published = this.stream.publish('settings', event.data, ts);
-      this.recordTemporaryModeSeq(published.seq);
-      return;
-    }
+    if (event.kind === 'request' && event.data.kind !== 'question') return;
+    if (event.kind === 'settings' && event.data.permissionMode !== undefined && event.data.permissionMode !== 'auto') return;
     const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
     const id = this.sessionId;
     switch (event.kind) {
@@ -1736,70 +1701,6 @@ export class Session implements EngineSession {
         ? { ...p, path: paths.toGuest(p.path) } : p) };
   }
 
-  /**
-   * 计划模式会话里的无人值守消息只在本轮用自动权限，不保存配置，公开状态在本轮显示 auto，结束/失败/退出时推回 plan。
-   * 不用切换时同步返回，不在最后一次检查和 prompt 之间多让出一次。
-   */
-  private alignPlan(live: DriverSession, item: EngineQueueItem): Promise<void> | undefined {
-    // 临时自动权限只对 Claude 会话生效，其他引擎按原模式执行。
-    if (!this.autoTurnExitPlan || !live.plan) return;
-    const auto = item.meta?.auto === true;
-    if (auto && !this.autoTurn && this.current.settings.permissionMode === 'plan') {
-      // 先置标志，驱动发出的模式事件才会记为临时界面同步，不改保存配置。
-      this.autoTurn = true;
-      return live.plan(false).then(() => {
-        if (this.live === live && this.autoTurn && this.current.settings.permissionMode !== 'auto') {
-          const published = this.stream.publish('settings', { permissionMode: 'auto' });
-          this.recordTemporaryModeSeq(published.seq);
-        }
-      }, error => {
-        if (this.live === live) {
-          this.autoTurn = false;
-          if (this.current.settings.permissionMode !== 'plan') {
-            const published = this.stream.publish('settings', { permissionMode: 'plan' });
-            this.recordTemporaryModeSeq(published.seq);
-          }
-        }
-        throw error;
-      });
-    }
-    if (!auto && this.autoTurn) return this.restorePlan(live);
-  }
-
-  private async restorePlan(live = this.live) {
-    if (!this.autoTurn || !live?.plan) return;
-    await live.plan(true);
-    if (this.live === live) {
-      if (this.current.settings.permissionMode !== 'plan') {
-        const published = this.stream.publish('settings', { permissionMode: 'plan' });
-        this.recordTemporaryModeSeq(published.seq);
-      }
-      this.autoTurn = false;
-    }
-  }
-
-  /** 失败保留标志，下一条消息开轮前再试 */
-  private restorePlanSoon() {
-    void this.serial(() => this.restorePlan()).catch(() => {});
-  }
-
-  /** 用户明确切换计划模式。临时自动权限期间关计划要等驱动确认后再清标志并转为正式 auto */
-  async setPlan(live: DriverSession, on: boolean) {
-    supported(live.plan);
-    if (this.autoTurn && this.live === live) {
-      // 用户要求保持计划模式，等本轮结束后恢复。
-      if (on) return;
-      await live.plan(false);
-      if (this.live === live && this.autoTurn) {
-        this.autoTurn = false;
-        // 显式发布一次非临时 settings，通知宿主将临时自动转为正式保存配置。
-        this.stream.publish('settings', { permissionMode: 'auto' });
-      }
-      return;
-    }
-    await live.plan(on);
-  }
-
   private prepared?: { live: DriverSession; item: EngineQueueItem; steerTurnId?: string };
   private readonly attemptedSteers = new Set<string>();
 
@@ -1825,7 +1726,7 @@ export class Session implements EngineSession {
       return Promise.resolve({ status: 'busy' } as const);
     }
     return this.serial(async () => {
-      if (this.suspended || this.planPending() || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
+      if (this.suspended || this.failedStart || this.blockedDelivery()) return { status: 'busy' };
       if (this.busy) {
         if (!urgent && item.mode === 'steer' && this.steerable && !this.attemptedSteers.has(item.messageId)) {
           const live = this.live!;
@@ -1839,8 +1740,6 @@ export class Session implements EngineSession {
         if (this.busy) await this.stop();
       }
       const live = await this.start();
-      const switching = this.alignPlan(live, item);
-      if (switching) await switching;
       this.checkDelivery();
       if (this.live !== live || this.busy) return { status: 'busy' };
       this.prepared = { live, item };
@@ -1851,7 +1750,7 @@ export class Session implements EngineSession {
   async deliverReserved(item: EngineQueueItem, claim: DeliveryClaim): Promise<
     { status: 'confirmed' } | { status: 'awaiting' } | { status: 'deferred'; error: string; cause?: unknown } | { status: 'unknown'; error: string }> {
     const prepared = this.prepared;
-    if (!prepared || prepared.item !== item || this.live !== prepared.live || this.invalid || this.planPending()
+    if (!prepared || prepared.item !== item || this.live !== prepared.live || this.invalid
         || (claim.kind === 'steer' ? !prepared.steerTurnId || this.current.turn?.turnId !== prepared.steerTurnId || !this.steerable
           : this.busy || !!prepared.steerTurnId)) {
       return { status: 'deferred', error: '会话已变更' };
@@ -1897,19 +1796,7 @@ export class Session implements EngineSession {
     const live = recovery?.live ?? await this.start();
     this.checkDelivery();
     this.checkWritable();
-    const switching = this.alignPlan(live, item);
-    if (switching) {
-      await switching;
-      if (this.live !== live) throw fault('TRANSPORT_LOST', '引擎已退出');
-      this.checkWritable();
-    }
-    try {
-      this.checkDelivery();
-      return await this.deliver(live, item, queued, recovery, replyTo, onUnconfirmed);
-    } catch (error) {
-      if (this.autoTurn && !this.busy) this.restorePlanSoon();
-      throw error;
-    }
+    return this.deliver(live, item, queued, recovery, replyTo, onUnconfirmed);
   }
 
   private async deliver(live: DriverSession, item: EngineQueueItem, queued: boolean,
@@ -2042,8 +1929,6 @@ export class Session implements EngineSession {
         const live = await this.start();
         this.checkDelivery();
         this.checkWritable();
-        const switching = this.alignPlan(live, item);
-        if (switching) await switching;
         let warned = false;
         return {
           ready: () => {
@@ -2054,7 +1939,6 @@ export class Session implements EngineSession {
           deliver: async (claim, direct) => {
             try { return await this.deliver(live, item, !direct, undefined, direct ? replyTo : undefined, () => { warned = true; }, claim); }
             catch (e) {
-              if (this.autoTurn && !this.busy) this.restorePlanSoon();
               if (warned && !direct) return { state: 'queued' };
               throw e;
             }
@@ -2100,10 +1984,6 @@ export class Session implements EngineSession {
   private async prepareSystem(item: EngineQueueItem, kind: 'retry' | 'recovery') {
     const live = await this.startFor(kind);
     if (!live) return;
-    this.checkDelivery();
-    this.checkWritable();
-    const switching = this.alignPlan(live, item);
-    if (switching) await switching;
     this.checkDelivery();
     this.checkWritable();
     if (this.live === live) return live;
@@ -2465,8 +2345,7 @@ export class Session implements EngineSession {
     const previous = this.current.requests.find(r => r.requestId === requestId);
     return this.serial(async () => {
       // 在保存失败启动的请求、格式化续接文本或调用驱动前拒绝；串行等待期间编号可能复用。
-      if (reply.kind === 'approve' || reply.kind === 'revise' || previous?.kind === 'plan'
-          || this.current.requests.some(r => r.requestId === requestId && r.kind === 'plan')) {
+      if (reply.kind !== 'answer' && reply.kind !== 'skip') {
         return { ok: false, reason: 'invalid' };
       }
       if (previous && (owner || previous.stale)
@@ -2476,7 +2355,6 @@ export class Session implements EngineSession {
       if (!r) return { ok: false, reason: 'stale' };
       if (r.kind !== 'question') return { ok: false, reason: 'invalid' };
       if (r.stale || this.failedStart?.reused.has(requestId)) {
-        if (this.planPending()) return { ok: false, reason: 'invalid' };
         const text = formatCardReply(reply);
         const result = await this.submit({
           messageId: 'reply-' + requestId, content: [{ type: 'text', text }], meta: { requestId },
@@ -2487,7 +2365,7 @@ export class Session implements EngineSession {
         // 直接投递由匹配的开轮回执关闭，不能抢在回执之前或误关同编号的新请求。
         if (result.state === 'started' || !this.current.requests.includes(r)) return { ok: true };
       } else {
-        this.checkDelivery(true);
+        this.checkDelivery();
         const result = await this.live?.reply(requestId, reply);
         const failed = this.failedStart;
         if (failed && result) {

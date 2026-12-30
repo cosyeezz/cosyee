@@ -192,7 +192,7 @@ export async function connectSandbox(
             retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
             configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),
-            fork: (at) => send('fork', at), compact: (o) => send('compact', o), plan: (on) => send('plan', on),
+            fork: (at) => send('fork', at), compact: (o) => send('compact', o),
             stopBackground: (taskId) => send('stopBackground', taskId),
             async close(o) {
               if (attempt.signal.aborted) {

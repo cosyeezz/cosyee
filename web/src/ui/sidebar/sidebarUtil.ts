@@ -35,7 +35,7 @@ export function excludePinned(sessions: SessionSummary[], pinned: SessionSummary
   return sessions.filter((s) => !ids.has(s.id));
 }
 
-type OriginItem = Pick<SessionSummary, 'id' | 'origin' | 'planFrom' | 'running'>;
+type OriginItem = Pick<SessionSummary, 'id' | 'origin' | 'running'>;
 type OriginOptions = { ignoreRunning?: boolean; exclude?: ReadonlySet<string> };
 
 export function sessionIsRunning(s: SessionSummary): boolean {

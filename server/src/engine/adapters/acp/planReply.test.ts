@@ -1,13 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../shared/planReply.js';
 import type { DriverEvent, EngineDriver } from '../../contract.js';
 import { cosyeeTools, FakeCli, turn } from './fake.js';
 
 const SKIP_DEFAULT = 'The user chose not to answer these questions. Continue with your best judgment.';
-const REVISE_EMPTY = 'The user did not approve the plan. Revise the plan, or ask the user what to change.';
-const REVISE_FILES_NOTE = '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.';
 
-describe('Pi 与 ACP 共用桥（ToolBridge）的计划意见、跳过、批准与提问清洗', () => {
+describe('Pi 与 ACP 共用桥（ToolBridge）的旧工具拒绝与提问清洗', () => {
   let f: FakeCli | undefined;
   let driver: EngineDriver | undefined;
 
@@ -32,7 +29,7 @@ describe('Pi 与 ACP 共用桥（ToolBridge）的计划意见、跳过、批准�
   }
 
   it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)(
-    '%s ExitPlanMode 与 AskUserQuestion：修改意见（普通、带 @"路径"、空意见）、跳过、批准、清洗与空问题',
+    '%s 拒绝旧工具，普通提问支持跳过、清洗与空问题',
     async type => {
       const { f: cli, session, events } = await boot(type);
       // 挂起一个回合让 bridge.turnId 生效
@@ -116,42 +113,11 @@ describe('Pi 与 ACP 共用桥（ToolBridge）的计划意见、跳过、批准�
       expect(skipRes.isError).toBe(false);
       expect(skipRes.content[0].text).toBe(SKIP_DEFAULT);
 
-      // 4. 修改意见（普通文本）
-      await proc.callCosyee('tools/call', { name: 'EnterPlanMode', arguments: {} });
-      const revisePlainCall = proc.callCosyee('tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案一' } });
-      const req3 = await waitReq(3);
-      expect(await session.reply(req3.requestId, { kind: 'revise', feedback: '补充边界处理' })).toEqual({ ok: true });
-      const res3 = await revisePlainCall;
-      expect(res3.isError).toBe(false);
-      expect(res3.content[0].text).toBe('The user did not approve the plan. Their feedback:\n补充边界处理');
-
-      // 5. 修改意见（带 @"路径"）
-      const reviseFileCall = proc.callCosyee('tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案二' } });
-      const req4 = await waitReq(4);
-      expect(await session.reply(req4.requestId, { kind: 'revise', feedback: '对照 @"src/a.ts" 修改' })).toEqual({ ok: true });
-      const res4 = await reviseFileCall;
-      expect(res4.isError).toBe(false);
-      expect(res4.content[0].text).toBe(
-        'The user did not approve the plan. Their feedback:\n对照 @"src/a.ts" 修改' + REVISE_FILES_NOTE,
-      );
-
-      // 6. 修改意见（空/空白意见）
-      const reviseEmptyCall = proc.callCosyee('tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案三' } });
-      const req5 = await waitReq(5);
-      expect(await session.reply(req5.requestId, { kind: 'revise', feedback: '   ' })).toEqual({ ok: true });
-      const res5 = await reviseEmptyCall;
-      expect(res5.isError).toBe(false);
-      expect(res5.content[0].text).toBe(REVISE_EMPTY);
-
-      // 7. 批准计划：回传 PLAN_APPROVED_NOTE 且仅出现一次，并切回 auto
-      const approveCall = proc.callCosyee('tools/call', { name: 'ExitPlanMode', arguments: { plan: '最终方案' } });
-      const req6 = await waitReq(6);
-      expect(await session.reply(req6.requestId, { kind: 'approve' })).toEqual({ ok: true });
-      const res6 = await approveCall;
-      expect(res6.isError).toBe(false);
-      expect(res6.content[0].text).toBe(PLAN_APPROVED_NOTE);
-      expect(res6.content[0].text.split(PLAN_APPROVED_NOTE).length - 1).toBe(1);
-      expect(events('settings').at(-1)).toMatchObject({ permissionMode: 'auto' });
+      for (const name of ['EnterPlanMode', 'ExitPlanMode']) {
+        const denied = await proc.callCosyee('tools/call', { name, arguments: {} });
+        expect(denied.isError === true || denied.code < 0).toBe(true);
+      }
+      expect(events('request')).toHaveLength(2);
 
       cli.gate('hold').release();
       await vi.waitFor(() => expect(events('turn.end')).toHaveLength(1), { interval: 5 });

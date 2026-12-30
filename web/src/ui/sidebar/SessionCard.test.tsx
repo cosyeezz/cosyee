@@ -173,11 +173,11 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     expect(c.textContent).toContain('6 条消息 · 15 次工具调用');
   });
 
-  it('置顶行按配置回退，详情人物保持常态，真实状态、计划、置顶和正文保留', async () => {
+  it('置顶行按配置回退，详情人物保持常态，真实状态、置顶和正文保留', async () => {
     const loader = vi.fn<SessionDetailLoader>(() => Promise.resolve(makeDetail()));
     const s = makeSession('p', '配置中的引擎', {
       config: { engine: 'codex', model: 'x', effort: 'high' }, dot: 'running',
-      plan: { status: 'handoff', at: 1 }, pinned: 'manual',
+      pinned: 'manual',
     });
     const render = (session: SessionSummary) => (
       <SessionDetailContext.Provider value={loader}>
@@ -195,7 +195,6 @@ describe('SessionCard 侧栏悬浮卡片', () => {
     expect(engineFact()).toBe('Codex');
     expect(c.querySelector('.cz-scard__dot--running')).not.toBeNull();
     expect(c.textContent).toContain('执行中');
-    expect(c.textContent).toContain('计划：已转新会话执行');
     expect(c.textContent).toContain('已置顶');
     expect(c.textContent).toContain('助手最近一条回复内容');
 

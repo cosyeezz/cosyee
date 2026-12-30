@@ -20,8 +20,7 @@ it.each(['mcp__cosyee__delegate', 'mcp_cosyee_delegate', 'mcp_cosyee_mcp__cosyee
   },
 );
 
-it('计划和提问工具带前缀时还原裸名，外部 MCP 保持原样', () => {
-  expect(ccTool('codex', 'mcp__cosyee__ExitPlanMode', {}).name).toBe('ExitPlanMode');
+it('提问工具带前缀时还原裸名，外部 MCP 保持原样', () => {
   expect(ccTool('codex', 'mcp__docs__find', { q: 1 })).toEqual({ name: 'mcp__docs__find', input: { q: 1 } });
   expect(nativeToolName('codex', 'mcp__docs__find')).toBe('mcp__docs__find');
 });

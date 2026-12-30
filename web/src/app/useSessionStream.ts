@@ -21,7 +21,7 @@ export interface SessionView {
   /** 已发给 CLI、还没开始执行的消息（后端推送的全量快照，按发送顺序） */
   queue: QueueItem[];
   compression?: import('@cosyee/shared').CompressionProgress;
-  /** 待用户处理的请求（提问 / 计划审批），后端推送的全量快照 */
+  /** 待用户处理的请求（提问 / 意图确认 / 压缩），后端推送的全量快照 */
   prompts: PendingPrompt[];
   /** 委派任务，后端推送的全量快照 */
   delegates: DelegateJobInfo[];
@@ -187,7 +187,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
           cur.queue = m.items;
           cur.compression = m.compression;
           break;
-        case 'prompts': cur.prompts = m.items; break;
+        case 'prompts':
+          // 旧快照里的未知请求不进入交互队列、语音提醒或倒计时。
+          cur.prompts = m.items.filter(p => p.kind === 'question' || p.kind === 'intent' || p.kind === 'compact');
+          break;
         case 'delegates':
           cur.delegates = m.jobs;
           cur.delegatesKnown = true;

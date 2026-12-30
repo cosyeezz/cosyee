@@ -1,7 +1,7 @@
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { parseLine, type Json } from './jsonLines.js';
-import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, splitSessionMsgs, stripHandoff, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, cachePointOf, pushCachePoint, splitSessionMsgs, type CachePoint, type CompactMark, type SessionDetail } from '@cosyee/shared';
 import { stripSkillBlock } from './skillMention.js';
 
 export function branchTarget(e: Json, id: string) {
@@ -9,9 +9,9 @@ export function branchTarget(e: Json, id: string) {
   return e.type === 'user' && e.uuid === id;
 }
 
-/** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文、计划交接要求），还原用户原文 */
+/** 去掉宿主附在用户消息里、只给模型看的部分（skill 正文），还原用户原文 */
 export function stripAdded(text: string): string {
-  return stripHandoff(stripSkillBlock(text));
+  return stripSkillBlock(text);
 }
 
 // ───────────── 标题 / 元数据扫描 ─────────────
@@ -485,7 +485,7 @@ const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
 const LOCAL_COMMANDS = new Set([
   'add-dir', 'agents', 'bashes', 'clear', 'compact', 'config', 'context', 'cost', 'doctor',
   'exit', 'export', 'fast', 'feedback', 'help', 'hooks', 'ide', 'install-github-app', 'login',
-  'logout', 'mcp', 'memory', 'migrate-installer', 'model', 'output-style', 'permissions', 'plan',
+  'logout', 'mcp', 'memory', 'migrate-installer', 'model', 'output-style', 'permissions',
   'plugin', 'plugins', 'privacy-settings', 'quit', 'release-notes', 'reload-plugins', 'resume',
   'rewind', 'sandbox', 'status', 'statusline', 'terminal-setup', 'todos', 'upgrade', 'usage', 'vim',
 ]);

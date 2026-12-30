@@ -17,7 +17,6 @@ afterEach(async () => {
 
 const GLOBAL = '【用户偏好】\n- 回复用中文';
 const APP_SEGS = assembleMainPrompt({
-  planMode: true,
   intentTools: false,
   delegate: null,
   global: GLOBAL,
@@ -90,7 +89,6 @@ describe('mainSystemPromptView', () => {
     const f = path.join(dir, 'e.jsonl');
     fs.writeFileSync(f, JSON.stringify({ type: 'user' }) + '\n');
     const baseSegs = assembleMainPrompt({
-      planMode: true,
       intentTools: false,
       delegate: null,
       global: '',

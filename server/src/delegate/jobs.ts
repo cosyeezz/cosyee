@@ -132,7 +132,7 @@ export interface DelegateJobResultInfo {
   /** 子代理的回答（出错时为已有的部分输出） */
   response: string;
   cwd: string;
-  /** 计划模式下也允许运行的内置子代理（只读类型与 verify）：不应改文件 */
+  /** 不改代码的内置子代理（只读类型与 verify）：不应改文件 */
   readOnly: boolean;
   /** 本任务累计工具调用次数（sys.empty_job 用） */
   toolCalls: number;

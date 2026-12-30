@@ -3,9 +3,9 @@ import { isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import type { MentionedSkill } from '../engine/shared/skillMention.js';
 import type { Json } from '../engine/shared/jsonLines.js';
 import { DEFAULT_AGENT, resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
-import { allowedInPlanMode, type DelegateAgent, formatAgentList, listAgents, resolveAgent } from './agents.js';
+import { isNonWritingAgent, type DelegateAgent, formatAgentList, listAgents, resolveAgent } from './agents.js';
 import {
-  DRAINING_REJECT_TEXT, FG_RESTART_PAUSE_TEXT, handbackFooter, isValidConvId, newConversationId, planModeErr,
+  DRAINING_REJECT_TEXT, FG_RESTART_PAUSE_TEXT, handbackFooter, isValidConvId, newConversationId,
   RESULT_CHUNK, RESULT_RE, type RunStats, toolError, toolText, WRAPPING_REJECT_TEXT,
 } from './format.js';
 import { type DelegateCtx, type DelegateRouteChoice, type Gen, isActiveState, type Job, type Outcome, type WaitResult } from './jobTypes.js';
@@ -100,13 +100,13 @@ export class DelegateTools {
     }));
   }
 
-  /** 判断一个已有会话在当前 ctx 下是否允许在计划模式运行（内置 Explore / Plan / research / verify） */
-  private isConversationAllowedInPlanMode(ctx: DelegateCtx, job: Job | undefined, rec: DelegateIdRecord | null): boolean {
-    if (job && !job.restored) return allowedInPlanMode(job.agent);
+  /** 只读授权续聊时校验原角色，不能靠覆盖 agent 绕过。 */
+  private isNonWritingConversation(ctx: DelegateCtx, job: Job | undefined, rec: DelegateIdRecord | null): boolean {
+    if (job && !job.restored) return isNonWritingAgent(job.agent);
     const name = job?.agent.name ?? rec?.agent;
     if (!name) return false;
     const resolved = resolveAgent(ctx.agents, name);
-    return !('error' in resolved) && allowedInPlanMode(resolved);
+    return !('error' in resolved) && isNonWritingAgent(resolved);
   }
 
   private async toolDelegate(a: Json, ctx: DelegateCtx, toolUseId: string, signal: AbortSignal): Promise<Json> {
@@ -175,10 +175,8 @@ export class DelegateTools {
       if (signal.aborted) return toolError('已取消');
       if (this.host.draining()) return toolText(DRAINING_REJECT_TEXT);
       if (this.host.wrapping()) return toolText(WRAPPING_REJECT_TEXT);
-      if (ctx.readOnly) {
-        if ((agent && !allowedInPlanMode(agent)) || !this.isConversationAllowedInPlanMode(ctx, job, rec)) {
-          return toolError(planModeErr(ctx.agents));
-        }
+      if (ctx.assignment && ctx.readOnly && ((agent && !isNonWritingAgent(agent)) || !this.isNonWritingConversation(ctx, job, rec))) {
+        return toolError('委派未获授权');
       }
       // 后端会话已经建立的续聊不再带 skill；上次没能建立会话的按新会话处理（这次没给就沿用上次的）
       let skills: MentionedSkill[] | null = null;
@@ -217,7 +215,7 @@ export class DelegateTools {
       }
     } else {
       const chosen = agent ?? DEFAULT_AGENT;
-      if (ctx.readOnly && !allowedInPlanMode(chosen)) return toolError(planModeErr(ctx.agents));
+      if (ctx.assignment && ctx.readOnly && !isNonWritingAgent(chosen)) return toolError('委派未获授权');
       // 新会话指定目录：本机后端必须存在；跨机后端只带过去（目录在对端机器上）
       let requestedCwd = typeof a.cwd === 'string' ? a.cwd.trim() : null;
       chosenRoute = ctx.route?.(chosen.name) ?? null;
@@ -257,7 +255,7 @@ export class DelegateTools {
       const group = this.host.routing.inferGroup(backendId, chosenRoute?.accountId, chosenRoute?.group);
       if (ctx.assignment) {
         const { authority, requestId, valid } = ctx.assignment;
-        const readOnly = ctx.readOnly === true || allowedInPlanMode(chosen);
+        const readOnly = ctx.readOnly === true || isNonWritingAgent(chosen);
         if (chosen.remote || !valid() || !authority.check({ step: 'bind', conversationId: id, cwd: jobCtx.cwd,
           backend: backendId, accountId: chosenRoute?.accountId, agent: chosen.name, readOnly }, requestId)) {
           return toolError('委派未获授权');
@@ -286,8 +284,8 @@ export class DelegateTools {
     const sameCwdOther =
       bg &&
       !job.agent.remote &&
-      !allowedInPlanMode(job.agent) &&
-      this.host.someJob((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !allowedInPlanMode(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
+      !isNonWritingAgent(job.agent) &&
+      this.host.someJob((j) => j !== job && isActiveState(j.state) && !j.agent.remote && !isNonWritingAgent(j.agent) && !!j.ctx && pathKey(j.ctx.cwd) === pathKey(ctx.cwd));
     const gen = this.host.start(job, a.prompt, ctx, { background: bg, requestedAccountId, routed: chosenRoute });
     if (!cid) {
       this.host.noteStart(job, gen, a.prompt);
@@ -338,7 +336,7 @@ export class DelegateTools {
     const cid: string = a.conversation_id;
     const foot = handbackFooter(cid);
     const toRunning = (job: Job): Json => {
-      if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, null)) return toolError(planModeErr(ctx.agents));
+      if (ctx.assignment && ctx.readOnly && !this.isNonWritingConversation(ctx, job, null)) return toolError('委派未获授权');
       if (ctx.assignment && (!ctx.assignment.valid() || !ctx.assignment.authority.check({ step: 'append',
         conversationId: cid, cwd: job.cwd || ctx.cwd, agent: job.agent.name, readOnly: ctx.readOnly }))) return toolError('委派未获授权');
       const how = this.host.append(job, a.message, a.mode ?? 'steer');
@@ -360,7 +358,7 @@ export class DelegateTools {
     if (job && isActiveState(job.state)) return toRunning(job);
     if (!job && !rec) return toolError(`Unknown conversation_id ${cid}`);
     if (this.host.draining()) return toolText(DRAINING_REJECT_TEXT);
-    if (ctx.readOnly && !this.isConversationAllowedInPlanMode(ctx, job, rec)) return toolError(planModeErr(ctx.agents));
+    if (ctx.assignment && ctx.readOnly && !this.isNonWritingConversation(ctx, job, rec)) return toolError('委派未获授权');
     if (ctx.assignment && (!rec?.sessionId || !ctx.assignment.valid() || !ctx.assignment.authority.check({
       step: 'resume', session: rec.sessionId, conversationId: cid, cwd: job?.cwdExplicit ? job.cwd : ctx.cwd,
       backend: rec.backend, accountId: rec.accountId, agent: rec.agent, readOnly: ctx.readOnly,

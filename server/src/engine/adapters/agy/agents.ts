@@ -6,7 +6,6 @@ import { lstat, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promi
 import path from 'node:path';
 import { HOST_BLOCKED_TOOLS_BY_ENGINE, isHostBlockedTool, isLockedTool, type DelegateTuningPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type ResolvedResources } from '../../contract.js';
-import { declaredReadOnly } from '../../resources/planMcp.js';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { effectivePolicy, toolAllowed, toolCategory, tunedWhitelist } from '../../resources/tools.js';
 
@@ -221,15 +220,6 @@ export interface DriverStartContext {
   fetch: DriverStartContextFetch;
 }
 type DriverStartContextFetch = (url: string, init?: RequestInit) => Promise<Response>;
-
-/**
- * 列出某个外部服务声明为只读的工具名，供计划模式放行。
- * Agy 自己连接 stdio 服务，宿主看不到工具声明；为了查询再启动一份会有副作用，所以 stdio、SSE 一律不放行。
- */
-export async function agyReadOnlyTools(ctx: DriverStartContext, server: ResolvedResources['mcp'][number]) {
-  if (server.transport !== 'http' || !server.url) return new Set<string>();
-  return new Set((await httpMcpTools(ctx, server)).filter(declaredReadOnly).map(t => t.name));
-}
 
 /**
  * Agy 外部 MCP 只支持整服加入/移除：

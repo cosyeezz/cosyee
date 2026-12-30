@@ -289,16 +289,14 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       for (const t of tools) expect(request.tools).not.toContain(t.name);
     });
 
-    it('unattended 从请求中移除 ask 和 plan，保留普通工具', async (ctx) => {
+    it('unattended 从请求中移除 ask，保留普通工具', async (ctx) => {
       if (skipUnsupported(ctx, 'tools')) return;
       const tools = await engine.tools({ cwd: f.cwd });
       const normal = await run(await open());
       const unattended = await run(await open({ unattended: true, kind: 'delegate' }));
-      for (const category of ['ask', 'plan'] as const) {
-        const names = tools.filter((t) => t.category === category).map((t) => t.name);
-        expect(names.some((n) => normal.tools.includes(n))).toBe(supports(category));
-        for (const name of names) expect(unattended.tools).not.toContain(name);
-      }
+      const names = tools.filter((t) => t.category === 'ask').map((t) => t.name);
+      expect(names.some((n) => normal.tools.includes(n))).toBe(supports('ask'));
+      for (const name of names) expect(unattended.tools).not.toContain(name);
       expect(unattended.tools.length).toBeGreaterThan(0);
     });
 
@@ -553,24 +551,20 @@ export function runEngineConformance(name: string, makeFixture: () => Conformanc
       expect(reader.users()).toHaveLength(1);
     });
 
-    it.each(['ask', 'plan'] as const)('%s 声明后可答复，request.closed 后重复答复失效', async (cap) => {
+    it('ask 声明后可答复，request.closed 后重复答复失效', async () => {
       const s = await open();
-      if (!supports(cap)) {
-        if (cap === 'plan') await expect(s.invoke('plan', 'set', { on: true })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      if (!supports('ask')) {
         if (supports('tools')) {
-          expect((await engine.tools({ cwd: f.cwd })).some((t) => t.category === cap && t.enabled)).toBe(false);
+          expect((await engine.tools({ cwd: f.cwd })).some((t) => t.category === 'ask' && t.enabled)).toBe(false);
         }
         return;
       }
       const reader = await listen(s);
-      if (cap === 'plan') await s.invoke('plan', 'set', { on: true });
-      await f.script([cap === 'ask'
-        ? { kind: 'question', questions: [{ question: '选哪个', options: [{ label: '甲' }, { label: '乙' }] }] }
-        : { kind: 'plan', plan: '先读文件' }]);
+      await f.script([{ kind: 'question', questions: [{ question: '选哪个', options: [{ label: '甲' }, { label: '乙' }] }] }]);
       await s.send(message('开始'));
       const request = (await reader.until('request')).data;
-      expect(request.kind).toBe(cap === 'ask' ? 'question' : 'plan');
-      const reply = cap === 'ask' ? { kind: 'answer' as const, answers: { 选哪个: '甲' } } : { kind: 'approve' as const };
+      expect(request.kind).toBe('question');
+      const reply = { kind: 'answer' as const, answers: { 选哪个: '甲' } };
       expect((await s.reply(request.requestId, reply)).ok).toBe(true);
       expect((await reader.until('request.closed')).data).toMatchObject({
         requestId: request.requestId, reason: 'answered',

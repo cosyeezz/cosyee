@@ -67,7 +67,7 @@ it('管家拒绝普通兜底、非标准前缀、子会话、身份缺失和参�
   expect(f.execute).not.toHaveBeenCalled();
 });
 
-it('启动清单不能替代执行前复核，未知来源、缺原操作号、撤权和计划模式均关闭', async () => {
+it('启动清单不能替代执行前复核，未知来源、缺原操作号和撤权均关闭', async () => {
   const f = await fixture();
   f.authorize.mockReturnValueOnce(undefined).mockReturnValueOnce({ authorizedMain: true, operationId: ' ', execute: f.execute });
   for (let i = 0; i < 2; i++) await expect(f.call()).rejects.toMatchObject({ code: 'UNSUPPORTED' });
@@ -77,9 +77,6 @@ it('启动清单不能替代执行前复核，未知来源、缺原操作号、�
     f.deny.mockReturnValue([name]);
     await expect(f.call()).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   }
-  f.deny.mockReturnValue([]);
-  f.context.init.config.permissionMode = 'plan';
-  await expect(f.call()).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(f.authorize).toHaveBeenCalledTimes(2);
   expect(f.execute).not.toHaveBeenCalled();
 });

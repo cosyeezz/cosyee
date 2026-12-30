@@ -34,7 +34,7 @@ it('按策略生成并启动自定义 Agent 白名单，桥按策略裁剪，hoo
   expect(logFile).toBe(path.join(f.spec.account.home, 'log', path.basename(logFile)));
   expect(path.basename(logFile)).toMatch(/^cosyee-acp-[0-9a-f-]+\.log$/);
   const url = wire.find(l => l.method === 'session/new')!.params.mcpServers[0].url;
-  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read', 'ExitPlanMode']);
+  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read']);
   const inv = await s.inventory();
   expect(inv.tools.find(t => t.id === 'ask_question')?.locked).toBeTruthy();
   expect(inv.tools.find(t => t.id === 'write_file')?.locked).toBeTruthy();
@@ -221,7 +221,7 @@ it('能力声明 tools 可用且不再声明 disabledReason，unattended 放开'
   expect(caps.get('mcp')?.disabledReason).toBeUndefined();
   expect(caps.get('skills')?.disabledReason).toBeUndefined();
   expect(caps.get('ask')?.disabledReason).toBeUndefined();
-  expect(caps.get('plan')?.disabledReason).toBeUndefined();
+  expect(caps.has('plan')).toBe(false);
   expect(caps.has('rewind')).toBe(false);
 });
 
@@ -240,11 +240,11 @@ it('桥锁定工具不受禁用影响，only 只保留白名单内工具且跳�
   const f = await fixture('agy');
   const base = f.spec.resources;
   const s = await f.start({ resources: { ...base, tools: {
-    disable: ['mcp__cosyee__ExitPlanMode'], disableCategories: ['plan'],
+    disable: ['mcp__cosyee__ExitPlanMode'],
   } } });
   const url = (await f.wire()).find(l => l.method === 'session/new')!.params.mcpServers[0].url;
   const names = (await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name);
-  expect(names).toContain('ExitPlanMode');
+  expect(names).not.toContain('ExitPlanMode');
   expect(names).not.toContain('AskUserQuestion');
   await s.close();
   const s2 = await f.start({ resources: { ...base, tools: {
@@ -686,14 +686,14 @@ it('占用突然减半先等下一次请求：恢复则不报压缩，保持或�
 it('命令行没有开放 auto 模式时改用 default', async () => {
   const f = await fixture('agy');
   const s = await f.start();
-  const inner = s as unknown as { applyInfo(info: unknown): void; plan(on: boolean): Promise<void> };
+  const inner = s as unknown as { applyInfo(info: unknown): void; sync(force: boolean): Promise<void> };
   const mode = async () => (await f.wire()).filter(l => l.method === 'session/set_mode').at(-1)!.params.modeId;
   expect(await mode()).toBe('auto');
-  inner.applyInfo({ modes: { availableModes: [{ id: 'default' }, { id: 'plan' }] } });
-  await inner.plan(false);
+  inner.applyInfo({ modes: { availableModes: [{ id: 'default' }] } });
+  await inner.sync(true);
   expect(await mode()).toBe('default');
   inner.applyInfo({ modes: { availableModes: [{ id: 'default' }, { id: 'auto' }] } });
-  await inner.plan(false);
+  await inner.sync(true);
   expect(await mode()).toBe('auto');
   await s.close();
 });

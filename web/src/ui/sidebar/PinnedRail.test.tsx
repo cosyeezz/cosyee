@@ -50,8 +50,8 @@ describe('PinnedRail', () => {
     expect(el.querySelectorAll('button')).toHaveLength(3);
   });
 
-  it('需要处理（提问 / 计划审阅）显示对应头像状态', () => {
-    const el = render({ pinned: [pin('x', '确认计划', 'attention')] });
+  it('需要处理（提问）显示对应头像状态', () => {
+    const el = render({ pinned: [pin('x', '确认问题', 'attention')] });
     const avatar = el.querySelector('.ui-session-avatar')!;
     expect(avatar.getAttribute('data-state')).toBe('attention');
     expect(avatar.getAttribute('aria-label')).toContain('需要你处理');

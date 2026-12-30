@@ -602,7 +602,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
     },
   );
 
-  it('会话启动时冻结 tools.json，中途改文件不影响同一会话（含权限切换与目录查询），新会话才生效且单会话最多读一次', async () => {
+  it('会话启动时冻结 tools.json，中途改文件不影响同一会话（含重复解析与目录查询），新会话才生效且单会话最多读一次', async () => {
     const readSpy = vi.spyOn(fs, 'readFileSync');
     const toolsJsonReads = () =>
       readSpy.mock.calls.filter(([file]) => path.basename(String(file)) === 'tools.json').length;
@@ -622,11 +622,9 @@ describe('生产工具定义覆盖与会话内冻结', () => {
     );
     const readsAfterWrite = toolsJsonReads();
 
-    // 同一会话内切权限、重复 resolve、查目录，都不重读 tools.json 且保持原说明
-    const planRes = await s1.resolve({ permissionMode: 'plan' });
+    // 同一会话内重复 resolve、查目录，都不重读 tools.json 且保持原说明
     const againRes = await s1.resolve();
     await s1.tools.resources.tools(s1.req, null);
-    expect(planRes.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description).toBe(beforeSend);
     expect(againRes.resources.cosyeeTools.find((t) => t.name === 'delegate_send')!.description).toBe(beforeSend);
     expect(toolsJsonReads()).toBe(readsAfterWrite);
 
@@ -686,7 +684,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
     await s2.resolve();
     issues.length = 0;
 
-    await s1.resolve({ permissionMode: 'plan' });
+    await s1.resolve();
     await s1.resolve();
     expect(issues).toEqual([]);
   });

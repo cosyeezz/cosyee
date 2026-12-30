@@ -138,9 +138,9 @@ describe('state.json 清洗', () => {
 
   it.each(['sonnet', 'provider/model'])('未知引擎配置旁路持久化，保存其它会话后仍保留并可显式删除（%s）', async (model) => {
     const f = path.join(tmp, `unknown-engine-${model.replace('/', '-')}.json`);
-    const config = { engine: 'future', model, effort: 'medium', ultracode: true, permissionMode: 'plan' };
+    const config = { engine: 'future', model, effort: 'medium', ultracode: true };
     fs.writeFileSync(f, JSON.stringify({ sessionConfigs: {
-      [A]: { ...config, nativeId: 'must-not-enter-config' },
+      [A]: { ...config, permissionMode: 'plan', nativeId: 'must-not-enter-config' },
       [B]: { model: 'sonnet', effort: 'medium' },
     } }));
     const store = stores.track(new StateStore(f));
@@ -206,10 +206,10 @@ describe('state.json 清洗', () => {
 
   it.each([['codebuddy', 'high'], ['dsh', 'high'], ['kirocli', 'default']] as const)('%s 的会话配置和默认配置重启后还在', (engine, effort) => {
     const f = path.join(tmp, `acp-config-${engine}.json`);
-    const kept = { engine, model: 'm', effort, permissionMode: 'plan' };
+    const kept = { engine, model: 'm', effort };
     fs.writeFileSync(f, JSON.stringify({
       engineConfigs: { [engine + ':a']: { engine, model: 'm', effort: 'default' }, [engine + ':b']: { engine, model: 'm', effort: 'bad value' } },
-      sessionConfigs: { [A]: kept, [B]: { engine, model: 'm', effort: engine === 'kirocli' ? 'high' : 'bad value' } },
+      sessionConfigs: { [A]: { ...kept, permissionMode: 'plan' }, [B]: { engine, model: 'm', effort: engine === 'kirocli' ? 'high' : 'bad value' } },
     }));
     const s = stores.track(new StateStore(f)).state;
     expect(s.engineConfigs).toEqual({ [engine + ':a']: { engine, model: 'm', effort: 'default' } });

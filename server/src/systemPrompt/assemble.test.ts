@@ -22,7 +22,6 @@ describe('assembleMainPrompt', () => {
 
   it('段顺序固定：回复 → 工作方式 → 委派 → 用户偏好 → 跨机委派 → 问题上报', () => {
     const segs = assembleMainPrompt({
-      planMode: true,
       intentTools: false,
       delegate: { enabled: new Set(['research', 'verify', 'implement']), template: tpl },
       global: '【用户偏好】\n- 用中文',
@@ -47,10 +46,9 @@ describe('assembleMainPrompt', () => {
     expect(segs[3]!.editable).toBe('direct');
   });
 
-  it('工作方式块按 planMode × intentTools 开关取行', () => {
-    const workText = (planMode: boolean, intentTools: boolean) =>
+  it('工作方式块按 intentTools 开关取行', () => {
+    const workText = (intentTools: boolean) =>
       assembleMainPrompt({
-        planMode,
         intentTools,
         delegate: null,
         global: '',
@@ -59,38 +57,23 @@ describe('assembleMainPrompt', () => {
         report: '',
       }).find((s) => s.id === 'main:work')!.text;
 
-    expect(workText(false, false)).toBe([WORK_PROMPT.heading, WORK_PROMPT.discuss].join('\n'));
-    expect(workText(true, false)).toBe(
-      [WORK_PROMPT.heading, WORK_PROMPT.discuss, WORK_PROMPT.planNoIntent, WORK_PROMPT.planFormat].join('\n'),
-    );
-    expect(workText(false, true)).toBe(
+    expect(workText(false)).toBe([WORK_PROMPT.heading, WORK_PROMPT.discuss].join('\n'));
+    expect(workText(true)).toBe(
       [WORK_PROMPT.heading, WORK_PROMPT.discuss, WORK_PROMPT.intent, WORK_PROMPT.decision].join('\n'),
-    );
-    expect(workText(true, true)).toBe(
-      [
-        WORK_PROMPT.heading,
-        WORK_PROMPT.discuss,
-        WORK_PROMPT.intent,
-        WORK_PROMPT.planWithIntent,
-        WORK_PROMPT.planFormat,
-        WORK_PROMPT.decision,
-      ].join('\n'),
     );
   });
 
-  it.each([true, false])('未启用委派时全文保留小改免计划且不含委派规则，intentTools=%s', intentTools => {
+  it.each([true, false])('未启用委派时全文不含委派规则，intentTools=%s', intentTools => {
     const text = joinPromptSegments(assembleMainPrompt({
-      engine: 'claude', planMode: true, intentTools, delegate: null,
+      engine: 'claude', intentTools, delegate: null,
       global: '', caveman: null, peer: '', report: '',
     }));
-    expect(text).toContain('几行以内的小改可跳过计划');
     expect(text).not.toMatch(/委派|mcp__cosyee__delegate|深度调研/);
   });
 
   it('caveman 档位：null 不附加，lite / full 附加到【回复】块末尾', () => {
     const reply = (caveman: 'lite' | 'full' | null) =>
       assembleMainPrompt({
-        planMode: false,
         intentTools: false,
         delegate: null,
         global: '',
@@ -210,7 +193,7 @@ describe('运行时与拼装纯函数一致性', () => {
 
 it('锁定 Claude 主会话提示词全文', () => {
   const opts = {
-    planMode: true, intentTools: true, caveman: null,
+    intentTools: true, caveman: null,
     delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
     global: '偏好', peer: '跨机', report: '上报',
   };
@@ -223,8 +206,6 @@ it('锁定 Claude 主会话提示词全文', () => {
 【工作方式】
 - 讨论：按主题分类讲清楚；某一类里有需要用户选的，就地写出选项和推荐，不集中罗列到末尾。
 - 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。
-- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。
-- 方案格式：一句目标 → 改动清单表（改什么 / 为什么 / 代价）→ 细节 → 执行交接。
 - 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。
 
 【委派】
@@ -258,13 +239,13 @@ it.each(['agy', 'pi', 'codex', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 使�
     fs.writeFileSync(path.join(memory, 'MEMORY.md'), '项目记忆索引');
     const prompt = joinPromptSegments(assembleMainPrompt({
       engine, cwd: root, pluginDir: root, skillOverrides: { sample: 'on', hidden: 'off', manual: 'user-invocable-only' },
-      planMode: true, intentTools: true, caveman: null, global: '', peer: '', report: '',
+      intentTools: true, caveman: null, global: '', peer: '', report: '',
       delegate: { enabled: new Set(['research']), template: FACTORY_TEXTS['prompts/guidance.md']! },
     }));
     const kit = engine === 'agy' ? 'mcp_cosyee_' : engine === 'pi' ? '' : 'mcp__cosyee__';
     const prefix = kit || 'mcp__cosyee__';
     for (const tool of ['confirm_intent', 'delegate_send', 'delegate']) expect(prompt).toContain(prefix + tool);
-    for (const tool of ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', ...(engine === 'kirocli' ? [] : ['Skill'])]) expect(prompt).toContain(kit + tool);
+    for (const tool of ['AskUserQuestion', ...(engine === 'kirocli' ? [] : ['Skill'])]) expect(prompt).toContain(kit + tool);
     expect(prompt).not.toContain(prefix + 'mcp_');
     if (engine === 'agy') expect(prompt).not.toContain('mcp__cosyee__');
     // Kiro 还不能按会话核对技能，不列
@@ -278,12 +259,12 @@ it.each(['agy', 'pi', 'codex', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 使�
   }
 });
 
-it('Codex 计划工具使用单层 MCP 前缀', () => {
+it('Codex 提问工具使用单层 MCP 前缀', () => {
   const prompt = joinPromptSegments(assembleMainPrompt({
-    engine: 'codex', planMode: true, intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
+    engine: 'codex', intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
   }));
-  expect(prompt.split('\n').find(line => line.includes('mcp__cosyee__EnterPlanMode')))
-      .toMatchInlineSnapshot('"用 mcp__cosyee__EnterPlanMode 进入计划模式，用 mcp__cosyee__ExitPlanMode 提交完整方案，用 mcp__cosyee__AskUserQuestion 提问。"');
+  expect(prompt.split('\n').find(line => line.includes('mcp__cosyee__AskUserQuestion')))
+      .toMatchInlineSnapshot('"用 mcp__cosyee__AskUserQuestion 提问。"');
 });
 
 it('可用技能写进引擎提示，不能按会话核对技能的 Kiro 不列', () => {
@@ -293,7 +274,7 @@ it('可用技能写进引擎提示，不能按会话核对技能的 Kiro 不列'
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'SKILL.md'), '---\nname: demo-skill\ndescription: 演示技能\n---\n正文');
     const render = (engine: 'codex' | 'kirocli') => joinPromptSegments(assembleMainPrompt({
-      engine, planMode: false, intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
+      engine, intentTools: true, caveman: null, delegate: null, global: '', peer: '', report: '',
       pluginDir, skillOverrides: { 'cosyee:demo-skill': 'on' },
     }));
     expect(render('codex')).toMatch(/【可用技能】[^]*- cosyee:demo-skill 演示技能/);
@@ -308,12 +289,10 @@ describe('composeMainPrompt 桥接引擎场景', () => {
     engine: 'codex' | 'agy' | 'pi' | 'codebuddy' | 'dsh' | 'kirocli';
     disabledTools?: string[];
     disabledAgents?: string[];
-    permissionMode?: string;
   }) => {
     const disabled = new Set((opts.disabledTools ?? []).map((n) => n.replace(/^mcp__cosyee__/, '')));
     return composeMainPrompt({
       engine: opts.engine,
-      permissionMode: opts.permissionMode,
       toolsPolicy: { disable: [...disabled] },
       toolAllowed: (name) => !disabled.has(name),
       disabledAgents: opts.disabledAgents ?? [],
@@ -343,15 +322,7 @@ describe('composeMainPrompt 桥接引擎场景', () => {
     expect(noAgents).not.toMatch(/\b(research|verify|implement)\b/);
   });
 
-  it('非 Agy 引擎按 EnterPlanMode 是否禁用决定计划模式提示，Agy 按 permissionMode 决定', () => {
-    const codexPlanOn = render({ engine: 'codex', disabledTools: [] });
-    const codexPlanOff = render({ engine: 'codex', disabledTools: ['EnterPlanMode'] });
-    expect(codexPlanOn).toContain('方案格式：');
-    expect(codexPlanOff).not.toContain('方案格式：');
-
-    const agyPlanOff = render({ engine: 'agy', permissionMode: 'default' });
-    const agyPlanOn = render({ engine: 'agy', permissionMode: 'plan' });
-    expect(agyPlanOff).not.toContain('方案格式：');
-    expect(agyPlanOn).toContain('方案格式：');
+  it.each(['codex', 'agy'] as const)('%s 不引导调用已移除的工具', engine => {
+    expect(render({ engine })).not.toMatch(/PlanMode|计划模式|方案卡/);
   });
 });

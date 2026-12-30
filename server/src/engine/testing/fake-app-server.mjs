@@ -233,7 +233,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert.ok(p.model && p.effort);
         assert.equal(p.approvalPolicy, 'untrusted');
         assert.equal(p.approvalsReviewer, 'user');
-        assert.deepEqual(p.sandboxPolicy, { type: p.input[0].text === 'plan' ? 'readOnly' : 'dangerFullAccess' });
+        assert.deepEqual(p.sandboxPolicy, { type: 'dangerFullAccess' });
         const text = p.input[0].text;
         assert.equal(typeof text, 'string');
         const image = text === '@"demo.png"' ? [{ type: 'localImage', path: path.resolve(cwd, 'demo.png') }] : [];
@@ -257,7 +257,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         if (text === 'crash') process.exit(2);
         ignoreInterrupt = text === 'stuck';
         if (text === 'hold' || ignoreInterrupt) break;
-        if (['allow', 'deny', 'plan', 'drain'].includes(text)) {
+        if (['allow', 'deny', 'drain'].includes(text)) {
           const decision = text === 'allow' ? 'accept' : 'decline';
           const permissions = { network: { enabled: true } };
           ask('cmd', 'item/commandExecution/requestApproval', { command: 'echo test', cwd, commandActions: [] }, { decision });

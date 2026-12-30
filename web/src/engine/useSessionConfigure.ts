@@ -2,11 +2,11 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { SessionConfig, SessionPatch } from '@cosyee/shared';
 import { api } from '../core/api';
 
-const fields = ['model', 'effort', 'permissionMode', 'ultracode'] as const;
+const fields = ['model', 'effort', 'ultracode'] as const;
 type Field = typeof fields[number];
-const labels: Record<Field, string> = { model: '模型', effort: '思考强度', permissionMode: '权限模式', ultracode: '超强模式' };
+const labels: Record<Field, string> = { model: '模型', effort: '思考强度', ultracode: '超强模式' };
 const effective = { now: '已生效', 'next-turn': '下一轮生效', 'next-start': '引擎下次启动时生效' };
-const value = (c: SessionConfig, key: Field) => key === 'ultracode' ? !!c[key] : key === 'permissionMode' ? c[key] ?? 'auto' : c[key];
+const value = (c: SessionConfig, key: Field) => key === 'ultracode' ? !!c[key] : c[key];
 export function settingChanges(prev: SessionConfig, next: SessionConfig): Field[] {
   return fields.filter(k => (k !== 'model' || !!next.model) && value(prev, k) !== value(next, k));
 }

@@ -8,7 +8,7 @@ paths:
 
 ## 概要
 
-`Manager.hubOwnerPort(store, gate)` 内部装配 `createOwnerPort`，供 `HubDispatch` 使用。没有宿主 `OwnerGate` 时禁用，不创建、不查询、不投递。当前没有生产闸门接线。角色提示、计划模式和纯策略函数都不是执行点证明。
+`Manager.hubOwnerPort(store, gate)` 内部装配 `createOwnerPort`，供 `HubDispatch` 使用。没有宿主 `OwnerGate` 时禁用，不创建、不查询、不投递。当前没有生产闸门接线。角色提示和纯策略函数都不是执行点证明。
 
 `authorize` 必须同步复核当前任务、固定负责人、已选本机 Claude 账号和真实授权目录；返回 `create` 前独占预留 UUID，登记创建结果后只准 `resume`，重启后不能凭同名目录认领已有会话。宿主须在实际执行、原生工具、委派和恢复路径持续约束权限。管理器另查绑定、运行实例、历史记录和信箱开场信息，拒绝换号或目录冲突。不经用户首发偏好和斜杠命令入口。
 

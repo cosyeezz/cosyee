@@ -160,7 +160,7 @@ it('没有接入隐私库和委派服务时不提供对应工具，直接调用�
 });
 
 // 这三个由各引擎适配器自己处理成公开请求，不经过宿主处理器
-const driverOwned = ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode'];
+const driverOwned = ['AskUserQuestion'];
 
 it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 清单里的每个工具都有处理器', async engine => {
   const v = vaultFixture();

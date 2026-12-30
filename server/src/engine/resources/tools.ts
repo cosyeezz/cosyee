@@ -1,13 +1,12 @@
 // 驱动可直接使用的纯策略函数，不引用宿主目录或业务实现。
 import { canonicalCosyeeToolName, isHostBlockedTool, isLockedTool, tunedDenyList,
-  type DelegateTuning, type DelegateTuningPolicy, type EngineToolPermission, type PermissionMode,
+  type DelegateTuning, type DelegateTuningPolicy,
   type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import type { SessionSpec } from '../spec.js';
 
 const categories = new Map<string, ToolCategory>();
 for (const [category, names] of Object.entries({
   ask: ['AskUserQuestion', 'ask_question', 'ask_user', 'user-questions', 'request_user_input', 'confirm_intent', 'vault_request_secret'],
-  plan: ['EnterPlanMode', 'ExitPlanMode', 'enter_plan_mode', 'exit_plan_mode', 'plan-mode', 'submit_plan', 'update_plan'],
   read: ['Read', 'Glob', 'Grep', 'read', 'grep', 'ls', 'find', 'read_file', 'view_file', 'view_image',
     'list_directory', 'list_resources', 'read_resource', 'grep_search', 'find_by_name', 'fs_read', 'tool-fs-search'],
   edit: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'write', 'edit', 'write_file', 'edit_file', 'write_to_file',
@@ -21,6 +20,11 @@ for (const [category, names] of Object.entries({
     'schedule', 'update_steps', 'tool-jobs'],
 })) {
   for (const name of names) categories.set(name, category);
+}
+
+// 旧原生工具和宿主桥别名不得经锁定项、白名单或驱动回报重新启用；外部 MCP 同名工具不受影响。
+export function retiredTool(id: string) {
+  return /^(?:mcp__cosyee__)?(?:enter_?plan_?mode|exit_?plan_?mode|plan-mode|submit_plan|update_plan)$/i.test(canonicalCosyeeToolName(id));
 }
 
 export function toolCategory(id: string): ToolCategory {
@@ -42,7 +46,8 @@ export function toolDenial(
   const canonical = canonicalCosyeeToolName(id);
   const matches = (name: string) => canonicalCosyeeToolName(name) === canonical;
   if (policy.only && !policy.only.some(matches)) return 'outside-only';
-  if (policy.unattended && (category === 'ask' || category === 'plan')) return 'unattended';
+  if (retiredTool(canonical)) return 'disabled';
+  if (policy.unattended && category === 'ask') return 'unattended';
   if (locked) return;
   if (policy.disableCategories?.includes(category)) return 'disabled-category';
   if (policy.disable?.some(matches) || (bare && policy.disable?.includes(bare))) return 'disabled';
@@ -87,25 +92,13 @@ export function sessionToolPolicy(policy: ToolPolicy, spec: SessionSpec): ToolPo
   const tools = { ...policy };
   if (!spec.policy.interactive) {
     tools.unattended = true;
-    tools.disableCategories = [...new Set<ToolCategory>([...(tools.disableCategories ?? []), 'ask', 'plan'])];
+    tools.disableCategories = [...new Set<ToolCategory>([...(tools.disableCategories ?? []), 'ask'])];
   }
   if (spec.persistence === 'ephemeral') tools.only ??= [];
   return tools;
 }
 
-export function permittedInMode(mode: PermissionMode | undefined, permission: EngineToolPermission) {
-  return !(mode === 'plan' && permission === 'write');
-}
-
-export function planBridgeBlocked(planning: boolean, category: ToolCategory) {
-  return planning && (category === 'edit' || category === 'shell');
-}
-
-export function externalReadOnly(hint: unknown, legacy?: unknown) {
-  return hint === true || legacy === true;
-}
-
-const bridgeKit = new Set(['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']);
+const bridgeKit = new Set(['Skill', 'AskUserQuestion']);
 export function bridgeTool(id: string) {
   const canonical = canonicalCosyeeToolName(id);
   return canonical.startsWith('mcp__') || bridgeKit.has(canonical);

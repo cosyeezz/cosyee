@@ -190,6 +190,7 @@ it('请求在进程失联后保留，重开时答复一次作为新消息续接'
     const resumed = await g.registry.session(s.sessionId);
     const [r] = resumed.state().requests;
     expect(r).toMatchObject({ stale: true, kind: 'question' });
+    // @ts-expect-error 旧客户端的审批回复不能续跑提问
     expect((await resumed.reply(r.requestId, { kind: 'approve' })).ok).toBe(false);
     expect(g.requests).toEqual([]);
     expect(await resumed.reply(r.requestId, { kind: 'skip' })).toEqual({ ok: true });

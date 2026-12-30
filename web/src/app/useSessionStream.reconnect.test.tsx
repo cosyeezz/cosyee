@@ -50,7 +50,7 @@ const twoTurnEntries = [
 ];
 
 const initEvent = { type: 'system', subtype: 'init', session_id: SID, model: 'claude-sonnet-4-6', cwd: CWD };
-const statusOnlyEvent = { type: 'system', subtype: 'status', status: null, permissionMode: 'plan' };
+const statusOnlyEvent = { type: 'system', subtype: 'status', status: null };
 const streamDeltaEvent = {
   type: 'stream_event',
   api_message_id: 'm_live',

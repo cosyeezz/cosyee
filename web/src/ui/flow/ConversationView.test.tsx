@@ -598,7 +598,7 @@ describe('ConversationView：分页哨兵、自动补满一屏与 prepend 滚动
   });
 });
 
-describe('ConversationView：流内 PromptBlock（意图确认与计划审批）', () => {
+describe('ConversationView：流内 PromptBlock（意图确认）', () => {
   const intentStep = (id: string, understanding: string, result?: string) => ({
     kind: 'tool' as const,
     id,
@@ -608,20 +608,11 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     ...(result !== undefined ? { result: { content: result, isError: false } } : {}),
   });
 
-  const planStep = (id: string, plan: string, result?: string) => ({
-    kind: 'tool' as const,
-    id,
-    name: 'ExitPlanMode',
-    input: { plan },
-    summary: 'ExitPlanMode',
-    ...(result !== undefined ? { result: { content: result, isError: false } } : {}),
-  });
-
-  it.each(['intent', 'plan'])('%s 正文划词携带工具 ID，打开及取消回复通知上层', async (kind) => {
+  it('意图正文划词携带工具 ID，打开及取消回复通知上层', async () => {
     const onTranslate = vi.fn();
     const onReply = vi.fn();
     const onReplyOpenChange = vi.fn();
-    const step = kind === 'intent' ? intentStep('tu', '正文') : planStep('tu', '正文');
+    const step = intentStep('tu', '正文');
     await mount({ turns: [makeTurn('t1', { steps: [step] })], onReply, onTranslate, onReplyOpenChange });
     await act(async () => host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click());
     const select = () => {
@@ -646,7 +637,7 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     const reopen = select()[2];
     act(() => reopen.click());
     const input = document.querySelector<HTMLTextAreaElement>('.cz-sel__input')!;
-    input.value = kind === 'intent' ? '我的意见' : '';
+    input.value = '我的意见';
     act(() => { input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     expect(onReply).toHaveBeenCalledWith('正文', input.value, expect.objectContaining({ toolUseId: 'tu' }));
     expect(onReplyOpenChange).toHaveBeenLastCalledWith(false);
@@ -712,34 +703,6 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(host!.querySelector('.cz-tool')).toBeNull();
   });
 
-  it.each([false, true])('旧计划仅保留可回看正文，不提示待确认，stale=%s', async stale => {
-    const prompt: PendingPrompt = {
-      kind: 'plan',
-      id: 'p_stale',
-      toolUseId: 'tu_p_stale',
-      at: 1,
-      plan: '# 重启前计划',
-      stale,
-    };
-    const turn = makeTurn('t1', {
-      steps: [planStep('tu_p_stale', '工具输入')],
-    });
-    await mount(
-      { turns: [turn] },
-      { pendingPrompts: new Map([['tu_p_stale', prompt]]) },
-    );
-
-    const block = host!.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="tu_p_stale"]');
-    expect(block).not.toBeNull();
-    expect(block!.querySelector('.cz-beam.is-on')).toBeNull();
-    expect(block!.hasAttribute('data-prompt-id')).toBe(false);
-    expect(block!.textContent).toContain(stale ? '重启前未确认（只读）' : '历史计划（只读）');
-    const head = block!.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!;
-    if (head.getAttribute('aria-expanded') === 'false') act(() => head.click());
-    expect(block!.querySelector('.cz-prompt-block__title')?.textContent).toBe('执行计划');
-    expect(block!.textContent).toContain('重启前计划');
-  });
-
   it('意图确认各结果状态：已确认 / 超时自动确认 / 已纠正（纠正意见只在块底出现一次）', async () => {
     const turn = makeTurn('t1', {
       steps: [
@@ -764,36 +727,6 @@ describe('ConversationView：流内 PromptBlock（意图确认与计划审批）
     expect(b3.querySelector('.cz-prompt-block__note')?.textContent).toContain('改用方案 B 而不是 A');
     // 纠正意见只出现一次
     expect(b3.textContent!.split('改用方案 B 而不是 A').length - 1).toBe(1);
-  });
-
-  it('计划结果状态：超时自动批准（planBrief.auto 匹配 toolUseId）、不匹配退化为已批准、打回修改、已转新会话执行', async () => {
-    const tAuto = makeTurn('t1', {
-      steps: [
-        planStep('tu_auto', '# 计划 A', 'User has approved your plan. You can now start coding.'),
-        planStep('tu_other', '# 计划 B', 'User has approved your plan. You can now start coding.'),
-        planStep('tu_rev', '# 计划 C', 'User rejected the plan: 补上单元测试'),
-        planStep('tu_ho', '# 计划 D', 'Interrupted by user'),
-      ],
-    });
-    await mount(
-      { turns: [tAuto] },
-      {
-        planBrief: { status: 'approved', toolUseId: 'tu_auto', at: 100, auto: true },
-        planHandoffs: [{ toolUseId: 'tu_ho', to: '22222222-2222-4222-8222-222222222222' }],
-      },
-    );
-
-    await act(async () => {
-      host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click();
-    });
-
-    expect(host!.querySelector('[data-tool-use-id="tu_auto"]')?.textContent).toContain('超时自动批准');
-    expect(host!.querySelector('[data-tool-use-id="tu_other"]')?.textContent).toContain('已批准');
-    expect(host!.querySelector('[data-tool-use-id="tu_other"]')?.textContent).not.toContain('超时自动批准');
-    const rev = host!.querySelector('[data-tool-use-id="tu_rev"]')!;
-    expect(rev.textContent).toContain('已打回修改');
-    expect(rev.querySelector('.cz-prompt-block__note')?.textContent).toContain('补上单元测试');
-    expect(host!.querySelector('[data-tool-use-id="tu_ho"]')?.textContent).toContain('已转新会话执行');
   });
 
   it('非最后一轮默认折叠成一行头部；轮次收起时下方显示块头，点击后原地展开块、不展开轮次', async () => {

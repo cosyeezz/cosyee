@@ -3,11 +3,16 @@ import { testSessionSpec } from '../testing/specFixture.js';
 import { hostToolPolicy, toolAllowed, toolCategory } from './tools.js';
 
 describe('toolAllowed', () => {
-  it('无人值守优先级高于锁定：锁定项属于 ask/plan 类别时仍被拒绝', () => {
-    expect(toolAllowed({ unattended: true }, 'ExitPlanMode')).toBe(false);
+  it('残余原生与宿主计划工具即使被锁定、列入白名单也拒绝', () => {
+    for (const id of ['ExitPlanMode', 'enter_plan_mode', 'mcp__cosyee__ExitPlanMode', 'cosyee.EnterPlanMode', 'submit_plan', 'update_plan']) {
+      expect(toolAllowed({ only: [id] }, id, 'other', true)).toBe(false);
+    }
+    expect(toolAllowed({}, 'mcp__other__update_plan')).toBe(true);
+  });
+
+  it('无人值守优先级高于锁定：锁定项属于 ask 类别时仍被拒绝', () => {
     expect(toolAllowed({ unattended: true }, 'AskUserQuestion', 'ask', true)).toBe(false);
-    expect(toolAllowed({ unattended: true }, 'EnterPlanMode', 'plan', true)).toBe(false);
-    // 非 ask/plan 的锁定项不受 unattended 拦截
+    // 非 ask 的锁定项不受 unattended 拦截
     expect(toolAllowed({ unattended: true }, 'Skill')).toBe(true);
   });
 
@@ -17,9 +22,8 @@ describe('toolAllowed', () => {
   });
 
   it('按名停用和类别停用不能关掉锁定项', () => {
-    // 默认锁定工具（Skill / ExitPlanMode / Write / delegate_send）
-    expect(toolAllowed({ disable: ['Skill', 'ExitPlanMode'] }, 'Skill')).toBe(true);
-    expect(toolAllowed({ disable: ['ExitPlanMode'], disableCategories: ['plan'] }, 'ExitPlanMode')).toBe(true);
+    // 默认锁定工具（Skill / Write / delegate_send）
+    expect(toolAllowed({ disable: ['Skill'] }, 'Skill')).toBe(true);
     expect(toolAllowed({ disable: ['Write'], disableCategories: ['edit'] }, 'Write')).toBe(true);
     expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_send')).toBe(true);
     // 显式 locked=true 时，即使在 disable 或 disableCategories 中仍放行

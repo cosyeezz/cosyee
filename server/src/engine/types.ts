@@ -94,8 +94,6 @@ export interface MainEngine {
   readonly holdingForRestart: boolean;
   readonly awaitingBackground: boolean;
   readonly draining: boolean;
-  /** 本轮正按临时自动权限执行（见 send 的 auto），计划模式限制按本轮实际模式判断 */
-  readonly autoTurn?: boolean;
 
   // 生命周期
   start(): void;
@@ -111,7 +109,7 @@ export interface MainEngine {
     mode?: QueueMode,
     origin?: CosyeeUserEvent['origin'],
     source?: CosyeeUserEvent['source'],
-    /** 无人值守消息：计划模式会话只在这条消息的回合用自动权限，不改保存的模式。旧 Runner 忽略 */
+    /** 无人值守来源，不能作为用户新发消息解除历史任务暂扣。 */
     auto?: boolean,
   ): void | Promise<void>;
   /** 委派进度只插入当前轮，不能排到下一轮或补发。 */

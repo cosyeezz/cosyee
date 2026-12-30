@@ -185,14 +185,11 @@ export function appResources(
     policy: { tools, skills, mcp: r.policy?.mcp },
     prompt: () => {
       if (ephemeral) return '';
-      const mode = r.permissionMode ?? (c.config?.() ?? init.config).permissionMode;
-      c.onPromptMode?.(mode);
       const notes = init.decisions && init.decisionStore && allowed('record_decision')
         ? init.decisionStore.notes.prepare(init.sessionId, init.cwd) : undefined;
       const prompt = composeMainPrompt({
         engine,
         ephemeral,
-        permissionMode: mode,
         toolsPolicy: tools,
         toolAllowed: allowed,
         notesDir: notes?.dir,

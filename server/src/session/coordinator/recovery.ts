@@ -13,13 +13,10 @@ import type { StateStore } from '../../workspaces.js';
 import type { SessionStore } from '../store.js';
 import type { StartupRoute } from '../mailbox.js';
 import type { DrainPorts, Drains, SessionDrainOutcome } from './drain.js';
-
-import { LegacyRecovery } from './legacyRecovery.js';
-import type { PersistedPrompt } from '../../claude/promptStore.js';
+import { interruptedEvidence } from './legacyRecovery.js';
 
 export interface RecoveryPorts {
-  legacyPrompts?(id: string): PersistedPrompt[];
-  legacySessions?(): string[];
+  hasRetiredPrompt?(id: string): boolean;
   dual: DualApplication;
   dots: DotState;
   sessions: Pick<Sessions, 'findCwd' | 'locateSync'>;
@@ -103,13 +100,43 @@ export class Recovery {
   readonly externalRecovery = new Set<string>();
   readonly answeredPrompts = new Map<string, string>();
 
-  readonly legacy: LegacyRecovery;
-  constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {
-    this.legacy = new LegacyRecovery(p);
+  constructor(protected readonly p: RecoveryPorts, protected readonly drains: Drains, protected readonly host: DrainPorts) {}
+
+  private readonly evidence = new Map<string, { turn?: string; epoch: string; unsafe: () => boolean }>();
+  private readonly retired = new Set<string>();
+
+  protected async inspectInterrupted(id: string) {
+    const p = this.p, { store } = p.dual.local;
+    const turn = store.inflightTurnId(id), row = store.get(id);
+    if (p.dots.isLiveInflight?.(id) || (row && (row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local')) ||
+        (turn && p.runners.get(id)?.turnId === turn)) return;
+    const epoch = store.bindingEpoch(id);
+    if (!this.retireInterrupted(id, turn)) {
+      const unsafe = await interruptedEvidence(p, id, turn);
+      if (this.closed || turn !== store.inflightTurnId(id) || epoch !== store.bindingEpoch(id) || p.dots.isLiveInflight?.(id)) return;
+      if (unsafe) this.evidence.set(id, { turn, epoch, unsafe });
+      this.retireInterrupted(id, turn);
+    }
   }
 
-  legacyTicket(id: string) { return this.legacy.ticket(id); }
-  protected allowed(id: string) { return this.legacy.inspect(id).decision === 'allow'; }
+  // 只撤销旧轮的自动续接资格；不拒绝新消息，也不代答其他请求或消费未决回执。
+  retireInterrupted(id: string, turn?: string) {
+    const p = this.p, { store } = p.dual.local;
+    const proof = this.evidence.get(id);
+    if (proof && (proof.turn !== turn || proof.epoch !== store.bindingEpoch(id))) return true;
+    if (!this.retired.has(id) && !store.hasRetiredRequest(id) && !store.legacyDecision(id) && !p.hasRetiredPrompt?.(id) && !proof?.unsafe()) return false;
+    if (turn !== store.inflightTurnId(id) || p.dots.isLiveInflight?.(id)) return true;
+    const waiting = store.get(id)?.requests?.length || p.prompt(id);
+    if (!waiting) {
+      if (turn) store.finishInflight(id, turn);
+      if (p.dots.getInflight?.(id)?.phase === 'waiting-user') p.dots.clearInflight(id);
+    }
+    if (this.retired.has(id)) return true;
+    this.retired.add(id);
+    this.evidence.delete(id);
+    p.dots.markUnread(id);
+    return true;
+  }
 
   hasPendingResume(id: string) { return this.pendingResume.has(id) || !!this.checks.get(id)?.timer; }
   protected guarded<T>(id: string, run: () => T): T | undefined {
@@ -168,15 +195,16 @@ export class Recovery {
       return sameBinding() && model === sessionStore.configOf(id)?.model &&
         (!row ? !live : !!live && live.kind === row.kind && live.ephemeral === row.ephemeral && live.createdAt === row.createdAt && live.model === row.model && live.cwd === row.cwd &&
           live.account.machine === row.account.machine && live.account.type === row.account.type && live.account.accountId === row.account.accountId &&
-          epoch === store.bindingEpoch(id)) && ((!live?.requests?.length && !this.p.prompt(id)) ||
-            (!!delivery && !this.allowed(id) && !live?.requests?.some(r => r.kind !== 'plan') &&
-              !this.p.legacyPrompts?.(id).some(r => r.kind !== 'plan') && !expected?.promptItems?.().some(r => r.kind !== 'plan')));
+          epoch === store.bindingEpoch(id)) && !live?.requests?.length && !this.p.prompt(id);
     };
   }
 
   protected retire(id: string) { if (!this.busy(id) && !this.p.retrying.has(id)) this.revisions.delete(id); }
 
   cancelResume(id: string) {
+    // 手动新发已受理，不能让旧轮的冷恢复限制继续扣住新消息。
+    this.retired.delete(id);
+    this.evidence.delete(id);
     const check = this.checks.get(id);
     if (check) {
       check.resume = undefined;
@@ -201,7 +229,6 @@ export class Recovery {
   }
 
   forget(id: string) {
-    this.legacy.forget(id);
     clearTimeout(this.checks.get(id)?.timer);
     this.checks.delete(id);
     this.cancelResume(id);
@@ -211,7 +238,8 @@ export class Recovery {
   }
 
   dispose() {
-    this.legacy.clear();
+    this.evidence.clear();
+    this.retired.clear();
     this.closed = true;
     for (const timer of this.pendingResume.values()) clearTimeout(timer);
     this.pendingResume.clear();
@@ -238,7 +266,7 @@ export class Recovery {
       void this.runCheck(id, check);
       return;
     }
-    if (this.busy(id) || this.p.dual.local.mailbox.isIsolated(id) || !this.allowed(id)) return;
+    if (this.busy(id) || this.p.dual.local.mailbox.isIsolated(id) || this.retired.has(id)) return;
     const flow = this.host.flow(id);
     if (flow.handoff || flow.quota || this.p.switching(id) || flow.compact || this.drains.isDraining(id) || this.drains.isHolding(id)) return;
     const { mailbox, store } = this.p.dual.local;
@@ -281,7 +309,7 @@ export class Recovery {
         if (current()) {
           this.running.delete(id);
           this.retire(id);
-          if (accepted && this.allowed(id)) {
+          if (accepted) {
             this.releaseRecovery(id);
             if (phase === 'deliver-only' && !this.drains.isHolding(id) && !this.drains.isDraining(id)) this.host.flush(id);
           }
@@ -294,18 +322,13 @@ export class Recovery {
     const p = this.p;
     const local = p.dual.local;
     const { store, mailbox } = local;
-    const permit = this.legacyTicket(id);
     const existing = p.runners.get(id);
-    const native = this.legacy.native(id);
-    if (native) {
-      const unchanged = this.identity(id);
-      if (!await native || !current() || !unchanged(existing)) return false;
-    }
-    if (!permit()) return false;
+    const turnId = store.inflightTurnId(id);
+    if (phase !== 'deliver-only' && this.retireInterrupted(id, turnId)) return false;
     const eligible = () => {
       const flow = this.host.flow(id);
       const runner = p.runners.get(id);
-      return current() && permit() && !p.purging(id) && !sessionEntry(p.store?.state.deleted, id) && !flow.handoff && !flow.quota &&
+      return current() && turnId === store.inflightTurnId(id) && !p.purging(id) && !sessionEntry(p.store?.state.deleted, id) && !flow.handoff && !flow.quota &&
         !this.drains.isDraining(id) && !this.drains.isHolding(id) && (!runner || runner.status === 'idle' || flow.compact);
     };
     const pending = p.directoryReady?.(id);
@@ -314,12 +337,11 @@ export class Recovery {
       await pending;
       if (!current() || !same(existing)) return false;
     }
-    if (!eligible() || p.unavailable(id) || !permit()) return false;
+    if (!eligible() || p.unavailable(id)) return false;
     if (phase === 'deliver-only') return true;
-    const turnId = store.inflightTurnId(id);
     const same = this.identity(id);
     let owner = p.runners.get(id);
-    const valid = () => current() && permit() && same(owner) && turnId === store.inflightTurnId(id) && !mailbox.hasBlockedDelivery(id);
+    const valid = () => current() && same(owner) && turnId === store.inflightTurnId(id) && !mailbox.hasBlockedDelivery(id);
     let cwd = hint ?? p.cwdOf.get(id) ?? existing?.cwd;
     if (!valid()) return false;
     if (!cwd && p.sessions?.findCwd) {
@@ -341,19 +363,19 @@ export class Recovery {
         if (original && await local.evidence(id, input.map(item => item.id)) === 'absent') {
           text += `\n\n上一轮的用户消息没有写入历史，原文如下：\n${original}`;
         }
-        if (!eligible() || !valid()) return false;
+        if (!eligible() || !valid() || this.retireInterrupted(id, turnId)) return false;
         const runner = owner = p.acquire(id, cwd, config);
         const separate = reason === 'account' || mailbox.holdReasons(id).some(r => r === 'imported' || r === 'compact' || r === 'restart');
         const accepted = await runner.resumeInterrupted(turnId, text, () => valid() && this.canRecover(id, runner), separate);
-        return accepted && current() && this.allowed(id) && same(runner) && this.canRecover(id, runner);
+        return accepted && current() && same(runner) && this.canRecover(id, runner);
       }
-      if (!valid()) return false;
+      if (!valid() || this.retireInterrupted(id)) return false;
       await p.send(id, cwd, text, config);
-      return current() && this.allowed(id);
+      return current();
     } catch (error) {
       this.isolate(id, error, () => { if (valid()) this.fallbackInterrupted(id, reason); });
       return false;
-    }
+    } finally { this.evidence.delete(id); }
   }
 
   private canRecover(id: string, runner: V2MainEngine) {
@@ -396,13 +418,7 @@ export class Recovery {
         if (!valid()) return;
         const found = await local.evidence(id, [messageId]);
         if (this.closed || (found !== 'present' && found !== 'absent') || !valid()) return;
-        // 查证期间原生历史可能新增旧规划。先登记暂停，再结算原回执；暂停不等于否认已送达。
-        const scan = this.legacy.native(id);
-        const ok = scan ? await scan : true;
-        if (this.closed) return;
         store.transaction(() => {
-          // 未取得稳定快照且未持久暂停时，原回执可能是下一次扫描的唯一依据。
-          if (!ok && store.legacyDecision(id)?.decision !== 'review') return;
           const live = store.receipts.blocked(id);
           if (live.length !== 1 || live[0].attempt !== attempt || live[0].item.messageId !== messageId || !valid()) return;
           // absent 只退回原号，不生成替换消息；待管家验证原信后才可再投。
@@ -536,13 +552,9 @@ export class Recovery {
       const same = this.identity(id, false, check);
       const found = !original || choice === 'discard' ? 'unknown' : await local.evidence(id,
         blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId));
+      const automatic = !choice;
       const action = found === 'present' ? 'confirm' : found === 'absent' ? 'resend' : choice;
       choice = undefined;
-      // 查询送达期间原生文件仍可能增长。登记暂停不阻止 confirm 本身。
-      if (action === 'confirm' && same() && store.receipts.blocked(id)[0]?.attempt === first.attempt) {
-        const scan = this.legacy.native(id);
-        if (scan) await scan;
-      }
       if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
       const cwd = p.cwdOf.get(id) ?? store.get(id)?.cwd;
       if (!cwd) return false;
@@ -550,11 +562,16 @@ export class Recovery {
       p.cwdOf.set(id, cwd);
       const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, cwd) ?? p.fallback(id);
       if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      if (automatic && action === 'resend' && this.retireInterrupted(id, store.inflightTurnId(id))) return false;
       const runner = p.acquire(id, cwd, config);
       if (!this.canRecover(id, runner)) return false;
       check.settling = true;
       const settled = await runner.settleUnknown(messageId, action).finally(() => { check.settling = false; });
       if (!settled || !same(runner)) return false;
+      // 确认已送达可能补建中断轮；旧证据只随同一次确认转移，不重新授权。
+      const proof = this.evidence.get(id);
+      if (action === 'confirm' && proof && !proof.turn) proof.turn = store.inflightTurnId(id);
+      if (action === 'confirm') this.retireInterrupted(id, store.inflightTurnId(id));
     }
     return true;
   }

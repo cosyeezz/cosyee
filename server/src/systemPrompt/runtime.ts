@@ -22,7 +22,6 @@ import {
 export interface MainPromptInput {
   engine: EngineId;
   ephemeral?: boolean;
-  permissionMode?: string;
   /** 有效工具策略（与真实启动口径一致） */
   toolsPolicy: ToolPolicy;
   /**
@@ -82,10 +81,6 @@ export function composeMainPrompt(input: MainPromptInput): MainPromptResult {
   if (input.ephemeral) return { segments: [], text: '' };
 
   const allowed = input.toolAllowed ?? ((name: string) => toolAllowed(input.toolsPolicy, name, toolCategory(name)));
-  // Agy 由权限模式决定是否讲计划流程，其他引擎能调用进入计划的工具就要讲。
-  const planMode = adapterPolicy(input.engine)?.prompt?.planByPermission
-    ? input.permissionMode === 'plan'
-    : toolAllowed(input.toolsPolicy, 'EnterPlanMode', 'plan');
   const intentTools = allowed('confirm_intent') && allowed('record_decision');
   const notesDir = allowed('record_decision')
     ? (typeof input.notesDir === 'function' ? input.notesDir() : input.notesDir)
@@ -93,7 +88,6 @@ export function composeMainPrompt(input: MainPromptInput): MainPromptResult {
 
   const options: MainPromptOptions = {
     engine: input.engine,
-    planMode,
     intentTools,
     notesPrompt: notesDir ? notesPrompt(notesDir) : undefined,
     delegate: allowed('delegate')

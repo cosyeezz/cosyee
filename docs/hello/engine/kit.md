@@ -19,7 +19,7 @@ paths:
 ---
 
 ## 概要
-- 旧 `engine/kit/{core,events,shaper,plan,tools,mcpBridge,delegateContext}.ts` 已随旧引擎移除，当前 `server/src/engine/kit/` 仅保留 `catalog.ts`、`transcript.ts`、`routeReason.ts`。回合、队列、卡片、宿主工具和计划审批由 `server/src/engine/runtime/`、`server/src/engine/host/` 与 `server/src/engine/adapters/` 承担，详见 [local-dual.md](local-dual.md) 和 [tooling.md](tooling.md)。
+- 旧 `engine/kit/{core,events,shaper,tools,mcpBridge,delegateContext}.ts` 已随旧引擎移除，当前 `server/src/engine/kit/` 仅保留 `catalog.ts`、`transcript.ts`、`routeReason.ts`。回合、队列、卡片和宿主工具由 `server/src/engine/runtime/`、`server/src/engine/host/` 与 `server/src/engine/adapters/` 承担，详见 [local-dual.md](local-dual.md) 和 [tooling.md](tooling.md)。
 - 非 CC 引擎由 `kit/catalog.ts` 的 `engineToolLoad` 独立分类。`eagerBridgeTool` 标记核心入口，按需工具还要满足驱动能力和当轮权限。统一发现入口 `CapabilitySearch` 只返回获准条目的简介与用法。具体调用和 Skill 正文读取仍由原通道复核，见 [能力管理](capabilities.md)。缺少实际回执时不推断加载状态。
 - 接入新主会话引擎时手动调用内置 skill `cosyee:engine-onboarding`，参考 [SKILL.md](../../../server/src/engineOnboarding/assets/SKILL.md)、[alignment](../../../server/src/engineOnboarding/assets/references/alignment.md) 和 [pitfalls](../../../server/src/engineOnboarding/assets/references/pitfalls.md)。
 - `shared/src/protocol.ts` 的 `MAIN_ENGINES` 定义引擎编号、显示名、账号族和 ACP 分组。主会话按键顺序，委派与费用按各自序号；Agy 虽用 ACP 协议，不属于共用 ACP 驱动的三家。

@@ -28,7 +28,6 @@ export type ScriptStep =
   | { kind: 'text'; text: string }
   | { kind: 'tool'; name: string; input?: Record<string, unknown>; result: string }
   | { kind: 'question'; questions: AskQuestion[] }
-  | { kind: 'plan'; plan: string }
   | { kind: 'gate'; id: string; holdAfterInterrupt?: boolean }
   | { kind: 'fail'; code: EngineErrorCode; retryAt?: number }
   | { kind: 'crash' }

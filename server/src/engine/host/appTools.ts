@@ -13,9 +13,8 @@ import { bridgeId } from '../resources/catalog.js';
 import { createResourceResolver } from '../resources/application.js';
 import { toolAllowed } from '../resources/tools.js';
 import { RuntimeGate } from '../runtime/gate.js';
-import { claudeSdk, hostedDefinition, hostedPermission, hostRegistrations } from '../tools/hosted.js';
+import { claudeSdk, hostedDefinition, hostRegistrations } from '../tools/hosted.js';
 import { SUBAGENT_GUARDED_MAIN_TOOLS } from '../tools/registry.js';
-import { permittedInMode } from '../resources/tools.js';
 import { EngineTools, type ToolDefinition, type ToolScope } from '../tools/session.js';
 import { appResources, liveDeny } from './appResources.js';
 import { appDelegateContext } from './appToolsDelegate.js';
@@ -94,7 +93,6 @@ export interface AppToolContext {
   onNativeId(id: string): void;
   config?(): SessionConfig;
   /** 拼好系统提示时上报所用的权限模式 */
-  onPromptMode?(mode: string | undefined): void;
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
   requestCompaction?(focus: string): string | undefined;
@@ -255,11 +253,6 @@ export function createAppTools(options: AppToolOptions = {}) {
     local.definitions = registrations.flatMap(t => t.definition ? [t.definition] : []);
     return local;
   });
-  function mode(entry: Entry) {
-    if (entry.request?.permissionMode === 'plan') return 'plan';
-    const { context: c } = entry;
-    return (c.config?.() ?? c.init.config).permissionMode;
-  }
   function sessionTools(entry: Entry, definitions: ToolDefinition[]) {
     const bound = scope(entry);
     return new EngineTools({
@@ -268,8 +261,7 @@ export function createAppTools(options: AppToolOptions = {}) {
         if (owner(bound.sessionId) !== entry) return;
         const { context: c, request, only } = entry;
         if (!request || !only) return;
-        return { ...bound, policy: { only, disable: liveDeny(c) },
-          permissionMode: mode(entry) };
+        return { ...bound, policy: { only, disable: liveDeny(c) } };
       },
       activity: e => options.activity?.(bound.sessionId, e),
     }, definitions);
@@ -341,9 +333,6 @@ export function createAppTools(options: AppToolOptions = {}) {
     const disable = liveDeny(c);
     if (!request || !entry.enabled?.has(name) ||
       !toolAllowed({ disable }, name)) throw fault('UNSUPPORTED', '工具未启用');
-    // 所有到达原宿主分发点的写操作都执行同一检查，不能只依赖驱动的类别门禁。
-    const permission = hostedPermission(name);
-    if (permission && !permittedInMode(mode(entry), permission)) throw fault('UNSUPPORTED', '计划模式禁止写操作');
     if (call.subagent && SUBAGENT_GUARDED_MAIN_TOOLS.has(name)) {
       return text(`${name} 只能在主会话调用，不能在子代理中调用。`, true);
     }
@@ -352,7 +341,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       const { hub } = entry;
       const turnId = call.turnId;
       if (!hub || !hubName.test(name) || call.subagent !== false || !turnId?.trim() || !toolUseId?.trim() ||
-          !permittedInMode(mode(entry), 'write') || !toolAllowed({ disable }, bridgeId(name))) {
+          !toolAllowed({ disable }, bridgeId(name))) {
         throw fault('UNSUPPORTED', '管家工具未授权');
       }
       const spec = hub.definitions(sessionId)?.find(t => t.name === name);
@@ -382,8 +371,7 @@ export function createAppTools(options: AppToolOptions = {}) {
       }
       case 'delegate': case 'delegate_send': case 'delegate_stop': case 'delegate_result': case 'delegate_agents': {
         if (!init.delegateJobs) break;
-        const config = c.config?.() ?? init.config;
-        const parent = request.permissionMode === 'plan' ? { ...config, permissionMode: 'plan' as const } : config;
+        const parent = c.config?.() ?? init.config;
         // Local stop handle for the delegates list only. Never synthesize a native tool event.
         const controlId = engineTools(c.engine).route !== 'sdk' && name === 'delegate' && !(typeof toolUseId === 'string' && toolUseId.trim())
           ? 'host-delegate-' + randomUUID() : toolUseId ?? '';

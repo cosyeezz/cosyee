@@ -221,19 +221,19 @@ describe('DecisionStore', () => {
 describe('promptCountdown 设置', () => {
   it('校验范围 10-1800 及 0，持久化读写', async () => {
     expect(sanitizePromptCountdown(undefined)).toEqual(DEFAULT_PROMPT_COUNTDOWN);
-    expect(sanitizePromptCountdown({ intentSeconds: 0, planSeconds: 1800 })).toEqual({ intentSeconds: 0, planSeconds: 1800 });
-    expect(sanitizePromptCountdown({ intentSeconds: 9, planSeconds: 1801 })).toEqual(DEFAULT_PROMPT_COUNTDOWN);
-    expect(sanitizePromptCountdown({ intentSeconds: 12.5, planSeconds: -1 })).toEqual(DEFAULT_PROMPT_COUNTDOWN);
+    expect(sanitizePromptCountdown({ intentSeconds: 0, planSeconds: 1800 })).toEqual({ intentSeconds: 0 });
+    expect(sanitizePromptCountdown({ intentSeconds: 9 })).toEqual(DEFAULT_PROMPT_COUNTDOWN);
+    expect(sanitizePromptCountdown({ intentSeconds: 12.5 })).toEqual(DEFAULT_PROMPT_COUNTDOWN);
 
     const dir = makeTempDir();
     const stores = new TestStores();
     try {
       const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-      expect(store.getPromptCountdown()).toEqual({ intentSeconds: 60, planSeconds: 180 });
-      expect(store.setPromptCountdown({ intentSeconds: 30 })).toEqual({ intentSeconds: 30, planSeconds: 180 });
+      expect(store.getPromptCountdown()).toEqual({ intentSeconds: 60 });
+      expect(store.setPromptCountdown({ intentSeconds: 30 })).toEqual({ intentSeconds: 30 });
       await store.idle();
       const reloaded = stores.track(new StateStore(path.join(dir, 'state.json')));
-      expect(reloaded.getPromptCountdown()).toEqual({ intentSeconds: 30, planSeconds: 180 });
+      expect(reloaded.getPromptCountdown()).toEqual({ intentSeconds: 30 });
     } finally {
       await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -269,19 +269,19 @@ describe('HTTP REST 与 WS prompt.reply / prompt.hold', () => {
       ws.on('message', (d) => wsMsgs.push(JSON.parse(String(d))));
 
       const pc1 = await (await fetch(`${base}/api/prompt-countdown`)).json();
-      expect(pc1).toEqual({ intentSeconds: 60, planSeconds: 180 });
+      expect(pc1).toEqual({ intentSeconds: 60 });
 
       const pc2 = await (
         await fetch(`${base}/api/prompt-countdown`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ intentSeconds: 45, planSeconds: 0 }),
+          body: JSON.stringify({ intentSeconds: 45 }),
         })
       ).json();
-      expect(pc2).toEqual({ intentSeconds: 45, planSeconds: 0 });
+      expect(pc2).toEqual({ intentSeconds: 45 });
 
       await new Promise((r) => setTimeout(r, 30));
-      expect(wsMsgs.some((m) => m.t === 'promptCountdown' && m.value?.intentSeconds === 45 && m.value?.planSeconds === 0)).toBe(true);
+      expect(wsMsgs.some((m) => m.t === 'promptCountdown' && m.value?.intentSeconds === 45)).toBe(true);
 
       // 3. REST /api/sessions/:id/decisions 只留 GET，写接口均已移除
       const d0 = await (await fetch(`${base}/api/sessions/${SID}/decisions`)).json();

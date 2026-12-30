@@ -41,11 +41,12 @@ export class SessionCards {
   }
 
   sync(requests: EngineRequest[]) {
-    const ids = new Set(requests.map((r) => r.requestId));
+    const ids = new Set(requests.filter(r => r.kind === 'question').map(r => r.requestId));
     for (const [id, entry] of this.entries) {
       if (!entry.intent && !entry.compact && !ids.has(id)) this.drop(id);
     }
     for (const { requestId: id, ...request } of requests) {
+      if (request.kind !== 'question') continue;
       const previous = this.entries.get(id);
       if (previous?.intent || previous?.compact) throw fault('CONFLICT', '卡片编号重复');
       if (previous?.prompt.kind === request.kind && !!previous.prompt.stale === !!request.stale) {
@@ -144,7 +145,6 @@ export class SessionCards {
         && Object.values(reply.answers).every(v => typeof v === 'string'));
       case 'intent': return reply.kind === 'intentConfirm' || (reply.kind === 'intentCorrect' && typeof reply.text === 'string');
       case 'compact': return reply.kind === 'compactChoice' && ['check', 'direct', 'handoff'].includes(reply.choice);
-      case 'plan': return false;
       default: return false;
     }
   }
@@ -162,7 +162,6 @@ export class SessionCards {
       if (reply.kind !== 'compactChoice' || !['check', 'direct', 'handoff'].includes(reply.choice)) return invalid;
       entry.compact(reply.choice);
     } else {
-      // 计划请求保留在列表中作为阻塞事实，不接受任何类型的答复。
       if (entry.prompt.kind !== 'question' || (reply.kind !== 'skip' && reply.kind !== 'answer')
           || !this.accepts(id, reply)) return invalid;
       entry.replying = true;

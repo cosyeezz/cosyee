@@ -109,20 +109,4 @@ describe('交互工具的展示', () => {
     expect(el.querySelector('.cz-flow__ask-ans')!.textContent).toBe('回答：B');
     expect(el.textContent).toContain('说明');
   });
-
-  it('ExitPlanMode：以流内块渲染 Markdown 计划与批准状态', () => {
-    const step: ToolStep = {
-      kind: 'tool', id: 'p1', name: 'ExitPlanMode', summary: 'ExitPlanMode',
-      input: { plan: '# 方案\n\n- 第一步' },
-      result: { content: 'User has approved your plan.', isError: false },
-    };
-    const el = mount(step, null);
-    const block = el.querySelector<HTMLElement>('.cz-prompt-block[data-tool-use-id="p1"]');
-    expect(block).not.toBeNull();
-    expect(block!.querySelector('.cz-prompt-block__title')!.textContent).toBe('执行计划');
-    expect(block!.querySelector('.cz-prompt-block__badge')!.textContent).toBe('已批准');
-    expect(block!.querySelector('.cz-prompt-block__md li')!.textContent).toContain('第一步');
-    act(() => block!.querySelector<HTMLButtonElement>('.cz-prompt-block__head')!.click());
-    expect(block!.querySelector('.cz-prompt-block__md')).toBeNull();
-  });
 });

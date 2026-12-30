@@ -1,10 +1,9 @@
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { HandoffStore } from '../../session/coordinator/handoffStore.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Manager } from '../../claude/manager.js';
-import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { seedLegacyQueue } from '../testing/legacyQueue.js';
 import { testSessionPorts } from '../../session/sessionFixture.js';
 import { scheduler } from '../../scheduler/index.js';
@@ -28,6 +27,8 @@ const config = { model: 'sonnet', effort: 'medium' } as const;
 function fixture(withConfig = false, openMailbox = false, now?: () => number, reopen?: string, withState = false) {
   const dir = reopen ?? mkdtempSync(join(tmpdir(), 'cosyee-host-'));
   vi.stubEnv('COSYEE_HOME', dir);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', join(dir, 'accounts'));
+  vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', join(dir, 'subagents'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', join(dir, 'claude'));
   const store = new StateStore(join(dir, 'state.json'));
   const sessionStore = new SessionStore({ state: store, enginesFile: join(dir, 'bindings.json') });
@@ -187,7 +188,7 @@ it.each(['pending', 'compact', 'unknown'])('冷订阅在回放之后打开本地
   store.close();
   const sent: any[] = [];
   const beforeOpen: string[] = [];
-  manager['runners'].set(id, { status: 'starting', reportedStatus: 'idle', autoTurn: true,
+  manager['runners'].set(id, { status: 'starting', reportedStatus: 'idle',
     waitingDetail: () => ({ delegates: 1, awaited: 0, queued: 0 }), promptItems: () => [],
     snapshot: () => ({ events: [{ type: 'user' }], status: 'idle' }) } as never);
   try {
@@ -280,7 +281,7 @@ it.each(['reject', 'notice', 'twonotices', 'delegate'])('热进程等待开轮�
   const session = Object.create(Session.prototype);
   Object.defineProperties(session, { compactionRecord: { value: undefined }, busy: { value: false }, sessionId: { value: id } });
   Object.assign(session, { record: {}, registry: {
-    mailbox: { finishCompact() {}, beginAttempt() { delivering = true; }, finishAttempt() { delivering = false; }, isDelivering: () => delivering },
+    mailbox: { blocksOrdinary: () => false, finishCompact() {}, beginAttempt() { delivering = true; }, finishAttempt() { delivering = false; }, isDelivering: () => delivering },
     store: { transaction: (work: () => void) => work(), receipts: { release: () => true } },
   }, message: (x: unknown) => x, checkWritable() {}, close: async () => {},
   info: async () => ({ sessionId: id, cwd: dir, account: { type: 'claude', accountId: 'a' }, lastSeq: seq }),
@@ -523,637 +524,14 @@ it.each(['绑定', '模型', '待答', '写停再清', '停止', '远端', '实�
   } finally { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); }
 });
 
-function legacyFixture(engine: 'claude' | 'codex' = 'codex') {
-  const f = fixture(true, true, undefined, undefined, true);
-  const { manager, dual, dir } = f;
-  const { store, mailbox } = dual.local;
-  const { recovery, retry } = manager.coordinator;
-  const prompts = manager['promptStore']!;
-  const card = () => prompts.upsertPrompt(id, { id: 'p', kind: 'plan', input: { plan: '旧方案' }, createdAt: 11 });
-  const start = (turnId = 'old') => store.start(id, { turnId, startedAt: 10, startedBy: 'message', messageIds: ['first'] });
-  const frame = (name: string, parent?: string) => ({ type: 'assistant', parent_tool_use_id: parent,
-    message: { content: [{ type: 'tool_use', id: 'tool', name, input: {} }] } });
-  store.save({ sessionId: id, model: 'sonnet', kind: 'chat', createdAt: 1, lastActiveAt: 10, revision: 1, cwd: dir,
-    account: { machine: 'local', type: engine, accountId: 'default' } } as never);
-  const close = async () => { manager['runners'].delete(id); await manager.shutdown(); await dual.dispose(); await f.state.idle(); };
-  return { ...f, store, mailbox, recovery, retry, prompts, card, start, frame, close };
-}
-
-it.each(['EnterPlanMode', 'ExitPlanMode', 'mcp__cosyee__ExitPlanMode', 'enter_plan_mode'])('无卡崩溃只认同轮顶层调用：%s', async name => {
-  const f = legacyFixture();
+it('恢复开闸不能取走本进程刚建立的运行点', async () => {
+  const { manager, dir, dual, dots } = fixture(true, true);
   try {
-    f.start();
-    f.store.frame(f.store.get(id)!, 'old', f.frame(name, 'child'), 11);
-    f.prompts.addNote(id, PLAN_APPROVED_NOTE);
-    expect(f.recovery.legacy.inspect(id).decision).toBe('allow');
-    f.store.frame(f.store.get(id)!, 'old', f.frame(name), 12);
-    await f.recovery.openMailbox();
-    expect(f.store.legacyDecision(id)).toMatchObject({ decision: 'plan-hold', evidence: 'tool:tool' });
-    const prior = f.store.legacyDecision(id)!;
-    expect(f.store.saveLegacyDecision(id, 'stale', prior.target, 'review', 'wrong')).toBe(false);
-    expect(f.store.legacyDecision(id)).toEqual(prior);
-    expect(f.mailbox.isIsolated(id)).toBe(false);
-    f.start('new');
-    expect(f.recovery.legacy.inspect(id).decision).toBe('allow');
-  } finally { await f.close(); }
-});
-
-it.each(['普通', '上一轮', '不明'])('Claude 原生历史没有回合外键：%s', async kind => {
-  const f = legacyFixture('claude');
-  try {
-    f.start();
-    const file = join(f.dir, 'native.jsonl');
-    const trace = f.frame(kind === '普通' ? 'Read' : 'EnterPlanMode');
-    writeFileSync(file, JSON.stringify({ ...trace, timestamp: new Date(kind === '上一轮' ? 5 : 15).toISOString() }) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    await f.recovery.openMailbox();
-    expect(f.recovery.legacy.inspect(id).decision).toBe(kind === '不明' ? 'review' : 'allow');
-    expect(f.mailbox.isIsolated(id)).toBe(false);
-  } finally { await f.close(); }
-});
-
-it.each(['pending', 'approved', 'prompt'] as const)('无引擎回合的旧状态点不被提前取走：%s', async status => {
-  const f = legacyFixture();
-  try {
-    f.dots.markInflight(id, f.dir, 'generating');
-    const dot = f.dots.getInflight(id);
-    if (status !== 'prompt') f.state.state.plans[id] = [{ status, promptId: 'p', at: 11 }];
-    if (status !== 'pending') f.card();
-    await f.recovery.startRecovery();
-    expect(f.dots.getInflight(id)).toEqual(dot);
-    expect(f.store.legacyDecision(id)?.decision).toBe(status === 'prompt' ? 'plan-hold' : 'review');
-    expect(f.mailbox.isIsolated(id)).toBe(false);
-  } finally { await f.close(); }
-});
-
-it('许可签发后出现内部计划卡，不解扣；隐藏卡片后仍拒绝系统头和重试', async () => {
-  const f = legacyFixture('claude');
-  try {
-    seedLegacyQueue(f.dir, id, [{ id: 'tail', text: '尾', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
-    await f.recovery.openMailbox();
-    const permit = f.mailbox.recoveryPermit(id, () => f.manager);
-    expect(permit).toBeTypeOf('function');
-    f.card();
-    expect(permit!()).toBe(false);
-    f.prompts.removePrompt(id, 'p');
-    expect(f.mailbox.recoveryPermit(id, () => f.manager)).toBeUndefined();
-    const acquire = vi.spyOn(f.manager as never, 'recoveryRunner');
-    f.stops.set(id, { kind: 'fatal', reason: '暂停', state: 'stopped', attempts: 0, at: 12, cwd: f.dir });
-    expect((await f.retry.now(id)).ok).toBe(false);
-    expect((await f.retry.execute(id, f.stops.get(id)!)).ok).toBe(false);
-    expect(acquire).not.toHaveBeenCalled();
-    expect(f.mailbox.entries(id)[0]?.heldReasons).toEqual(['restart']);
-  } finally { await f.close(); }
-});
-
-it('旧规划仍核对回执，confirm 补建中断号后不续跑、不放行队尾', async () => {
-  const f = legacyFixture('claude');
-  try {
-    await f.recovery.openMailbox();
-    f.card();
-    expect(f.recovery.legacy.inspect(id).decision).toBe('plan-hold');
-    let blocked = true;
-    vi.spyOn(f.mailbox, 'hasBlockedDelivery').mockImplementation(() => blocked);
-    vi.spyOn(f.store.receipts, 'blocked').mockImplementation(() => blocked ?
-      [{ attempt: 'a', item: { messageId: 'head' } } as never] : []);
-    vi.spyOn(f.store.receipts, 'matchesBinding').mockReturnValue(true);
-    vi.spyOn(f.store.receipts, 'turnOf').mockReturnValue({ turnId: 'adopted', steer: false } as never);
-    vi.spyOn(f.store.receipts, 'resolve').mockImplementation(() => { blocked = false; return []; });
-    vi.spyOn(f.dual.local, 'evidence').mockResolvedValue('present');
-    const settleUnknown = vi.fn(async () => {
-      f.prompts.removePrompt(id, 'p');
-      return !!f.mailbox.settleAttempt(id, 'a', 'confirm', () => f.store.start(id,
-        { turnId: 'adopted', startedAt: 10, startedBy: 'message', messageIds: ['head'] }, undefined, true));
-    });
-    const runner = { status: 'idle', promptItems: () => [], settleUnknown, resumeInterrupted: vi.fn() };
-    vi.spyOn(f.recovery['p'], 'acquire').mockImplementation(() => {
-      f.manager['runners'].set(id, runner as never);
-      return runner as never;
-    });
-    const release = vi.spyOn(f.mailbox, 'allowSession');
-    await f.recovery.resumeSession(id, 'generating', 'restart');
-    expect(settleUnknown).toHaveBeenCalledWith('head', 'confirm');
-    expect(blocked).toBe(false);
-    expect(f.recovery.legacy.inspect(id).decision).toBe('plan-hold');
-    expect(runner.resumeInterrupted).not.toHaveBeenCalled();
-    expect(release).not.toHaveBeenCalled();
-  } finally { await f.close(); }
-});
-
-it('原生文件增长后同一回合不复用阴性缓存', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.start();
-    const file = join(f.dir, 'trace.jsonl');
-    const line = JSON.stringify(f.frame('Read')) + '\n';
-    writeFileSync(file, line);
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    expect(await f.recovery.legacy.native(id)).toBe(true);
-    expect(f.recovery.legacy.native(id)).toBeUndefined();
-    writeFileSync(file, line + JSON.stringify(f.frame('EnterPlanMode')) + '\n');
-    expect(await f.recovery.legacy.native(id)).toBe(false);
-    expect(f.store.legacyDecision(id)?.decision).toBe('review');
-  } finally { await f.close(); }
-});
-
-it('纯 dot 原生历史不断变动时有限次退出，保留状态点且禁止续跑', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.store.remove(id);
-    f.dots.markInflight(id, f.dir, 'generating');
-    const dot = f.dots.getInflight(id);
-    const file = join(f.dir, 'moving.jsonl');
-    const line = JSON.stringify(f.frame('Read')) + '\n';
-    writeFileSync(file, line);
-    const locate = vi.spyOn(f.manager['sessions'], 'locateSync').mockImplementation(() => {
-      appendFileSync(file, line);
-      return { file, dir: f.dir };
-    });
-    const send = vi.spyOn(f.recovery['p'], 'send');
-    await f.recovery.startRecovery();
-    expect(locate.mock.calls.length).toBeGreaterThanOrEqual(7);
-    expect(f.dots.getInflight(id)).toEqual(dot);
-    expect(f.recovery.legacy.inspect(id).decision).toBe('review');
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-    expect(send).not.toHaveBeenCalled();
-    locate.mockReturnValue({ file, dir: f.dir });
-    expect(await f.recovery.legacy.native(id)).toBe(true);
-    expect(f.recovery.legacy.inspect(id).decision).toBe('allow');
-  } finally { await f.close(); }
-});
-
-it('开闸期间新建的运行点不能被取成旧中断；普通历史增长不拦下一轮', async () => {
-  const f = legacyFixture('claude');
-  try {
-    const row = f.store.get(id)!;
-    f.store.remove(id);
-    const file = join(f.dir, 'live.jsonl');
-    const locate = vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    f.dots.markInflight(id, f.dir, 'generating', undefined, true);
-    const legacy = f.recovery.legacy;
-    expect(f.dots.takeInflight((_, key) => legacy.take(key))).toHaveLength(0);
-    f.store.save(row);
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    f.dots.markInflight(id, f.dir, 'tool-running', 'live', true);
-    expect(f.recovery.legacyTicket(id)()).toBe(true);
-    f.dots.clearInflight(id);
-    appendFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    expect(f.recovery.legacyTicket(id)()).toBe(true);
-    expect(locate).not.toHaveBeenCalled();
-    // 移除会话行，确保原生扫描只能从重启加载的旧点取得 cwd。
-    f.store.remove(id);
-    const old = { cwd: f.dir, at: 123456789, phase: 'tool-running', toolUseId: 'old' };
-    const bytes = JSON.stringify({ [id]: old }, null, 2) + '\n';
-    writeFileSync(f.dots.inflightPath, bytes);
-    f.dots['loadAndMigrateInflight']();
-    const nextCwd = join(f.dir, 'new');
-    f.dots.markInflight(id, nextCwd, 'generating', undefined, true);
-    expect(f.dots.isLiveInflight(id)).toBe(false);
-    expect(f.dots.getInflight(id)).toEqual(old);
-    expect(readFileSync(f.dots.inflightPath, 'utf8')).toBe(bytes);
-    expect(f.recovery.legacyTicket(id)()).toBe(false);
-    expect(await legacy.native(id)).toBe(true);
-    expect(locate.mock.calls[0]?.[1]).toBe(old.cwd);
-    expect(f.recovery.legacyTicket(id)()).toBe(true);
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-    expect(f.dots.takeInflight((_, key) => legacy.take(key))).toEqual([{ id, ...old }]);
-    expect(f.dots.getInflight(id)).toBeNull();
-    f.dots.markInflight(id, nextCwd, 'generating', undefined, true);
-    expect(f.dots.isLiveInflight(id)).toBe(true);
-    expect(f.dots.getInflight(id)).toMatchObject({ cwd: nextCwd, phase: 'generating' });
-    f.dots.clearInflight(id);
-    expect(f.dots.getInflight(id)).toBeNull();
-    expect(JSON.parse(readFileSync(f.dots.inflightPath, 'utf8'))[id]).toBeUndefined();
-  } finally { await f.close(); }
-});
-
-it('已取出的纯 dot 不被新运行点遮蔽，也不能跨过两次检查间已经结束的普通回合', async () => {
-  const f = legacyFixture('claude');
-  try {
-    const row = f.store.get(id)!;
-    f.store.remove(id);
-    const file = join(f.dir, 'taken.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    const legacy = f.recovery.legacy;
-    f.dots.markInflight(id, f.dir, 'generating');
-    expect(await legacy.native(id)).toBe(true);
-    expect(f.dots.takeInflight((_, key) => legacy.take(key))).toHaveLength(1);
-    const permit = f.recovery.legacyTicket(id);
-    f.store.save(row);
-    f.dots.markInflight(id, f.dir, 'tool-running', 'live', true);
-    expect(permit()).toBe(true);
-    appendFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    expect(permit()).toBe(false);
-    expect(await legacy.native(id)).toBe(true);
-    f.start('next');
-    f.store.finishInflight(id, 'next');
-    f.dots.clearInflight(id);
-    appendFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    expect(permit()).toBe(false);
-    expect(f.recovery.legacyTicket(id)()).toBe(true);
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-  } finally { await f.close(); }
-});
-
-it.each(['normal', 'earlyABA', 'twoTickets'])('纯 dot 建行前许可只认首次绑定：%s', async scenario => {
-  const f = legacyFixture('claude');
-  try {
-    const row = f.store.get(id)!;
-    f.store.remove(id);
-    f.dots.markInflight(id, f.dir, 'generating');
-    const file = join(f.dir, 'first-binding.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    const legacy = f.recovery.legacy;
-    expect(await legacy.native(id)).toBe(true);
-    expect(f.dots.takeInflight((_, key) => legacy.take(key))).toHaveLength(1);
-    const first = f.recovery.legacyTicket(id);
-    const second = f.recovery.legacyTicket(id);
-    f.store.save(row);
-    const epoch = f.store.bindingEpoch(id);
-    if (scenario !== 'earlyABA') expect(first()).toBe(true);
-    if (scenario === 'normal') {
-      expect(second()).toBe(true);
-      return;
-    }
-    f.store.save({ ...row, account: { ...row.account, accountId: 'other' } });
-    f.store.save(row);
-    expect(f.store.bindingEpoch(id)).not.toBe(epoch);
-    expect(first()).toBe(false);
-    expect(legacy.inspect(id).decision).toBe('review');
-    expect(await legacy.native(id)).toBe(true);
-    expect(second()).toBe(false);
-    expect(first()).toBe(false);
-    expect(f.recovery.legacyTicket(id)()).toBe(true);
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-  } finally { await f.close(); }
-});
-
-it.each(['追加规划', '换绑再换回', '新回合', '建行前追加'])('纯 dot 阴性证明只跨首次建行，不跨%s', async change => {
-  const f = legacyFixture('claude');
-  try {
-    const row = f.store.get(id)!;
-    f.store.remove(id);
-    expect(f.store.get(id)).toBeUndefined();
-    f.dots.markInflight(id, f.dir, 'generating');
-    const file = join(f.dir, 'opening.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    const legacy = f.recovery.legacy;
-    expect(await legacy.native(id)).toBe(true);
-    expect(f.dots.takeInflight((_, key) => legacy.take(key))).toHaveLength(1);
-    expect(f.dots.getInflight(id)).toBeNull();
-    const permit = f.recovery.legacyTicket(id);
-    expect(permit()).toBe(true);
-    const append = () => appendFileSync(file, JSON.stringify(f.frame('ExitPlanMode')) + '\n');
-    if (change === '建行前追加') append();
-    f.store.save(row);
-    const epoch = f.store.bindingEpoch(id);
-    expect(epoch).not.toBe('legacy');
-    if (change !== '建行前追加') {
-      expect(permit()).toBe(true);
-      expect(legacy.inspect(id).decision).toBe('allow');
-      expect(legacy.native(id)).toBeUndefined();
-      expect(f.store.legacyDecision(id)).toBeUndefined();
-      if (change === '追加规划') append();
-      if (change === '换绑再换回') {
-        f.store.save({ ...row, account: { ...row.account, accountId: 'other' } });
-        f.store.save(row);
-        expect(f.store.bindingEpoch(id)).not.toBe(epoch);
-      }
-      if (change === '新回合') f.start('next');
-    }
-    expect(permit()).toBe(false);
-    expect(legacy.inspect(id).decision).toBe('review');
-    if (change === '追加规划' || change === '建行前追加') {
-      expect(await legacy.native(id)).toBe(false);
-      expect(f.store.legacyDecision(id)?.decision).toBe('review');
-    } else {
-      expect(await legacy.native(id)).toBe(true);
-      expect(permit()).toBe(false);
-    }
-  } finally { await f.close(); }
-});
-
-it.each(['ENOENT', 'null'])('首次 inspect 见到文件、扫描前消失不能免检：%s', async result => {
-  const f = legacyFixture('claude');
-  try {
-    f.store.remove(id);
-    f.dots.markInflight(id, f.dir, 'waiting-user');
-    f.prompts.upsertPrompt(id, { id: 'q', kind: 'question', input: { questions: [] }, createdAt: 10 });
-    const file = join(f.dir, 'before-scan.jsonl');
-    const locate = vi.spyOn(f.manager['sessions'], 'locateSync').mockImplementation(() =>
-      existsSync(file) ? { file, dir: f.dir } : null);
-    const { legacy } = f.recovery;
-    expect(legacy.inspect(id).decision).toBe('allow');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    expect(legacy.inspect(id).decision).toBe('review');
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-    unlinkSync(file);
-    if (result === 'ENOENT') locate.mockReturnValue({ file, dir: f.dir });
-    expect(legacy.inspect(id).decision).toBe('review');
-    expect(await legacy.native(id)).toBe(false);
-    expect(f.recovery.legacyTicket(id)()).toBe(false);
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    expect(await legacy.native(id)).toBe(true);
-    expect(legacy.inspect(id).decision).toBe('allow');
-  } finally { await f.close(); }
-});
-
-it('首次定位与取样之间文件消失，随后定位为空仍不得免检', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.store.remove(id);
-    f.dots.markInflight(id, f.dir, 'waiting-user');
-    f.prompts.upsertPrompt(id, { id: 'q', kind: 'question', input: { questions: [] }, createdAt: 10 });
-    const file = join(f.dir, 'during-locate.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockImplementation(() => {
-      if (!existsSync(file)) return null;
-      unlinkSync(file);
-      return { file, dir: f.dir };
-    });
-    const { legacy } = f.recovery;
-    expect(legacy.inspect(id).decision).toBe('review');
-    expect(legacy.inspect(id).decision).toBe('review');
-    expect(await legacy.native(id)).toBe(false);
-  } finally { await f.close(); }
-});
-
-it('纯 dot 取出后仍须兑现原生阴性证明；原文件消失或增长均不放行', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.store.remove(id);
-    f.dots.markInflight(id, f.dir, 'generating');
-    const file = join(f.dir, 'taken.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    const locate = vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    expect(await f.recovery.legacy.native(id)).toBe(true);
-    expect(f.dots.takeInflight((_, key) => f.recovery.legacy.take(key))).toHaveLength(1);
-    const permit = f.recovery.legacyTicket(id);
-    expect(permit()).toBe(true);
-    locate.mockReturnValue(null);
-    expect(permit()).toBe(false);
-    locate.mockReturnValue({ file, dir: f.dir });
-    appendFileSync(file, JSON.stringify(f.frame('ExitPlanMode')));
-    expect(permit()).toBe(false);
-    expect(await f.recovery.legacy.native(id)).toBe(false);
-    expect(f.store.legacyDecision(id)?.decision).toBe('review');
-  } finally { await f.close(); }
-});
-
-it('阳性扫描中被普通历史替换：只发布稳定重读结果', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.start();
-    const file = join(f.dir, 'replace.jsonl');
-    writeFileSync(file, JSON.stringify(f.frame('EnterPlanMode')));
-    let checks = 0;
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockImplementation(() => {
-      if (++checks === 3) writeFileSync(file, JSON.stringify(f.frame('Read')));
-      return { file, dir: f.dir };
-    });
-    expect(await f.recovery.legacy.native(id)).toBe(true);
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-    expect(f.recovery.legacy.inspect(id).decision).toBe('allow');
-  } finally { await f.close(); }
-});
-
-it('同路径、同大小、同 mtime 的覆盖不能复用阴性票据', async () => {
-  const f = legacyFixture('claude');
-  try {
-    f.start();
-    const file = join(f.dir, 'collision.jsonl');
-    const fixed = new Date('2025-01-01T00:00:00Z');
-    const replace = (name: string) => {
-      writeFileSync(file, JSON.stringify(f.frame(name)));
-      utimesSync(file, fixed, fixed);
-      const { size, mtimeMs } = statSync(file);
-      return { size, mtimeMs };
-    };
-    const old = replace('XnterPlanMode');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockReturnValue({ file, dir: f.dir });
-    expect(await f.recovery.legacy.native(id)).toBe(true);
-    const permit = f.recovery.legacyTicket(id);
-    expect(permit()).toBe(true);
-    expect(replace('EnterPlanMode')).toEqual(old);
-    expect(permit()).toBe(false);
-    expect(await f.recovery.legacy.native(id)).toBe(false);
-    expect(f.store.legacyDecision(id)?.decision).toBe('review');
-  } finally { await f.close(); }
-});
-
-it.each(['追加', '新建'])('真实恢复等待送达证据期间%s原生规划，兑现前拒绝获取驱动', async change => {
-  const f = legacyFixture('claude');
-  try {
-    f.start();
-    const file = join(f.dir, 'late.jsonl');
-    if (change === '追加') writeFileSync(file, JSON.stringify(f.frame('Read')) + '\n');
-    vi.spyOn(f.manager['sessions'], 'locateSync').mockImplementation(() => existsSync(file) ? { file, dir: f.dir } : null);
-    vi.spyOn(f.store, 'turnInput').mockReturnValue([{ id: 'first', text: '原文' }]);
-    let finish!: (result: 'present') => void;
-    const evidence = vi.spyOn(f.dual.local, 'evidence').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
-    const acquire = vi.spyOn(f.recovery['p'], 'acquire').mockImplementation(() => { throw new Error('禁止启动'); });
-    await f.recovery.openMailbox();
-    const task = f.recovery.resumeSession(id, 'generating', 'restart', { cwd: f.dir });
-    expect(evidence).toHaveBeenCalledOnce();
-    appendFileSync(file, JSON.stringify(f.frame('ExitPlanMode')) + '\n');
-    finish('present');
-    await task;
-    expect(acquire).not.toHaveBeenCalled();
-    expect(f.recovery.legacy.inspect(id).decision).toBe('review');
-  } finally { await f.close(); }
-});
-
-it.each(['内层回滚', '升级后根回滚'])('真实 SQLite：%s 仍保留最高优先级暂停', async change => {
-  const f = legacyFixture();
-  try {
-    f.start();
-    const hold = () => {
-      f.card();
-      expect(f.recovery.legacy.inspect(id).decision).toBe('plan-hold');
-      f.prompts.removePrompt(id, 'p');
-      throw new Error('撤销');
-    };
-    if (change === '内层回滚') {
-      f.store.transaction(() => {
-        expect(() => f.store.transaction(hold)).toThrow('撤销');
-        expect(f.store.legacyDecision(id)?.decision).toBe('plan-hold');
-      });
-    } else {
-      expect(() => f.store.transaction(() => {
-        f.state.state.plans[id] = [{ promptId: 'pending', status: 'pending', at: 11 }];
-        expect(f.recovery.legacy.inspect(id).decision).toBe('review');
-        f.state.state.plans[id] = [];
-        hold();
-      })).toThrow('撤销');
-    }
-    const other = new Store(f.database);
-    try { expect(other.legacyDecision(id)).toMatchObject({ decision: 'plan-hold', evidence: 'request:p' }); }
-    finally { other.close(); }
-  } finally { await f.close(); }
-});
-
-it('真实 SQLite：checkQueue 拒绝预留回滚后保留刚发现的暂停', async () => {
-  const f = legacyFixture();
-  try {
-    const item = { messageId: 'head', at: 10, mode: 'queue' as const, content: [{ type: 'text' as const, text: '原文' }] };
-    f.store.enqueue(id, item);
-    const permit = f.recovery.legacyTicket(id);
-    expect(permit()).toBe(true);
-    expect(f.store.receipts.reserve(id, 'attempt', [item], 'prompt', { checkQueue: () => {
-      f.card();
-      const allowed = permit();
-      f.prompts.removePrompt(id, 'p');
-      return allowed;
-    } })).toBe(false);
-    expect(f.store.receipts.hasPending(id)).toBe(false);
-    const other = new Store(f.database);
-    try { expect(other.legacyDecision(id)?.decision).toBe('plan-hold'); }
-    finally { other.close(); }
-    expect(f.recovery.legacyTicket(id)()).toBe(false);
-  } finally { await f.close(); }
-});
-
-it.each(['建行', '通知'])('普通信箱%s重入发现旧规划，保留消息且不调用驱动', async stage => {
-  const f = legacyFixture();
-  try {
-    await f.recovery.openMailbox();
-    const row = f.store.get(id)!;
-    if (stage === '建行') f.store.remove(id);
-    const item = { messageId: 'head', at: 10, mode: 'queue' as const, content: [{ type: 'text' as const, text: '原文' }] };
-    f.store.enqueue(id, item);
-    const delivery = f.mailbox['delivery'];
-    const send = vi.spyOn(delivery, 'deliver');
-    vi.spyOn(delivery, 'prepare').mockImplementation(async () => {
-      if (stage === '建行') {
-        f.dots.markInflight(id, f.dir, 'generating');
-        f.card();
-        expect(f.recovery.legacy.inspect(id).decision).toBe('plan-hold');
-        f.prompts.removePrompt(id, 'p');
-        f.dots.markInflight(id, f.dir, 'tool-running', 'changed');
-        f.store.save(row);
-      }
-      return { status: 'ready', reservation: { kind: 'prompt' } };
-    });
-    if (stage === '通知') vi.spyOn(f.mailbox as never, 'onQueueChange').mockImplementation(() => {
-      if (f.store.receipts.hasPending(id)) f.card();
-    });
-    expect(await f.mailbox['deliverItem'](id, item, false)).toBe('blocked');
-    expect(send).not.toHaveBeenCalled();
-    expect(f.store.receipts.hasPending(id)).toBe(false);
-    expect(f.store.pending(id, true)[0]?.messageId).toBe('head');
-    expect(f.store.legacyDecision(id)?.decision).toBe('plan-hold');
-    if (stage === '建行') {
-      await f.recovery.startRecovery();
-      expect(f.dots.getInflight(id)?.toolUseId).toBe('changed');
-      f.dots.clearInflight(id);
-      expect(f.recovery.legacyTicket(id)()).toBe(false);
-    }
-  } finally { await f.close(); }
-});
-
-it('重试已经进入 retryHead，准备完成时再次核实旧卡', async () => {
-  const f = legacyFixture('claude');
-  try {
-    await f.recovery.openMailbox();
-    const readyResults: boolean[] = [];
-    const runner = { status: 'idle', alive: true, cwd: f.dir, accountId: f.retry['actions'].defaultAccount,
-      promptItems: () => [], queueItems: () => [], retryHead: async (_text: string, _config: unknown, ready: () => boolean) => {
-        await Promise.resolve();
-        f.card();
-        readyResults.push(ready());
-        return false;
-      } };
-    vi.spyOn(f.retry['actions'], 'account').mockReturnValue(undefined);
-    vi.spyOn(f.retry['actions'], 'check').mockImplementation(() => {});
-    vi.spyOn(f.retry['actions'], 'align').mockImplementation((_id, config) => config);
-    vi.spyOn(f.retry['p'], 'acquire').mockImplementation(() => {
-      f.manager['runners'].set(id, runner as never);
-      return runner as never;
-    });
-    f.stops.set(id, { kind: 'fatal', reason: '暂停', state: 'stopped', attempts: 0, at: 12, cwd: f.dir });
-    expect((await f.retry.now(id)).ok).toBe(false);
-    expect(readyResults).toEqual([false]);
-    expect(f.store.legacyDecision(id)?.decision).toBe('plan-hold');
-  } finally { await f.close(); }
-});
-
-it('系统头准备中出现旧计划，即使调用方始终授权也不预留', async () => {
-  const f = legacyFixture();
-  try {
-    await f.recovery.openMailbox();
-    const reserve = vi.spyOn(f.store.receipts, 'reserve');
-    const prepare = vi.fn(async () => { f.card(); return true; });
-    await f.mailbox.deliverSystemHead(id, { messageId: 'retry', at: 2, mode: 'queue', content: [] }, {
-      origin: { kind: 'retry', token: 'r' }, ready: () => true, binding: 'test', prepare, deliverReserved: async () => true,
-    });
-    expect(prepare).toHaveBeenCalledOnce();
-    expect(reserve).not.toHaveBeenCalled();
-    expect(f.store.legacyDecision(id)?.decision).toBe('plan-hold');
-  } finally { await f.close(); }
-});
-
-it.each(['JSON', 'SQLite'])('恢复证据损坏不伪装成 review：%s', async kind => {
-  const f = legacyFixture();
-  try {
-    f.start();
-    const error = Object.assign(new Error('database busy'), { code: 'ERR_SQLITE_ERROR', errcode: 5 });
-    if (kind === 'JSON') {
-      f.card();
-      writeFileSync(f.prompts.filePath(id), '{');
-      await f.recovery.openMailbox();
-      expect(f.mailbox.isIsolated(id)).toBe(true);
-    } else {
-      vi.spyOn(f.store, 'turnFrames').mockImplementationOnce(() => { throw error; });
-      await expect(f.recovery.openMailbox()).rejects.toBe(error);
-      expect(f.mailbox.isIsolated(id)).toBe(false);
-    }
-    expect(f.store.legacyDecision(id)).toBeUndefined();
-  } finally { await f.close(); }
-});
-
-it('旧规划在途：首次有卡，二次启动即使不再返回旧卡也不放行原回合或队尾', async () => {
-  const first = fixture(true, true);
-  const { dir } = first;
-  const card = { kind: 'plan', requestId: 'old-plan', plan: '旧方案', at: 1, stale: true } as const;
-  const row = { sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
-    account: { machine: 'local', type: 'claude', accountId: 'default' } } as const;
-  for (const boot of [1, 2]) {
-    const { manager, dual, state, sessionStore } = boot === 1 ? first : fixture(false, true, undefined, dir);
-    const { store, mailbox } = dual.local;
-    const acquire = vi.spyOn(manager as never, 'recoveryRunner').mockImplementation(() => { throw new Error('不得续跑'); });
-    const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
-    try {
-      if (boot === 1) {
-        store.save({ ...row, requests: [card] } as never);
-        store.start(id, { turnId: 'old', startedBy: 'message', startedAt: 1, messageIds: ['first'] });
-        seedLegacyQueue(dir, id, [{ id: 'tail', text: '尾消息', createdAt: 2, mode: 'later', state: 'held', heldReason: 'restart' }]);
-      } else {
-        expect(store.inflightTurnId(id)).toBe('old');
-        expect(store.get(id)?.requests).toEqual([card]);
-        expect(sessionStore.configOf(id)?.model).toBe(config.model);
-        // 只模拟旧交互已退出的读取视图，不移除持久原件。
-        const get = store.get.bind(store);
-        vi.spyOn(store, 'get').mockImplementation(s => {
-          const saved = get(s);
-          return s === id && saved ? { ...saved, requests: [] } : saved;
-        });
-      }
-      const recovery = manager.coordinator.recovery;
-      await recovery.openMailbox();
-      await recovery.startRecovery();
-      await recovery.resumeSession(id, 'generating', 'restart', { cwd: dir });
-      await recovery.resumeSession(id, 'generating', 'account', { cwd: dir });
-      recovery.releaseRecovery(id);
-      await mailbox.whenIdle(id);
-      expect(acquire).not.toHaveBeenCalled();
-      expect(prepare).not.toHaveBeenCalled();
-      expect(store.inflightTurnId(id)).toBe('old');
-      expect(mailbox.queue(id)).toMatchObject([{ id: 'tail', held: 'restart' }]);
-    } finally { await manager.shutdown(); await dual.dispose(); await state.idle(); }
-  }
+    dots.markInflight(id, dir, 'tool-running', 'live', true);
+    await manager.coordinator.recovery.startRecovery();
+    expect(dots.getInflight(id)).toMatchObject({ phase: 'tool-running', toolUseId: 'live' });
+    expect(manager.coordinator.recovery.hasPendingResume(id)).toBe(false);
+  } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
 it.each(['auto', 'plan'] as const)('仅有旧偏好 %s 和普通重启队列，没有在途规划，不得暂停', async permissionMode => {
@@ -1161,7 +539,7 @@ it.each(['auto', 'plan'] as const)('仅有旧偏好 %s 和普通重启队列，�
   const { mailbox, store } = dual.local;
   const prepare = vi.spyOn(mailbox['delivery'], 'prepare').mockResolvedValue({ status: 'busy' });
   try {
-    sessionStore.setConfig(id, { ...config, permissionMode });
+    sessionStore.setConfig(id, { ...config, permissionMode } as typeof config);
     store.save({ sessionId: id, kind: 'chat', model: 'sonnet', createdAt: 1, cwd: dir,
       account: { machine: 'local', type: 'claude', accountId: 'default' } } as never);
     seedLegacyQueue(dir, id, [{ id: 'tail', text: '计划', createdAt: 1, mode: 'later', state: 'held', heldReason: 'restart' }]);
@@ -1174,7 +552,7 @@ it.each(['auto', 'plan'] as const)('仅有旧偏好 %s 和普通重启队列，�
   } finally { await manager.shutdown(); await dual.dispose(); }
 });
 
-it.each(['停止', '同值写停', '换轮', '待答', '旧规划', '换实例', '新发', '关闭', '正常'])('等待原文证据时重新核对：%s', async change => {
+it.each(['停止', '同值写停', '换轮', '待答', '换实例', '新发', '关闭', '正常'])('等待原文证据时重新核对：%s', async change => {
   const { manager, dir, dual, stops } = fixture(true, true);
   const { store } = dual.local;
   const recovery = manager.coordinator.recovery;
@@ -1196,9 +574,6 @@ it.each(['停止', '同值写停', '换轮', '待答', '旧规划', '换实例',
     if (change === '同值写停') stops.set(id, stop);
     if (change === '换轮') store.start(id, { ...turn, turnId: 'new', messageIds: [] });
     if (change === '待答') vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(true);
-    if (change === '旧规划') {
-      store.save({ ...store.get(id)!, requests: [{ kind: 'plan', requestId: 'late', plan: '旧方案', at: 2, stale: true }] });
-    }
     if (change === '换实例') manager['runners'].set(id, { status: 'idle', promptItems: () => [] } as never);
     if (change === '关闭') await manager.shutdown();
     if (change === '新发') {
@@ -1582,42 +957,16 @@ it('does not resume a runtime queue while handing off or move an outstanding rec
   }
 });
 
-it('preserves the Claude source model and mode on a local history fork before the first context request', async () => {
+it('preserves the Claude source model and effort on a local history fork before the first context request', async () => {
   const { manager, dual, dir, options, sessionStore } = fixture(true);
   const branch = '01900000-0000-7000-8000-000000000001';
-  const selected = { model: 'haiku', effort: 'low', permissionMode: 'plan' };
+  const selected = { model: 'haiku', effort: 'low' };
   const runner = { sessionId: id, engine: 'claude', accountId: 'dev', alive: true, config: selected, cwd: dir, whenClosed: vi.fn() };
   vi.spyOn(manager['transcriptWrites'], 'fork').mockResolvedValue({ sessionId: branch });
   try {
     manager['runners'].set(id, runner as never);
     await manager.fork(id, dir);
     expect(sessionStore.configOf(branch)).toEqual(selected);
-    expect(options).not.toHaveBeenCalled();
-  } finally {
-    manager['runners'].delete(id);
-    await manager.shutdown();
-    await dual.dispose();
-  }
-});
-
-it('refreshes permissions immediately for mode changes from the owning V2 Claude driver only', async () => {
-  const { manager, dual, dir, options } = fixture(true);
-  const refresh = vi.spyOn(dual, 'refreshToolPermissions');
-  const runner = { sessionId: id, engine: 'claude', config, cwd: dir, alive: true, whenClosed: vi.fn() };
-  let change!: (mode: 'plan' | 'auto') => void;
-  try {
-    manager['buildRunner'](id, dir, true, config, false, init => {
-      change = init.hooks.onMode!;
-      return runner as never;
-    });
-    manager['runners'].set(id, runner as never);
-    change('plan');
-    expect(refresh).toHaveBeenCalledWith(runner);
-    change('auto');
-    expect(refresh).toHaveBeenCalledTimes(2);
-    manager['runners'].set(id, { ...runner } as never);
-    change('plan');
-    expect(refresh).toHaveBeenCalledTimes(2);
     expect(options).not.toHaveBeenCalled();
   } finally {
     manager['runners'].delete(id);

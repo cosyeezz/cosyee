@@ -106,8 +106,6 @@ export interface EvolveServiceOptions {
 /** 天生需要长时间等待用户输入 / 后台任务 / 权限确认的工具 */
 const WAIT_TOOLS: ReadonlySet<string> = new Set([
   'AskUserQuestion',
-  'ExitPlanMode',
-  'EnterPlanMode',
   'Monitor',
   'TaskStop',
   'TaskOutput',
@@ -125,7 +123,7 @@ const RUN_IN_BG_RE = /\brun_in_background\b/i;
 
 /**
  * 是否为本来就长时间等待的工具调用（慢调用 / 卡住检测应排除，后续埋点也会复用）。
- * 排除：主会话 mcp__cosyee__delegate*、AskUserQuestion、ExitPlanMode、等待权限确认、
+ * 排除：主会话 mcp__cosyee__delegate*、AskUserQuestion、等待权限确认、
  * Monitor/TaskStop 等等待类工具、带 run_in_background 的 Bash。
  */
 export function isWaitTool(tool: string, summary = ''): boolean {

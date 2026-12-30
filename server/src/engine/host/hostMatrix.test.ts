@@ -40,5 +40,4 @@ it.each(matrix)('%s 委派生命周期与任务执行路径', (type, cancel, wat
   expect(host.compactTimeoutMs).toBe(timeout);
   expect(engineTools(type).route === 'sdk').toBe(sdk);
   expect(scheduledViaSession(type)).toBe(session);
-  expect(!!host.autoTurnExitPlan).toBe(session);
 });

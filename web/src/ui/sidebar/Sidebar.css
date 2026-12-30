@@ -288,20 +288,6 @@
 }
 .cz-sidebar__row-main--static { cursor: default; padding-left: var(--sp-3); }
 
-/* 计划标记（四态：pending 强调色 / approved 弱色 / handoff 图标+小箭头 / dropped 更淡） */
-.cz-plan-mark {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 1px;
-  color: var(--text-3);
-}
-.cz-plan-mark--pending { color: var(--accent); }
-.cz-plan-mark--approved { color: var(--text-3); }
-.cz-plan-mark--handoff { color: var(--text-3); }
-.cz-plan-mark--dropped { color: var(--text-3); opacity: .45; }
-.cz-plan-mark__arrow { margin-left: -2px; }
-
 /* 会话行常驻后台任务小图标 */
 .cz-sidebar__persistent {
   flex: none;

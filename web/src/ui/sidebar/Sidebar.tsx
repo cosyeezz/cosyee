@@ -58,8 +58,6 @@ export interface SidebarProps {
   rowAccountOf?: (s: SessionSummary) => RowAccountMenu | undefined;
   /** 账号 id → 生效的模型映射：会话悬浮卡片在映射账号上显示映射后的真实模型 */
   modelMapOf?: (accountId: string) => ApiModelMap | null;
-  /** 会话行菜单「定位执行会话 / 定位计划来源」 */
-  onLocateSession?: (sessionId: string, toolUseId?: string) => void;
   onRestoreSession: (id: string) => void;
   onPurgeSession: (id: string) => void;
   /** 工作空间组头的「删除全部会话」：cwd + 组里当前显示、且不在执行中的会话 id */
@@ -91,7 +89,6 @@ export const Sidebar = memo(function Sidebar({
   rowAccount,
   rowAccountOf,
   modelMapOf,
-  onLocateSession,
   onRestoreSession,
   onPurgeSession,
   onDeleteSessions,
@@ -206,7 +203,7 @@ export const Sidebar = memo(function Sidebar({
     return parts.some((r) => r === null) ? null : { related: parts.reduce((n, r) => n + r!.related, 0) };
   });
 
-  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete, onLocate: onLocateSession };
+  const rowProps = { now, onSelect: selectSession, onTogglePin, onDelete: onDeleteSession, onPreviewDelete };
   /** 一行会话 + 展开时收在它下面的原会话链；置顶区传 workspaceLabel */
   const renderNest = ({ session: x, origins }: OriginNest, workspaceLabel?: string) => {
     const showOrigins = origins.length > 0 && originsOpen.includes(x.id);

@@ -13,7 +13,7 @@ export const AGENT = 'cosyee-delegate';
 const COMPACT_PERCENT = 80;
 /** 委派会话默认禁用的工具：Kiro 自带的子代理 / 工作流 / 会话信息更新 / 交互与技能 */
 export const KIROCLI_EXCLUDED_TOOLS = ADAPTER_DECLARATIONS.kirocli.policy.excluded;
-/** 仅允许放开 tuningView 中非原生子代理项；原生子代理与无人值守 ask/plan/skill 不可放开 */
+/** 仅允许放开 tuningView 中非原生子代理项；原生子代理与计划工具及无人值守 ask/skill 不可放开 */
 const TUNABLE_EXCLUDED = new Set(['update_session_information']);
 export const KIROCLI_LOCKED_EXCLUDED_TOOLS: readonly string[] = KIROCLI_EXCLUDED_TOOLS.filter(
   n => !TUNABLE_EXCLUDED.has(n) || isLockedTool(n, 'kirocli'),
@@ -43,7 +43,7 @@ export async function kiroMeta(s: DriverStart) {
   }
   const p = s.resources.tools;
   if (p.only?.some(id => !bridgeTool(id)) ||
-    p.disableCategories?.some(c => !['agent', 'ask', 'plan'].includes(c)) && !p.only)
+    p.disableCategories?.some(c => !['agent', 'ask'].includes(c)) && !p.only)
     throw fault('UNSUPPORTED', '无法验证 Kiro CLI 原生工具的白名单或类别过滤');
   const sessionSpec = s.spec;
   const tuning = sessionSpec.launch.tuning ? s.resources.tuning : undefined;

@@ -34,7 +34,7 @@ export interface SessionSpec {
     nativeAgents: boolean;
     /** 由调用方注入的工具，和内置工具走同一套权限与执行 */
     extraTools?: ToolDefinition[];
-    /** 会话是否允许和用户交互（审批、询问、计划切换） */
+    /** 会话是否允许和用户交互（审批、询问） */
     interactive: boolean;
     /** 会话启动时允许自动发现哪些外部资源 */
     discovery: SessionDiscoveryPolicy;

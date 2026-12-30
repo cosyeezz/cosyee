@@ -20,7 +20,7 @@ function original(engine: MainEngineId, c: SessionConfig, models?: { id: string;
     if (!isMainEffort(engine, c.effort)) throw new Error('effort 不合法');
     if (mode === 'declared' && c.effort !== 'default' && meta && !meta.efforts.includes(c.effort)) throw new Error('effort 不合法');
   }
-  if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
+  if (c.permissionMode !== undefined && c.permissionMode !== 'auto') throw new Error('permissionMode 不合法');
 }
 
 const outcome = (run: () => void) => { try { run(); return 'ok'; } catch (e) { return String(e); } };
@@ -115,14 +115,14 @@ describe('validateConfig 与 validateEngineConfig 逐项校验', () => {
       }
     });
 
-    it('非法 permissionMode 逐项抛错，undefined / auto / plan 通过', () => {
-      for (const permissionMode of [undefined, 'auto', 'plan'] as const) {
+    it('非法 permissionMode 逐项抛错，undefined / auto 通过', () => {
+      for (const permissionMode of [undefined, 'auto'] as const) {
         const { a, b } = checkBoth({ model: 'sonnet', effort: 'high', permissionMode });
         expect(a, String(permissionMode)).not.toThrow();
         expect(b, String(permissionMode)).not.toThrow();
       }
 
-      for (const permissionMode of ['yolo', '', 'bypassPermissions', 'default', 'PLAN', null, 1]) {
+      for (const permissionMode of ['yolo', '', 'bypassPermissions', 'default', 'plan', 'PLAN', null, 1]) {
         const { a, b } = checkBoth({ model: 'sonnet', effort: 'high', permissionMode: permissionMode as PermissionMode });
         expect(a, JSON.stringify(permissionMode)).toThrow('permissionMode');
         expect(b, JSON.stringify(permissionMode)).toThrow('permissionMode');
@@ -147,11 +147,11 @@ describe('validateConfig 与 validateEngineConfig 逐项校验', () => {
       expect(() => validateEngineConfig(engine, { model: 'any-model', effort: 'low' }, [])).not.toThrow();
     });
 
-    it.each(['codex', 'agy', 'pi'] as const)('%s：非法 permissionMode 逐项抛错，undefined / auto / plan 通过', (engine) => {
-      for (const permissionMode of [undefined, 'auto', 'plan'] as const) {
+    it.each(['codex', 'agy', 'pi'] as const)('%s：非法 permissionMode 逐项抛错，undefined / auto 通过', (engine) => {
+      for (const permissionMode of [undefined, 'auto'] as const) {
         expect(() => validateEngineConfig(engine, { model: 'm1', effort: 'low', permissionMode })).not.toThrow();
       }
-      for (const permissionMode of ['yolo', '', 'bypassPermissions', 'read-only', null, 0]) {
+      for (const permissionMode of ['yolo', '', 'bypassPermissions', 'read-only', 'plan', null, 0]) {
         expect(
           () => validateEngineConfig(engine, { model: 'm1', effort: 'low', permissionMode: permissionMode as PermissionMode }),
           `${engine}:${JSON.stringify(permissionMode)}`,

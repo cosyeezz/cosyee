@@ -19,8 +19,6 @@ export interface EngineToolStatus extends EngineToolInfo {
   permission: EngineToolPermission;
   /** 由驱动盘点回执提供，与策略 enabled、模型可见 visible 分开。 */
   registered: boolean | null;
-  /** 工具仍然配置为开启，当前计划禁止写入。 */
-  blockedByPlan?: true;
   /** 最新授权已经拒绝，但驱动仍报告先前的登记或可见性。 */
   inactive?: true;
 }

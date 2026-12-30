@@ -11,7 +11,6 @@ const categories: Record<string, string[]> = {
   edit: ['Edit', 'Write', 'NotebookEdit', 'MultiEdit', 'ApplyPatch'],
   shell: ['Bash', 'PowerShell', 'BashOutput', 'KillShell'],
   ask: ['AskUserQuestion'],
-  plan: ['EnterPlanMode', 'ExitPlanMode'],
   agent: ['Agent', 'Task', 'SendMessage', 'TeamCreate', 'TeamDelete'],
   web: ['WebSearch', 'WebFetch'],
   task: ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskList', 'TaskUpdate', 'TaskStop', 'TaskOutput', 'Monitor'],
@@ -29,7 +28,6 @@ export function policy(spec: DriverStart) {
   const blocked = new Set(tools.disableCategories);
   if (unattended) {
     blocked.add('ask');
-    blocked.add('plan');
   }
   const sdk = new Map(cosyeeTools.map(t => [toolId('cosyee', t.name), t]));
   const external = mcp.map(m => toolId(m.name, ''));
@@ -38,12 +36,14 @@ export function policy(spec: DriverStart) {
   // 锁定只防用户误关核心工具；按属性决定是否生效。
   const locked = (id: string) => sessionSpec.policy.lockCoreTools && isLockedTool(id, 'claude');
   const allows = (id: string) => {
-    if (typeof id !== 'string') return false;
+    if (typeof id !== 'string' || /^(?:mcp__cosyee__)?(?:Enter|Exit)PlanMode$/.test(id)) return false;
     if (!toolAllowed(current, id, category(id), locked(id))) return false;
     if (id.startsWith('mcp__cosyee__')) return sdk.has(id);
     return !id.startsWith('mcp__') || external.some(prefix => id.startsWith(prefix));
   };
   for (const id of [...disabled]) if (locked(id)) disabled.delete(id);
+  disabled.add('EnterPlanMode');
+  disabled.add('ExitPlanMode');
   for (const name of builtin.keys()) if (!allows(name)) disabled.add(name);
   const defs = [...sdk].filter(([id]) => allows(id)).map(([, { name, description, inputSchema }]) => ({
     name, description, inputSchema,

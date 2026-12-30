@@ -116,10 +116,9 @@ describe('PromptPanel 提问与压缩', () => {
     expect(m.onReply).toHaveBeenCalledWith('p1', { kind: 'answer', answers: { '选哪个？': '甲' } });
   });
 
-  it('忽略 intent 与 plan（改由 PromptBlock + PromptBar 渲染）', () => {
+  it('忽略 intent（改由 PromptBlock + PromptBar 渲染）', () => {
     const m = mountPanel([
       { kind: 'intent', id: 'i1', understanding: '理解', at: 1, seconds: 60, deadline: Date.now() + 60_000, held: false },
-      { kind: 'plan', id: 'pl', plan: '# 计划', at: 1 },
     ]);
     expect(m.host.querySelector('.cz-prompt')).toBeNull();
   });
@@ -216,19 +215,6 @@ describe('PromptBar 仅处理意图确认', () => {
     ...over,
   });
 
-  const plan = (over: Partial<Extract<PendingPrompt, { kind: 'plan' }>> = {}): InlinePrompt => ({
-    kind: 'plan',
-    id: 'pl',
-    toolUseId: 'tu_pl',
-    plan: '# 计划\n\n- 步骤一',
-    planFilePath: 'C:/x/plan.md',
-    at: 1,
-    seconds: 180,
-    deadline: Date.now() + 125_000,
-    held: false,
-    ...over,
-  });
-
   it('意图确认：显示倒计时与进度线，点「对，继续」回传 intentConfirm，点标签定位', () => {
     const onPauseToggle = vi.fn();
     const onLocate = vi.fn();
@@ -258,20 +244,7 @@ describe('PromptBar 仅处理意图确认', () => {
     expect(onPauseToggle).toHaveBeenCalledWith('i1', false);
   });
 
-  it.each([true, false])('旧计划不挂操作条、定时器或账号菜单，stale=%s', stale => {
-    const timer = vi.spyOn(window, 'setInterval');
-    try {
-      const m = mountBar(plan({ stale }), { onPauseToggle: vi.fn() });
-      expect(m.host.childElementCount).toBe(0);
-      expect(timer).not.toHaveBeenCalled();
-      expect(m.onReply).not.toHaveBeenCalled();
-    } finally {
-      timer.mockRestore();
-    }
-  });
-
-  it('计划永不自动 hold；意图随引用、划词暂停，compact 仍随打字暂停', () => {
-    expect(wantPromptAutoHold('plan', false, true, true)).toBe(false);
+  it('意图随引用、划词暂停，compact 仍随打字暂停', () => {
     expect(wantPromptAutoHold('intent', false)).toBe(false);
     expect(wantPromptAutoHold('intent', true, true)).toBe(true);
     expect(wantPromptAutoHold('intent', true, false, true)).toBe(true);

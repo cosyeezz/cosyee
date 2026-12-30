@@ -190,7 +190,7 @@ export interface Workspace {
 
 /**
  * 会话列表的状态点（优先级从高到低）：
- * attention=橙色（需要你处理：AskUserQuestion 提问 / ExitPlanMode 计划审阅等待回应），
+ * attention=橙色（需要你处理：等待用户回应），
  * waiting=绿色空心（模型这一轮已答完，在等后台委派 / 子代理 / 排队消息），
  * running=绿色（执行中），
  * error=红色（这一轮出错停下，查看不清除；重发消息 / 重试成功 / 回退后才消失），
@@ -198,21 +198,6 @@ export interface Workspace {
  * unread=蓝色（已完成未查看），null=不显示（看过了）
  */
 export type SessionDot = 'attention' | 'waiting' | 'running' | 'error' | 'retry' | 'unread' | null;
-
-/** 计划结局：pending=待审批，approved=已批准执行，handoff=已转新会话执行，dropped=未执行（被改 / 被丢弃） */
-export type PlanStatus = 'pending' | 'approved' | 'handoff' | 'dropped';
-
-/** 会话最近一次计划的摘要（记录在 state.json，不扫描会话记录） */
-export interface PlanBrief {
-  status: PlanStatus;
-  /** ExitPlanMode 的 tool_use id，用于定位计划块 */
-  toolUseId?: string;
-  /** status=handoff 时，执行计划的新会话 id */
-  handoffTo?: string;
-  /** status=approved 时，是否倒计时超时自动批准 */
-  auto?: boolean;
-  at: number;
-}
 
 /** 运行中但在等后台时的明细（模型这一轮已答完）；不在等时为 null */
 export interface WaitingDetail {
@@ -232,7 +217,7 @@ export type PinKind = 'manual' | 'auto';
 
 export interface SessionOrigin {
   sessionId: string;
-  kind: 'plan' | 'handoff' | 'send';
+  kind: 'handoff' | 'send';
 }
 
 export type SessionPhase =
@@ -279,13 +264,7 @@ export interface SessionSummary {
   config?: SessionConfig;
   /** 没有 config 记录时，从会话记录里最后一条 assistant 消息推断出的模型（原始 id，如 claude-sonnet-5-5-20260101；前端用 canonicalModel 归一） */
   lastModel?: string;
-  /** 这个会话最近一次生成的计划；没生成过计划不带 */
-  plan?: PlanBrief;
-  /** 这个会话里转到新会话执行的计划（按 ExitPlanMode 的 tool_use id 对应执行会话）；没有不带 */
-  planHandoffs?: { toolUseId: string; to: string }[];
-  /** 这个会话是执行别的会话的计划而新建的：来源会话与计划块 tool_use id */
-  planFrom?: { sessionId: string; toolUseId?: string };
-  /** 接续来源：计划执行、账号交接或本机 session_send 新建 */
+  /** 接续来源：账号交接或本机 session_send 新建 */
   origin?: SessionOrigin;
   /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
   persistent?: number;
@@ -2231,7 +2210,7 @@ export interface ToolCatalogEntry {
   /** 仅当会话绑定的开关与全局设置不同时提供。配置本身不证明工具已经注册或获准执行。 */
   sessionDisabled?: boolean;
   /** 仅当前会话的宿主权限及驱动回执。未知的注册和可见状态均保留 null。 */
-  runtime?: Pick<EngineToolStatus, 'enabled' | 'mode' | 'registered' | 'visible' | 'blockedByPlan'> & {
+  runtime?: Pick<EngineToolStatus, 'enabled' | 'mode' | 'registered' | 'visible'> & {
     withheld?: true;
   };
 }
@@ -2451,13 +2430,9 @@ export interface ContextMcpServer {
   tools: { name: string; tokens: number | null; description?: string }[];
 }
 
-/**
- * 权限模式：auto=自动（CLI bypassPermissions，不需要审批）；plan=计划（CLI plan，只读调研并给出计划，
- * 模型调用 ExitPlanMode 时等用户批准，批准后切回 auto 开始执行）。
- */
-export type PermissionMode = 'auto' | 'plan';
+export type PermissionMode = 'auto';
 
-/** 每个会话可调的启动参数，改动后下一轮生效（permissionMode 运行中切换立即生效） */
+/** 每个会话可调的启动参数，改动后下一轮生效 */
 export interface SessionConfig {
   engine?: MainEngineId;
   model: string;
@@ -2467,7 +2442,7 @@ export interface SessionConfig {
   permissionMode?: PermissionMode;
 }
 
-// ───────────── 需要用户回应的请求（AskUserQuestion / ExitPlanMode） ─────────────
+// ───────────── 需要用户回应的请求 ─────────────
 
 /** AskUserQuestion 的一个问题（CLI 工具输入 questions[] 的一项） */
 export interface AskQuestion {
@@ -2495,25 +2470,6 @@ export interface CompactOptionCost {
  */
 export type PendingPrompt =
   | { kind: 'question'; id: string; toolUseId?: string; questions: AskQuestion[]; at: number; stale?: boolean }
-  | {
-      kind: 'plan';
-      id: string;
-      toolUseId?: string;
-      plan: string;
-      planFilePath?: string;
-      at: number;
-      stale?: boolean;
-      /** 倒计时总秒数（0 或未设 = 不倒计时） */
-      seconds?: number;
-      /** 自动批准截止毫秒时间戳；暂停或不倒计时时为 null */
-      deadline?: number | null;
-      /** 是否已暂停倒计时 */
-      held?: boolean;
-      /** 是否用户手动暂停倒计时（与卡内临时 hold 分开存，跨刷新/多端保持） */
-      paused?: boolean;
-      /** 暂停时的剩余毫秒数（仅 held 时有值，供刷新/多端展示剩余时间） */
-      remainingMs?: number;
-    }
   | {
       kind: 'intent';
       id: string;
@@ -2555,8 +2511,6 @@ export type PendingPrompt =
  * 对一个 PendingPrompt 的回应：
  * - answer：回答问题。answers 的键 = 问题原文，值 = 选中的 label（多选用 ", " 连接；自定义回答直接是文字）
  * - skip：不回答（拒绝这次提问，模型自行继续）
- * - approve：批准计划，后端随即把会话切到 auto 模式
- * - revise：不批准，带上修改意见，模型留在计划模式继续完善
  * - intentConfirm：确认意图理解，继续执行
  * - intentCorrect：纠正意图理解，附纠正内容
  * - compactChoice：发送前压缩卡选项（先整理再压缩 / 直接压缩 / 新会话执行）
@@ -2564,21 +2518,17 @@ export type PendingPrompt =
 export type PromptReply =
   | { kind: 'answer'; answers: Record<string, string> }
   | { kind: 'skip' }
-  | { kind: 'approve' }
-  | { kind: 'revise'; feedback: string }
   | { kind: 'intentConfirm' }
   | { kind: 'intentCorrect'; text: string }
   | { kind: 'compactChoice'; choice: 'check' | 'direct' | 'handoff' };
 
-/** 意图确认卡与计划卡的倒计时设置（10–1800 整数；0 = 不倒计时） */
+/** 意图确认卡的倒计时设置（10–1800 整数；0 = 不倒计时） */
 export interface PromptCountdownSettings {
   intentSeconds: number;
-  planSeconds: number;
 }
 
 export const DEFAULT_PROMPT_COUNTDOWN: PromptCountdownSettings = {
   intentSeconds: 60,
-  planSeconds: 180,
 };
 
 /** 纪要条目（每会话持久化于 ~/.cosyee/decisions/<sessionId>.md，压缩后自动重注入） */
@@ -2736,7 +2686,7 @@ export interface Bootstrap {
    * 浏览器只在 HTTPS / 本机页面里允许用麦克风：经 http 远程访问时网页自动跳到这里。没有时 null。
    */
   httpsUrl?: string | null;
-  /** 意图确认卡与计划卡的倒计时设置 */
+  /** 意图确认卡的倒计时设置 */
   promptCountdown?: PromptCountdownSettings;
 }
 
@@ -3017,9 +2967,9 @@ export type ClientMsg =
   | { t: 'rewind'; sessionId: string; cwd: string; config: SessionConfig; targetId: string; reqId: string }
   /** 回应一个待处理的请求（id = PendingPrompt.id）。reqId 可选，用于前端对应 prompt.reply.result */
   | { t: 'prompt.reply'; sessionId: string; id: string; reply: PromptReply; reqId?: string }
-  /** 暂停或恢复待处理请求（意图确认卡 / 计划卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */
+  /** 暂停或恢复待处理请求（意图确认卡 / 压缩卡）的倒计时；manual=true 表示用户手动暂停/继续 */
   | { t: 'prompt.hold'; sessionId: string; id: string; hold: boolean; manual?: boolean }
-  /** 把待处理 intent/plan 卡的倒计时改成 seconds 并从头计时，0 = 不自动。 */
+  /** 把待处理 intent 卡的倒计时改成 seconds 并从头计时，0 = 不自动。 */
   | { t: 'prompt.retime'; sessionId: string; id: string; seconds: number }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
   | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
@@ -3577,15 +3527,13 @@ export type ServerMsg =
     }
   /**
    * 等用户回应的请求（完整快照，按到达顺序）。变化时广播；订阅时紧跟 queue 发一次（没有也发空数组）。
-   * 计划被批准时后端已把会话切到 auto（runner 的已生效配置与服务端记下的会话配置都改成 auto），
-   * 前端批准时自己把输入框的 config.permissionMode 改成 auto
    */
   | { t: 'prompts'; sessionId: string; items: PendingPrompt[]; epoch?: string; seq?: number }
   /** 会话纪要（完整快照），变更时广播 */
   | { t: 'decisions'; sessionId: string; items: Decision[]; archived?: number; epoch?: string; seq?: number }
-  /** 意图确认卡 / 计划卡倒计时设置变更（全局广播） */
+  /** 意图确认卡倒计时设置变更（全局广播） */
   | { t: 'promptCountdown'; value: PromptCountdownSettings }
-  /** 会话权限模式由服务端主动变更（如模型调用 EnterPlanMode 经用户确认后切到 plan）：前端同步输入框与会话缓存 */
+  /** 会话权限同步：前端同步输入框与会话缓存 */
   | { t: 'mode'; sessionId: string; permissionMode: PermissionMode; epoch?: string; seq?: number }
   /** 会话的模型 / 强度由服务端改了（换账号后原模型在新账号不可用，已对齐到新账号的模型）：前端以它为准更新输入框与会话缓存 */
   | {

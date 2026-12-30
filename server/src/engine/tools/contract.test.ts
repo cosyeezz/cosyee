@@ -19,8 +19,8 @@ const catalog = (): ToolDefinition[] => [
     description: 'Submit a reference request', inputSchema: { type: 'object' } },
   { source: 'builtin', name: 'write', category: 'edit', mode: 'resident', permission: 'write',
     description: 'Write a file', inputSchema: { type: 'object' } },
-  { source: 'cosyee', name: 'ExitPlanMode', category: 'plan', mode: 'resident', permission: 'control',
-    description: 'Submit a plan', inputSchema: { type: 'object' } },
+  { source: 'cosyee', name: 'AskUserQuestion', category: 'ask', mode: 'resident', permission: 'control',
+    description: 'Ask a question', inputSchema: { type: 'object' } },
   { source: 'cosyee', name: 'never', category: 'other', mode: 'disabled', permission: 'read',
     description: 'Hidden secret marker', inputSchema: { type: 'object' } },
 ];
@@ -148,42 +148,37 @@ describe('live permissions', () => {
 
   it('respects only and unattended before locks and categories', () => {
     const { tools, access } = fixture();
-    access.policy = { disable: ['write', 'ExitPlanMode'], disableCategories: ['read'] };
+    access.policy = { disable: ['write'], disableCategories: ['read'] };
     expect(tools.definition('write')).toBeDefined();
     expect(tools.definition(vault)).toBeUndefined();
-    expect(tools.definition('ExitPlanMode')).toBeDefined();
+    expect(tools.definition('AskUserQuestion')).toBeDefined();
     access.policy.unattended = true;
-    expect(tools.definition('ExitPlanMode')).toBeUndefined();
+    expect(tools.definition('AskUserQuestion')).toBeUndefined();
     access.policy = { only: ['vault_get'] };
     expect(tools.registrations(pi).map(t => t.id)).toEqual([vault]);
     access.policy.only = [];
     expect(tools.registrations(pi)).toEqual([]);
   });
 
-  it('reports plan as the reason only when leaving plan mode would restore access', () => {
+  it('reports live write access after policy and server changes', () => {
     const { tools, access } = fixture();
     const write = () => tools.status().find(t => t.id === tasks);
-    access.permissionMode = 'plan';
-    expect(write()?.blockedByPlan).toBe(true);
+    expect(write()?.enabled).toBe(true);
     for (const policy of [{ disable: [tasks] }, { only: [vault] }]) {
       access.policy = policy;
       expect(write()?.enabled).toBe(false);
-      expect(write()?.blockedByPlan).toBeUndefined();
     }
     access.policy = {};
     access.removedServers = ['tasks'];
-    expect(write()?.blockedByPlan).toBeUndefined();
+    expect(write()?.enabled).toBe(false);
     access.removedServers = [];
-    expect(write()?.blockedByPlan).toBe(true);
-    access.permissionMode = 'auto';
     expect(write()?.enabled).toBe(true);
   });
 
-  it('enforces plan mode, main-only and removed servers before execution', async () => {
+  it('enforces main-only and removed servers before execution', async () => {
     const { tools, access } = fixture(), work = vi.fn(ok);
-    access.permissionMode = 'plan';
-    access.removedServers = ['docs'];
-    for (const id of [tasks, 'write', docs]) {
+    access.removedServers = ['docs', 'tasks'];
+    for (const id of [tasks, docs]) {
       expect(tools.definition(id)).toBeUndefined();
       await expect(tools.invoke({ id }, work)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
     }

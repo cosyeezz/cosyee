@@ -11,6 +11,7 @@ import {
 } from '@cosyee/shared';
 import { adapterPolicy } from '../adapters/declarations.js';
 import type { EngineId } from '../types.js';
+import { retiredTool } from '../resources/tools.js';
 import { HOST_TOOLS } from '../tools/registry.js';
 
 interface StaticToolMeta {
@@ -32,7 +33,7 @@ const ORDERED_BRIDGE_TOOLS = HOST_TOOLS
 
 /** 返回指定引擎（与模型）的静态原生工具清单（不含宿主永久封禁项） */
 export function staticEngineTools(engine: EngineId, model?: string): string[] {
-  return adapterPolicy(engine)?.catalog?.visible(model) ?? [];
+  return adapterPolicy(engine)?.catalog?.visible(model).filter(name => !retiredTool(name)) ?? [];
 }
 
 export interface HostBridgeCatalogOptions {
@@ -101,7 +102,7 @@ export function buildToolCatalog(opts: BuildToolCatalogOptions): Record<string, 
   const catalog: Record<string, ToolCatalogEntry> = {};
   const sdk = engineTools(engine).route === 'sdk';
   for (const rawName of names) {
-    if (!rawName) continue;
+    if (!rawName || retiredTool(rawName)) continue;
     const name = sdk ? rawName : canonicalCosyeeToolName(rawName);
     const meta = metaForTool(engine, name);
     let lockedReason: ToolCatalogEntry['lockedReason'];
@@ -141,6 +142,7 @@ export function engineToolLoad(engine: EngineId, names: readonly string[], state
   const active = state.active && new Set(state.active.map(canonicalCosyeeToolName));
   const result: Record<string, ToolLoadEntry> = {};
   for (const raw of names) {
+    if (retiredTool(raw)) continue;
     const name = canonicalCosyeeToolName(raw);
     let load: ToolLoadEntry['load'] = 'unknown';
     if (policy?.catalog?.bridgeLoad) {

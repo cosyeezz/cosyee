@@ -8,7 +8,6 @@ vi.mock('./hello/global.js', () => ({
 import { readGlobalInjection } from './hello/global.js';
 import {
   agentSystemPrompt,
-  allowedInPlanMode,
   BUILTIN_AGENTS,
   type DelegateAgent,
   formatAgentList,
@@ -60,11 +59,6 @@ describe('BUILTIN_AGENTS & agentSystemPrompt', () => {
     expect(isReadOnlyAgent(byName.get('verify')!)).toBe(false);
     expect(isReadOnlyAgent(byName.get('implement')!)).toBe(false);
     expect(isReadOnlyAgent(byName.get('ui-review')!)).toBe(true);
-    expect(allowedInPlanMode(byName.get('research')!)).toBe(true);
-    expect(allowedInPlanMode(byName.get('verify')!)).toBe(true);
-    expect(allowedInPlanMode(byName.get('implement')!)).toBe(false);
-    expect(allowedInPlanMode(byName.get('ui-review')!)).toBe(true);
-    expect(allowedInPlanMode(byName.get('general-purpose')!)).toBe(false);
 
     const forbidden = /Claude|Anthropic|Cosyee|Antigravity|Gemini/i;
     for (const a of BUILTIN_AGENTS) {

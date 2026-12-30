@@ -149,7 +149,6 @@ export async function scriptedCli(type: Family, cwd: string) {
           else update(thread, { sessionUpdate: 'tool_call', toolCallId, status: 'completed',
             name: step.name, rawInput: step.input, rawOutput: step.result });
         }
-        if (step.kind === 'plan') await mcp(s.url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: step.plan } });
         if (step.kind === 'question') {
           const done = barrier();
           pending.set(turnId, done.release);

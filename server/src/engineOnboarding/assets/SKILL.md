@@ -20,7 +20,7 @@ description: 仅在用户主动要求时触发。在本应用源码仓库接入�
 1. 在 shared/src/protocol.ts、engine/types.ts、sessionEngines.ts 和 validate.ts 补引擎标识、EngineCaps 和配置校验。检查所有默认落到 pi 的分支。`server/src/claude/manager.ts` 的 engineList 注册能力，validateSessionConfig 在草稿阶段绑定，createEngine 经 buildRunner 构造。session-engines.json 保存 engine、accountId、nativeId，旧会话无绑定沿用 cc，已绑定禁止改引擎。
 2. **先只做「启动 + 一轮对话 + 落盘」**，不接工具、卡片、压缩。每会话隔离进程、账号目录与桥令牌。实现握手、新建、加载、请求关联、取消、异常收尾和注销。把协议事件映射到引擎契约事件，补工具名映射和驱动回调。判据：前端流式显示正常，重开有历史。
 3. 接 Manager 与服务端：进程工厂、账号目录、额度、会话列表。判据：草稿能选该引擎、能发消息、重启后能续接。
-4. 在宿主工具桥（`engine/host/appTools.ts`、`engine/host/appResources.ts`）核对工具列表、调用和权限请求。在 `systemPrompt/assemble.ts` 的 engine 分支同步实际可调用名、可见技能和记忆，再用协议支持的追加方式传入。判据：record_decision、delegate、Skill、方案卡、意图卡、AskUserQuestion 都能用。
+4. 在宿主工具桥（`engine/host/appTools.ts`、`engine/host/appResources.ts`）核对工具列表、调用和权限请求。在 `systemPrompt/assemble.ts` 的 engine 分支同步实际可调用名、可见技能和记忆，再用协议支持的追加方式传入。判据：record_decision、delegate、Skill、意图卡、AskUserQuestion 都能用。
 5. 固定模型可用静态表。按账号变化时接入发现、刷新、缓存和失败回退。接通账号解析、换号、交接、额度错误和账本。在 web/src/app/useEngineData.ts 补账号来源，按账号刷新模型并丢弃过期响应，按 caps 控制入口。
 6. 先跑 fake、契约测试和类型检查，再按清单逐项记录证据、差异与未测项。需要编译重启时只能用 `{{TOOLKIT}} rebuild`。耗额度前先征得用户同意，选最便宜的可用模型和短提示。只用账号目录临时副本探测，只清理自己启动的进程。
 
@@ -31,7 +31,7 @@ description: 仅在用户主动要求时触发。在本应用源码仓库接入�
 - 新增引擎、cc 与另一个已有引擎各跑一轮对话加 record_decision，工具名必须是 cc 名，纪要文件要生成。
 - 断线重连后能引用前文。
 - 默认配置保存账号支持的模型返回 200、不支持的返回 400。
-- 计划模式写被拒且方案能提交；意图卡确认、修正、超时各一次；压缩后纪要只注入一次；换号后原生历史仍在。
+- 意图卡确认、修正、超时各一次；压缩后纪要只注入一次；换号后原生历史仍在。
 
 ## 新引擎引入时的连带登记
 

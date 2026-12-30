@@ -155,7 +155,6 @@ describe('会话行与置顶栏头像', () => {
       engine: 'pi',
       peer: { machine: 'mac-mini', sessionId: 'r1', title: '远端' },
       talk: true,
-      plan: { status: 'pending', at: 1 },
       persistent: 2,
       dot: null,
       config: { model: 'x', effort: 'high' },
@@ -167,10 +166,9 @@ describe('会话行与置顶栏头像', () => {
     expect(avatar.getAttribute('data-state')).toBe('idle');
     expect(avatar.getAttribute('aria-label')).toContain('Pi');
     expect(avatar.getAttribute('aria-label')).toContain('空闲');
-    // 保留其它标记：跨机 → 互动 → 计划；标题后没有类型胶囊
+    // 保留其它标记：跨机 → 互动；标题后没有类型胶囊
     const head = el.querySelector('.cz-sidebar__row-head')!;
     expect([...head.querySelectorAll('.cz-sidebar__mark')].map((m) => m.getAttribute('aria-label'))).toEqual(['跨机会话', '互动会话']);
-    expect(head.querySelector('.cz-plan-mark')).not.toBeNull();
     expect(head.querySelector('.ui-badge, .cz-sidebar__engine')).toBeNull();
     expect(head.querySelector('.cz-sidebar__row-title')!.textContent).toBe('保留标记');
     expect(el.querySelector('.cz-sidebar__row-sub')!.textContent).toBe('mac-mini');

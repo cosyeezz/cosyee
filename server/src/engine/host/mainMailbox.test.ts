@@ -266,7 +266,6 @@ it('重启后普通消息错峰，只有导入暂扣的不占名额，用户可�
   await until(() => allow.mock.calls.some(([sid, route]) => sid === id && route === 'staggered'), '原错峰回调未到达');
   const late = allow.mock.calls.findIndex(([sid, route]) => sid === id && route === 'staggered');
   expect(allow.mock.results[late].value).toBe(false); // 用户已放行，旧路由不能唤醒第二次。
-  expect(h.store.legacyDecision(id)).toBeUndefined();
 });
 
 it.each(['跨机', '会话间'])('%s重放先查永久受理记录，不校验新默认引擎或覆盖配置', async kind => {
@@ -376,12 +375,10 @@ it.each(['跨机', '会话间', '定时', '内部通知'])('重启后有停止�
   expect(f.received().join('\n')).toContain('已有消息');
 });
 
-function staleCard(kind: 'question' | 'plan' = 'question') {
+function staleCard() {
   const state = setup();
   const { h } = state;
-  const prompt = kind === 'question'
-    ? { id: key, kind, createdAt: 1, input: { questions: [{ question: '选择' }] } }
-    : { id: key, kind, createdAt: 1, input: { plan: '计划' } };
+  const prompt = { id: key, kind: 'question' as const, createdAt: 1, input: { questions: [{ question: '选择' }] } };
   h.promptStore.write(SID, { prompts: [prompt], notes: [] });
   const results: boolean[] = [];
   const reply = () => h.manager.handle({ send(m: { t: string; ok: boolean }) {
@@ -1355,7 +1352,7 @@ it.each(['待答卡片', '错峰恢复', '执行前转忙'])('到点压缩遇%s�
   h.stops.set(SID, { ...dueStop, onReset: 'compact', onResetCompact: { account: 'a', model: 'sonnet' } });
   const held = h.stop;
   const dispatch = vi.spyOn(retry['actions'], 'compact');
-  if (mode === '待答卡片') h.promptStore.write(SID, { prompts: [{ id: key, kind: 'plan', createdAt: 1, input: { plan: '计划' } }], notes: [] });
+  if (mode === '待答卡片') h.promptStore.write(SID, { prompts: [{ id: key, kind: 'question', createdAt: 1, input: { questions: [{ question: '选择' }] } }], notes: [] });
   if (mode === '错峰恢复') recovery['pendingResume'].set(SID, setTimeout(() => {}, 60_000));
   if (mode === '执行前转忙') h.manager['replacingRunner'].set(SID, Promise.resolve());
   await retry.poll();
@@ -2398,7 +2395,7 @@ it('/compact 替换工具快照不符的空闲进程，仍是控制命令', asyn
 });
 
 it('停止记录同时有待答卡片，外部通知不能提前放行', async () => {
-  const { h, box, start, accept, f } = staleCard('plan');
+  const { h, box, start, accept, f } = staleCard();
   await accept();
   h.stops.set(SID, { kind: 'transient', reason: '已停止', cwd: h.cwd, attempts: 1, state: 'stopped', at: Date.now() });
   await start();

@@ -1,4 +1,4 @@
-// 会话状态点：attention（有待回应的提问 / 计划审阅）→ 橙；waiting（本轮已答完，在等后台委派 / 子代理 / 排队）→ 绿空心；
+// 会话状态点：attention（有待回应的提问 / 意图确认）→ 橙；waiting（本轮已答完，在等后台委派 / 子代理 / 排队）→ 绿空心；
 // running（进程或后台任务在跑）→ 绿；error（出错停下未处理，查看不清除）→ 红；retry（出错后等自动重试）→ 琥珀空心；
 // unread（一轮结束时没人订阅且未查看）→ 蓝；其余不显示。状态点变化通过 onChange 通知（置顶据此保持 / 开始计时）。
 import fs from 'node:fs';
@@ -97,7 +97,7 @@ export function sessionIndicators(f: {
 
 export class DotState {
   engineStatus: (id: string) => RunStatus | undefined = () => undefined;
-  /** 有待用户回应请求（提问 / 计划审阅）的会话 */
+  /** 有待用户回应请求（提问 / 意图确认）的会话 */
   private attention = new Set<string>();
   /** 本轮模型已答完、在等后台（委派 / 子代理 / 排队）的会话 */
   private waiting = new Set<string>();
@@ -202,7 +202,7 @@ export class DotState {
     return this.settle(id, before);
   }
 
-  /** 会话是否有待用户回应的请求（提问 / 计划审阅）。返回 dot 是否有变化。 */
+  /** 会话是否有待用户回应的请求（提问 / 意图确认）。返回 dot 是否有变化。 */
   setAttention(id: string, on: boolean): boolean {
     const before = this.dot(id);
     if (on) this.attention.add(id);

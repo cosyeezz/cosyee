@@ -1,13 +1,10 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../../shared/planReply.js';
 import { fixture, mcp, prompt } from './common/fixture.js';
 import { Bridge } from './common/resources.js';
 
 const SKIP_DEFAULT = 'The user chose not to answer these questions. Continue with your best judgment.';
-const REVISE_EMPTY = 'The user did not approve the plan. Revise the plan, or ask the user what to change.';
-const REVISE_FILES_NOTE = '\n\nFiles referenced as @"path" (including pasted images) were attached by the user; read them with the Read tool.';
 
 async function mcpUrl(type: 'codex' | 'agy', f: Awaited<ReturnType<typeof fixture>>): Promise<string> {
   const wire = await f.wire();
@@ -19,59 +16,17 @@ async function mcpUrl(type: 'codex' | 'agy', f: Awaited<ReturnType<typeof fixtur
   return init!.params.mcpServers[0].url as string;
 }
 
-describe('Codex 与 Agy 的计划意见、跳过、批准与提问清洗', () => {
-  it.each(['codex', 'agy'] as const)('%s ExitPlanMode：修改意见（普通、带 @"路径"、空意见）、跳过、批准均回传 main 原文且批准说明只出现一次', async type => {
+describe('Codex 与 Agy 的旧工具拒绝与提问清洗', () => {
+  it.each(['codex', 'agy'] as const)('%s 旧工具立即返回错误，不建待答卡', async type => {
     const f = await fixture(type);
     const s = await f.start();
     const url = await mcpUrl(type, f);
     // 启动一个在途回合使 bridge.turnId 激活
     await s.prompt(prompt(type === 'codex' ? 'hold' : 'wait-model'));
-    await s.plan!(true);
-
-    // 1. 普通修改意见
-    const revisePlainCall = mcp(url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案一' } });
-    const req1 = await f.wait('request', 1);
-    expect(req1).toMatchObject({ kind: 'plan', plan: '方案一' });
-    expect(await s.reply(req1.requestId, { kind: 'revise', feedback: '先补单测再改实现' })).toEqual({ ok: true });
-    const res1 = await revisePlainCall;
-    expect(res1.isError).toBe(false);
-    expect(res1.content[0].text).toBe('The user did not approve the plan. Their feedback:\n先补单测再改实现');
-
-    // 2. 带 @"路径" 的修改意见
-    const reviseFileCall = mcp(url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案二' } });
-    const req2 = await f.wait('request', 2);
-    expect(await s.reply(req2.requestId, { kind: 'revise', feedback: '参考 @"docs/plan.md" 调整' })).toEqual({ ok: true });
-    const res2 = await reviseFileCall;
-    expect(res2.isError).toBe(false);
-    expect(res2.content[0].text).toBe(
-      'The user did not approve the plan. Their feedback:\n参考 @"docs/plan.md" 调整' + REVISE_FILES_NOTE,
-    );
-
-    // 3. 空/纯空白修改意见
-    const reviseEmptyCall = mcp(url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案三' } });
-    const req3 = await f.wait('request', 3);
-    expect(await s.reply(req3.requestId, { kind: 'revise', feedback: '   \n\t  ' })).toEqual({ ok: true });
-    const res3 = await reviseEmptyCall;
-    expect(res3.isError).toBe(false);
-    expect(res3.content[0].text).toBe(REVISE_EMPTY);
-
-    // 4. 跳过
-    const skipCall = mcp(url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: '方案四' } });
-    const req4 = await f.wait('request', 4);
-    expect(await s.reply(req4.requestId, { kind: 'skip' })).toEqual({ ok: true });
-    const res4 = await skipCall;
-    expect(res4.isError).toBe(false);
-    expect(res4.content[0].text).toBe(SKIP_DEFAULT);
-
-    // 5. 批准：回传 PLAN_APPROVED_NOTE 且仅出现一次，并切回 auto
-    const approveCall = mcp(url, 'tools/call', { name: 'ExitPlanMode', arguments: { plan: '最终方案' } });
-    const req5 = await f.wait('request', 5);
-    expect(await s.reply(req5.requestId, { kind: 'approve' })).toEqual({ ok: true });
-    const res5 = await approveCall;
-    expect(res5.isError).toBe(false);
-    expect(res5.content[0].text).toBe(PLAN_APPROVED_NOTE);
-    expect(res5.content[0].text.split(PLAN_APPROVED_NOTE).length - 1).toBe(1);
-    expect(f.events.filter(e => e.kind === 'settings').at(-1)?.data).toMatchObject({ permissionMode: 'auto' });
+    for (const name of ['EnterPlanMode', 'ExitPlanMode']) {
+      expect(await mcp(url, 'tools/call', { name, arguments: {} })).toMatchObject({ isError: true });
+    }
+    expect(f.events.some(e => e.kind === 'request')).toBe(false);
 
     await s.close();
   });

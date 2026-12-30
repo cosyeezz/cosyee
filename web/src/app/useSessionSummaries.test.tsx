@@ -61,10 +61,10 @@ describe('会话索引', () => {
   });
 
   it('千条重拉只替换变化的对象，单条更新不改编号顺序', () => {
-    const rows = Array.from({ length: 1000 }, (_, i) => ({ ...row, id: String(i), planHandoffs: [{ toolUseId: 't', to: 's' }] }));
+    const rows = Array.from({ length: 1000 }, (_, i) => ({ ...row, id: String(i), config: { model: 'm', effort: 'high' as const } }));
     const initial = replaceList(emptyIndex(), dir, rows, 1);
     const copy = structuredClone(rows);
-    copy[300].planHandoffs[0].to = 'next';
+    copy[300].config.model = 'next';
     const reloaded = replaceList(initial, dir, copy, 2);
     expect(project(reloaded, [dir]).filter((s, i) => s !== rows[i]).map(s => s.id)).toEqual(['300']);
     const next = updateSummary(reloaded, '800', { title: '改名' }, 3);

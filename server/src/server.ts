@@ -143,7 +143,7 @@ import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
 import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
-import { isSafeId, sessionEntry, setSessionEntry } from './engine/shared/pathIds.js';
+import { isSafeId } from './engine/shared/pathIds.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -182,7 +182,7 @@ import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
 import { fetchUsage, fetchVmQuota, fetchIsolatedClaudeQuota, quotaInfoToAgy, type VmQuotaBridge } from './usage.js';
 import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, fetchVmModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
-import { HttpError, MAX_PLAN_SESSIONS, StateStore, Workspaces } from './workspaces.js';
+import { HttpError, StateStore, Workspaces } from './workspaces.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
@@ -216,8 +216,6 @@ import { ensureHelloPlugin, helloWrapperPath } from './hello/skill.js';
 import { parsePerfLogConfig, startEventLoopMonitor } from './perfLog.js';
 import { TerminalManager } from './terminal/index.js';
 
-/** state.json 里计划记录的上限：每会话最多 20 条，总会话最多 2000 个（超出淘汰最旧） */
-const MAX_PLANS_PER_SESSION = 20;
 
 /** Pi 模型档位统一把 off 写成 none；保持声明顺序并去重 */
 function piEffortValue(effort: string): string {
@@ -685,34 +683,7 @@ async function assembleServer(
       kirocli: kirocliAccounts,
     }),
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
-    planOf: (id) => {
-      const list = sessionEntry(store.state.plans, id);
-      const origin = sessionStore.originOf(id);
-      const planOrigin = sessionStore.planOriginOf(id);
-      if ((!list || list.length === 0) && !origin) return null;
-      const last = list && list.length > 0 ? list[list.length - 1] : undefined;
-      const plan = last
-        ? {
-            status: last.status,
-            ...(last.toolUseId ? { toolUseId: last.toolUseId } : {}),
-            ...(last.handoffTo ? { handoffTo: last.handoffTo } : {}),
-            ...(last.auto ? { auto: true } : {}),
-            at: last.at,
-          }
-        : undefined;
-      const planHandoffs = list
-        ?.filter((r) => r.status === 'handoff' && r.toolUseId && r.handoffTo)
-        .map((r) => ({ toolUseId: r.toolUseId!, to: r.handoffTo! }));
-      const planFrom = planOrigin
-        ? { sessionId: planOrigin.sessionId, ...(planOrigin.toolUseId ? { toolUseId: planOrigin.toolUseId } : {}) }
-        : undefined;
-      return {
-        ...(plan ? { plan } : {}),
-        ...(planHandoffs && planHandoffs.length > 0 ? { planHandoffs } : {}),
-        ...(planFrom ? { planFrom } : {}),
-        ...(origin ? { origin } : {}),
-      };
-    },
+    originOf: (id) => sessionStore.originOf(id),
     persistentOf: (id) => manager.persistentTasks(id),
   });
   // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
@@ -1455,47 +1426,6 @@ async function assembleServer(
     getPendingRemoteTask: (conversationId) => {
       const hit = collabDb.getPendingOutTask(conversationId);
       return hit ? { peer: hit.task.peer, sessionId: hit.task.session_id } : null;
-    },
-    plans: {
-      upsert: (sessionId, rec) => {
-        const existing = sessionEntry(store.state.plans, sessionId) ?? [];
-        const next = existing.slice();
-        const idx = next.findIndex((r) => r.promptId === rec.promptId);
-        const clean = {
-          promptId: rec.promptId,
-          ...(rec.toolUseId ? { toolUseId: rec.toolUseId } : {}),
-          status: rec.status,
-          at: rec.at,
-          ...(rec.handoffTo ? { handoffTo: rec.handoffTo } : {}),
-          ...(rec.auto ? { auto: true } : {}),
-        };
-        if (idx >= 0) {
-          next[idx] = {
-            ...clean,
-            ...(!clean.toolUseId && next[idx]!.toolUseId ? { toolUseId: next[idx]!.toolUseId } : {}),
-          };
-        } else {
-          next.push(clean);
-          if (next.length > MAX_PLANS_PER_SESSION) next.splice(0, next.length - MAX_PLANS_PER_SESSION);
-        }
-        delete store.state.plans[sessionId]; // 重新插入，保持最近使用在末尾
-        setSessionEntry(store.state.plans, sessionId, next);
-        const keys = Object.keys(store.state.plans);
-        let excess = keys.length - MAX_PLAN_SESSIONS;
-        for (const k of keys) {
-          if (excess <= 0) break;
-          delete store.state.plans[k];
-          excess--;
-        }
-        store.save();
-      },
-      get: (sessionId, promptId) => sessionEntry(store.state.plans, sessionId)?.find((r) => r.promptId === promptId),
-      forget: (sessionId) => {
-        if (sessionEntry(store.state.plans, sessionId)) {
-          delete store.state.plans[sessionId];
-          store.save();
-        }
-      },
     },
     replies,
     sessionDefaults: () => store.state.defaults ?? null,

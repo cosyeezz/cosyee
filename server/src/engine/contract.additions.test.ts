@@ -93,8 +93,8 @@ describe('契约只增类型', () => {
   });
 
   it('新字段取值与旧定义一致且受限', () => {
-    const configure: ConfigureSession = { permissionMode: 'plan', ultracode: true };
-    expect(configure.permissionMode).toBe('plan');
+    const configure: ConfigureSession = { permissionMode: 'auto', ultracode: true };
+    expect(configure.permissionMode).toBe('auto');
     expectTypeOf<ConfigureSession['permissionMode']>().toEqualTypeOf<EngineSettings['permissionMode']>();
     expectTypeOf<NonNullable<ConfigureSession['permissionMode']>>().toEqualTypeOf<PermissionMode>();
     expectTypeOf<ConfigureSession['ultracode']>().toEqualTypeOf<SessionConfig['ultracode']>();
@@ -113,8 +113,8 @@ describe('契约只增类型', () => {
     expectTypeOf<Extract<ServerMsg, { t: 'status' }>['code']>().toEqualTypeOf<EngineErrorCode | undefined>();
     expectTypeOf<Extract<ServerMsg, { t: 'error'; sessionId: string }>['epoch']>().toEqualTypeOf<string | undefined>();
     expectTypeOf<Extract<ServerMsg, { t: 'error'; sessionId: string }>['seq']>().toEqualTypeOf<number | undefined>();
-    // @ts-expect-error permissionMode 仅 auto/plan
-    const badMode: ConfigureSession = { permissionMode: 'bypass' };
+    // @ts-expect-error permissionMode 仅 auto
+    const badMode: ConfigureSession = { permissionMode: 'plan' };
     // @ts-expect-error ultracode 只能 boolean
     const badUltra: ConfigureSession = { ultracode: 'yes' };
     // @ts-expect-error origin 取值受限
@@ -238,7 +238,7 @@ describe('RegistryOptions.onEvent', () => {
       }
     }, async (session) => {
       const request = (requestId: string) => session['receive']({
-        kind: 'request', data: { kind: 'plan', requestId, at: 1, plan: '计划' },
+        kind: 'request', data: { kind: 'question', requestId, at: 1, questions: [] },
       });
       reenter = () => request('c');
       session['receive']({ kind: 'turn.start', data: {
@@ -406,7 +406,7 @@ describe('RegistryOptions.onEvent', () => {
       } });
       if (kind === 'turn.end') {
         start();
-        session['receive']({ kind: 'request', data: { kind: 'plan', requestId: 'a', at: 1, plan: '计划' } });
+        session['receive']({ kind: 'request', data: { kind: 'question', requestId: 'a', at: 1, questions: [] } });
         seen.length = 0;
       }
       const { store, sessionId } = session;

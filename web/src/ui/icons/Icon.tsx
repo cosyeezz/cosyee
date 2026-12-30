@@ -33,8 +33,6 @@ export type IconName =
   | 'skill-on' | 'skill-manual' | 'skill-off' | 'wand' | 'undo' | 'lock'
   // 本地文件预览浮窗：终端、最大化 / 还原、刷新、自动换行、用外部应用打开、下载
   | 'terminal' | 'maximize' | 'window-restore' | 'refresh' | 'wrap' | 'open-external' | 'download'
-  // 权限模式：自动（闪电）/ 计划（清单）
-  | 'mode-auto' | 'mode-plan'
   // 内置浏览器：地球、后退 / 前进、抓取元素（准星）
   | 'globe' | 'arrow-left' | 'arrow-right' | 'pick'
   // 内置浏览器：远程手机唤起键盘、页签已暂停（手）
@@ -78,8 +76,8 @@ export type IconName =
   | 'waveform'
   // 自我优化：解决 bug、修复提交
   | 'bug' | 'commit'
-  // 计划标记；会话行的互动会话标记（两个对话气泡，线条版）
-  | 'plan' | 'talk'
+  // 会话行的互动会话标记（两个对话气泡，线条版）
+  | 'talk'
   // 工具图标补齐（原先落到 tool-generic 兜底的内置工具）
   | 'pulse' | 'shell-kill' | 'code' | 'schedule' | 'alarm' | 'bell' | 'inbox' | 'question' | 'feedback' | 'message'
   | 'flag' | 'file-send' | 'exit' | 'workflow' | 'cloud-up' | 'artifact' | 'database' | 'plug' | 'hourglass'
@@ -106,21 +104,6 @@ const hasDesign = (name: string): boolean =>
 const SIMPLE: Record<string, JSX.Element> = {
   plus: <path d="M8 3v10M3 8h10" />,
   minus: <path d="M3 8h10" />,
-  // 权限模式：自动 = 闪电；计划 = 带勾选行的清单
-  'mode-auto': <path d="M9 2L3.8 9h3.7L7 14l5.2-7H8.5z" />,
-  'mode-plan': (
-    <>
-      <rect x="2.6" y="2.6" width="10.8" height="10.8" rx="2.4" />
-      <path d="M5.4 6l.9.9 1.6-1.8M5.4 10.4l.9.9 1.6-1.8M9.6 6.2h1.6M9.6 10.6h1.6" />
-    </>
-  ),
-  // 计划标记：计划清单文档
-  plan: (
-    <>
-      <rect x="2.6" y="2.2" width="10.8" height="11.6" rx="2" />
-      <path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.6h3.2" />
-    </>
-  ),
   // 互动会话：左上气泡被右下气泡挡住的部分不画，两笔之间留出空隙
   talk: (
     <>

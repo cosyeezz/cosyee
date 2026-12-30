@@ -550,13 +550,11 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         sessionConfigs: Record<string, { model: string }>;
         unknownSessionConfigs?: Record<string, { model: string }>;
         forks: Record<string, { src: string }>;
-        planOrigins: Record<string, { sessionId: string }>;
         handoffOrigins: Record<string, { sessionId: string }>;
         sendOrigins: Record<string, { sessionId: string }>;
         sessionPeers?: Record<string, { machine: string }>;
         sessionCreatedBy?: Record<string, string>;
-        plans: Record<string, { id: string }[]>;
-        replies?: Record<string, Record<string, string[]>>;
+        replies: Record<string, Record<string, string[]>>;
         inflight: Record<string, { at: number }>;
         accounts: {
           list: unknown[];
@@ -592,9 +590,9 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         delete accounts.sessions[id];
         // 4. Object.assign（直接与宿主对象）
         Object.assign(s.forks, { [id]: { src: 'x' } });
-        Object.assign(s, { planOrigins: {} });
-        // 5. 数组变更（非属主写入 plans -> session-state 越界）
-        s.plans[id].push({ id: 'p1' });
+        Object.assign(s, { sessionCreatedBy: {} });
+        // 5. 数组变更（非属主写入 replies -> session-state 越界）
+        s.replies[id].messages.push('p1');
         // 6. 显式位置字段
         settings.placement.saved = 'wsl2';
         // 7. 旧消息表删除和普通插入也计为写入
@@ -634,7 +632,7 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         s.features = before;
         // 2. 纯读取 PersistedState 不应误报
         const x = s.sessionConfigs[id];
-        const keys = Object.keys(s.plans);
+        const keys = Object.keys(s.replies);
         // 3. 内存映射不是数据库写入
         const inputs = new Map<string, number>();
         inputs.set('a', 1);
@@ -666,8 +664,8 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
       'session-binding:sessionPeers',
       'session-binding:accounts.sessions',
       'session-binding:forks',
-      'session-binding:planOrigins',
-      'session-state:plans',
+      'session-binding:sessionCreatedBy',
+      'session-state:replies',
       'account-placement:FeatureSettings.placement.saved',
       'message-queue:sql:inputs',
       'session-binding:sql:sessions',
@@ -680,10 +678,10 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
     expect(posHits.filter(h => h.field === 'sql:inputs')).toHaveLength(4);
     expect(posHits.filter(h => h.field === 'file:queues/')).toHaveLength(2);
 
-    // 同一文件若作为 plans 的登记负责模块（server/src/server.ts），写 plans 不算越界
+    // 登记负责模块写 replies 不算越界
     const ownerHits: R5Hit[] = [];
-    scanR5InSourceFile(program.getSourceFile('/r5-positive.ts')!, 'server/src/server.ts', checker, ownerHits);
-    expect(ownerHits.some(h => h.fact === 'session-state' && h.field === 'plans')).toBe(false);
+    scanR5InSourceFile(program.getSourceFile('/r5-positive.ts')!, 'server/src/replies.ts', checker, ownerHits);
+    expect(ownerHits.some(h => h.fact === 'session-state' && h.field === 'replies')).toBe(false);
 
     // 反例文件零误报
     const negHits: R5Hit[] = [];
@@ -697,7 +695,6 @@ describe('架构扫描器规则夹具自测（内存源码，正例与反例）'
         sessionConfigs: Record<string, { model: string }>;
         forks: Record<string, { src: string }>;
         sessionProfiles: Record<string, string>;
-        plans: Record<string, { id: string }[]>;
         accounts: { list: unknown[]; active: string | null; sessions: Record<string, string> };
       }
       export type ToolProfileState = Pick<PersistedState, 'sessionProfiles'>;

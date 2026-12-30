@@ -117,7 +117,7 @@
 .cz-flow__zoom.is-shown { opacity: 1; visibility: visible; pointer-events: auto; transition-delay: 0s; }
 .cz-flow__zoom:hover { background: var(--bg-hover); color: var(--text); }
 :root[data-motion="reduce"] .cz-flow__zoom { transition: none; }
-/* 从上下文面板（花费图）跳过来：这一轮的用户消息短暂描一圈强调色；计划定位跳到工具行同样高亮 */
+/* 从上下文面板（花费图）跳过来：这一轮的用户消息短暂描一圈强调色；意图定位跳到工具行同样高亮 */
 .cz-flow__item.is-flash .cz-flow__bubble,
 .cz-flow__tool.is-flash,
 .cz-prompt-block.is-flash { animation: cz-flow-flash 1400ms var(--ease-out); }
@@ -409,47 +409,6 @@
 .cz-flow__row-split > .cz-flow__row-btn--grow { flex: 1 1 auto; min-width: 0; }
 .cz-flow__row-btn--lead { padding-right: var(--sp-1); }
 .cz-flow__row-split > .cz-flow__row-btn--tail { flex: 1 0 var(--sp-4); justify-content: flex-end; padding-left: var(--sp-2); }
-/* 计划转新会话执行的提醒：回合正文里的一行（不随展开区折叠），与状态行文字左对齐；标题省略，「打开」始终可见 */
-.cz-flow__plan-handoff {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-1);
-  min-width: 0;
-  padding-left: calc(20px + var(--sp-2));
-  font-size: var(--fs-sm);
-  color: var(--text-3);
-}
-.cz-flow__plan-handoff-label { flex: none; }
-.cz-flow__plan-handoff-title {
-  min-width: 0;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-2);
-}
-.cz-flow__plan-dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: var(--r-pill);
-}
-.cz-flow__plan-dot--running { background: var(--dot-running); }
-.cz-flow__plan-dot--waiting {
-  background: transparent;
-  border: 1.5px solid var(--dot-running);
-  box-sizing: border-box;
-}
-.cz-flow__plan-dot--unread { background: var(--dot-unread); }
-.cz-flow__plan-dot--attention { background: var(--dot-attention); }
-.cz-flow__plan-dot--error { background: var(--dot-error); }
-.cz-flow__plan-dot--retry {
-  background: transparent;
-  border: 1.5px solid var(--dot-retry);
-  box-sizing: border-box;
-}
-.cz-flow__plan-open { flex: none; font-size: var(--fs-sm); }
-.cz-flow__tool-name { font-family: var(--font-mono); }
 .cz-flow__tool-path {
   flex: 0 1 auto;
   min-width: 0;
@@ -1043,7 +1002,7 @@ button.cz-flow__diagram { cursor: zoom-in; }
   font-size: var(--fs-sm);
 }
 
-/* AskUserQuestion / ExitPlanMode 展开区 */
+/* AskUserQuestion 展开区 */
 .cz-flow__ask-q + .cz-flow__ask-q { margin-top: var(--sp-3); }
 .cz-flow__ask-title { font-size: var(--fs-sm); color: var(--text); font-weight: 600; }
 .cz-flow__ask-chip { margin-right: var(--sp-2); padding: 0 6px; font-size: 11px; font-weight: 400; line-height: 18px; border-radius: 9px; background: var(--bg-active); color: var(--text-3); }
@@ -1051,8 +1010,6 @@ button.cz-flow__diagram { cursor: zoom-in; }
 .cz-flow__ask-desc { color: var(--text-3); }
 .cz-flow__ask-opts li.is-picked { color: var(--accent); }
 .cz-flow__ask-ans { margin-top: 4px; font-size: var(--fs-xs); color: var(--accent); }
-.cz-flow__plan-status { margin-top: var(--sp-2); font-size: var(--fs-xs); color: var(--text-3); }
-.cz-flow__plan-status.is-no { color: var(--warn); }
 
 /* ---------- 交付文字下方的操作行（朗读 / 复制 / 分支） ---------- */
 .cz-flow__actions {

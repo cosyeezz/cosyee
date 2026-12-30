@@ -7,9 +7,9 @@ import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineR
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
 import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { ADAPTER_DECLARATIONS } from '../../declarations.js';
-import { effectivePolicy, planBridgeBlocked, toolAllowed } from '../../../resources/tools.js';
+import { effectivePolicy, toolAllowed } from '../../../resources/tools.js';
 import type { SessionSpec } from '../../../spec.js';
-import { cleanQuestions, formatCardReply } from '../../../shared/planReply.js';
+import { cleanQuestions, formatCardReply } from '../../../shared/questionReply.js';
 import type { Json } from './rpc.js';
 
 export type Emit = (event: DriverEvent) => void;
@@ -85,6 +85,7 @@ export function codexNativeHidden(policy: ToolPolicy, id: string): boolean {
 function bridgeTools(type: Family, resources: ResolvedResources, unattended?: boolean) {
   const policy = effectivePolicy(resources.tools, unattended);
   return resources.cosyeeTools.filter(t => {
+    if (t.name === 'EnterPlanMode' || t.name === 'ExitPlanMode') return false;
     const id = 'mcp__cosyee__' + t.name;
     const locked = isLockedTool(id, type);
     return !(type === 'agy' && t.name === 'AskUserQuestion') &&
@@ -230,9 +231,8 @@ export async function imageBlock(block: Extract<EngineContent, { type: 'image' }
   } catch { throw fault('INVALID_ARGUMENT', '图片不可读或超过 20 MiB'); }
 }
 
-type Card = { kind: 'question'; questions: Extract<EngineRequest, { kind: 'question' }>['questions'] } |
-  { kind: 'plan'; plan: string; planFilePath?: string };
-const eager = new Set(['Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'delegate', 'delegate_send',
+type Card = { kind: 'question'; questions: Extract<EngineRequest, { kind: 'question' }>['questions'] };
+const eager = new Set(['Skill', 'AskUserQuestion', 'delegate', 'delegate_send',
   'delegate_result', 'delegate_stop', 'request_compaction', 'confirm_intent', 'record_decision', 'session_send']);
 
 /** 只给引擎的结果钩子用，模型看不到也搜不到 */
@@ -256,7 +256,7 @@ export class Bridge {
   });
   private route = '/mcp/engine/' + randomBytes(32).toString('hex');
   private hookRoute = '/' + randomBytes(32).toString('hex');
-  private cards = new Map<string, { kind: Card['kind']; resolve: (reply: EngineReply) => void }>();
+  private cards = new Map<string, { resolve: (reply: EngineReply) => void }>();
   private controller = new AbortController();
   private seen = false;
   private resources: ResolvedResources;
@@ -265,9 +265,7 @@ export class Bridge {
   url = '';
   hookUrl = '';
   turnId?: string;
-  readOnly = false;
   hook?: (body: Json) => Promise<Json> | Json;
-  mode!: (on: boolean) => Promise<void>;
   /** 设置后对外提供结果钩子工具；返回截短版，null 表示用原结果 */
   shape?: (call: Json, signal: AbortSignal) => Promise<string | null>;
 
@@ -312,18 +310,16 @@ export class Bridge {
   }
   permits(name: string) {
     const t = this.current.find(t => t.name === name);
-    return !!t && this.boot.some(b => b.name === name) && !planBridgeBlocked(this.readOnly, t.category);
+    return !!t && this.boot.some(b => b.name === name);
   }
 
   ask(card: Card, toolUseId?: string): Promise<EngineReply> {
     if (!this.turnId || this.unattended || this.controller.signal.aborted) return Promise.resolve({ kind: 'skip' });
-    const cleaned: Card = card.kind === 'question'
-      ? { kind: 'question', questions: cleanQuestions(card.questions) }
-      : card;
-    if (cleaned.kind === 'question' && !cleaned.questions.length) return Promise.resolve({ kind: 'skip' });
+    const cleaned: Card = { kind: 'question', questions: cleanQuestions(card.questions) };
+    if (!cleaned.questions.length) return Promise.resolve({ kind: 'skip' });
     const requestId = randomUUID();
     return new Promise(resolve => {
-      this.cards.set(requestId, { kind: cleaned.kind, resolve });
+      this.cards.set(requestId, { resolve });
       this.emit({ kind: 'request', data: { ...cleaned, requestId, toolUseId, at: Date.now() } });
     });
   }
@@ -331,7 +327,7 @@ export class Bridge {
   async reply(requestId: string, reply: EngineReply): Promise<ReplyResult> {
     const card = this.cards.get(requestId);
     if (!card) return { ok: false, reason: 'stale' };
-    if (reply.kind !== 'skip' && (card.kind === 'plan') !== ['approve', 'revise'].includes(reply.kind)) return { ok: false, reason: 'invalid' };
+    if (reply.kind !== 'skip' && reply.kind !== 'answer') return { ok: false, reason: 'invalid' };
     this.cards.delete(requestId);
     this.emit({ kind: 'request.closed', data: { requestId, reason: 'answered' } });
     card.resolve(reply);
@@ -425,19 +421,10 @@ export class Bridge {
     }
     if (!this.turnId || !this.permits(name)) return result('工具已停用', true);
     const toolUseId = params._meta?.toolUseId;
-    if (name === 'EnterPlanMode') {
-      await this.mode(true);
-      return result('已进入计划模式');
-    }
-    if (name === 'ExitPlanMode' || name === 'AskUserQuestion') {
-      if (name === 'AskUserQuestion') {
-        const questions = cleanQuestions(args.questions);
-        if (!questions.length) return result('questions 不能为空', true);
-        const reply = await this.ask({ kind: 'question', questions }, toolUseId);
-        return result(formatCardReply(reply));
-      }
-      const reply = await this.ask({ kind: 'plan', plan: args.plan ?? '', planFilePath: args.planFilePath }, toolUseId);
-      if (reply.kind === 'approve') await this.mode(false);
+    if (name === 'AskUserQuestion') {
+      const questions = cleanQuestions(args.questions);
+      if (!questions.length) return result('questions 不能为空', true);
+      const reply = await this.ask({ kind: 'question', questions }, toolUseId);
       return result(formatCardReply(reply));
     }
     const value = await this.ctx.host.callTool({ name, args, sessionId: this.spec.sessionId, turnId: this.turnId, toolUseId },

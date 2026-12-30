@@ -3,10 +3,10 @@ import { beginSpan } from '../../observability/host.js';
 import {
   canonicalCosyeeToolName, engineTools, isHostBlockedTool, isLockedTool,
   type EngineToolActivity, type EngineToolMode, type EngineToolPermission,
-  type EngineToolStatus, type PermissionMode, type ToolDriverCapabilities,
+  type EngineToolStatus, type ToolDriverCapabilities,
 } from '@cosyee/shared';
 import { fault, type CosyeeToolResult, type CosyeeToolSpec } from '../contract.js';
-import { permittedInMode, toolAllowed, type PolicyView } from '../resources/tools.js';
+import { retiredTool, toolAllowed, type PolicyView } from '../resources/tools.js';
 
 export interface ToolScope {
   engine: 'claude' | 'pi';
@@ -28,7 +28,6 @@ export interface ToolAccess extends ToolScope {
   policy: PolicyView;
   subagent?: boolean;
   removedServers?: readonly string[];
-  permissionMode?: PermissionMode;
 }
 
 export interface ToolReceipt {
@@ -103,6 +102,7 @@ export class EngineTools {
     const items = new Map<string, ToolDefinition>();
     for (const d of definitions) {
       const id = definitionId(d);
+      if (retiredTool(id)) continue;
       if (items.has(id)) throw fault('CONFLICT', '存在重复的工具标识');
       if (!['resident', 'deferred', 'disabled'].includes(d.mode) || !['read', 'write', 'control'].includes(d.permission)
           || (d.source === 'mcp' && d.permission === 'control')
@@ -148,10 +148,6 @@ export class EngineTools {
   }
 
   private enabled(id: string, tool: ToolDefinition, a: ToolAccess, subagent = false) {
-    return permittedInMode(a.permissionMode, tool.permission) && this.allowedByPolicy(id, tool, a, subagent);
-  }
-
-  private allowedByPolicy(id: string, tool: ToolDefinition, a: ToolAccess, subagent = false) {
     return tool.mode !== 'disabled' && !((subagent || a.subagent) && tool.mainOnly)
       && !(tool.server && a.removedServers?.includes(tool.server))
       && !isHostBlockedTool(id, a.engine)
@@ -162,15 +158,12 @@ export class EngineTools {
   status(receipt: ToolReceipt = {}): EngineToolStatus[] {
     const a = this.access();
     return Array.from(this.items, ([id, d]) => {
-      const allowed = this.allowedByPolicy(id, d, a);
-      const blockedByPlan = allowed && !permittedInMode(a.permissionMode, d.permission);
-      const enabled = allowed && !blockedByPlan;
+      const enabled = this.enabled(id, d, a);
       const registered = receipt.registered?.has(id) ?? null;
       const visible = this.driver?.visibility === 'unknown' ? null : receipt.visible?.has(id) ?? null;
       return {
         id, name: d.name, source: d.source, server: d.server, category: d.category,
         enabled, permission: d.permission, mode: enabled ? d.mode : 'disabled',
-        ...(blockedByPlan && { blockedByPlan: true as const }),
         registered, visible, ...(!enabled && (registered || visible) && { inactive: true as const }),
         locked: isLockedTool(id, a.engine) ? '核心工具' : undefined,
       };

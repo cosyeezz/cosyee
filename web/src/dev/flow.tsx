@@ -288,7 +288,7 @@ const SETUP_DEMO: Record<SetupNeed, [label: string, reason: string]> = {
   install: ['没装 CLI', '没有安装 Codex CLI'],
 };
 const SETUP_PRESETS = SETUP_NEEDS.map(need => [`setup_${need}`, SETUP_DEMO[need][0]] as const);
-type PromptPreset = 'none' | 'stale-plan' | 'stale-question';
+type PromptPreset = 'none' | 'stale-question';
 
 function makeStopPreset(preset: StopPreset): StopInfo | null {
   const now = Date.now();
@@ -378,21 +378,6 @@ const DEMO_RESTART_QUEUE: QueueItem[] = [
   { id: 'dev-q-later', text: '顺便检查下类型定义是否完整', mode: 'later', at: Date.now() - 10_000 },
 ];
 
-const DEMO_STALE_PLAN: PendingPrompt = {
-  kind: 'plan',
-  id: 'dev-stale-plan',
-  at: Date.now() - 120_000,
-  stale: true,
-  planFilePath: 'C:/Users/me/.claude/plans/recovery-demo.md',
-  plan: [
-    '# 重启恢复改造计划',
-    '',
-    '1. 会话停止提示条支持倒计时刷新与重试进行态',
-    '2. 排队消息对排空暂存项显示「重启后发送」并支持撤回编辑',
-    '3. 重启后恢复的计划与问答卡片标注「重启前未确认」',
-  ].join('\n'),
-};
-
 const DEMO_STALE_QUESTION: PendingPrompt = {
   kind: 'question',
   id: 'dev-stale-question',
@@ -418,7 +403,7 @@ function initialRecoveryParams(): { stop: StopPreset; prompt: PromptPreset; queu
   const stop: StopPreset =
     s === 'none' || s === 'waiting' || s === 'rate_limit' || s === 'rate_limit_switch' || s === 'rate_limit_handoff' || s === 'quota_stopped' || s === 'retrying' || s === 'reconnected' || s === 'undelivered' || SETUP_PRESETS.some(([key]) => key === s) ? s as StopPreset : 'waiting';
   const prompt: PromptPreset =
-    p === 'none' || p === 'stale-plan' || p === 'stale-question' ? p : 'stale-plan';
+    p === 'none' || p === 'stale-question' ? p : 'none';
   const queue = q === '0' || q === 'false' ? false : true;
   return { stop, prompt, queue };
 }
@@ -470,7 +455,7 @@ export default function FlowDev() {
   }, [turns, stopInfo]);
 
   const prompts = useMemo<PendingPrompt[]>(
-    () => (promptPreset === 'stale-plan' ? [DEMO_STALE_PLAN] : promptPreset === 'stale-question' ? [DEMO_STALE_QUESTION] : []),
+    () => (promptPreset === 'stale-question' ? [DEMO_STALE_QUESTION] : []),
     [promptPreset],
   );
 
@@ -579,7 +564,7 @@ export default function FlowDev() {
     setTurns(initialTurns());
     setStopPreset('waiting');
     setStopInfo(makeStopPreset('waiting'));
-    setPromptPreset('stale-plan');
+    setPromptPreset('none');
     setQueue(DEMO_RESTART_QUEUE);
     setRecoveryLog('');
   };
@@ -676,14 +661,6 @@ export default function FlowDev() {
         <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
           <input
             type="checkbox"
-            checked={promptPreset === 'stale-plan'}
-            onChange={(e) => setPromptPreset(e.target.checked ? 'stale-plan' : 'none')}
-          />
-          stale 计划卡
-        </label>
-        <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-          <input
-            type="checkbox"
             checked={promptPreset === 'stale-question'}
             onChange={(e) => setPromptPreset(e.target.checked ? 'stale-question' : 'none')}
           />
@@ -773,8 +750,6 @@ export default function FlowDev() {
           ref={composerRef}
           sessionKey="dev-flow"
           running={false}
-          planReview={promptPreset === 'stale-plan'}
-          placeholder={promptPreset === 'stale-plan' ? '继续完善：说说计划哪里要改（Enter 发送）' : undefined}
           queue={queue}
           onQueueSendNow={(id) => {
             setQueue((list) => list.filter((q) => q.id !== id));
@@ -790,7 +765,6 @@ export default function FlowDev() {
           }}
           onSend={(text) => {
             setRecoveryLog(`已发送：${text.slice(0, 20)}`);
-            if (promptPreset === 'stale-plan') setPromptPreset('none');
           }}
           onInterrupt={() => setRecoveryLog('已中断')}
           pick={mockPick}

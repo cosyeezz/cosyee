@@ -11,8 +11,8 @@ import {
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
-import { cleanQuestions, formatCardReply } from '../../shared/planReply.js';
-import { effectivePolicy, planBridgeBlocked } from '../../resources/tools.js';
+import { cleanQuestions, formatCardReply } from '../../shared/questionReply.js';
+import { effectivePolicy } from '../../resources/tools.js';
 import { policyAllowed } from './policy.js';
 import { PrivateListener } from './privateListener.js';
 import { privatePipe, StdioRelay } from './stdio.js';
@@ -62,7 +62,7 @@ export function external(r: ResolvedResources) {
 }
 
 type Emit = (e: DriverEvent) => void;
-type Waiting = { kind: 'question' | 'plan'; finish: (value: string) => void };
+type Waiting = { finish: (value: string) => void };
 const answer = (text: string, isError = false): CosyeeToolResult => ({ content: [{ type: 'text', text }], isError });
 
 /** 同一位置上的 Pi 扩展和 ACP stdio MCP 只连私有管道，不开放 TCP 或向 CLI 传宿主凭据。 */
@@ -83,11 +83,10 @@ export class ToolBridge {
   tools: ResolvedResources['cosyeeTools'];
   readonly pipe: string;
   turnId?: string;
-  planning = false;
   seen?: (tools: string[], active: string[]) => void;
   /** 返回文字表示拒绝，并把原因告诉模型 */
   claimPiCompact?: (instructions: unknown, finish: boolean) => boolean;
-  gate?: (name: string, input: Json, readOnly?: boolean) => boolean | string;
+  gate?: (name: string, input: Json) => boolean | string;
   /** 工具结果交给模型前换成截短版；null 表示用原结果 */
   shape?: (output: Json, signal: AbortSignal) => Promise<string | null>;
 
@@ -100,6 +99,7 @@ export class ToolBridge {
   }
 
   permitted(name: string) {
+    if (name === 'EnterPlanMode' || name === 'ExitPlanMode') return false;
     const t = this.current.cosyeeTools.find(t => t.name === name);
     if (!t) return false;
     return policyAllowed(this.engine, this.policy, 'mcp__cosyee__' + name, t.category);
@@ -232,7 +232,7 @@ export class ToolBridge {
         catch { return reply(null); }
       }
       case 'gate': {
-        const verdict = this.gate?.(params.toolName, params.input, params.readOnly === true);
+        const verdict = this.gate?.(params.toolName, params.input);
         if (verdict === true && params.reminderV17 === true && piPipe(this) && this.turnId) {
           return reply({ reminderTurn: this.turnId });
         }
@@ -253,14 +253,11 @@ export class ToolBridge {
   private async invoke(call: CosyeeToolCall, cancel: AbortSignal): Promise<CosyeeToolResult> {
     const { name, args, toolUseId } = call;
     if (this.closed || !this.turnId || !this.permitted(name)) return answer('工具当前不可用', true);
-    if (this.tools.some(t => t.name === name && planBridgeBlocked(this.planning, t.category))) return answer('计划模式禁止执行', true);
-    if (name === 'EnterPlanMode') { this.plan(true); return answer('已进入计划模式'); }
-    if (name === 'AskUserQuestion' || name === 'ExitPlanMode') {
+    if (name === 'AskUserQuestion') {
       if (!this.s.spec.policy.interactive) return answer('无人值守', true);
       const requestId = randomUUID();
-      const kind = name === 'AskUserQuestion' ? 'question' : 'plan';
-      const questions = kind === 'question' ? cleanQuestions(args.questions) : [];
-      if (kind === 'question' && !questions.length) return answer('questions 不能为空', true);
+      const questions = cleanQuestions(args.questions);
+      if (!questions.length) return answer('questions 不能为空', true);
       return await new Promise<CosyeeToolResult>(resolve => {
         const finish = (text: string) => {
           this.waiting.delete(requestId);
@@ -271,26 +268,19 @@ export class ToolBridge {
           this.emit({ kind: 'request.closed', data: { requestId, reason: 'interrupted' } });
           finish('已取消');
         };
-        this.waiting.set(requestId, { kind, finish });
+        this.waiting.set(requestId, { finish });
         cancel.addEventListener('abort', aborted, { once: true });
         const base = { requestId, toolUseId, at: Date.now() };
-        this.emit({ kind: 'request', data: kind === 'question' ? { ...base, kind, questions }
-          : { ...base, kind, plan: String(args.plan ?? ''), planFilePath: typeof args.planFilePath === 'string' ? args.planFilePath : undefined } });
+        this.emit({ kind: 'request', data: { ...base, kind: 'question', questions } });
       });
     }
     return this.ctx.host.callTool(call, { signal: cancel });
   }
 
-  plan(on: boolean) {
-    this.planning = on;
-    this.emit({ kind: 'settings', data: { permissionMode: on ? 'plan' : 'auto' } });
-  }
-
   async reply(id: string, reply: EngineReply): Promise<ReplyResult> {
     const q = this.waiting.get(id);
     if (!q) return { ok: false, reason: 'stale' };
-    if (reply.kind !== 'skip' && (reply.kind === 'answer') !== (q.kind === 'question')) return { ok: false, reason: 'invalid' };
-    if (reply.kind === 'approve') this.plan(false);
+    if (reply.kind !== 'skip' && reply.kind !== 'answer') return { ok: false, reason: 'invalid' };
     q.finish(formatCardReply(reply));
     this.emit({ kind: 'request.closed', data: { requestId: id, reason: 'answered' } });
     return { ok: true };

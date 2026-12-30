@@ -18,7 +18,7 @@ export function appDelegateContext(init: RunnerInit, parent: SessionConfig): Del
   const def = resolveRoute(cfg, '', deps);
   const agents = agentScope(init);
   return {
-    cwd: init.cwd, agents, account: init.account, readOnly: parent.permissionMode === 'plan',
+    cwd: init.cwd, agents, account: init.account,
     backend: def?.backend ?? unavailableDelegateBackend(delegateAvailability(cfg, deps).reason ?? '没有可用的委派路线'),
     backendFor: deps.backendFor, routeDeps: deps,
     maxRuns: init.accountMaxRuns ? (family, id) =>

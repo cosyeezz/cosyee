@@ -133,7 +133,7 @@ export abstract class Session implements DriverSession {
     this.timer.unref();
   }
   protected activity() {
-    if (!this.interrupted && this.turn && !this.bridge.planning) {
+    if (!this.interrupted && this.turn) {
       this.watch(this.tools.size ? 1_800_000 : 600_000, () => this.crash(fault('TIMEOUT', '引擎长时间没有输出').error));
     }
   }
@@ -270,10 +270,6 @@ export abstract class Session implements DriverSession {
   }
 
   protected hasGate() { return false; }
-  async plan(on: boolean) {
-    if (!this.spec.spec.policy.interactive || !this.bridge.tools.some(t => t.category === 'plan')) throw fault('UNSUPPORTED', '计划工具不可用');
-    this.bridge.plan(on);
-  }
   reply(id: string, value: EngineReply) { return this.bridge.reply(id, value); }
 
   close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void> {

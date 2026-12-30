@@ -425,7 +425,6 @@ it.each(['并发', '到期'] as const)('Pi 排空%s后普通关闭无需再等�
   const { f, start, spec, driver, exits } = await setup('pi');
   spec.resources.cosyeeTools = cosyeeTools;
   const s = await start();
-  await s.plan(true);
   const c = f.child;
   c.send({ type: 'agent_start' });
   const stop = vi.spyOn(c.process, 'stop');
@@ -752,7 +751,6 @@ it('Pi 排空时限只结束等待，迟到回合自然结束后继续归还', a
   const { start, spec, f, returned, exits } = await setup('pi');
   spec.resources.cosyeeTools = cosyeeTools;
   const s = await start();
-  await s.plan(true);
   const c = f.child;
   c.send({ type: 'agent_start' });
   const stop = vi.spyOn(c.process, 'stop');

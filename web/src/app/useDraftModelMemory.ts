@@ -158,7 +158,7 @@ export function fitConfigToModels(config: SessionConfig, src: ModelSource, fallb
   return { ...config, model: first.id, effort: fitMainEffort(activeEngine, config.effort, first.id, src.list) };
 }
 
-/** 切到某账号时的配置：有记忆选回记忆的模型与强度（权限模式、Ultracode 等保持），再按可选模型兜底（同 fitConfigToModels） */
+/** 切到某账号时的配置：有记忆选回记忆的模型与强度（保留 Ultracode），再按可选模型兜底（同 fitConfigToModels） */
 export function configForAccount(
   config: SessionConfig,
   memory: SessionConfig | undefined,
@@ -222,7 +222,7 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
             pending.current = { engine, model: c.model, effort: c.effort };
           }
           return c.model || c.engine !== engine
-            ? { engine, model: '', effort: initialEffort(engine), permissionMode: c.permissionMode }
+            ? { engine, model: '', effort: initialEffort(engine) }
             : c;
         });
         applied.current = null;
@@ -256,7 +256,7 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
         const model = match ?? (follows ? list.find(m => m.isDefault) : undefined) ?? first;
         const effort = fitMainEffort(engine, dynamic || match ? preferredEffort : undefined, model.value, list);
         if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-        return { engine, model: model.value, effort, permissionMode: c.permissionMode };
+        return { engine, model: model.value, effort };
       });
       return;
     }

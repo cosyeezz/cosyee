@@ -7,7 +7,7 @@ import { fault, notSent, type DriverCompactOptions, type DriverContext, type Dri
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
-import { effectivePolicy, externalReadOnly, planBridgeBlocked } from '../../resources/tools.js';
+import { effectivePolicy } from '../../resources/tools.js';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
@@ -20,7 +20,6 @@ import {
   type PiCapabilityMap,
 } from './levels.js';
 import { identityEnv } from '../codex/common/resources.js';
-import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { connectPiReminder } from '../../shared/piReminder.js';
 import { runtimeExtension } from './extension.js';
@@ -120,6 +119,7 @@ export class PiSession extends Session {
   protected override hasGate() { return true; }
 
   private permitted(name: string) {
+    if (name === 'EnterPlanMode' || name === 'ExitPlanMode') return false;
     const policy = effectivePolicy(this.resources.tools, !this.sessionSpec.policy.interactive);
     const tool = this.resources.cosyeeTools.find(t => t.name === name);
     if (tool) return policyAllowed('pi', policy, 'mcp__cosyee__' + name, tool.category);
@@ -173,14 +173,7 @@ export class PiSession extends Session {
       const search = path.join(path.dirname(bin), 'extensions', 'tool-search', 'index.js');
       if (await access(search).then(() => true, () => false)) args.push('-e', search);
     }
-    this.bridge.gate = (name, input, readOnly) => {
-      if (!this.permitted(name)) return false;
-      if (!this.bridge.planning) return true;
-      if (name.startsWith('mcp__')) return externalReadOnly(readOnly) || PLAN_MCP_DENIED;
-      if (native[name] === 'edit') return false;
-      if (native[name] === 'shell') return /^(ls|pwd|git status|git diff)(\s+[\w./-]+)*$/.test(input?.command);
-      return !this.resources.cosyeeTools.some(t => t.name === name && planBridgeBlocked(true, t.category));
-    };
+    this.bridge.gate = name => this.permitted(name);
     this.bridge.shape = async ({ toolName, toolCallId, isError, text }, signal) => {
       if (!this.bridge.permitted('tool_result_search') || typeof text !== 'string') return null;
       const own = this.bridge.tools.some(t => t.name === toolName);

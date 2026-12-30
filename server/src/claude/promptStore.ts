@@ -1,21 +1,21 @@
-// 主会话待回应请求（AskUserQuestion / ExitPlanMode）与待送达一次性提示（pendingNotes）持久化：
+// 主会话待回应请求（AskUserQuestion）与待送达一次性提示（pendingNotes）持久化：
 // 每会话一个文件 <state目录>/prompts/<sessionId>.json，内容 { prompts, notes }。
-// 使用 writeJsonAtomicSync 同步原子落盘，prompts 与 notes 均为空时删除文件，确保服务重启后待确认的计划 / 问答与待附送提示不丢。
+// 使用 writeJsonAtomicSync 同步原子落盘，prompts 与 notes 均为空时删除文件，确保服务重启后待确认的问答与待附送提示不丢。
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { PendingPrompt } from '@cosyee/shared';
-import { sanitizeQuestions } from '../engine/shared/planReply.js';
+import { sanitizeQuestions } from '../engine/shared/questionReply.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 
-export type PersistedPromptKind = 'plan' | 'question';
+export type PersistedPromptKind = 'question';
 
 export interface PersistedPrompt {
   id: string;
   kind: PersistedPromptKind;
   toolUseId?: string;
-  /** 工具原始输入（计划正文 / 计划文件路径 / 问题列表等原样保留） */
+  /** 工具原始输入（问题列表等原样保留） */
   input: Record<string, unknown>;
   createdAt: number;
 }
@@ -25,13 +25,14 @@ export interface PersistedPromptState {
   notes: string[];
 }
 
-const VALID_KINDS: readonly PersistedPromptKind[] = ['plan', 'question'];
+// 旧文件中的一次性批准提示不能作为下一轮的执行授权重放。
+const LEGACY_APPROVAL = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
 
 function sanitizePrompt(raw: unknown): PersistedPrompt | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (typeof r.id !== 'string' || !r.id) return null;
-  if (!VALID_KINDS.includes(r.kind as PersistedPromptKind)) return null;
+  if (r.kind !== 'question') return null;
   const input =
     r.input && typeof r.input === 'object' && !Array.isArray(r.input)
       ? ({ ...(r.input as Record<string, unknown>) })
@@ -40,7 +41,7 @@ function sanitizePrompt(raw: unknown): PersistedPrompt | null {
   const createdAt = typeof r.createdAt === 'number' && Number.isFinite(r.createdAt) ? r.createdAt : 0;
   return {
     id: r.id,
-    kind: r.kind as PersistedPromptKind,
+    kind: r.kind,
     ...(toolUseId ? { toolUseId } : {}),
     input,
     createdAt,
@@ -51,7 +52,7 @@ function sanitizeNotes(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
   for (const item of raw) {
-    if (typeof item !== 'string' || !item) continue;
+    if (typeof item !== 'string' || !item || item.trim() === LEGACY_APPROVAL) continue;
     if (!out.includes(item)) out.push(item);
   }
   return out;
@@ -91,17 +92,7 @@ export function toPendingPrompt(p: PersistedPrompt, opts?: { stale?: boolean }):
       ...stale,
     };
   }
-  const plan = typeof p.input.plan === 'string' ? p.input.plan : '';
-  const planFilePath = typeof p.input.planFilePath === 'string' ? p.input.planFilePath : undefined;
-  return {
-    kind: 'plan',
-    id: p.id,
-    ...toolUseId,
-    plan,
-    ...(planFilePath !== undefined ? { planFilePath } : {}),
-    at: p.createdAt,
-    ...stale,
-  };
+  return null;
 }
 
 export class PromptStore {
@@ -136,12 +127,36 @@ export class PromptStore {
     return out;
   }
 
+  /** 仅冷启动核对原始卡片，不改写文件，也不让上轮遗留卡阻止新轮续接。 */
+  hasRetiredPrompt(sessionId: string, since?: number): boolean {
+    if (!isSafeId(sessionId)) return false;
+    try {
+      const file = this.filePath(sessionId);
+      const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (!Array.isArray(raw?.prompts)) return true;
+      const cards = raw.prompts.filter((p: unknown) => p && typeof p === 'object' && 'kind' in p && p.kind === 'plan');
+      // 仅剩批准通知时以文件时间为界；有旧卡则优先使用卡片自身的时间。
+      if (!cards.length) return Array.isArray(raw.notes) &&
+        raw.notes.some((n: unknown) => typeof n === 'string' && n.trim() === LEGACY_APPROVAL) &&
+        (since === undefined || fs.statSync(file).mtimeMs >= since);
+      return cards.some((p: Record<string, unknown>) => {
+        if (since === undefined) return true;
+        const at = typeof p.createdAt === 'number' && p.createdAt > 0 ? p.createdAt : fs.statSync(file).mtimeMs;
+        return at >= since;
+      });
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+    }
+  }
+
   /** 恢复授权不能把坏文件当作无待答。界面读取仍沿用下面的容错路径。 */
   recoveryPrompts(sessionId: string) {
     if (!isSafeId(sessionId)) return [];
     try {
       const raw = JSON.parse(fs.readFileSync(this.filePath(sessionId), 'utf8'));
       if (!Array.isArray(raw?.prompts)) throw new SyntaxError('待答记录损坏');
+      // 仅忽略已退役的记录；损坏、未知或重复的问答仍拒绝自动恢复。
+      raw.prompts = raw.prompts.filter((p: unknown) => !(p && typeof p === 'object' && 'kind' in p && p.kind === 'plan'));
       const prompts = sanitizeState(raw).prompts;
       if (prompts.length !== raw.prompts.length) throw new SyntaxError('待答记录损坏');
       return prompts;

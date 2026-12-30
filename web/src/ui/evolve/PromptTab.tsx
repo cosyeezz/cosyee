@@ -20,7 +20,7 @@ export interface PromptTabProps {
   summary: EvolveSummary | null;
   rev: number;
   kick: number;
-  /** 主会话视图按这个会话的配置拼（计划模式、委派、跨机等）；没有时按默认配置 */
+  /** 主会话视图按这个会话的配置拼（委派、跨机等）；没有时按默认配置 */
   sessionId?: string | null;
   /** 打开时要选中的对象（属于本页时生效） */
   focusTarget?: string | null;

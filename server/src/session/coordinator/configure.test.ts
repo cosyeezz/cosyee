@@ -19,12 +19,12 @@ function fixture(facts: Held[] = []) {
 
 it.each<Held>(['turn', 'compact', 'native-compact', 'handoff', 'switch-account', 'drain', 'replace', { exclusive: '回退' }, 'unknown'])('单改权限不查账号模型，冷会话仅记下次启动配置：%j', async held => {
   const { p, config } = fixture([held]);
-  expect(await config.run('s', { permissionMode: 'plan' })).toMatchObject({ status: 'done', configured: {
-    fields: { permissionMode: { actual: 'plan', ok: true, effective: 'next-start' } },
+  expect(await config.run('s', { permissionMode: 'auto' })).toMatchObject({ status: 'done', configured: {
+    fields: { permissionMode: { actual: 'auto', ok: true, effective: 'next-start' } },
   } });
   expect(p.models).not.toHaveBeenCalled();
   expect(p.engine).not.toHaveBeenCalled();
-  expect(p.read('s')).toEqual({ model: 'sonnet', effort: 'medium', permissionMode: 'plan' });
+  expect(p.read('s')).toEqual({ model: 'sonnet', effort: 'medium', permissionMode: 'auto' });
 });
 
 it.each<Held>(['quota-compact', 'purge'])('多项占用取严：%s', async held => {

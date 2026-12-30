@@ -122,42 +122,8 @@
 }
 .cz-prompt__input::placeholder { color: var(--text-3); }
 
-.cz-prompt__plan {
-  max-height: 45vh;
-  overflow-y: auto;
-  padding: var(--sp-2) var(--sp-3);
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-}
-.cz-prompt__path { font-size: var(--fs-xs); color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-prompt__actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--sp-2); }
-/* 左侧提示：修改意见写在下方主输入框。按钮编成一组靠右；整组放不下时组内自己折行，不溢出卡片 */
 .cz-prompt__btns { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--sp-2); min-width: 0; max-width: 100%; margin-left: auto; }
-/* 已选账号：名字太长时省略，不把按钮组撑破 */
-.cz-prompt__btn--acct { max-width: 200px; overflow: hidden; text-overflow: ellipsis; }
-.cz-prompt__tip {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-}
-/* 进行中：按钮里转一个小圈（不跟随减少动态效果） */
-.cz-prompt__btn.is-busy { display: inline-flex; align-items: center; gap: 6px; }
-.cz-prompt__spin {
-  width: 11px;
-  height: 11px;
-  border: 1.5px solid currentColor;
-  border-right-color: transparent;
-  border-radius: 50%;
-  animation: cz-prompt-spin 700ms linear infinite, cz-prompt-fade 160ms var(--ease-out);
-}
-@keyframes cz-prompt-spin { to { transform: rotate(360deg); } }
-@keyframes cz-prompt-fade { from { opacity: 0; } }
-.cz-prompt__error { font-size: var(--fs-xs); color: var(--danger); animation: cz-prompt-fade 160ms var(--ease-out); }
 .cz-prompt__btn {
   padding: 5px var(--sp-4);
   border: 1px solid var(--border-strong);
@@ -188,7 +154,7 @@
 @keyframes cz-prompt-opt { from { opacity: 0; transform: translateY(6px); } }
 :root[data-motion="reduce"] :is(.cz-prompt, .cz-prompt__card, .cz-prompt__opt) { transition: none; animation: none; }
 
-/* ───── 倒计时（意图确认卡 / 计划卡） ───── */
+/* ───── 倒计时（压缩选择卡） ───── */
 .cz-prompt__count {
   margin-left: auto;
   display: inline-flex;
@@ -216,7 +182,6 @@
   transition: width 1s linear;
 }
 .cz-prompt__count.is-held { color: var(--text-2); }
-.cz-prompt__intent { max-height: 30vh; }
 .cz-prompt__compact-body {
   display: flex;
   align-items: baseline;

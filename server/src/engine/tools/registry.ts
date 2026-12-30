@@ -67,28 +67,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     bridgeOrder: 1,
   },
   {
-    name: 'EnterPlanMode',
-    canonicalName: 'EnterPlanMode',
-    permission: 'control',
-    mainOnly: false,
-    eager: true,
-    overridable: false,
-    bridgeSource: 'hosted',
-    bridgeDescription: '切换到只读计划模式，先拟定方案再执行',
-    bridgeOrder: 2,
-  },
-  {
-    name: 'ExitPlanMode',
-    canonicalName: 'ExitPlanMode',
-    permission: 'control',
-    mainOnly: false,
-    eager: true,
-    overridable: false,
-    bridgeSource: 'hosted',
-    bridgeDescription: '提交计划供用户审批并退出计划模式',
-    bridgeOrder: 3,
-  },
-  {
     name: 'AskUserQuestion',
     canonicalName: 'AskUserQuestion',
     permission: 'control',
@@ -344,7 +322,7 @@ export const DELEGATE_HOST_TOOL_CANONICAL_NAMES: readonly string[] = HOST_TOOLS
   .filter((t) => t.delegateGroup)
   .map((t) => t.canonicalName);
 
-/** 非 Claude 引擎下发的宿主套件工具名（Skill / 计划模式 / 问答卡） */
+/** 非 Claude 引擎下发的宿主套件工具名（Skill / 问答卡） */
 export const HOSTED_KIT_TOOL_NAMES: readonly string[] = HOST_TOOLS
   .filter((t) => t.bridgeSource === 'hosted')
   .map((t) => t.name);

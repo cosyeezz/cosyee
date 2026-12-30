@@ -6,7 +6,7 @@ import { Select } from '../kit/Select';
 import { StatusDot } from '../kit/StatusDot';
 
 const categoryNames = new Map(Object.entries({
-  ask:'提问', plan:'规划', shell:'终端', edit:'编辑', read:'读取', web:'网页', agent:'代理', task:'任务', other:'其它',
+  ask:'提问', shell:'终端', edit:'编辑', read:'读取', web:'网页', agent:'代理', task:'任务', other:'其它',
 }));
 const categoryName = (value:string) => categoryNames.get(value) ?? value;
 const kinds = { tool:'工具', skill:'技能' };
@@ -16,7 +16,7 @@ const routes = { native:'原生注册', sdk:'SDK MCP', host:'宿主接口', docu
 const permission = { read:'读取', write:'写入', control:'控制' };
 const modes: Record<CapabilityMode,string> = { resident:'常驻', deferred:'按需', manual:'仅手动', disabled:'禁用' };
 const restrictions: Record<CapabilityLimit,string> = {
-  disabled:'已禁用', manual:'只接受用户明确点名', plan:'计划模式不允许写入', scope:'作用域已变化',
+  disabled:'已禁用', manual:'只接受用户明确点名', scope:'作用域已变化',
   policy:'被上层策略限制', missing:'当前环境缺少资源', uncontrolled:'驱动自管，仅供查看',
   restart:'启动清单尚未生效', unconfirmed:'尚无完整回执', collision:'名称冲突，暂不提供',
 };

@@ -25,7 +25,7 @@ export interface IncomingMessage {
   source?: CosyeeUserEvent['source'];
   /** 本机受理的外部业务输入，重启后仍可在普通停止记录下投递。 */
   external?: boolean;
-  /** 无人值守消息：计划模式会话只在这一轮用自动权限 */
+  /** 无人值守消息不视为用户主动发送，不能解开导入暂扣 */
   auto?: true;
   /** 跨机消息的来源机器，本机不填 */
   machine?: string;

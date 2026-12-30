@@ -11,7 +11,6 @@ import { resolveSecretRequest } from '../../vault/mcp.js';
 import type { HostServices, ResourceRequest } from '../contract.js';
 import { testDriverStart, testResourceRequest } from '../testing/specFixture.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
-import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
 import { defaultCosyeeTools } from '../resources/catalog.js';
 import { definitions } from './appResources.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
@@ -25,7 +24,7 @@ function fixture(engine: AppToolContext['engine'] = 'codex', options?: AppToolOp
   mkdirSync(dir);
   const sessionId = 'synthetic';
   const c: AppToolContext = { engine, accountId: 'a', onNativeId: vi.fn(), init: {
-    sessionId, cwd, isNew: true, account: { id: 'a', dir }, config: { model: 'test', effort: 'medium', permissionMode: 'plan' },
+    sessionId, cwd, isNew: true, account: { id: 'a', dir }, config: { model: 'test', effort: 'medium', permissionMode: 'auto' },
     hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() },
     decisionStore: new DecisionStore(cwd), peerPrompt: () => 'synthetic-peer',
     sessionSend: vi.fn(async () => ({ ok: false as const, error: 'offline' })),
@@ -68,7 +67,7 @@ it.each(['codex', 'pi', 'agy', 'codebuddy', 'dsh'] as const)('uses live skill mo
   const resolved = await resources.resolve(r);
   expect(resolved.systemPrompt).toContain('synthetic-peer');
   const names = resolved.resources.cosyeeTools.map(t => t.name);
-  for (const name of ['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']) {
+  for (const name of ['Skill', 'AskUserQuestion']) {
     expect(names.filter(n => n === name)).toHaveLength(engine === 'agy' && name === 'AskUserQuestion' ? 0 : 1);
   }
   expect((await call('Skill', { skill: ' ' })).isError).toBe(true);
@@ -84,22 +83,12 @@ it.each(['codex', 'pi', 'agy', 'codebuddy', 'dsh'] as const)('uses live skill mo
   await expect(call('AskUserQuestion')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
-it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 系统提示里的计划流程与旧引擎口径一致', async engine => {
-  const { c, r, resources } = fixture(engine);
-  const planned = async (mode: 'auto' | 'plan' | undefined, deny: string[] = [], patch = {}) => {
-    c.config = () => ({ model: 'test', effort: 'medium', ...(mode && { permissionMode: mode }) }) as never;
-    c.deny = () => deny;
-    c.onPromptMode = vi.fn();
-    const { systemPrompt } = await resources.resolve(testResourceRequest({ ...r, ...patch }));
-    expect(c.onPromptMode).toHaveBeenLastCalledWith(mode);
-    return systemPrompt!.includes(WORK_PROMPT.planFormat);
-  };
-  // Agy 只在计划模式里讲，其他引擎看进入计划的工具是否可用。
-  expect(await planned('plan')).toBe(true);
-  expect(await planned('auto')).toBe(engine !== 'agy');
-  expect(await planned(undefined)).toBe(engine !== 'agy');
-  expect(await planned('auto', ['EnterPlanMode'])).toBe(false);
-  if (engine !== 'agy') expect(await planned('auto', [], { unattended: true })).toBe(false);
+it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 不登记计划工具或注入计划指令', async engine => {
+  const { r, resources, off } = fixture(engine);
+  const result = await resources.resolve(r);
+  expect(result.systemPrompt).not.toMatch(/EnterPlanMode|ExitPlanMode/);
+  expect(result.resources.cosyeeTools.map(t => t.name).filter(name => /^(Enter|Exit)PlanMode$/.test(name))).toEqual([]);
+  off();
 });
 
 it.each(['claude', 'codex', 'pi', 'agy'] as const)('removes interactive definitions and rejects direct %s calls when unattended', async engine => {
@@ -160,9 +149,7 @@ it('checks live restrictions before delivery and propagates failures without ret
   await expect(call('session_send')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   c.deny = () => [];
   await expect(call('session_send', {}, AbortSignal.abort())).rejects.toMatchObject({ code: 'CANCELLED' });
-  await expect(call('session_send')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(send).not.toHaveBeenCalled();
-  c.init.config.permissionMode = 'auto';
   await expect(call('session_send')).rejects.toThrow('fixture failure');
   expect(send).toHaveBeenCalledOnce();
   expect(send).toHaveBeenCalledWith('synthetic', {});
@@ -181,7 +168,7 @@ it.each(['claude', 'codex'] as const)('%s 普通 deny 为空时，纪要能力�
     const session = service.open({
       current: () => ({ engine, account: 'a', session: sessionId, project: cwd, environment: 'local' }),
       allowed: () => true, active: () => true, native: () => [], home: f.dir, modes: () => ({}),
-      plan: () => false, status: () => f.inspect(sessionId),
+      status: () => f.inspect(sessionId),
     });
     init.capabilities = session;
     const name = 'record_decision';
@@ -298,7 +285,7 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   expect((await resources.resolve(testResourceRequest({ ...r, ephemeral: true }))).systemPrompt).not.toContain('notes.md');
 });
 
-it('keeps decisions and compaction on the main thread and delegates read-only in plan mode', async () => {
+it('keeps decisions and compaction on the main thread and routes delegate calls', async () => {
   const { c, r, resources, call, callTool } = fixture();
   const request = vi.fn();
   c.init.decisions = createDecisionHost({ store: c.init.decisionStore!, onChange: () => c.init.hooks.onDecisions?.([]) });
@@ -316,7 +303,7 @@ it('keeps decisions and compaction on the main thread and delegates read-only in
   expect(request).toHaveBeenCalledOnce();
   expect(request).toHaveBeenCalledWith('summary');
   await call('delegate_agents');
-  expect(job).toHaveBeenCalledWith('delegate_agents', {}, expect.objectContaining({ readOnly: true }), '', expect.any(AbortSignal));
+  expect(job).toHaveBeenCalledWith('delegate_agents', {}, expect.objectContaining({ cwd: c.init.cwd }), '', expect.any(AbortSignal));
 });
 
 it.each(['codex', 'pi', 'agy'] as const)('gives parallel %s delegations distinct local controls when no native id is available', async engine => {
@@ -448,16 +435,15 @@ it('registers through the existing Claude SDK list, keeps discovery unknown and 
   f.off();
 });
 
-it('checks plan mode even for a known SDK definition and never retries on a tool error', async () => {
+it('checks live denial for a known SDK definition and never retries on a tool error', async () => {
   const activity = vi.fn();
   const f = fixture('claude', { activity });
-  let plan = true;
-  f.c.config = () => ({ ...f.c.init.config, permissionMode: plan ? 'plan' : 'auto' });
   const { run, sessionId } = await sdk(f);
+  f.c.deny = () => ['session_send'];
   expect(f.inspect(sessionId)?.tools.find(t => t.name === 'session_send')).toMatchObject({ enabled: false, mode: 'disabled' });
   expect(await run('session_send', {}, 'a')).toHaveProperty('error');
   expect(f.c.init.sessionSend).not.toHaveBeenCalled();
-  plan = false;
+  f.c.deny = () => [];
   expect(await run('session_send', {}, 'b')).toMatchObject({ result: { isError: true } });
   expect(f.c.init.sessionSend).toHaveBeenCalledOnce();
   expect(activity.mock.calls.map(([, e]) => e.phase)).toEqual(['denied', 'running', 'error']);
@@ -537,7 +523,7 @@ it('re-resolves the SDK policy without mutating it on a read and keeps other ses
   f.off();
 });
 
-it.each(['codex', 'claude'] as const)('blocks both hosted writes in %s plan mode before side effects', async engine => {
+it.each(['codex', 'claude'] as const)('blocks disabled hosted writes in %s before side effects', async engine => {
   const f = fixture(engine);
   const putItem = vi.fn((_id: string, data: { f: { title: string } }) =>
     ({ id: 'test', title: data.f.title, tags: [], types: ['note'], note: '' }));
@@ -551,11 +537,9 @@ it.each(['codex', 'claude'] as const)('blocks both hosted writes in %s plan mode
     expect(f.c.init.sessionSend).not.toHaveBeenCalled();
   };
   await f.resources.resolve(f.r);
+  f.c.deny = () => ['session_send', 'vault_save'];
   await rejectBoth();
-  f.c.config = () => ({ ...f.c.init.config, permissionMode: 'auto' });
-  await f.resources.resolve(testResourceRequest({ ...f.r, permissionMode: 'plan' }));
-  await rejectBoth();
-  await f.resources.resolve(f.r);
+  f.c.deny = () => [];
   await f.call('vault_save', { title: 'synthetic' });
   expect(putItem).toHaveBeenCalledOnce();
   await f.call('session_send');
@@ -580,7 +564,7 @@ it('does not replace an active policy after a failed or superseded resource refr
   f.off();
 });
 
-it.each(['policy', 'mode'] as const)('revokes active SDK calls on %s change before a driver refresh or restore', async source => {
+it('revokes active SDK calls on policy change before a driver refresh or restore', async () => {
   const activity = vi.fn();
   const f = fixture('claude', { activity });
   let finish!: () => void;
@@ -591,8 +575,7 @@ it.each(['policy', 'mode'] as const)('revokes active SDK calls on %s change befo
   const { run, sessionId } = await sdk(f);
   const result = run('session_send', {}, 'held');
   expect(deliver).toHaveBeenCalledOnce();
-  if (source === 'policy') f.c.deny = () => ['session_send'];
-  else f.c.init.config.permissionMode = 'plan';
+  f.c.deny = () => ['session_send'];
   f.refreshPermissions(sessionId, f.c);
   f.c.deny = () => [];
   f.c.init.config.permissionMode = 'auto';
@@ -652,7 +635,7 @@ it.each(['codex', 'pi'] as const)('does not import Claude account or project MCP
 it.each(['codex', 'pi'] as const)('isolates static agent names and enforces live permissions and disposal on the %s host', async engine => {
   const cwd = mkdtempSync(join(tmpdir(), 'cosyee-agent-host-'));
   const sessionId = 'S', accountId = 'A';
-  let plan = false, allowDelegate = true;
+  let allowDelegate = true;
   let tools!: ReturnType<typeof createAppTools>;
   const runtime = createLocalDualRuntime({
     database: join(cwd, 'registry.sqlite'),
@@ -663,7 +646,7 @@ it.each(['codex', 'pi'] as const)('isolates static agent names and enforces live
   const caps = new CapabilityService({ state: join(cwd, 'state') });
   const session = caps.open({ current: () => ({ engine, account: accountId, session: sessionId, project: cwd, environment: 'local' }),
     allowed: (_, name) => allowDelegate || !name.includes('delegate'), active: () => true, native: () => [],
-    home: cwd, modes: () => ({}), plan: () => plan, status: () => tools.inspect(sessionId) });
+    home: cwd, modes: () => ({}), status: () => tools.inspect(sessionId) });
   const dispatchDelegate = vi.fn(async () => ({ content: [] }));
   const ctx: AppToolContext = { engine, accountId, onNativeId: vi.fn(), intent: vi.fn(), init: { sessionId, cwd, isNew: true,
     account: { id: accountId, dir: cwd }, config: { model: 'm', effort: 'medium', permissionMode: 'auto' },
@@ -700,9 +683,6 @@ it.each(['codex', 'pi'] as const)('isolates static agent names and enforces live
       await expect(call(name)).rejects.toThrow('工具未获授权');
     }
     expect(dispatchDelegate).not.toHaveBeenCalled();
-    plan = true;
-    ctx.init.config.permissionMode = 'plan';
-    await expect(call('session_send', legacy)).rejects.toBeDefined();
     expect(ctx.init.sessionSend).toHaveBeenCalledTimes(1);
     release();
     await expect(call('session_send', legacy)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });

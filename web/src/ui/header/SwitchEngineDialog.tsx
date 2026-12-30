@@ -19,7 +19,7 @@ const failureText = {
   'efforts-unavailable': '无法读取思考程度', 'effort-invalid': '模型不支持所选思考程度', 'target-changed': '目标已变更，请重新确认',
 };
 const capabilityText: Record<OptionalCap, string> = {
-  steer: '插话', rewind: '回退', fork: '分叉', compact: '压缩', images: '图片', ask: '提问', plan: '计划模式',
+  steer: '插话', rewind: '回退', fork: '分叉', compact: '压缩', images: '图片', ask: '提问',
   effort: '思考强度', quota: '额度', login: '登录', subagents: '子代理', background: '后台任务',
 };
 

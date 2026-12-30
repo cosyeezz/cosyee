@@ -865,13 +865,6 @@ describe('HTTP 接口', () => {
       st.accounts.sessions[id] = 'acc-1';
       st.stops[id] = { kind: 'fatal', reason: 'boom', attempts: 0, state: 'stopped', at: 100 };
       st.inflight[id] = { cwd: wsDir, at: 100 };
-      st.plans[id] = [{
-        promptId: 'p1',
-        toolUseId: 'tu-1',
-        status: 'approved',
-        at: 100,
-      }];
-      st.planOrigins[id] = { sessionId: A, toolUseId: 'tu-1' };
       st.handoffOrigins[id] = { sessionId: A };
       st.sendOrigins[id] = { sessionId: A };
       st.sessionPeers = st.sessionPeers ?? {};
@@ -904,8 +897,6 @@ describe('HTTP 接口', () => {
       st.accounts.sessions,
       st.stops,
       st.inflight,
-      st.plans,
-      st.planOrigins,
       st.handoffOrigins,
       st.sendOrigins,
       st.sessionPeers!,
@@ -1010,7 +1001,7 @@ describe('HTTP 接口', () => {
       emptyBigFile,
       [
         JSON.stringify({ type: 'mode', mode: 'normal', pad: pad164k }),
-        JSON.stringify({ type: 'mode', mode: 'plan', pad: pad164k }),
+        JSON.stringify({ type: 'mode', mode: 'auto', pad: pad164k }),
       ].join('\n') + '\n',
     );
 

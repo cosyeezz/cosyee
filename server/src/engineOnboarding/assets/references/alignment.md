@@ -16,8 +16,6 @@
 | 插话 next | 当前轮再发 session/prompt | RPC steer | turn/steer | 前者等待多个请求完成，压缩中不可插话 |
 | 打断 | session/cancel，超时终止本会话进程 | RPC abort | turn/interrupt，5 秒无收尾关闭本会话进程 | 检查工具收尾和卡片取消，旧轮未停不并发派发 |
 | 排队与撤回 | 统一会话运行时调 ACP 驱动 | 统一会话运行时调 RPC 驱动 | 统一会话运行时调 app-server 驱动 | 核对 held、撤回和发送顺序，错误停止保留队列 |
-| 计划模式 | PreToolUse 和 ACP 权限检查 | 扩展 tool_call | 原生审批 + 宿主 tools/call gate | 共用 planReason，读通过、写拒绝 |
-| 方案卡 | ExitPlanMode 即时出卡（immediate），答复经隐藏续轮送达 | ExitPlanMode 等待答复（immediate: false），工具结果带回反馈 | ExitPlanMode 等待答复，工具结果带回 | `agy` 驳回后模型先结束当前轮，下一轮收到反馈再提交；pi 与 cc 一样在工具结果里带回 |
 | 意图确认卡 | confirm_intent 延后回注 | 等待结果 | 等待结果 | 测确认、修正、超时，按卡片 id 只结算一次 |
 | AskUserQuestion | 延后回注答案 | 等待答案 | 桥工具等待答案；原生 requestUserInput 也出卡 | 测单选和多选，先排除 disabledTools |
 | 编排 MCP | HTTP bare，按开始顺序关联委派进度 | 经宿主工具桥，直接传工具 id | HTTP bare，桥设 default_tools_approval_mode=approve | 测 delegate、结果、停止、session_send，检查并发归属与禁用工具 |

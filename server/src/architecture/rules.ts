@@ -80,7 +80,7 @@ export interface R5StateSessionFieldSpec {
  * state.json（`PersistedState` 及 `AccountsState`）中全部按会话编号索引的字段清单。
  * - 绑定、Claude 账号绑定、sessionConfigs、unknownSessionConfigs、forks、三种 origins、sessionPeers、sessionCreatedBy
  *   归 `server/src/session/store.ts`（fact: `session-binding`），反序列化新对象和落盘副本不改变活绑定。
- * - plans、replies、inflight、skillOptSessions、unread、pinned、autoPinned、deleted、sessionProfiles、stops
+ * - replies、inflight、skillOptSessions、unread、pinned、autoPinned、deleted、sessionProfiles、stops
  *   目前各只有一个业务写入模块（加 workspaces.ts 的 state.json 反序列化/清理），按现有负责模块登记（fact: `session-state`），
  *   其他模块若新增写入会立刻报错。
  */
@@ -115,13 +115,6 @@ export const R5_STATE_SESSION_FIELDS: readonly R5StateSessionFieldSpec[] = [
     allowedWriters: ['server/src/session/store.ts'],
   },
   {
-    path: 'planOrigins',
-    ownerType: 'PersistedState',
-    property: 'planOrigins',
-    fact: 'session-binding',
-    allowedWriters: ['server/src/session/store.ts'],
-  },
-  {
     path: 'handoffOrigins',
     ownerType: 'PersistedState',
     property: 'handoffOrigins',
@@ -150,13 +143,6 @@ export const R5_STATE_SESSION_FIELDS: readonly R5StateSessionFieldSpec[] = [
     allowedWriters: ['server/src/session/store.ts'],
   },
   // ---- 现有单写者按会话字段（session-state）----
-  {
-    path: 'plans',
-    ownerType: 'PersistedState',
-    property: 'plans',
-    fact: 'session-state',
-    allowedWriters: ['server/src/server.ts', 'server/src/workspaces.ts'],
-  },
   {
     path: 'replies',
     ownerType: 'PersistedState',

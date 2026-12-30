@@ -28,7 +28,7 @@ const CLAUDE_PREFIX = [
 ];
 
 const CLAUDE_ONESHOT_DISALLOWED =
-  'Read,Glob,Grep,LS,LSP,NotebookRead,Edit,Write,NotebookEdit,MultiEdit,ApplyPatch,Bash,PowerShell,BashOutput,KillShell,AskUserQuestion,EnterPlanMode,ExitPlanMode,Agent,Task,SendMessage,TeamCreate,TeamDelete,WebSearch,WebFetch,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop,TaskOutput,Monitor';
+  'EnterPlanMode,ExitPlanMode,Read,Glob,Grep,LS,LSP,NotebookRead,Edit,Write,NotebookEdit,MultiEdit,ApplyPatch,Bash,PowerShell,BashOutput,KillShell,AskUserQuestion,Agent,Task,SendMessage,TeamCreate,TeamDelete,WebSearch,WebFetch,TodoWrite,TaskCreate,TaskGet,TaskList,TaskUpdate,TaskStop,TaskOutput,Monitor';
 
 const CODEX_DISABLED_FEATURES = [
   '-c', 'features.computer_use=false',
@@ -207,6 +207,7 @@ const EXPECTED: Record<MatrixEngine, Record<MatrixMode, ExpectedCell>> = {
       defaultAccountId: 'acc-main',
       args: [
         ...CLAUDE_PREFIX,
+        '--disallowedTools', 'EnterPlanMode,ExitPlanMode',
         '--disable-slash-commands',
         '--session-id', '<UUID>',
         '--model', 'sonnet',
@@ -234,7 +235,7 @@ const EXPECTED: Record<MatrixEngine, Record<MatrixMode, ExpectedCell>> = {
       defaultAccountId: 'acc-delegate',
       args: [
         ...CLAUDE_PREFIX,
-        '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
+        '--disallowedTools', 'EnterPlanMode,ExitPlanMode,AskUserQuestion',
         '--disable-slash-commands',
         '--session-id', '<UUID>',
         '--model', 'sonnet',
@@ -263,7 +264,7 @@ const EXPECTED: Record<MatrixEngine, Record<MatrixMode, ExpectedCell>> = {
       defaultAccountId: 'acc-main',
       args: [
         ...CLAUDE_PREFIX,
-        '--disallowedTools', 'AskUserQuestion,EnterPlanMode,ExitPlanMode',
+        '--disallowedTools', 'EnterPlanMode,ExitPlanMode,AskUserQuestion',
         '--disable-slash-commands',
         '--session-id', '<UUID>',
         '--model', 'sonnet',

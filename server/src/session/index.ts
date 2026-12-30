@@ -6,7 +6,7 @@ import { SessionActivityService, type SessionActivityDeps } from '../activity.js
 import type { ServerMsg, PermissionMode, RunStatus, WaitingDetail, StopInfo, HandoffProgress, QueueItem, CompressionProgress, PendingPrompt, DelegateJobInfo } from '@cosyee/shared';
 import { EventNameIndex, stripEventImages } from '../engine/shared/history.js';
 import path from 'node:path';
-import type { CachePoint, PeerOrigin, PinKind, PlanBrief, PriceTable, ReplyMap, TranslationMap,
+import type { CachePoint, PeerOrigin, PinKind, PriceTable, ReplyMap, TranslationMap,
   SessionPhase, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SubagentCost } from '@cosyee/shared';
 import type { DelegateUsageRecord } from '../delegate/record.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
@@ -59,8 +59,7 @@ export interface SessionDeps {
   repliesOf?(id: string): ReplyMap;
   /** 会话保存的选中翻译译文（消息 id → 译文列表）；没有记录返回 {} */
   translationsOf?(id: string): TranslationMap;
-  /** 会话的计划摘要 / 转新会话记录 / 计划来源 */
-  planOf?(id: string): { plan?: PlanBrief; planHandoffs?: { toolUseId: string; to: string }[]; planFrom?: { sessionId: string; toolUseId?: string }; origin?: SessionSummary['origin'] } | null;
+  originOf?(id: string): SessionSummary['origin'];
   /** 会话正在运行的常驻后台任务数（不卡住一轮）；0 不带 */
   persistentOf?(id: string): number;
   /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
@@ -233,7 +232,7 @@ class SessionReader {
       pinned: this.deps.pinKind?.(id) ?? null,
       engine: this.deps.engineOf?.(id),
       ...this.configField(id),
-      ...this.planField(id),
+      ...this.originField(id),
       ...this.persistentField(id),
       ...this.peerField(id),
       ...this.createdByField(id),
@@ -255,15 +254,9 @@ class SessionReader {
     return scan?.talk || (!(batch && this.deps.talkSessions) && this.deps.hasTalk?.(id)) ? { talk: true } : {};
   }
 
-  private planField(id: string): Pick<SessionSummary, 'plan' | 'planHandoffs' | 'planFrom' | 'origin'> {
-    const info = this.deps.planOf?.(id);
-    if (!info) return {};
-    return {
-      ...(info.plan ? { plan: info.plan } : {}),
-      ...(info.planHandoffs && info.planHandoffs.length > 0 ? { planHandoffs: info.planHandoffs } : {}),
-      ...(info.planFrom ? { planFrom: info.planFrom } : {}),
-      ...(info.origin ? { origin: info.origin } : {}),
-    };
+  private originField(id: string): Pick<SessionSummary, 'origin'> {
+    const origin = this.deps.originOf?.(id);
+    return origin ? { origin } : {};
   }
 
   private persistentField(id: string): Pick<SessionSummary, 'persistent'> {
@@ -287,7 +280,7 @@ class SessionReader {
     ...(!deferAccount && this.accountField(id)),
     engine: this.deps.engineOf?.(id),
     ...this.configField(id, scan),
-    ...this.planField(id),
+    ...this.originField(id),
     ...this.persistentField(id),
     ...this.peerField(id),
     ...this.createdByField(id),

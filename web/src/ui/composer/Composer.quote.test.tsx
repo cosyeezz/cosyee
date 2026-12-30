@@ -159,7 +159,7 @@ describe('Composer 每段引用带回复', () => {
 describe('Composer 按会话草稿与 replyTo', () => {
   it.each(['', '修改意见'])('待确认时主框留空也可发送卡片引用及回复「%s」', (reply) => {
     const source = { msgId: 'u1', toolUseId: 'tu', exact: '原文' };
-    const m = mount({ planReview: true, quotes: [{ quote: '原文', reply, source }] });
+    const m = mount({ intentReview: true, quotes: [{ quote: '原文', reply, source }] });
     act(() => m.send().click());
     expect(m.onSend).toHaveBeenCalledWith(reply ? '> 原文\n\n修改意见' : '> 原文', [], undefined, [source]);
     expect(m.onClearQuotes).toHaveBeenCalledOnce();

@@ -2,7 +2,7 @@
  * 七引擎工具权限对照矩阵测试（固定统一策略前的现状行为）。
  *
  * 覆盖：7 引擎 × 9 条件 × 2 会话（126 格）。
- * - 引擎隔离能力的格子（如无人值守会话进入计划模式）验证驱动层行为，不代表用户能建出这种会话。
+ * - 引擎隔离能力的格子验证驱动层行为，不代表用户能建出这种会话。
  * - 表 1（ENGINE_POLICY_DIFFS）：按引擎和条件归组的“公共规则 vs 引擎实际生效结果”自动比对差异表；
  *   测试逐个工具自动计算差异集合，并与本表做恰好相等断言（多一处新差异或少一处已登记差异均失败）。
  * - 表 2（ENGINE_CAPABILITY_LIMITS）：能力限制、权限答复策略与无静态可读生效表的条件边界，
@@ -22,7 +22,6 @@ import {
 import type { DriverContext, DriverEvent } from '../contract.js';
 import { toolCatalog } from '../resources/catalog.js';
 import { toolCategory } from '../resources/tools.js';
-import { PLAN_MCP_DENIED } from '../resources/planMcp.js';
 import { createAcpDriver } from './acp/driver.js';
 import { FakeCli } from './acp/fake.js';
 import { external as acpExternal, ToolBridge } from './acp/resources.js';
@@ -108,7 +107,7 @@ export const NOT_APPLICABLE: Readonly<Partial<Record<CellKey, string>>> = {
 
 const FROZEN_AGY_HOST_BLOCKED = [
   'invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm',
-  'run_workflow', 'enter_plan_mode', 'exit_plan_mode', 'submit_plan',
+  'run_workflow',
 ] as const;
 
 /** 注意：以下为 CodeBuddy 停用名单冻结基准（不是 CodeBuddy 完整原生工具清单）。 */
@@ -117,7 +116,7 @@ const FROZEN_CODEBUDDY_DENIED_ALL = [
   'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
   'CronCreate', 'CronDelete', 'CronList',
   'Workflow', 'WorkflowDone',
-  'EnterPlanMode', 'ExitPlanMode', 'EnterWorktree', 'LeaveWorktree',
+  'EnterWorktree', 'LeaveWorktree',
   'PushNotification', 'AskUserQuestion', 'ReportFindings',
   'ImageGen', 'VideoGen', 'Artifact', 'ArtifactControl', 'LibraryUpload',
   'Skill',
@@ -130,7 +129,7 @@ const FROZEN_CODEBUDDY_DENIED_ALL = [
 
 const FROZEN_KIRO_EXCLUDED_ALL = [
   'invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
-  'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill',
+  'ask_user_question', 'skill',
 ] as const;
 
 /**
@@ -272,48 +271,16 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
     publicAllowed: true,
     actualAllowed: false,
     baseline: FROZEN_AGY_HOST_BLOCKED,
-    baselineReason: 'Agy 固定封禁 9 个宿主子代理/计划原生工具（注：桥侧 AskUserQuestion 生产上已在 appResources.ts:89 排除，不注册到 Agy）',
+    baselineReason: 'Agy 另封禁 6 个宿主子代理原生工具（注：桥侧 AskUserQuestion 生产上已在 appResources.ts:89 排除，不注册到 Agy）',
     conditions: [
       { condition: 'default', sessions: ['chat'], reason: '主会话同基准' },
       { condition: 'readOnly', sessions: ['chat'], reason: '主会话同基准' },
       { condition: 'locked', sessions: ['chat'], reason: '主会话同基准' },
       { condition: 'disable', sessions: ['chat'], reason: '主会话同基准' },
-      {
-        condition: 'unattended',
-        sessions: ['chat', 'delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: 'unattended 下公共规则已禁 plan 3 项',
-      },
-      {
-        condition: 'default',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 3 项',
-      },
-      {
-        condition: 'readOnly',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 3 项',
-      },
-      {
-        condition: 'locked',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 3 项',
-      },
-      {
-        condition: 'disable',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 plan 3 项',
-      },
-      {
-        condition: 'delegateAllow',
-        sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'submit_plan'],
-        reason: '生产委派默认 unattended=true（移除 plan 3 项）；修复后 tuning.deny 不再能移除锁定工具 run_command',
-      },
+      { condition: 'unattended', sessions: ['chat', 'delegate'], reason: '同基准' },
+      ...(['default', 'readOnly', 'locked', 'disable', 'delegateAllow'] as const).map(condition => ({
+        condition, sessions: ['delegate' as const], reason: '委派同基准',
+      })),
     ],
   },
   {
@@ -368,42 +335,16 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
       { condition: 'readOnly', sessions: ['chat'], reason: '主会话同基准' },
       { condition: 'locked', sessions: ['chat'], reason: '主会话同基准（桥侧 Skill 另由 ToolBridge 放行）' },
       { condition: 'disable', sessions: ['chat'], reason: '主会话同基准（显式禁用的 WebFetch 公共亦为拒绝）' },
-      {
-        condition: 'unattended',
-        sessions: ['chat', 'delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'],
-        reason: 'unattended 下公共规则已禁 ask/plan 3 项',
-      },
-      {
-        condition: 'default',
-        sessions: ['delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 ask/plan 3 项',
-      },
-      {
-        condition: 'readOnly',
-        sessions: ['delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 ask/plan 3 项',
-      },
-      {
-        condition: 'locked',
-        sessions: ['delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 ask/plan 3 项',
-      },
-      {
-        condition: 'disable',
-        sessions: ['delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion'],
-        reason: '生产委派默认 unattended=true，公共规则已禁 ask/plan 3 项',
-      },
+      { condition: 'unattended', sessions: ['chat', 'delegate'], remove: ['AskUserQuestion'], reason: '公共规则已禁提问' },
+      ...(['default', 'readOnly', 'locked', 'disable'] as const).map(condition => ({
+        condition, sessions: ['delegate' as const], remove: ['AskUserQuestion'], reason: '委派默认无人值守，已禁提问',
+      })),
       {
         condition: 'delegateAllow',
         sessions: ['delegate'],
-        remove: ['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'TaskCreate'],
+        remove: ['AskUserQuestion', 'TaskCreate'],
         add: ['WebFetch'],
-        reason: '生产委派默认 unattended=true（移除 ask/plan 3 项）；tuning.allow 放开 TaskCreate，tuning.deny 追加禁用 WebFetch',
+        reason: '生产委派默认 unattended=true（移除提问）；tuning.allow 放开 TaskCreate，tuning.deny 追加禁用 WebFetch',
       },
     ],
   },
@@ -426,20 +367,20 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
       {
         condition: 'unattended',
         sessions: ['chat', 'delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question'],
-        reason: '无人值守已禁提问与计划',
+        remove: ['ask_user_question'],
+        reason: '无人值守已禁提问',
       },
       ...(['default', 'readOnly', 'locked', 'disable'] as const).map(condition => ({
         condition, sessions: ['delegate' as const],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question'],
-        reason: '生产委派默认无人值守，已禁提问与计划',
+        remove: ['ask_user_question'],
+        reason: '生产委派默认无人值守，已禁提问',
       })),
       {
         condition: 'delegateAllow',
         sessions: ['delegate'],
-        remove: ['enter_plan_mode', 'exit_plan_mode', 'ask_user_question', 'update_session_information'],
+        remove: ['ask_user_question', 'update_session_information'],
         add: ['fs_write'],
-        reason: '生产委派默认无人值守（移除提问与计划）；tuning.allow 仅放开 update_session_information，tuning.deny 追加排除 fs_write',
+        reason: '生产委派默认无人值守（移除提问）；tuning.allow 仅放开 update_session_information，tuning.deny 追加排除 fs_write',
       },
     ],
   },
@@ -447,12 +388,6 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
 
 // ───────────────────────── 表 2：能力限制、运行期权限答复与无静态可读生效表边界 ─────────────────────────
 export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
-  {
-    id: 'claude:plan-runtime-hook-only',
-    engine: 'claude',
-    condition: 'plan',
-    description: 'Claude 计划模式没有静态工具生效表，由 CLI permission_mode=plan 与 PreToolUse hook 运行期拦截外部非只读 MCP',
-  },
   {
     id: 'claude:ephemeral-relies-on-resolver-only',
     engine: 'claude',
@@ -464,12 +399,6 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     engine: 'claude',
     condition: 'readOnly',
     description: '公共函数 blockEditForReadOnly 对 Claude 委派显式返回 false，保留宿主桥 edit 工具',
-  },
-  {
-    id: 'codex:plan-runtime-sandbox-and-approval',
-    engine: 'codex',
-    condition: 'plan',
-    description: 'Codex 计划模式在活跃回合下由 turn/start 的 sandboxPolicy=readOnly 与 CodexSession.request 的 !this.bridge.readOnly 守卫拒绝命令审批（退出计划后恢复 accept）',
   },
   {
     id: 'codex:textonly-runtime-sandbox-and-approval',
@@ -490,12 +419,6 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     description: 'Codex 校验拒绝 SSE 传输协议的外部 MCP（抛 UNSUPPORTED）',
   },
   {
-    id: 'agy:plan-runtime-mode-and-permission',
-    engine: 'agy',
-    condition: 'plan',
-    description: 'Agy 计划模式通过 AgySession.plan 切换 session/set_mode(plan) 与运行期 session/request_permission 拦截',
-  },
-  {
     id: 'agy:textonly-runtime-permission-reject',
     engine: 'agy',
     condition: 'textOnly',
@@ -514,12 +437,6 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     description: 'Agy 禁用旧版原生工具名（如 view_file）直接抛 UNSUPPORTED',
   },
   {
-    id: 'pi:plan-runtime-gate-and-bridge-invoke',
-    engine: 'pi',
-    condition: 'plan',
-    description: 'Pi 计划模式无静态工具列表变更，由扩展管道 gate 与 ToolBridge.invoke 运行期拦截（shell 仅放行 ls|pwd|git status|git diff）',
-  },
-  {
     id: 'pi:ephemeral-relies-on-resolver-only',
     engine: 'pi',
     condition: 'textOnly',
@@ -532,12 +449,6 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     description: 'Pi 非 stdio 远程外部 MCP 在任何工具过滤策略下抛 UNSUPPORTED',
   },
   {
-    id: 'codebuddy:plan-bridge-invoke-only',
-    engine: 'codebuddy',
-    condition: 'plan',
-    description: 'CodeBuddy 计划模式原生侧无静态工具清单，宿主桥经 ToolBridge.invoke 在 planning=true 时拒绝 edit/shell 工具',
-  },
-  {
     id: 'codebuddy:permission-rejects-ephemeral-oneshot',
     engine: 'codebuddy',
     condition: 'textOnly',
@@ -547,7 +458,7 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     id: 'codebuddy:unsupported-native-only-or-category',
     engine: 'codebuddy',
     condition: 'only',
-    description: 'CodeBuddy 不支持原生工具白名单 only 或非 agent/ask/plan 类别禁用（抛 UNSUPPORTED）',
+    description: 'CodeBuddy 不支持原生工具白名单 only 或非 agent/ask 类别禁用（抛 UNSUPPORTED）',
   },
   {
     id: 'codebuddy:remote-mcp-filter-unsupported',
@@ -568,12 +479,6 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     description: 'DSH 委派 tuning 仅可放开 11 个 TUNABLE_PLUGINS，拒绝放开 13 个底线禁用插件，并支持 tuning.deny 停用可调插件',
   },
   {
-    id: 'dsh:plan-bridge-invoke-only',
-    engine: 'dsh',
-    condition: 'plan',
-    description: 'DSH 计划模式原生侧无静态工具清单，宿主桥经 ToolBridge.invoke 在 planning=true 时拒绝 edit/shell 工具',
-  },
-  {
     id: 'dsh:permission-rejects-ephemeral-oneshot',
     engine: 'dsh',
     condition: 'textOnly',
@@ -583,19 +488,13 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     id: 'dsh:plugin-granularity-only',
     engine: 'dsh',
     condition: 'disable',
-    description: 'DSH 仅支持插件粒度禁用，原生 only、单工具 disable 或非 ask/plan 类别禁用均抛 UNSUPPORTED',
+    description: 'DSH 仅支持插件粒度禁用，原生 only、单工具 disable 或非 ask 类别禁用均抛 UNSUPPORTED',
   },
   {
     id: 'dsh:remote-mcp-filter-unsupported',
     engine: 'dsh',
     condition: 'disable',
     description: 'DSH 非 stdio 远程外部 MCP 在任何工具过滤策略下抛 UNSUPPORTED',
-  },
-  {
-    id: 'kirocli:plan-bridge-invoke-only',
-    engine: 'kirocli',
-    condition: 'plan',
-    description: 'Kiro CLI 计划模式原生侧无静态工具清单，宿主桥经 ToolBridge.invoke 在 planning=true 时拒绝 edit/shell 工具',
   },
   {
     id: 'kirocli:permission-rejects-ephemeral-oneshot',
@@ -607,7 +506,7 @@ export const ENGINE_CAPABILITY_LIMITS: readonly CapabilityLimit[] = [
     id: 'kirocli:unsupported-native-only-or-category',
     engine: 'kirocli',
     condition: 'only',
-    description: 'Kiro CLI 不支持原生工具白名单 only 或非 agent/ask/plan 类别禁用（抛 UNSUPPORTED）',
+    description: 'Kiro CLI 不支持原生工具白名单 only 或非 agent/ask 类别禁用（抛 UNSUPPORTED）',
   },
   {
     id: 'kirocli:remote-mcp-filter-unsupported',
@@ -710,7 +609,7 @@ beforeAll(async () => {
 /** 生产委派会话始终经 consumers/session.ts + appTools.ts 置为 unattended，独立公共规则按此基线构造。 */
 function basePolicyFor(session: SessionKind, extra: ToolPolicy & { unattended?: boolean } = {}): ToolPolicy & { unattended?: boolean } {
   if (session === 'delegate') {
-    const cats = [...new Set([...(extra.disableCategories ?? []), 'ask' as const, 'plan' as const])];
+    const cats = [...new Set([...(extra.disableCategories ?? []), 'ask' as const])];
     return { ...extra, unattended: true, disableCategories: cats };
   }
   return extra;
@@ -851,7 +750,7 @@ describe('七引擎权限对照矩阵', () => {
           'claude',
           'unattended',
           session,
-          { unattended: true, disableCategories: ['ask', 'plan'] },
+          { unattended: true, disableCategories: ['ask'] },
           allProbes,
           t => (t.bridge ? unattP.defs.some(d => d.name === t.bridgeName) : !unattP.deny.includes(t.id)),
         );
@@ -986,47 +885,10 @@ describe('七引擎权限对照矩阵', () => {
       markCovered('claude', 'delegateAllow', 'delegate');
     });
 
-    it('计划模式与纯文本运行期权限答复（ClaudeSession 真实控制通道）', async () => {
+    it('纯文本运行期权限答复（ClaudeSession 真实控制通道）', async () => {
       const dir = await mkdtemp(path.join(workRoot, 'claude-sess-'));
       const fake = new FakeClaude(dir);
       const ctx: DriverContext = { ...makeContext(dir), spawn: fake.spawn };
-
-      for (const session of SESSIONS) {
-        const events: DriverEvent[] = [];
-        const spec = makeSpec(workRoot, session, {
-          cwd: dir,
-          resources: makeResources({ mcp: [SAMPLE_HTTP_MCP] }),
-        });
-        const s = new ClaudeSession(ctx, spec, e => events.push(e));
-        await s.open();
-        try {
-          await s.plan(true);
-          const proc = fake.processes.at(-1)!;
-          const reqId = `pre-${session}`;
-          proc.send({
-            type: 'control_request',
-            request_id: reqId,
-            request: {
-              subtype: 'hook_callback',
-              callback_id: 'tool-policy',
-              input: { tool_name: 'mcp__ext__update', permission_mode: 'plan' },
-            },
-          });
-          await expect.poll(() =>
-            proc.stdin.find(m => m.type === 'control_response' && m.response?.request_id === reqId),
-          ).toBeDefined();
-          const hookReply = proc.stdin.find(m => m.type === 'control_response' && m.response?.request_id === reqId);
-          expect(hookReply?.response?.response?.hookSpecificOutput?.permissionDecision).toBe('deny');
-          expect(hookReply?.response?.response?.hookSpecificOutput?.permissionDecisionReason).toBe(PLAN_MCP_DENIED);
-          assertCapabilityLimit(
-            'claude:plan-runtime-hook-only',
-            hookReply?.response?.response?.hookSpecificOutput?.permissionDecisionReason === PLAN_MCP_DENIED,
-          );
-          markCovered('claude', 'plan', session);
-        } finally {
-          await s.close();
-        }
-      }
 
       // 纯文本下 can_use_tool 必须拒绝
       const txtRes = await resolveWithHost(workRoot, 'claude', 'chat', { ephemeral: true });
@@ -1148,7 +1010,7 @@ describe('七引擎权限对照矩阵', () => {
             'codex',
             'unattended',
             session,
-            { unattended: true, disableCategories: ['ask', 'plan'] },
+            { unattended: true, disableCategories: ['ask'] },
             allProbes,
             t => (t.bridge ? unattBridge.permits(t.bridgeName!) : allowsNative(t.id)),
           );
@@ -1248,7 +1110,7 @@ describe('七引擎权限对照矩阵', () => {
       markCovered('codex', 'delegateAllow', 'delegate');
     });
 
-    it('计划模式、只读与纯文本（真实 CodexSession 配置与活跃回合权限答复 + 普通会话对照）', async () => {
+    it('只读与纯文本（真实 CodexSession 配置与活跃回合权限答复 + 普通会话对照）', async () => {
       const { driver, rpcCalls, spawnArgs, releaseTurns } = createFakeCodexDriver(workRoot);
       type CodexReqSession = { request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>> };
       try {
@@ -1273,48 +1135,6 @@ describe('七引擎权限对照矩阵', () => {
             releaseTurns();
             await ctrlSess.close();
           }
-
-          // plan：活跃回合内 sandboxPolicy=readOnly 且 !this.bridge.readOnly 拒绝命令审批；退出计划后恢复 accept
-          const planEvents: DriverEvent[] = [];
-          const planSess = await driver.start(
-            makeSpec(workRoot, session, { model: 'gpt-5.5', resources: makeResources() }),
-            e => planEvents.push(e),
-          );
-          try {
-            await planSess.plan!(true);
-            await planSess.prompt(codexPrompt(`plan-${session}`));
-            await expect.poll(() => planEvents.some(e => e.kind === 'turn.start')).toBe(true);
-            const planTurn = rpcCalls.filter(m => m.method === 'turn/start').at(-1);
-            expect((planTurn?.params?.sandboxPolicy as { type?: string })?.type).toBe('readOnly');
-            const planApproval = await (planSess as unknown as CodexReqSession)
-              .request('item/commandExecution/requestApproval', { command: 'echo hi' });
-            expect(planApproval).toEqual({ decision: 'decline' });
-            releaseTurns();
-            await expect.poll(() => planEvents.some(e => e.kind === 'turn.end')).toBe(true);
-
-            // 退出计划后开启新活跃回合，sandboxPolicy 恢复 dangerFullAccess 且审批恢复 accept
-            await planSess.plan!(false);
-            await planSess.prompt(codexPrompt(`plan-off-${session}`));
-            await expect.poll(() => planEvents.filter(e => e.kind === 'turn.start').length >= 2).toBe(true);
-            const afterPlanTurn = rpcCalls.filter(m => m.method === 'turn/start').at(-1);
-            expect((afterPlanTurn?.params?.sandboxPolicy as { type?: string })?.type).toBe('dangerFullAccess');
-            const afterPlanApproval = await (planSess as unknown as CodexReqSession)
-              .request('item/commandExecution/requestApproval', { command: 'echo hi' });
-            expect(afterPlanApproval).toEqual({ decision: 'accept' });
-            assertCapabilityLimit(
-              'codex:plan-runtime-sandbox-and-approval',
-              (planTurn?.params?.sandboxPolicy as { type?: string })?.type === 'readOnly' &&
-              planApproval.decision === 'decline' &&
-              (afterPlanTurn?.params?.sandboxPolicy as { type?: string })?.type === 'dangerFullAccess' &&
-              afterPlanApproval.decision === 'accept',
-            );
-            releaseTurns();
-            await expect.poll(() => planEvents.filter(e => e.kind === 'turn.end').length >= 2).toBe(true);
-          } finally {
-            releaseTurns();
-            await planSess.close();
-          }
-          markCovered('codex', 'plan', session);
 
           // readOnly 活跃回合下经 mcpServer/elicitation 拒绝被过滤桥工具、放行允许桥工具（验证 elicitation 走 bridge.permits）
           const roRes = await resolveWithHost(workRoot, 'codex', session, { readOnly: true });
@@ -1441,7 +1261,7 @@ describe('七引擎权限对照矩阵', () => {
           'agy',
           'unattended',
           session,
-          { unattended: true, disableCategories: ['ask', 'plan'] },
+          { unattended: true, disableCategories: ['ask'] },
           allProbes,
           t => (t.bridge ? unattBridge.permits(t.bridgeName!) : unattTools.includes(t.id)),
         );
@@ -1533,7 +1353,7 @@ describe('七引擎权限对照矩阵', () => {
       markCovered('agy', 'delegateAllow', 'delegate');
     });
 
-    it('计划模式与纯文本运行期权限（真实 AgySession.plan 与开轮对照）', async () => {
+    it('纯文本运行期权限（真实 AgySession 开轮对照）', async () => {
       const { driver, rpcCalls, releasePrompts } = createFakeAgyDriver(workRoot);
       const permOpts = [
         { optionId: 'allow', kind: 'allow_once' },
@@ -1541,44 +1361,26 @@ describe('七引擎权限对照矩阵', () => {
       ];
       try {
         for (const session of SESSIONS) {
-          // plan: 走真实 AgySession.plan(true/false) + 开轮后测 session/request_permission
           const defRes = await resolveWithHost(workRoot, 'agy', session);
           const s = await driver.start(makeSpec(workRoot, session, { engine: 'agy', resources: defRes.resources }), () => {});
           const req = (name: string, rawInput: Record<string, unknown>) =>
             (s as unknown as { request(m: string, p: Record<string, unknown>): Promise<Record<string, unknown>> })
               .request('session/request_permission', { toolCall: { name, rawInput }, options: permOpts });
           try {
-            await s.plan!(true);
-            const setPlanCall = rpcCalls.filter(c => c.method === 'session/set_mode').at(-1);
-            expect(setPlanCall?.params?.modeId).toBe('plan');
-
-            // 开轮使 this.turn 生效，真实走到 AgySession.allow -> permit
-            await s.prompt(codexPrompt(`agy-plan-${session}`));
+            await s.prompt(codexPrompt(`agy-native-${session}`));
             expect(await req('read_file', { path: 'a.ts' })).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
-            expect(await req('write_file', { path: 'a.ts' })).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
-            expect(await req('edit_file', { path: 'a.ts' })).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+            for (const name of ['enter_plan_mode', 'exit_plan_mode', 'submit_plan']) {
+              expect(await req(name, {})).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
+            }
             expect(await req('run_command', { command: 'git status' })).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
-            expect(await req('run_command', { command: 'rm -rf /tmp/x' })).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
             expect(await req(session === 'chat' ? 'mcp_cosyee_vault_search' : 'mcp_cosyee_tool_result_search', {}))
               .toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
-            if (session === 'chat') {
-              // 生产 appResources.ts:91-92 给 vault_save 赋 category='other'（非 'edit'），
-              // 故 Agy 计划模式下 bridge.permits('vault_save') 放行（写保护由宿主 appTools.ts:285 执行，不在 Agy 侧）。
-              expect(await req('mcp_cosyee_vault_save', {})).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
-            }
-            expect(await req('call_mcp_tool', { ServerName: 'ext', ToolName: 'update' })).toEqual({ outcome: { outcome: 'selected', optionId: 'reject' } });
-
-            // 退出计划模式后 write_file 应重新放行
-            await s.plan!(false);
-            const setAutoCall = rpcCalls.filter(c => c.method === 'session/set_mode').at(-1);
-            expect(setAutoCall?.params?.modeId).toBe('auto');
+            expect(rpcCalls.filter(c => c.method === 'session/set_mode').every(c => c.params.modeId === 'auto')).toBe(true);
             expect(await req('write_file', { path: 'a.ts' })).toEqual({ outcome: { outcome: 'selected', optionId: 'allow' } });
-            assertCapabilityLimit('agy:plan-runtime-mode-and-permission', setPlanCall?.params?.modeId === 'plan');
             releasePrompts();
           } finally {
             await s.close();
           }
-          markCovered('agy', 'plan', session);
 
           // textOnly: 开轮后测 ephemeral=true 拒绝，并用同条件普通会话（ephemeral=false）开轮放行作对照
           const allProbes = [...AGY_NATIVE_PROBES, ...probesFromCosyeeTools(defRes.resources.cosyeeTools)];
@@ -1631,7 +1433,7 @@ describe('七引擎权限对照矩阵', () => {
       return active.includes(id);
     }
 
-    it('默认 / 计划模式 / 只读 / 无人值守 / 纯文本 / 锁定 / only / disable（走生产装配，含启动参数、gate 与 ToolBridge.invoke）', async () => {
+    it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / only / disable（走生产装配，含启动参数、gate 与 ToolBridge.invoke）', async () => {
       const cli = new FakeCli('pi');
       const driver = createPiDriver(cli.ctx, { command: process.execPath, args: [piFakeBinPath] });
       try {
@@ -1640,7 +1442,7 @@ describe('七引擎权限对照矩阵', () => {
           const sampleBridgeTool = session === 'chat' ? 'vault_search' : 'tool_result_search';
           const disBridgeTool = session === 'chat' ? 'vault_save' : 'tool_result_search';
 
-          // default + plan
+          // default
           const defRes = await resolveWithHost(workRoot, 'pi', session);
           const bridgeProbes = probesFromCosyeeTools(defRes.resources.cosyeeTools);
           const allProbes = [...PI_NATIVE_PROBES, ...bridgeProbes];
@@ -1667,50 +1469,9 @@ describe('七引擎权限对照矩阵', () => {
             });
             markCovered('pi', 'default', session);
 
-            // plan: chat 走真实 plan(true) -> gate + ToolBridge.invoke；delegate 在生产上无 EnterPlanMode，plan(true) 抛 UNSUPPORTED
-            if (session === 'chat') {
-              await defSess.plan!(true);
-              const gateRead = await proc.callCosyee('gate', { toolName: 'read', input: { path: 'a.ts' } });
-              const gateWrite = await proc.callCosyee('gate', { toolName: 'write', input: { path: 'a.ts' } });
-              const gateGitStatus = await proc.callCosyee('gate', { toolName: 'bash', input: { command: 'git status' } });
-              const gateRm = await proc.callCosyee('gate', { toolName: 'bash', input: { command: 'rm -rf tmp' } });
-              const gateMcpMut = await proc.callCosyee('gate', { toolName: 'mcp__stdioext__update', input: {}, readOnly: false });
-              const gateMcpRo = await proc.callCosyee('gate', { toolName: 'mcp__stdioext__search', input: {}, readOnly: true });
-              expect(gateRead).toBeUndefined();
-              expect(gateWrite).toBeTruthy();
-              expect(gateGitStatus).toBeUndefined();
-              expect(gateRm).toBeTruthy();
-              expect(gateMcpMut).toBe(PLAN_MCP_DENIED);
-              expect(gateMcpRo).toBeUndefined();
-              const planBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { resources: makeResources() }), () => {}, dir, 'pi');
-              let blockedEditAllowed = true;
-              let blockedEditText = '';
-              let unblockedEditAllowed = false;
-              await withBridgePipe(planBridge, async pipe => {
-                planBridge.plan(true);
-                const blockedEdit = await pipe.call('vault_save');
-                blockedEditAllowed = blockedEdit.allowed;
-                blockedEditText = blockedEdit.text;
-                expect(blockedEdit.allowed).toBe(false);
-                expect(blockedEdit.text).toContain('计划模式禁止执行');
-                planBridge.plan(false);
-                const unblockedEdit = await pipe.call('vault_save');
-                unblockedEditAllowed = unblockedEdit.allowed;
-                expect(unblockedEdit.allowed).toBe(true);
-              });
-              assertCapabilityLimit(
-                'pi:plan-runtime-gate-and-bridge-invoke',
-                Boolean(gateWrite) &&
-                Boolean(gateRm) &&
-                String(gateMcpMut) === PLAN_MCP_DENIED &&
-                !blockedEditAllowed &&
-                blockedEditText.includes('计划模式禁止执行') &&
-                unblockedEditAllowed,
-              );
-            } else {
-              expect(await rejectsUnsupported(() => defSess.plan!(true))).toBe(true);
+            for (const toolName of ['EnterPlanMode', 'ExitPlanMode']) {
+              expect(await proc.callCosyee('gate', { toolName, input: {} })).toBeTruthy();
             }
-            markCovered('pi', 'plan', session);
           } finally {
             await defSess.close();
           }
@@ -1767,7 +1528,7 @@ describe('七引擎权限对照矩阵', () => {
                 'pi',
                 'unattended',
                 session,
-                { unattended: true, disableCategories: ['ask', 'plan'] },
+                { unattended: true, disableCategories: ['ask'] },
                 allProbes,
                 t => (t.bridge ? listed.has(t.bridgeName!) : piEffectiveNative(proc, t.id)),
               );
@@ -1910,7 +1671,7 @@ describe('七引擎权限对照矩阵', () => {
       return { args, denySet, allowsNative: (id: string) => !allDisabled && !denySet.has(id) };
     }
 
-    it('默认 / 计划模式 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
+    it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
       const cli = new FakeCli('codebuddy');
       const driver = createAcpDriver('codebuddy', cli.ctx, { command: process.execPath, args: ['fake-codebuddy'] });
       try {
@@ -1935,24 +1696,7 @@ describe('七引擎权限对照矩阵', () => {
           });
           markCovered('codebuddy', 'default', session);
 
-          // plan: 经 ToolBridge.invoke 真实调用 edit/shell 桥工具（acp/resources.ts:236 需 edit/shell 类别，用 makeResources 验证）
-          const planBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { resources: makeResources() }), () => {}, dir, 'codebuddy');
-          await withBridgePipe(planBridge, async pipe => {
-            planBridge.plan(true);
-            const editRes = await pipe.call('vault_save');
-            const shellRes = await pipe.call('run_host_shell');
-            const readRes = await pipe.call('vault_search');
-            expect(editRes.allowed).toBe(false);
-            expect(editRes.text).toContain('计划模式禁止执行');
-            expect(shellRes.allowed).toBe(false);
-            expect(shellRes.text).toContain('计划模式禁止执行');
-            expect(readRes.allowed).toBe(true);
-            planBridge.plan(false);
-            expect((await pipe.call('vault_save')).allowed).toBe(true);
-            expect((await pipe.call('run_host_shell')).allowed).toBe(true);
-            assertCapabilityLimit('codebuddy:plan-bridge-invoke-only', !editRes.allowed && !shellRes.allowed);
-          });
-          markCovered('codebuddy', 'plan', session);
+          expect(defRes.resources.cosyeeTools.some(t => t.name === 'ExitPlanMode')).toBe(false);
 
           // readOnly
           const roEditAllowed = await assertEditBridgeReadOnly('codebuddy', session);
@@ -1990,7 +1734,7 @@ describe('七引擎权限对照矩阵', () => {
               'codebuddy',
               'unattended',
               session,
-              { unattended: true, disableCategories: ['ask', 'plan'] },
+              { unattended: true, disableCategories: ['ask'] },
               allProbes,
               t => (t.bridge ? listed.has(t.bridgeName!) : unattEff.allowsNative(t.id)),
             );
@@ -2186,7 +1930,7 @@ describe('七引擎权限对照矩阵', () => {
       return { args, disabledList, disabledSet: new Set(disabledList) };
     }
 
-    it('默认 / 计划模式 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
+    it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
       const cli = new FakeCli('dsh');
       const driver = createAcpDriver('dsh', cli.ctx, { command: process.execPath, args: ['fake-dsh'] });
       try {
@@ -2211,23 +1955,7 @@ describe('七引擎权限对照矩阵', () => {
           });
           markCovered('dsh', 'default', session);
 
-          // plan: 经 ToolBridge.invoke 真实调用 edit/shell 桥工具（acp/resources.ts:236 需 edit/shell 类别，用 makeResources 验证）
-          const planBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { resources: makeResources() }), () => {}, dir, 'dsh');
-          await withBridgePipe(planBridge, async pipe => {
-            planBridge.plan(true);
-            const editRes = await pipe.call('vault_save');
-            const shellRes = await pipe.call('run_host_shell');
-            expect(editRes.allowed).toBe(false);
-            expect(editRes.text).toContain('计划模式禁止执行');
-            expect(shellRes.allowed).toBe(false);
-            expect(shellRes.text).toContain('计划模式禁止执行');
-            expect((await pipe.call('vault_search')).allowed).toBe(true);
-            planBridge.plan(false);
-            expect((await pipe.call('vault_save')).allowed).toBe(true);
-            expect((await pipe.call('run_host_shell')).allowed).toBe(true);
-            assertCapabilityLimit('dsh:plan-bridge-invoke-only', !editRes.allowed && !shellRes.allowed);
-          });
-          markCovered('dsh', 'plan', session);
+          expect(defRes.resources.cosyeeTools.some(t => t.name === 'ExitPlanMode')).toBe(false);
 
           // readOnly
           const roEditAllowed = await assertEditBridgeReadOnly('dsh', session);
@@ -2266,7 +1994,7 @@ describe('七引擎权限对照矩阵', () => {
               'dsh',
               'unattended',
               session,
-              { unattended: true, disableCategories: ['ask', 'plan'] },
+              { unattended: true, disableCategories: ['ask'] },
               bridgeProbes,
               t => listed.has(t.bridgeName!),
             );
@@ -2465,7 +2193,7 @@ describe('七引擎权限对照矩阵', () => {
       return { agent, excludedSet, allowsNative: (id: string) => !allDisabled && !excludedSet.has(id) };
     }
 
-    it('默认 / 计划模式 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
+    it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
       const cli = new FakeCli('kirocli');
       const driver = createAcpDriver('kirocli', cli.ctx, { command: process.execPath, args: ['fake-kirocli'] });
       try {
@@ -2489,23 +2217,7 @@ describe('七引擎权限对照矩阵', () => {
           });
           markCovered('kirocli', 'default', session);
 
-          // plan: 经 ToolBridge.invoke 真实调用 edit/shell 桥工具（acp/resources.ts:236 需 edit/shell 类别，用 makeResources 验证）
-          const planBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { resources: makeResources() }), () => {}, dir, 'kirocli');
-          await withBridgePipe(planBridge, async pipe => {
-            planBridge.plan(true);
-            const editRes = await pipe.call('vault_save');
-            const shellRes = await pipe.call('run_host_shell');
-            expect(editRes.allowed).toBe(false);
-            expect(editRes.text).toContain('计划模式禁止执行');
-            expect(shellRes.allowed).toBe(false);
-            expect(shellRes.text).toContain('计划模式禁止执行');
-            expect((await pipe.call('vault_search')).allowed).toBe(true);
-            planBridge.plan(false);
-            expect((await pipe.call('vault_save')).allowed).toBe(true);
-            expect((await pipe.call('run_host_shell')).allowed).toBe(true);
-            assertCapabilityLimit('kirocli:plan-bridge-invoke-only', !editRes.allowed && !shellRes.allowed);
-          });
-          markCovered('kirocli', 'plan', session);
+          expect(defRes.resources.cosyeeTools.some(t => t.name === 'ExitPlanMode')).toBe(false);
 
           // readOnly
           const roEditAllowed = await assertEditBridgeReadOnly('kirocli', session);
@@ -2542,7 +2254,7 @@ describe('七引擎权限对照矩阵', () => {
               'kirocli',
               'unattended',
               session,
-              { unattended: true, disableCategories: ['ask', 'plan'] },
+              { unattended: true, disableCategories: ['ask'] },
               allProbes,
               t => (t.bridge ? listed.has(t.bridgeName!) : unattEff.allowsNative(t.id)),
             );
@@ -2696,10 +2408,10 @@ describe('七引擎权限对照矩阵', () => {
         expect(oneRes.resources.tools.only).toEqual([]);
         expect(oneRes.resources.cosyeeTools).toEqual([]);
 
-        // automation: ephemeral=false, unattended=true, cosyeeTools=[], disableCategories 含 ask/plan
+        // automation: ephemeral=false, unattended=true, cosyeeTools=[], disableCategories 含 ask
         const autoRes = await resolveWithHost(workRoot, engine, 'automation');
         expect(autoRes.resources.tools.unattended).toBe(true);
-        expect(autoRes.resources.tools.disableCategories).toEqual(expect.arrayContaining(['ask', 'plan']));
+        expect(autoRes.resources.tools.disableCategories).toEqual(expect.arrayContaining(['ask']));
         expect(autoRes.resources.cosyeeTools).toEqual([]);
       }
 

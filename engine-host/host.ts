@@ -37,7 +37,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
   type Binding = { pending?: StartAttempt; session?: DriverSession; closing?: Promise<unknown> };
   const sessions = new Map<string, Binding>();
   const methods = ['prompt', 'steer', 'retract', 'interrupt', 'configure', 'reply', 'inventory', 'context',
-    'rewind', 'fork', 'compact', 'plan', 'stopBackground', 'close'] as const;
+    'rewind', 'fork', 'compact', 'stopBackground', 'close'] as const;
   const off = (['probe', 'models', 'quota', 'inventory', 'inspect', 'release'] as const).map(op =>
     link.handle('driver.' + op, async (args, { signal }) => {
       if (!driver[op]) throw fault('UNSUPPORTED', '驱动不支持该操作');

@@ -326,7 +326,6 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
     supported(history?.subagent && r.native);
     return history.subagent(r.native, r.cwd, p.toolUseId, (payload as { query?: object }).query ?? {});
   }
-  if (cap === 'plan' && r.unattended) throw fault('UNSUPPORTED', '无人答复会话不可进入计划模式');
   const discard = cap === 'rewind' ? p[DeliveryLane.rewindIds] ?? s.store.pending(s.sessionId, true).map(item => item.messageId) : [];
   const live = await s.start();
   switch (cap + '.' + op) {
@@ -336,9 +335,6 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
     case 'compact.start':
       supported(live.compact);
       await live.compact({ focus: p.focus, operationId: randomUUID() });
-      return {};
-    case 'plan.set':
-      await s.setPlan(live, p.on);
       return {};
     case 'rewind.apply': {
       if (!p.messageId) throw fault('INVALID_ARGUMENT', '缺少回退消息');

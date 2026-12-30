@@ -1,4 +1,4 @@
-/* 输入框上方的意图确认 / 计划审批操作条：一行倒计时 + 暂停 + 确认；顶沿 2px 细进度线 */
+/* 输入框上方的意图确认操作条：一行倒计时 + 暂停 + 确认；顶沿 2px 细进度线 */
 .cz-prompt-bar-wrap {
   container-type: inline-size;
   margin-bottom: var(--sp-2);

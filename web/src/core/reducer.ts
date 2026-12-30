@@ -80,7 +80,7 @@ export function prependHistory(
  * 不含 cosyee_user 但有开轮事件时（后台子代理 / 委派完成后 CLI 自动续轮）：续轮在实时里不开新轮、在历史里也并在
  * 最后一轮，且已落盘的部分历史里都有——既不能丢最后一轮（只有一轮的会话会整个变空、每重连一次少一轮），也不能再重放
  * （内容重复）：只把最后一轮重新打开为进行中，之后的实时事件接着往上加。调用方负责在拉历史之后再应用 replay。
- * 只有空闲时的零散事件（切权限模式带来的 system/status 等）照常应用到最后一轮。
+ * 只有空闲时的零散事件（system/status 等）照常应用到最后一轮。
  * 对同一份 replay 重复调用结果相同（断线重连安全）。
  */
 export function applyReplay(s: ConvState, events: unknown[], now: number = Date.now()): ConvState {

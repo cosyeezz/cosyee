@@ -88,13 +88,13 @@ describe('StateStore 账号切库', () => {
     expect(fs.existsSync(database + '.migrated')).toBe(true);
   });
 
-  it('旧 Agy max 只回落强度，保留模型和计划模式', async () => {
+  it('旧 Agy max 回落强度，保留模型并丢弃旧权限模式', async () => {
     const old = { engine: 'agy', model: 'gemini', effort: 'max' };
     put({ engineConfigs: { 'agy:a': old }, sessionConfigs: { sid: { ...old, permissionMode: 'plan' } } });
     const store = open();
     await store.load();
     expect(store.state.engineConfigs?.['agy:a']).toEqual({ ...old, effort: 'medium' });
-    expect(store.state.sessionConfigs.sid).toEqual({ ...old, effort: 'medium', permissionMode: 'plan' });
+    expect(store.state.sessionConfigs.sid).toEqual({ ...old, effort: 'medium' });
   });
 
   it('首次迁移与按 SQLite 账号重开都保留 Pi 动态档，其他引擎不接受 Pi 专属值', async () => {

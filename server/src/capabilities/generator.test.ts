@@ -101,7 +101,7 @@ describe('keyword generation uses only explicitly admitted one-shot routes',()=>
     const project=path.join(root,'project');
     fs.mkdirSync(project);
     const session=service.open({current:()=>({...f.scope,project}), home:root, active:()=>true, allowed:()=>true,
-      plan:()=>false, modes:()=>({}), native:()=>[]});
+      modes:()=>({}), native:()=>[]});
     const offer=(description:string)=>session.offer([{name:'vault_search',description,inputSchema:{type:'object'}}]);
     offer('搜索账号');
     expect(session.view().settings.allowAuxiliary).toBe(false);
@@ -134,7 +134,7 @@ function authorizedProject() {
   const project=path.join(root,'project');
   fs.mkdirSync(project);
   const session=service.open({current:()=>({...f.scope,project}),home:root,active:()=>true,allowed:()=>true,
-    plan:()=>false,modes:()=>({}),native:()=>[]});
+    modes:()=>({}),native:()=>[]});
   session.offer([{name:'vault_search',description:'查找登录账号',inputSchema:{type:'object'}}]);
   const allow=(value:boolean)=>{
     const v=session.view();

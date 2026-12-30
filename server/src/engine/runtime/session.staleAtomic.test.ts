@@ -31,12 +31,12 @@ const rejectCommit = `
   WHEN NEW.s='s' BEGIN INSERT INTO children VALUES(1); END;
 `;
 
-async function coldPlan(queued: string[] = []) {
+async function coldQuestion(queued: string[] = []) {
   const database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const old = fixture(true, { database });
   try {
     const s = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
-    old.script([{ kind: 'plan', plan: '原计划' }]);
+    old.script([{ kind: 'question', questions: [] }]);
     await s.send(msg('first'));
     for (const id of queued) await s.send(msg(id));
   } finally { await old.dispose(); }
@@ -44,7 +44,7 @@ async function coldPlan(queued: string[] = []) {
 }
 
 async function observe(mode: string) {
-  const database = await coldPlan();
+  const database = await coldQuestion();
   Error.stackTraceLimit = 24;
   const unhandled: string[] = [];
   const errors: string[] = [];
@@ -123,13 +123,13 @@ if (process.argv[2] === '--stale-probe') {
   process.stdout.write(JSON.stringify(await observe(process.argv[3])));
 } else {
   const { it, expect, vi } = await import('vitest');
-  it.each(['ok', 'abort', 'frame', 'commit'])('旧计划被新消息取代时，写入 %s 与开轮、撤卡和重放一致', mode => {
+  it.each(['ok', 'abort', 'frame', 'commit'])('旧提问被新消息取代时，写入 %s 与开轮、撤卡和重放一致', mode => {
     const output = execFileSync(process.execPath, [
       '--import', 'tsx', fileURLToPath(import.meta.url), '--stale-probe', mode,
     ], { encoding: 'utf8', windowsHide: true });
     const report: Awaited<ReturnType<typeof observe>> = JSON.parse(output);
     const { before, result, after, reported, failures, second, repeated, final, unhandled } = report;
-    expect(before.cards).toMatchObject([{ stale: true, kind: 'plan', plan: '原计划' }]);
+    expect(before.cards).toMatchObject([{ stale: true, kind: 'question', questions: [] }]);
     expect(before.turns).toHaveLength(1);
     expect(before.inflight).toEqual(before.turns);
     expect(before.disk).toEqual(before.record);
@@ -181,7 +181,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it('排队交付在 COMMIT 后才改流和 record，重入通知排在完整批次之后', async () => {
-    const database = await coldPlan(['q1']);
+    const database = await coldQuestion(['q1']);
     const db = new DatabaseSync(database);
     const events: string[] = [];
     let reenter: () => void = () => {};
@@ -231,7 +231,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it.each(['回执', '已接受退出'])('保存失败隔离%s和迟到帧，驱动只接收一次，下一轮可继续', async path => {
-    const database = await coldPlan();
+    const database = await coldQuestion();
     const db = new DatabaseSync(database);
     const events: EngineEvent[] = [];
     const f = fixture(true, { database, onEvent: (_, e) => events.push(e) });
@@ -258,7 +258,7 @@ if (process.argv[2] === '--stale-probe') {
           }
         }, async interrupt() { interrupted(); await live.interrupt(); } };
       };
-      if (path === '回执') f.script([{ kind: 'text', text: '孤儿输出' }, { kind: 'plan', plan: '孤儿计划' }]);
+      if (path === '回执') f.script([{ kind: 'text', text: '孤儿输出' }, { kind: 'question', questions: [] }]);
       const result = await s.send(msg('new-1'));
       if (path === '已接受退出') {
         oldEmit!({ kind: 'background', data: { tasks: [{ taskId: 'old', state: 'running' }] } });
@@ -278,13 +278,13 @@ if (process.argv[2] === '--stale-probe') {
       expect(s.store.seen('s', 'new-1')).toBe(true);
       expect(s.store.hasTurn('s', result.turnId!)).toBe(false);
       expect(s.record.requests).toEqual(s.store.get('s')?.requests);
-      expect(s.current.requests).toMatchObject([{ plan: '原计划', stale: true }]);
+      expect(s.current.requests).toMatchObject([{ kind: 'question', stale: true }]);
       const late = () => {
         const seq = s.stream.seq;
         oldEmit!({ kind: 'usage', data: { requestId: 'late', turnId: result.turnId, at: 1, scope: 'main',
           input: 3, output: 2, cacheRead: null, cacheWrite: null } });
         oldEmit!({ kind: 'message', data: { type: 'assistant', message: { content: '迟到' } } });
-        oldEmit!({ kind: 'request', data: { kind: 'plan', plan: '迟到', requestId: 'late', at: 2 } });
+        oldEmit!({ kind: 'request', data: { kind: 'question', questions: [], requestId: 'late', at: 2 } });
         oldEmit!({ kind: 'request.closed', data: { requestId: s.current.requests[0]?.requestId ?? 'late', reason: 'cancelled' } });
         oldEmit!({ kind: 'turn.end', data: { outcome: 'ok' } });
         expect(s.stream.seq).toBe(seq);
@@ -306,7 +306,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it('持续不能写确认时阻断自动和显式续投，修复后先确认旧输入再交付队尾', async () => {
-    const database = await coldPlan(['q1', 'q2']);
+    const database = await coldQuestion(['q1', 'q2']);
     const db = new DatabaseSync(database);
     const f = fixture(true, { database });
     try {
@@ -342,12 +342,12 @@ if (process.argv[2] === '--stale-probe') {
     const db = new DatabaseSync(database);
     try {
       const s = await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd });
-      f.script([{ kind: 'plan', plan: '原计划' }]);
+      f.script([{ kind: 'question', questions: [] }]);
       const { turnId } = await s.send(msg('first'));
       for (const id of ['q1', 'q2']) await s.send(msg(id));
       await s.close();
       expect(s.current.requests).toEqual([]);
-      expect(s.record.requests).toMatchObject([{ plan: '原计划' }]);
+      expect(s.record.requests).toMatchObject([{ kind: 'question' }]);
       const { driver } = await f.registry.placement.driver(s.record.account);
       const start = driver.start;
       let deliver!: () => Promise<void>;
@@ -374,7 +374,7 @@ if (process.argv[2] === '--stale-probe') {
       } else {
         expect(s.busy).toBe(false);
         expect(s.store.hasInflight('s', turnId!)).toBe(true);
-        expect(s.store.get('s')?.requests).toMatchObject([{ plan: '原计划' }]);
+        expect(s.store.get('s')?.requests).toMatchObject([{ kind: 'question' }]);
         expect((await s.history({ turns: 'all' })).entries).toMatchObject([{ uuid: 'first' }]);
         const waiting = mode === '确认失败' ? ['q1', 'tail'] : ['tail'];
         expect(s.store.pending('s').map(q => q.messageId)).toEqual(waiting);
@@ -391,7 +391,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it.each(['真实待答', '后台任务'])('故障不丢真实待答，%s 未收尾前不能重开，不中断已结束的回合', async last => {
-    const database = await coldPlan();
+    const database = await coldQuestion();
     const db = new DatabaseSync(database);
     const f = fixture(true, { database });
     try {
@@ -416,7 +416,7 @@ if (process.argv[2] === '--stale-probe') {
         { taskId: 'old', state: 'running' }, { taskId: 'orphan', state: 'running' },
       ] } });
       expect(s.current.background.map(t => t.taskId)).toEqual(['old']);
-      expect(s.current.requests).toMatchObject([{ plan: '原计划' }, { requestId: 'live' }]);
+      expect(s.current.requests).toMatchObject([{ kind: 'question' }, { requestId: 'live' }]);
       expect(s.store.get('s')?.requests).toEqual(s.current.requests);
       db.exec('DROP TRIGGER reject_clear');
       await expect(s.send(msg('new-2'))).rejects.toMatchObject({ code: 'CONFLICT' });
@@ -427,7 +427,7 @@ if (process.argv[2] === '--stale-probe') {
       await expect(s.send(msg('new-2'))).rejects.toMatchObject({ code: 'CONFLICT' });
       if (last === '真实待答') await answer();
       else finish();
-      expect(s.store.get('s')?.requests).toMatchObject([{ plan: '原计划' }]);
+      expect(s.store.get('s')?.requests).toMatchObject([{ kind: 'question' }]);
       driver.start = start;
       expect(await s.send(msg('new-2'))).toMatchObject({ state: 'started' });
       expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'new-2']);
@@ -435,7 +435,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it('空批次系统提示写入失败仍记得实际接收，关库前可补确认', async () => {
-    const database = await coldPlan();
+    const database = await coldQuestion();
     const db = new DatabaseSync(database);
     const f = fixture(true, { database });
     try {
@@ -457,7 +457,7 @@ if (process.argv[2] === '--stale-probe') {
   });
 
   it('队尾入队通知重入开轮，失败后自动 pump 不抢送队尾', async () => {
-    const database = await coldPlan();
+    const database = await coldQuestion();
     let deliver: (() => Promise<void>) | undefined;
     const f = fixture(true, { database, onEvent(_, event) {
       if (event.kind === 'queue' && deliver) {

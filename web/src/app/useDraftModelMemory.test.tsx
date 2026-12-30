@@ -111,10 +111,10 @@ describe('纯函数', () => {
     expect(modelAvailable('deepseek-v3.2', { list: null, map: cbMap })).toBe(true);
     expect(modelAvailable('opus', { list: subList, map: null })).toBe(true);
 
-    const cfg: SessionConfig = { model: 'opus', effort: 'max', permissionMode: 'plan' };
+    const cfg: SessionConfig = { model: 'opus', effort: 'max' };
     expect(fitConfigToModels(cfg, { list: null, map: null })).toBe(cfg);
     expect(fitConfigToModels(cfg, { list: subList, map: null })).toBe(cfg);
-    expect(fitConfigToModels(cfg, { list: null, map: cbMap })).toEqual({ model: 'sonnet', effort: 'max', permissionMode: 'plan' });
+    expect(fitConfigToModels(cfg, { list: null, map: cbMap })).toEqual({ model: 'sonnet', effort: 'max' });
     // 有 CLI 列表时强度按新模型收敛
     const fable: SessionConfig = { model: 'fable', effort: 'max' };
     expect(fitConfigToModels(fable, { list: subList, map: null })).toEqual({ model: 'opus', effort: 'max' });
@@ -122,10 +122,10 @@ describe('纯函数', () => {
   });
 
   it('fitConfigToModels：不可用时先回落全局 defaults（该账号可用时），再不行取第一项', () => {
-    const cfg: SessionConfig = { model: 'deepseek-v3.2', effort: 'low', permissionMode: 'plan' };
+    const cfg: SessionConfig = { model: 'deepseek-v3.2', effort: 'low' };
     // defaults 在订阅列表里：用 defaults 的模型与强度（强度按新模型收敛）
     expect(fitConfigToModels(cfg, { list: subList, map: null }, { model: 'sonnet', effort: 'max' }))
-      .toEqual({ model: 'sonnet', effort: 'high', permissionMode: 'plan' });
+      .toEqual({ model: 'sonnet', effort: 'high' });
     // defaults 也不在可选模型里：取第一项
     expect(fitConfigToModels({ model: 'opus', effort: 'high' }, { list: null, map: cbMap }, { model: 'haiku', effort: 'low' }))
       .toEqual({ model: 'sonnet', effort: 'high' });
@@ -140,10 +140,10 @@ describe('纯函数', () => {
       .toEqual({ model: 'sonnet', effort: 'medium' });
   });
 
-  it('configForAccount：有记忆选回记忆的模型与强度，保留权限模式', () => {
-    const cfg: SessionConfig = { model: 'opus', effort: 'high', permissionMode: 'plan', ultracode: true };
+  it('configForAccount：有记忆选回记忆的模型与强度，保留超强模式', () => {
+    const cfg: SessionConfig = { model: 'opus', effort: 'high', ultracode: true };
     expect(configForAccount(cfg, { model: 'deepseek-v3.2', effort: 'low' }, { list: null, map: cbMap }))
-      .toEqual({ model: 'deepseek-v3.2', effort: 'low', permissionMode: 'plan', ultracode: true });
+      .toEqual({ model: 'deepseek-v3.2', effort: 'low', ultracode: true });
     expect(configForAccount(cfg, undefined, { list: subList, map: null })).toBe(cfg);
   });
 
@@ -193,9 +193,9 @@ describe('纯函数', () => {
     expect(fitConfigToModels({ engine: 'codex', model: 'ghost', effort: 'high' }, src, { model: 'mini', effort: 'medium' }, 'codex'))
       .toEqual({ engine: 'codex', model: 'mini', effort: 'default' });
     expect(configForAccount(
-      { engine: 'codex', model: 'astra', effort: 'high', permissionMode: 'plan' },
+      { engine: 'codex', model: 'astra', effort: 'high' },
       { model: 'mini', effort: 'medium' }, src, null, 'codex',
-    )).toEqual({ engine: 'codex', model: 'mini', effort: 'default', permissionMode: 'plan' });
+    )).toEqual({ engine: 'codex', model: 'mini', effort: 'default' });
     expect(configForAccount(
       { engine: 'codex', model: 'astra', effort: 'high' },
       { model: 'astra', effort: 'persistent' }, src, null, 'codex',

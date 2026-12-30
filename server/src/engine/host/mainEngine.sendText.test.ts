@@ -1,9 +1,9 @@
 // 发给命令行的文字与界面上看到的不一样时：展开、系统通知、重启后待附送的提示
 import fs from 'node:fs';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { crashFixture, SID, until, untilTurn, type Host } from './crashFixture.js';
 
+const PLAN_APPROVED_NOTE = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
 let f: ReturnType<typeof crashFixture>;
 beforeEach(() => { f = crashFixture(); });
 afterEach(() => f.dispose());
@@ -58,7 +58,7 @@ it('排队只保存原文，撤回不消耗提示，实际开轮才展开并清�
   expect(h.promptStore.read(SID).notes).toEqual([]);
 }, 30_000);
 
-it('重启后旧批准只读，普通提醒只带一次，不改写用户引用的原文', async () => {
+it('重启后旧批准被过滤，普通提醒只带一次，不改写用户引用的原文', async () => {
   const h = f.boot();
   h.send('第一轮', undefined, true);
   await until(() => f.received().length === 1 && runner(h).status === 'idle');
@@ -70,12 +70,12 @@ it('重启后旧批准只读，普通提醒只带一次，不改写用户引用�
   n.send('继续执行');
   await until(() => f.received().length === 2 && runner(n)?.status === 'idle');
   expect(f.received()[1]).toBe('普通提醒\n继续执行');
-  expect(n.promptStore.read(SID).notes).toEqual([PLAN_APPROVED_NOTE]);
+  expect(n.promptStore.read(SID).notes).toEqual([]);
   const quote = `请解释这句历史文案：${PLAN_APPROVED_NOTE}`;
   n.send(quote);
   await until(() => f.received().length === 3 && runner(n).status === 'idle');
   expect(f.received()[2]).toBe(quote);
-  expect(n.promptStore.read(SID).notes).toEqual([PLAN_APPROVED_NOTE]);
+  expect(n.promptStore.read(SID).notes).toEqual([]);
 }, 30_000);
 
 it('系统通知不携带也不消耗普通提醒，旧批准回调不能重新插入', async () => {

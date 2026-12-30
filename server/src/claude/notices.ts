@@ -1,5 +1,5 @@
 // 主会话模型可见的英文系统文案（纯函数）：
-// 工具/子代理变更通知、压缩后状态说明、计划批准提示。
+// 工具/子代理变更通知、压缩后状态说明。
 // 注意：面向模型的文本一律用英文且不出现品牌名，机器标识（mcp__cosyee__*）除外。
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 

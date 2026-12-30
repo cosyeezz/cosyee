@@ -347,7 +347,7 @@ it.each(['codebuddy', 'dsh', 'kirocli'] as const)('%s 不可验证的原生只�
   expect(f.requests[0].tools).toEqual(['Inspect']);
 });
 
-it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 提问和计划审批经会话私有管道往返，用量带所属回合 turnId', async type => {
+it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 提问经会话私有管道往返，用量带所属回合 turnId', async type => {
   const spec = await setup(type);
   spec.resources = { ...spec.resources, cosyeeTools };
   const s = await driver.start(spec, emit);
@@ -368,19 +368,14 @@ it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 提问和计划审�
   expect(events('usage').map((u: EngineUsage) => u.turnId)).toEqual(expect.arrayContaining([first.turnId]));
   expect(events('usage').every((u: EngineUsage) => u.turnId === first.turnId)).toBe(true);
 
-  await s.plan!(true);
-  expect(events('settings')).toContainEqual({ permissionMode: 'plan' });
-  f.scripts.push([{ kind: 'plan', plan: '先读文件' }]);
-  const second = turn('计划');
+  f.scripts.push([{ kind: 'question', questions: [question] }]);
+  const second = turn('再问');
   await s.prompt(second);
   await vi.waitFor(() => expect(events('request')).toHaveLength(2), { interval: 5 });
-  const plan = events('request')[1];
-  expect(plan).toMatchObject({ kind: 'plan', plan: '先读文件' });
-  expect(await s.reply(plan.requestId, { kind: 'approve' })).toEqual({ ok: true });
+  expect(await s.reply(events('request')[1].requestId, { kind: 'skip' })).toEqual({ ok: true });
   await waitEnds(2);
   expect(events('turn.end')[1]).toMatchObject({ outcome: 'ok', text: '' });
   expect(events('usage').slice(-1)[0].turnId).toBe(second.turnId);
-  expect(events('settings')).toContainEqual({ permissionMode: 'auto' });
 });
 
 it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 后台完成触发引擎自发回合，事件不带用户帧并带自生成 turnId', async type => {
@@ -395,7 +390,7 @@ it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 后台完成触发�
   if (type === 'pi' || type === 'kirocli') expect(events('usage').at(-1)?.turnId).toBe(second.turnId);
 });
 
-it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 锁定工具不被 disable/disableCategories 关闭，only 可排除，unattended 仍移除问答与计划', async type => {
+it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 锁定工具不被 disable/disableCategories 关闭，only 可排除，unattended 仍移除问答', async type => {
   const spec = await setup(type);
   spec.resources = { ...spec.resources, cosyeeTools };
   const run = async (tools: DriverStart['resources']['tools'], unattended = false) => {
@@ -408,10 +403,10 @@ it.each(['pi', 'codebuddy', 'dsh', 'kirocli'] as const)('%s 锁定工具不被 d
     return names;
   };
   const guarded = await run({
-    disable: ['mcp__cosyee__ExitPlanMode', 'mcp__cosyee__Change'],
-    disableCategories: type === 'pi' ? ['edit', 'plan'] : ['plan'],
+    disable: ['mcp__cosyee__Change'],
+    disableCategories: type === 'pi' ? ['edit'] : [],
   });
-  expect(guarded).toContain('ExitPlanMode');
+  expect(guarded).not.toContain('ExitPlanMode');
   expect(guarded).not.toContain('EnterPlanMode');
   expect(guarded).not.toContain('Change');
   if (type === 'pi') expect(guarded).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'bash']));
@@ -1150,7 +1145,7 @@ it('delegateTuning 影响 Kiro / CodeBuddy / dsh 委派配置，主会话/纯文
   const kiroExcluded = kiroNew?.params?._meta?.kiro?.customAgents?.[0]?.excludedTools as string[];
   expect(kiroExcluded).toContain('fs_write');
   expect(kiroExcluded).not.toContain('update_session_information');
-  // 安全底线：原生子代理、无人值守 ask/plan、非 tuningView 默认项、锁定工具
+  // 安全底线：原生子代理、计划工具、无人值守 ask、非 tuningView 默认项、锁定工具
   for (const locked of ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill']) {
     expect(kiroExcluded, `kiro 底线 ${locked}`).toContain(locked);
   }

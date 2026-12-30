@@ -232,7 +232,6 @@ const TurnItem = memo(function TurnItem({
             attachments={p.attachments}
             onFork={forkOf?.(p)}
             forkEmpty={p.id === firstId}
-            isFirstTurn={p.id === firstId}
             replySources={replies?.[p.userId ?? p.id]}
             onJumpSource={onJumpSource}
             peer={p.fromPeer ? (flowMeta.peer ? { machine: flowMeta.peer.machine, title: flowMeta.peer.title } : { machine: '其它机器' }) : undefined}

@@ -417,7 +417,7 @@ describe('applyReplay', () => {
       { type: 'user', timestamp: '2026-11-16T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: '唯一的问题' } },
       { type: 'assistant', timestamp: '2026-11-16T10:00:01.000Z', message: { id: 'm0', role: 'assistant', content: [{ type: 'text', text: '答复' }] } },
     ]);
-    const a = applyReplay(one, [{ type: 'system', subtype: 'status', status: null, permissionMode: 'plan' }]);
+    const a = applyReplay(one, [{ type: 'system', subtype: 'status', status: null }]);
     expect(a.turns.map((t) => t.userText)).toEqual(['唯一的问题']);
   });
   it('空 replay 返回原状态；replay 后可继续实时事件', () => {

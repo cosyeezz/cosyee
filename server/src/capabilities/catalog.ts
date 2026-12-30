@@ -54,7 +54,7 @@ const categoryRules: Array<[RegExp, string]> = [
   [/邮件|信箱|mail/i, '邮件'], [/表格|excel|office|文档|pdf|合同|幻灯/i, '办公文档'],
   [/read|grep|glob|^ls$|write|edit|file|目录|文件/i, '文件'],
   [/browser|web|浏览|网页/i, '浏览器'], [/vault|凭据|隐私/i, '隐私库'],
-  [/delegate|session_send|委派/i, '协作'], [/plan|intent|decision|compaction|提问|规划/i, '会话'],
+  [/delegate|session_send|委派/i, '协作'], [/intent|decision|compaction|提问/i, '会话'],
   [/toolkit|tool_search|capabilitysearch|工具/i, '工具'], [/video|多媒体|视频|image/i, '多媒体'],
   [/bash|shell|command|终端/i, '终端'], [/design|设计/i, '设计'],
 ];
@@ -211,10 +211,10 @@ export function facts(scope: Binding, def: Definition, status: EngineToolSnapsho
   const registered = live ? live.registered : source?.registered ?? null;
   const visible = live ? live.visible : source?.visible ?? null;
   const blocked = host && (registered === false || (!!offered && !offered.has(name)) || live?.enabled === false);
-  const allowed = rule.allowed && rule.mode !== 'disabled' && !rule.conflict && !(rule.plan && rule.permission === 'write');
+  const allowed = rule.allowed && rule.mode !== 'disabled' && !rule.conflict;
   const base = {driver, route, registered, visible, allowed, searchable:false};
   if (route === 'unmanaged') return {...base, callable:null, reason:'uncontrolled'};
-  if (reason || blocked) return {...base, callable:false, reason:reason ?? (live?.blockedByPlan ? 'plan' : 'restart')};
+  if (reason || blocked) return {...base, callable:false, reason:reason ?? 'restart'};
   base.searchable = rule.mode !== 'manual' && name !== 'CapabilitySearch' && name !== 'Skill';
   if (doc) return {...base, callable:adapterPolicy(scope.engine)?.startupSkills === 'fixed' ? null : true};
   return {...base, callable:registered === true && live?.enabled && (route !== 'native' || visible === true) ? true : null,

@@ -1,4 +1,4 @@
-import { allowedInPlanMode } from './agents.js';
+import { isNonWritingAgent } from './agents.js';
 import type { DelegateDrain } from './drain.js';
 import { formatHandback, handbackFooter, staleBody, TRUNCATED } from './format.js';
 import { clearRun, collectPartialOutput, statsOf } from './job.js';
@@ -94,7 +94,7 @@ export class DelegateFinish {
           ...(job.conversationId ? { conversationId: job.conversationId } : {}),
           backend: gen.backendId || job.ctx?.backend.id || 'unknown',
           cwd: job.cwd || job.ctx?.cwd || '',
-          readOnly: allowedInPlanMode(job.agent),
+          readOnly: isNonWritingAgent(job.agent),
           toolCalls: job.toolCalls,
         },
         job.agent.name,

@@ -56,7 +56,6 @@ it('separates discovery, receipts, activation and execution across all four mode
     expect(!accessTo(rule,'search',scope)).toBe(mode==='resident'||mode==='deferred');
     expect(!accessTo(rule,'execute',scope)).toBe(mode==='resident'||mode==='deferred');
   }
-  expect(accessTo({...fixed,mode:'resident',plan:true,permission:'write'},'execute',scope)).toBe('plan');
   expect(accessTo({...fixed,mode:'deferred',route:'unmanaged'},'execute',scope)).toBe('uncontrolled');
   expect(accessTo({...fixed,mode:'disabled'},'execute',scope,fresh())).toBe('disabled');
   const tool:AccessRule={...fixed,kind:'tool',route:'native'};

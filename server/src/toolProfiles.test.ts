@@ -282,7 +282,7 @@ describe('lockedTools 与 catalog', () => {
     expect(canonicalCosyeeToolName('read_file')).toBe('read_file');
 
     // 通用宿主桥锁定（含三种前缀与委派从属项）
-    for (const n of ['Skill', 'mcp_cosyee_Skill', 'ExitPlanMode', 'delegate', 'mcp_cosyee_delegate', 'delegate_send', 'request_compaction']) {
+    for (const n of ['Skill', 'mcp_cosyee_Skill', 'delegate', 'mcp_cosyee_delegate', 'delegate_send', 'request_compaction']) {
       expect(isLockedTool(n)).toBe(true);
       expect(isLockedTool(n, 'agy')).toBe(true);
       expect(isLockedTool(n, 'pi')).toBe(true);
@@ -316,7 +316,6 @@ describe('lockedTools 与 catalog', () => {
     const dirty = [
       'ls',
       'NotebookEdit',
-      'EnterPlanMode',
       'AskUserQuestion',
       'mcp_cosyee_record_decision',
       'Bash',
@@ -325,17 +324,15 @@ describe('lockedTools 与 catalog', () => {
       'mcp__cosyee__delegate_send',
       'mcp__github__search',
     ];
-    expect(filterDisabledToolsForEngine(dirty, 'agy')).toEqual(['EnterPlanMode', 'mcp__cosyee__record_decision']);
-    expect(filterDisabledToolsForEngine(dirty, 'pi')).toEqual(['ls', 'EnterPlanMode', 'AskUserQuestion', 'mcp__cosyee__record_decision']);
+    expect(filterDisabledToolsForEngine(dirty, 'agy')).toEqual(['mcp__cosyee__record_decision']);
+    expect(filterDisabledToolsForEngine(dirty, 'pi')).toEqual(['ls', 'AskUserQuestion', 'mcp__cosyee__record_decision']);
     expect(filterDisabledToolsForEngine(dirty, 'codex')).toEqual([
-      'EnterPlanMode',
       'AskUserQuestion',
       'mcp__cosyee__record_decision',
       'mcp__github__search',
     ]);
     expect(filterDisabledToolsForEngine(dirty, 'claude')).toEqual([
       'NotebookEdit',
-      'EnterPlanMode',
       'AskUserQuestion',
       'mcp__cosyee__record_decision',
       'mcp__github__search',
@@ -351,12 +348,12 @@ describe('lockedTools 与 catalog', () => {
     expect(hostBridgeTools('pi')).toContain('AskUserQuestion');
     const cat = buildToolCatalog({
       engine: 'agy',
-      tools: ['read_file', 'ask_question', 'EnterPlanMode'],
-      disabledTools: ['EnterPlanMode'],
+      tools: ['read_file', 'ask_question', 'mcp__cosyee__record_decision'],
+      disabledTools: ['mcp__cosyee__record_decision'],
     });
     expect(cat.read_file).toMatchObject({ source: 'native', lockedReason: 'essential', active: true });
     expect(cat.ask_question).toMatchObject({ source: 'builtin', lockedReason: 'fixed_builtin', active: true });
-    expect(cat.EnterPlanMode).toMatchObject({ source: 'hosted', active: false });
+    expect(cat.mcp__cosyee__record_decision).toMatchObject({ source: 'mcp:cosyee', active: false });
     expect(cat.invoke_subagent).toMatchObject({ lockedReason: 'host_blocked', active: false });
   });
 });

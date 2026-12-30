@@ -107,17 +107,12 @@ process.stdin.on('data', d => {
       save(m);
       send({ type: 'system', subtype: 'init', session_id: id, model: 'sonnet', tools: [] });
       say(text.startsWith(process.env.TEST_CLI_HOLD) ? '交接说明：继续剩余工作' : '回复:' + text);
-      held = /HOLD|ASK|TOOL|BUSY_EXIT|PLANCARD/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
+      held = /HOLD|ASK|TOOL|BUSY_EXIT/.test(text) || text.startsWith(process.env.TEST_CLI_HOLD);
       if (text.includes('TOOL')) tool('Bash', { command: 'sleep' });
       if (text.includes('ASK')) {
         const input = { questions: [{ question: '选哪个', header: '选', multiSelect: false, options: [{ label: '甲', description: '' }, { label: '乙', description: '' }] }] };
         const toolId = tool('AskUserQuestion', input);
         send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input, tool_use_id: toolId } });
-      }
-      if (text.includes('PLANCARD')) {
-        const input = { plan: '# 方案', planFilePath: '/tmp/p.md' };
-        const toolId = tool('ExitPlanMode', input);
-        send({ type: 'control_request', request_id: 'card-' + toolId, request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input, tool_use_id: toolId } });
       }
       if (text.includes('BUSY_EXIT')) setTimeout(() => process.exit(1), 150);
       if (text.includes('IDLE_EXIT')) setTimeout(() => process.exit(1), 150);
@@ -458,6 +453,8 @@ export function crashFixture(
     fs.mkdirSync(dir, { recursive: true });
     fs.mkdirSync(codexHome, { recursive: true });
     vi.stubEnv('COSYEE_HOME', dir);
+    vi.stubEnv('COSYEE_ACCOUNTS_DIR', path.join(dir, 'accounts'));
+    vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', path.join(dir, 'subagents'));
     vi.stubEnv('CLAUDE_CONFIG_DIR', base);
     current = home;
     // 先初始化 StateStore（发布 state.json 与 accounts.sqlite），再建 engine-isolated 目录，

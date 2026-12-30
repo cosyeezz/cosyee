@@ -167,7 +167,7 @@ const DELEGATE_SCHEMA = {
       properties: {
         mode: {
           type: 'string',
-          enum: ['auto', 'readonly', 'plan'],
+          enum: ['auto', 'readonly'],
           description: '子智能体执行权限模式',
           default: 'auto',
         },

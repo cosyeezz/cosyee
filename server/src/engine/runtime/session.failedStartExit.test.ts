@@ -23,12 +23,12 @@ const rejectRequests = `
   BEGIN SELECT RAISE(ABORT,'SQL 私密账号 C:/private/work'); END;
 `;
 
-async function coldPlan() {
+async function coldQuestion() {
   const database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const old = fixture(true, { database });
   try {
     const session = await (await old.registry.get(old.type)).open({ sessionId: 's', cwd: old.cwd });
-    old.script([{ kind: 'plan', plan: '旧计划' }]);
+    old.script([{ kind: 'question', questions: [] }]);
     await session.send(msg('first'));
   } finally { await old.dispose(); }
   return database;
@@ -43,7 +43,7 @@ type Port = {
 };
 
 async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (port: Port) => void) {
-  const database = await coldPlan();
+  const database = await coldQuestion();
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const observed: EngineEvent[] = [];
@@ -51,7 +51,7 @@ async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (p
   const s = await f.registry.session('s');
   const main = observeCards(s, observed);
   const initial = s.state();
-  const plan = initial.requests[0].requestId;
+  const staleId = initial.requests[0].requestId;
   const prior = [...s.store.inflight()];
   const replies: [number, string][] = [];
   const ports: Port[] = [];
@@ -131,12 +131,12 @@ async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (p
     expect(first.state).toBe('started');
     await check();
     expect(s.current.error).toMatchObject({ code: 'INTERNAL' });
-    expect(s.current.requests.slice(0, 2)).toMatchObject([{ requestId: plan, stale: true }, { requestId: 'live', at: 1 }]);
+    expect(s.current.requests.slice(0, 2)).toMatchObject([{ requestId: staleId, stale: true }, { requestId: 'live', at: 1 }]);
     expect(s.current.requests[1].stale).toBeFalsy();
     expect(s.store.hasTurn('s', first.turnId!)).toBe(false);
     expect([...s.store.inflight()]).toEqual(prior);
     expect(closed()).toEqual([]);
-    return { database, db, f, s, main, old: ports[0], ports, plan, prior, events, replies, closed, check, dispose };
+    return { database, db, f, s, main, old: ports[0], ports, staleId, prior, events, replies, closed, check, dispose };
   } catch (error) { await dispose(); throw error; }
 }
 
@@ -145,17 +145,17 @@ const done = { kind: 'background', data: { tasks: [{ taskId: 'old', state: 'done
 
 it.each(['先结束再崩溃', '直接崩溃', '正常退出', '主动关闭'])('%s 后旧驱动的 live 不能交给新实例', async order => {
   const x = await setup(order !== '先结束再崩溃');
-  const { old, s, main, f, db, events, plan, replies, closed, check } = x;
+  const { old, s, main, f, db, events, staleId, replies, closed, check } = x;
   try {
     if (order === '主动关闭') await s.close();
     else old.exit(order === '正常退出' ? 'closed' : 'crashed');
     old.emit(end);
-    old.finish(plan, 'cancelled');
+    old.finish(staleId, 'cancelled');
     await check();
     expect(s.owns(s.record.account)).toBe(false);
     expect(s.current.status).toBe('exited');
     expect(s.current.background).toEqual([]);
-    expect.soft(s.current.requests).toMatchObject([{ requestId: plan, stale: true }, { requestId: 'live', stale: true }]);
+    expect.soft(s.current.requests).toMatchObject([{ requestId: staleId, stale: true }, { requestId: 'live', stale: true }]);
     expect.soft(events.flatMap(e => e.kind === 'request' && e.data.stale ? [e.data.requestId] : [])).toEqual(['live']);
     expect(closed()).toEqual([]);
     expect([...s.store.inflight()]).toEqual(x.prior);
@@ -164,7 +164,7 @@ it.each(['先结束再崩溃', '直接崩溃', '正常退出', '主动关闭'])(
     const next = await main.send(msg('new-2'));
     expect(next.state).toBe('started');
     await check();
-    expect.soft(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect.soft(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect.soft(main.cards.list()).toEqual([]);
     expect.soft(s.current.requests).toEqual([]);
     expect(await main.cards.reply('live', answer)).toEqual({ ok: false, reason: 'stale' });
@@ -177,16 +177,16 @@ it.each(['先结束再崩溃', '直接崩溃', '正常退出', '主动关闭'])(
 
 it.each(['answered', 'closed', 'interrupted', 'cancelled'])('故障轮结束前原驱动确认 %s，只收口原待答', async reason => {
   const x = await setup(true);
-  const { old, main, db, plan, closed, check, s } = x;
+  const { old, main, db, staleId, closed, check, s } = x;
   try {
-    old.finish(plan, reason);
+    old.finish(staleId, reason);
     old.finish('unknown', reason);
     expect(closed()).toEqual([]);
     old.finish('live', reason);
     old.finish('live', 'closed');
     await check();
     expect(closed()).toEqual([{ requestId: 'live', reason }]);
-    expect(main.cards.list()).toMatchObject([{ id: plan, stale: true }]);
+    expect(main.cards.list()).toMatchObject([{ id: staleId, stale: true }]);
     old.emit(end);
     db.exec('DROP TRIGGER reject_commit');
     await expect(main.send(msg('new-2'))).rejects.toMatchObject({ code: 'CONFLICT' });
@@ -195,13 +195,13 @@ it.each(['answered', 'closed', 'interrupted', 'cancelled'])('故障轮结束前�
     expect(s.current.background).toEqual(done.data.tasks);
     expect(await main.send(msg('new-2'))).toMatchObject({ state: 'started' });
     await check();
-    expect(closed()).toEqual([{ requestId: 'live', reason }, { requestId: plan, reason: 'cancelled' }]);
+    expect(closed()).toEqual([{ requestId: 'live', reason }, { requestId: staleId, reason: 'cancelled' }]);
   } finally { await x.dispose(); }
 });
 
 it('已结束的孤儿轮不能凭一次 cancelled 撤卡，原驱动可正常应答且只答一次', async () => {
   const x = await setup();
-  const { old, replies, main, db, closed, check, plan } = x;
+  const { old, replies, main, db, closed, check, staleId } = x;
   try {
     old.emit({ kind: 'request.closed', data: { requestId: 'live', reason: 'cancelled' } });
     old.emit(done);
@@ -214,7 +214,7 @@ it('已结束的孤儿轮不能凭一次 cancelled 撤卡，原驱动可正常�
     expect(closed()).toEqual([{ requestId: 'live', reason: 'answered' }]);
     old.exit();
     await check();
-    expect(main.cards.list()).toMatchObject([{ id: plan, stale: true }]);
+    expect(main.cards.list()).toMatchObject([{ id: staleId, stale: true }]);
     expect(await main.send(msg('new-2'))).toMatchObject({ state: 'started' });
     expect(closed()).toHaveLength(2);
   } finally { await x.dispose(); }
@@ -222,7 +222,7 @@ it('已结束的孤儿轮不能凭一次 cancelled 撤卡，原驱动可正常�
 
 it('先有明确答复事件再退出，迟到的 reply 结果不重关也不复活', async () => {
   const x = await setup();
-  const { old, closed, main, check, plan } = x;
+  const { old, closed, main, check, staleId } = x;
   try {
     let atReply: ReturnType<typeof closed> | undefined;
     old.reply = async id => {
@@ -234,7 +234,7 @@ it('先有明确答复事件再退出，迟到的 reply 结果不重关也不复
     expect(await main.cards.reply('live', answer)).toEqual({ ok: true });
     expect(atReply).toEqual([{ requestId: 'live', reason: 'answered' }]);
     await check();
-    expect(main.cards.list()).toMatchObject([{ id: plan, stale: true }]);
+    expect(main.cards.list()).toMatchObject([{ id: staleId, stale: true }]);
     expect(closed()).toEqual([{ requestId: 'live', reason: 'answered' }]);
   } finally { await x.dispose(); }
 });
@@ -257,7 +257,7 @@ it('旧驱动确认 live 已失效，不能让它永久阻塞新一轮', async (
 
 it('退出后直接答旧 live 走新消息，不把旧编号转交新驱动', async () => {
   const x = await setup();
-  const { old, main, f, db, check, replies, plan, closed } = x;
+  const { old, main, f, db, check, replies, staleId, closed } = x;
   try {
     old.exit();
     db.exec('DROP TRIGGER reject_commit');
@@ -266,21 +266,21 @@ it('退出后直接答旧 live 走新消息，不把旧编号转交新驱动', a
     await check();
     expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'reply-live']);
     expect(replies).toEqual([]);
-    expect(closed()).toEqual([{ requestId: plan, reason: 'cancelled' }, { requestId: 'live', reason: 'answered' }]);
+    expect(closed()).toEqual([{ requestId: staleId, reason: 'cancelled' }, { requestId: 'live', reason: 'answered' }]);
     expect(await main.cards.reply('live', answer)).toEqual({ ok: false, reason: 'stale' });
   } finally { await x.dispose(); }
 });
 
 it('孤儿轮同号提问和撤卡不能冒领原待答，迟到旧帧也不能撤掉下一代同号卡', async () => {
   const x = await setup(true);
-  const { old, main, s, db, check, plan, f, ports, replies, closed } = x;
+  const { old, main, s, db, check, staleId, f, ports, replies, closed } = x;
   try {
-    for (const id of ['live', plan, 'orphan']) {
+    for (const id of ['live', staleId, 'orphan']) {
       old.ask(id, 2);
       old.finish(id, 'answered');
     }
     await check();
-    expect(s.current.requests).toMatchObject([{ requestId: plan, stale: true }, { requestId: 'live', at: 1 }]);
+    expect(s.current.requests).toMatchObject([{ requestId: staleId, stale: true }, { requestId: 'live', at: 1 }]);
     expect(closed()).toEqual([]);
     old.exit();
     db.exec('DROP TRIGGER reject_commit');
@@ -292,7 +292,7 @@ it('孤儿轮同号提问和撤卡不能冒领原待答，迟到旧帧也不能�
     old.emit(end);
     old.exit();
     await check();
-    expect(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(main.cards.list()).toMatchObject([{ id: 'live', at: 3 }]);
     expect(s.current.requests[0].stale).toBeFalsy();
     expect(await main.cards.reply('live', answer)).toEqual({ ok: true });
@@ -305,7 +305,7 @@ it('孤儿轮同号提问和撤卡不能冒领原待答，迟到旧帧也不能�
 
 it.each(['退出', '已答', '关闭'])('%s 时请求快照不可写，保持一致并在修复后先补存', async mode => {
   const x = await setup(true);
-  const { db, main, s, old, replies, events, closed, check, f, plan } = x;
+  const { db, main, s, old, replies, events, closed, check, f, staleId } = x;
   try {
     db.exec('DROP TRIGGER reject_commit;' + rejectRequests);
     const before = s.state().requests;
@@ -340,8 +340,8 @@ it.each(['退出', '已答', '关闭'])('%s 时请求快照不可写，保持一
     await check();
     expect(replies).toEqual([]);
     expect(closed()).toEqual(mode === '已答'
-      ? [{ requestId: 'live', reason: 'answered' }, { requestId: plan, reason: 'cancelled' }]
-      : [{ requestId: plan, reason: 'cancelled' }, { requestId: 'live', reason: mode === '关闭' ? 'answered' : 'cancelled' }]);
+      ? [{ requestId: 'live', reason: 'answered' }, { requestId: staleId, reason: 'cancelled' }]
+      : [{ requestId: staleId, reason: 'cancelled' }, { requestId: 'live', reason: mode === '关闭' ? 'answered' : 'cancelled' }]);
     expect(main.cards.list()).toEqual([]);
     expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', mode === '关闭' ? 'reply-live' : 'new-2']);
   } finally { await x.dispose(); }
@@ -349,19 +349,19 @@ it.each(['退出', '已答', '关闭'])('%s 时请求快照不可写，保持一
 
 it('再一次 COMMIT 失败不提前撤掉任一旧卡，第三轮成功才关闭一次', async () => {
   const x = await setup();
-  const { old, s, main, db, check, plan, f, closed } = x;
+  const { old, s, main, db, check, staleId, f, closed } = x;
   try {
     old.exit();
     await main.send(msg('new-2'));
     await check();
-    expect(s.current.requests).toMatchObject([{ requestId: plan, stale: true }, { requestId: 'live', stale: true }]);
+    expect(s.current.requests).toMatchObject([{ requestId: staleId, stale: true }, { requestId: 'live', stale: true }]);
     expect([...s.store.inflight()]).toEqual(x.prior);
     expect(closed()).toEqual([]);
     db.exec('DROP TRIGGER reject_commit');
     await main.send(msg('new-3'));
     await check();
     expect(main.cards.list()).toEqual([]);
-    expect(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'new-2', 'new-3']);
   } finally { await x.dispose(); }
 });
@@ -388,7 +388,7 @@ it.each(['可写', '退出持续拒写'])('关库时%s，重开待答阻断旧�
         for (const old of x.prior) await session.resumeInterrupted(old.turnId, '禁止旧续接', () => true);
         expect(f.requests).toHaveLength(0);
         expect([...store.inflight()]).toEqual(x.prior);
-        expect(main.cards.list()).toMatchObject([{ id: x.plan, stale: true }, { id: 'live', stale: true }]);
+        expect(main.cards.list()).toMatchObject([{ id: x.staleId, stale: true }, { id: 'live', stale: true }]);
         expect(!!store.get('s')!.requests![1].stale).toBe(mode === '可写');
         if (mode === '退出持续拒写') {
           const db = new DatabaseSync(x.database);
@@ -425,13 +425,13 @@ it.each(['保留', '先关闭', '再次回滚'])('下一代启动时同号提问
   const before: unknown[] = [];
   let queued: Promise<{ ok: boolean; reason?: string }> | undefined;
   const x = await setup(false, port => {
-    port.finish(x.plan, 'closed');
+    port.finish(x.staleId, 'closed');
     port.ask('live', 3);
     if (mode === '先关闭') port.finish('live', 'closed');
     before.push(x.s.state().requests, x.s.store.get('s')?.requests);
     queued = x.main.cards.reply('live', answer);
   });
-  const { main, s, db, f, old, plan, closed, events, check, replies } = x;
+  const { main, s, db, f, old, staleId, closed, events, check, replies } = x;
   try {
     old.exit();
     await check();
@@ -452,7 +452,7 @@ it.each(['保留', '先关闭', '再次回滚'])('下一代启动时同号提问
       await main.send(msg('new-3'));
       await check();
     }
-    expect(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     if (mode === '保留') {
       expect(main.cards.list()).toMatchObject([{ id: 'live', at: 3 }]);
       expect(events.findIndex(e => e.kind === 'request' && e.data.at === 3))
@@ -500,7 +500,7 @@ it('故障代复用 live 后旧答复不能发到孤儿请求，等退出标旧�
     await x.check();
     expect(replies).toEqual([]);
     expect(x.f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'reply-live']);
-    expect(closed()).toEqual([{ requestId: x.plan, reason: 'cancelled' }, { requestId: 'live', reason: 'answered' }]);
+    expect(closed()).toEqual([{ requestId: x.staleId, reason: 'cancelled' }, { requestId: 'live', reason: 'answered' }]);
   } finally { await x.dispose(); }
 });
 
@@ -556,7 +556,7 @@ it('同一代一项已关闭、另一项仍可答，保留终态时间并且后�
     expect(x.events.filter(e => e.kind === 'request.closed')).toMatchObject([
       { data: { requestId: 'live', reason: 'interrupted' }, ts: 123 },
     ]);
-    expect(x.main.cards.list()).toMatchObject([{ id: x.plan, stale: true }, { id: 'other', at: 2 }]);
+    expect(x.main.cards.list()).toMatchObject([{ id: x.staleId, stale: true }, { id: 'other', at: 2 }]);
     expect(x.s.current.requests[1].stale).toBeFalsy();
     x.old.emit({ kind: 'background', data: { tasks: [{ taskId: 'old', state: 'running' }] } });
     expect(x.s.current.background).toEqual(done.data.tasks);
@@ -567,7 +567,7 @@ it('同一代一项已关闭、另一项仍可答，保留终态时间并且后�
     await x.check();
     expect(x.closed()).toEqual([
       { requestId: 'live', reason: 'interrupted' }, { requestId: 'other', reason: 'answered' },
-      { requestId: x.plan, reason: 'cancelled' },
+      { requestId: x.staleId, reason: 'cancelled' },
     ]);
   } finally { await x.dispose(); }
 });
@@ -630,12 +630,12 @@ it.each(['当前失效', '退出后失效', '退出后确认', '复用后失效'
     expect(x.replies).toEqual([[0, 'live']]);
     if (mode === '当前失效' || mode === '退出后确认') {
       expect(x.closed()).toEqual([{ requestId: 'live', reason: mode === '当前失效' ? 'closed' : 'answered' }]);
-      expect(x.main.cards.list()).toMatchObject([{ id: x.plan }]);
+      expect(x.main.cards.list()).toMatchObject([{ id: x.staleId }]);
     } else {
       if (mode === '复用后失效') x.old.exit();
       await x.check();
       expect(x.closed()).toEqual([]);
-      expect(x.main.cards.list()).toMatchObject([{ id: x.plan, stale: true }, { id: 'live', at: 1, stale: true }]);
+      expect(x.main.cards.list()).toMatchObject([{ id: x.staleId, stale: true }, { id: 'live', at: 1, stale: true }]);
     }
   } finally { await x.dispose(); }
 });
@@ -677,7 +677,7 @@ it.each([
   { mode: '自动 interrupted', direct: true }, { mode: '手动 cancelled', direct: true },
   { mode: '未关 live', direct: false }, { mode: '结束后 cancelled', direct: false },
 ])('在线故障轮 %o', async ({ mode, direct }) => {
-  const database = await coldPlan();
+  const database = await coldQuestion();
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
@@ -685,7 +685,7 @@ it.each([
   const main = observeCards(s);
   try {
     const initial = s.state();
-    const plan = initial.requests[0].requestId;
+    const staleId = initial.requests[0].requestId;
     const prior = [...s.store.inflight()];
     const { driver } = await f.registry.placement.driver(s.record.account);
     const start = driver.start;
@@ -773,7 +773,7 @@ it.each([
     expect(s.current.background).toMatchObject([{ taskId: 'old', state: 'running' }]);
     if (!open && !late) {
       expect.soft(closed()).toEqual([{ requestId: 'live', reason }]);
-      expect.soft(main.cards.list()).toMatchObject([{ id: plan, stale: true }]);
+      expect.soft(main.cards.list()).toMatchObject([{ id: staleId, stale: true }]);
     }
     db.exec('DROP TRIGGER reject_commit');
     drain();
@@ -786,7 +786,7 @@ it.each([
     await consistent();
     expect.soft(replies).toEqual(open || late ? [[0, 'live', open]] : []);
     expect.soft(closed()).toEqual([{ requestId: 'live', reason }]);
-    expect.soft(main.cards.list()).toMatchObject([{ id: plan, stale: true }]);
+    expect.soft(main.cards.list()).toMatchObject([{ id: staleId, stale: true }]);
     expect(s.owns(s.record.account)).toBe(true);
     expect(trace).not.toContain('exit');
     expect(instances).toBe(1);
@@ -808,7 +808,7 @@ it.each([
     expect(s.store.hasInflight('s', s.current.turn!.turnId)).toBe(true);
     expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'new-2']);
     expect(main.cards.list()).toEqual([]);
-    expect(closed()).toEqual([{ requestId: 'live', reason }, { requestId: plan, reason: 'cancelled' }]);
+    expect(closed()).toEqual([{ requestId: 'live', reason }, { requestId: staleId, reason: 'cancelled' }]);
     expect(await main.cards.reply('live', answer)).toEqual({ ok: false, reason: 'stale' });
     expect(replies).toEqual(open || late ? [[0, 'live', open]] : []);
     f.release('next');
@@ -826,7 +826,7 @@ it.each([
 });
 
 it.each(['冷启动', '自主轮'])('集成：普通%s 的实时同号提问立即可见、可答，不等下一条消息', async mode => {
-  const database = await coldPlan();
+  const database = await coldQuestion();
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const f = fixture(true, { database, onEvent(_, e) { events.push(e); } });
@@ -870,7 +870,7 @@ it.each(['冷启动', '自主轮'])('集成：普通%s 的实时同号提问立�
 
 it.each(['新开轮', '故障关闭', '退出标旧'])('集成：%s 的请求保存影响零行，不能提前撤卡或标旧', async phase => {
   const x = await setup(true);
-  const { db, s, old, f, plan, main, check, closed } = x;
+  const { db, s, old, f, staleId, main, check, closed } = x;
   try {
     db.exec('DROP TRIGGER reject_commit');
     if (phase === '新开轮') old.exit();
@@ -905,8 +905,8 @@ it.each(['新开轮', '故障关闭', '退出标旧'])('集成：%s 的请求保
     await check();
     expect(main.cards.list()).toEqual([]);
     expect(closed()).toEqual(phase === '故障关闭'
-      ? [{ requestId: 'live', reason: 'interrupted' }, { requestId: plan, reason: 'cancelled' }]
-      : [plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+      ? [{ requestId: 'live', reason: 'interrupted' }, { requestId: staleId, reason: 'cancelled' }]
+      : [staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(await main.send(msg('new-2'))).toEqual({ state: 'duplicate' });
     expect(f.requests.map(r => r.messages[0].messageId))
       .toEqual(phase === '新开轮' ? ['new-1', 'new-2', 'new-3'] : ['new-1', 'new-2']);
@@ -915,7 +915,7 @@ it.each(['新开轮', '故障关闭', '退出标旧'])('集成：%s 的请求保
 
 it('集成：拒收尝试的同号提问不得带入下一次匹配回执', async () => {
   const x = await setup();
-  const { db, old, ports, s, f, main, check, closed, plan } = x;
+  const { db, old, ports, s, f, main, check, closed, staleId } = x;
   try {
     old.exit();
     db.exec('DROP TRIGGER reject_commit');
@@ -934,13 +934,13 @@ it('集成：拒收尝试的同号提问不得带入下一次匹配回执', asyn
     await expect(main.send(msg('denied'))).rejects.toMatchObject({ code: 'INTERNAL' });
     await check();
     expect(s.store.seen('s', 'denied')).toBe(false);
-    expect(main.cards.list()).toMatchObject([{ id: plan, stale: true }, { id: 'live', at: 1, stale: true }]);
+    expect(main.cards.list()).toMatchObject([{ id: staleId, stale: true }, { id: 'live', at: 1, stale: true }]);
     expect(closed()).toEqual([]);
     f.script([{ kind: 'gate', id: 'next' }]);
     expect(await main.send(msg('new-2'))).toMatchObject({ state: 'started' });
     await check();
     expect(main.cards.list()).toEqual([]);
-    expect(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(x.events.some(e => e.kind === 'request' && e.data.at === 8)).toBe(false);
     expect(f.requests.map(r => r.messages[0].messageId)).toEqual(['new-1', 'new-2']);
   } finally { await x.dispose(); }
@@ -948,7 +948,7 @@ it('集成：拒收尝试的同号提问不得带入下一次匹配回执', asyn
 
 it('集成：旧故障保留的同号卡撤销再出现，匹配前不发布，迟到拒绝不撤新卡', async () => {
   const x = await setup();
-  const { db, old, ports, s, f, main, check, closed, plan } = x;
+  const { db, old, ports, s, f, main, check, closed, staleId } = x;
   try {
     old.exit();
     db.exec('DROP TRIGGER reject_commit');
@@ -978,7 +978,7 @@ it('集成：旧故障保留的同号卡撤销再出现，匹配前不发布，�
     expect(before).toEqual([held, held, []]);
     expect(x.events.flatMap(e => e.kind === 'request' && e.data.at >= 8 && !e.data.stale ? [e.data.at] : [])).toEqual([9]);
     expect(x.events.some(e => e.kind === 'turn.start' && e.data.turnId === 'wrong')).toBe(false);
-    expect(closed()).toEqual([plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(closed()).toEqual([staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(main.cards.list()).toMatchObject([{ id: 'live', at: 9 }]);
     expect(await main.cards.reply('live', answer)).toEqual({ ok: true });
     expect(x.replies).toEqual([[1, 'live']]);
@@ -987,8 +987,8 @@ it('集成：旧故障保留的同号卡撤销再出现，匹配前不发布，�
   } finally { await x.dispose(); }
 });
 
-it.each(['普通', '旧计划'])('集成：%s 开轮的 SQL 条数包含一次交付凭证确认', async mode => {
-  const database = mode === '普通' ? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite') : await coldPlan();
+it.each(['普通', '旧提问'])('集成：%s 开轮的 SQL 条数包含一次交付凭证确认', async mode => {
+  const database = mode === '普通' ? join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite') : await coldQuestion();
   const f = fixture(true, { database });
   try {
     if (mode === '普通') await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd });
@@ -1066,7 +1066,7 @@ it.each(['正常退出', '崩溃', '无同号新卡'])('集成：重启实例未
     x.f.script([{ kind: 'gate', id: 'next' }]);
     expect(await x.main.send(msg('new-2'))).toMatchObject({ state: 'started' });
     await x.check();
-    expect(x.closed()).toEqual([x.plan, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
+    expect(x.closed()).toEqual([x.staleId, 'live'].map(requestId => ({ requestId, reason: 'cancelled' })));
     expect(x.events.some(e => e.kind === 'request' && e.data.at === 8)).toBe(false);
     if (mode !== '无同号新卡') {
       expect(x.main.cards.list()).toMatchObject([{ id: 'live', at: 9 }]);

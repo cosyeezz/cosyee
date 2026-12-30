@@ -1,7 +1,7 @@
 // 动效演示页：http://127.0.0.1:5173/?dev=motion
 // 把十种交互动效放在一页里看：其中停靠栏、拖动网格、3D 轮播在主界面里没有对应位置，只在这里演示；
 // 其余几种（胶囊、聚光、流光、原位展开、数据唤醒、骨架、粘性融合）主界面已经在用，这里是同一份实现。
-// 「弹窗卡片」一节：模态卡片（原位展开）、锚定气泡、提问 / 计划面板的出现与消失，用的都是主界面的组件和样式。
+// 「弹窗卡片」一节：模态卡片（原位展开）、锚定气泡、提问面板的出现与消失，用的都是主界面的组件和样式。
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as RPointerEvent } from 'react';
 import type { PendingPrompt, Turn } from '@cosyee/shared';
 import '../styles/tokens.css';
@@ -169,11 +169,8 @@ function DemoDialog({ onClose }: { onClose: () => void }) {
 }
 
 let promptSeq = 0;
-function fakePrompt(kind: 'question' | 'plan'): PendingPrompt {
+function fakePrompt(): PendingPrompt {
   const id = `p${++promptSeq}`;
-  if (kind === 'plan') {
-    return { kind: 'plan', id, at: Date.now(), plan: ['## 计划', '1. 给弹窗加入场 / 退场动效', '2. 在演示页里逐个检查', '3. 跑测试'].join('\n'), planFilePath: 'C:/Users/me/.claude/plans/demo.md' };
-  }
   return {
     kind: 'question',
     id,
@@ -193,7 +190,7 @@ function fakePrompt(kind: 'question' | 'plan'): PendingPrompt {
 function PopupCards() {
   const [dlg, setDlg] = useState(false);
   const [prompts, setPrompts] = useState<PendingPrompt[]>([]);
-  const add = (kind: 'question' | 'plan') => setPrompts((ps) => [...ps, fakePrompt(kind)]);
+  const add = () => setPrompts((ps) => [...ps, fakePrompt()]);
   return (
     <>
       <div className="mx-row">
@@ -202,8 +199,7 @@ function PopupCards() {
           删除确认气泡
           <ConfirmActionButton icon="close" label="删除会话" confirmText="删除这个会话？" note="删除后可以在回收站里恢复" onConfirm={() => {}} />
         </span>
-        <button type="button" className="mx-btn" onClick={() => add('question')}>来一个提问</button>
-        <button type="button" className="mx-btn" onClick={() => add('plan')}>来一个计划</button>
+        <button type="button" className="mx-btn" onClick={() => add()}>来一个提问</button>
       </div>
       <div className="mx-prompt">
         {prompts[0]?.kind === 'intent' ? (

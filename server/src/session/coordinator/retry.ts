@@ -247,7 +247,8 @@ export class Retry {
     const changed = { ok: false, error: '会话状态已变更' };
     const busy = { ok: false, error: '会话正在执行中，无法重试' };
     if (!stops || this.closed) return { ok: false, error: '服务正在关闭' };
-    const permit = this.recovery.legacyTicket(id);
+    const turn = dual.local.store.inflightTurnId(id);
+    const permit = () => dual.local.store.inflightTurnId(id) === turn && !this.recovery.retireInterrupted(id, turn);
     while (!restored) {
       const decision = this.drains.admit(id, 'retry');
       if (decision.action === 'wait') {
@@ -266,8 +267,6 @@ export class Retry {
       return dual.local.mailbox.hasBlockedDelivery(id) && decision.action === 'reject'
         ? { ok: false, error: decision.error } : { ok: true };
     }
-    const native = this.recovery.legacy.native(id);
-    if (native && (!await native || paused() || retrying.has(id) || !stops.isCurrent(id, expected))) return changed;
     if (!permit()) return changed;
     if (!this.idle(id, restored)) return busy;
     retrying.add(id);
@@ -335,7 +334,7 @@ export class Retry {
         // 不在引擎串行链中等待它退出。
         if (!await this.drains.waitReplacement(id, replacing)) throw new Error('会话状态已变更，重试未发送');
       }
-      if (paused() || !bound() || !stops.isCurrent(id, written) || this.recovery.legacy.inspect(id).decision !== 'allow') return changed;
+      if (paused() || !bound() || !stops.isCurrent(id, written)) return changed;
       this.actions.release(id);
       return { ok: true };
     } catch (e) {

@@ -40,63 +40,27 @@ async function crashOnSend(before: number, more: string[] = [], system = false) 
   f.clear();
   return home;
 }
-it.each(['native', 'pending'])('无回合无状态点：断电前的 %s 证据跨真实 confirm 补建仍暂停', async evidence => {
-  const home = await crashOnSend(0, ['队尾']);
-  // boot 会复制断电快照。只在当前运行副本布置历史，且在证据就绪前不能自动核对回执。
-  const h = f.boot(home, { manualMailbox: true });
-  h.dots.clearInflight(SID);
-  const head = h.store.receipts.blocked(SID)[0];
-  expect(head.item.messageId).toBe(M(5));
-  expect(h.store.inflightTurnId(SID)).toBeUndefined();
-  expect(h.dots.getInflight(SID)).toBeNull();
-  expect(h.promptStore.read(SID).prompts).toEqual([]);
-  const at = head.item.at;
-  append(h.home, userRow(M(5), '断电'));
-  if (evidence === 'pending') h.state.state.plans[SID] = [{ promptId: 'old', status: 'pending', at }];
-  else append(h.home, { type: 'assistant', uuid: M(8), parentUuid: M(5), sessionId: SID,
-    timestamp: new Date(at).toISOString(), message: { role: 'assistant', content: [
-      { type: 'tool_use', id: 'old', name: 'ExitPlanMode', input: {} },
-    ] } });
-  await until(() => Date.now() > at);
-  expect(await h.dual.local.evidence(SID, [M(5)])).toBe('present');
-  const recovery = h.manager.coordinator.recovery;
-  await recovery.openMailbox();
-  expect(h.store.legacyDecision(SID)?.decision).toBe('review');
-  await recovery.startRecovery();
-  await until(() => !h.store.receipts.hasPending(SID) && !h.manager['retrying'].has(SID), '原回执未结清');
-  expect(h.store.receipts.stateOf(SID, M(5))).toEqual({ state: 'confirmed' });
-  expect(h.store.inflightTurnId(SID)).toBe(head.attempt);
-  expect(h.store.recoveryTurn(SID, head.attempt)?.startedAt).toBe(at);
-  await recovery.resumeSession(SID, 'generating', 'restart');
-  await h.dual.local.mailbox.whenIdle(SID);
-  expect(recovery.legacy.inspect(SID).decision).toBe('review');
-  expect(h.dual.local.mailbox.messageState(SID, M(6))).toBe('pending');
-  expect(f.received()).toEqual([]);
-});
 
-it('普通历史 confirm 后按补建回合重新扫描，续跑后下一轮仍可发送', async () => {
+it.each([false, true])('普通历史 confirm 后不重发，下一轮仍可发送（含旧卡：%s）', async legacy => {
   const h = f.boot(await crashOnSend(1), { manualMailbox: true });
-  const attempt = h.store.receipts.blocked(SID)[0].attempt;
   append(h.home, userRow(M(5), '断电'));
-  const { legacy } = h.manager.coordinator.recovery;
-  const native = legacy.native.bind(legacy);
-  let rescanned = false;
-  vi.spyOn(legacy, 'native').mockImplementation(id => {
-    const scan = native(id);
-    if (id === SID && h.store.inflightTurnId(id) === attempt && scan) rescanned = true;
-    return scan;
-  });
+  if (legacy) {
+    const file = h.promptStore.filePath(SID);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ prompts: [{ id: 'old', kind: 'plan', input: { plan: '旧执行方案' }, createdAt: 1 }],
+      notes: ['The plan was approved. Permission mode is now auto: you can edit files and run commands.'] }));
+  }
   await h.mainMailbox.start();
   await until(() => f.received().length === 1, '普通 confirm 补建后没有续跑');
   await settled(h);
-  expect(rescanned).toBe(true);
   expect(h.store.receipts.stateOf(SID, M(5))).toEqual({ state: 'confirmed' });
   expect(f.received()[0]).not.toBe('断电');
+  expect(f.received()[0]).not.toMatch(/旧执行方案|The plan was approved/);
+  expect(h.manager['mergedPromptItems'](SID)).toEqual([]);
   h.send('下一轮', M(6));
   await until(() => f.received().length === 2, '续跑后下一轮被旧证明阻塞');
   await settled(h);
   expect(f.received()[1]).toBe('下一轮');
-  expect(h.store.legacyDecision(SID)).toBeUndefined();
 });
 
 async function recover(home: string) {
@@ -106,49 +70,6 @@ async function recover(home: string) {
 }
 const choose = (h: Host, action: 'resend' | 'discard', messageId = M(5)) => h.manager.coordinator.recovery.resolveDelivery(SID, messageId, action);
 
-it.each([
-  ['present', 'uncertain'], ['absent', 'uncertain'],
-  ['present', 'review'], ['absent', 'review'],
-  ['present', 'stable'], ['absent', 'stable'],
-] as const)('受管回执 %s：旧规划扫描 %s 时只在稳定或持久暂停后结算', async (found, result) => {
-  const home = await crashOnSend(1, [], true);
-  const cold = new Store(f.databaseOf(home));
-  const accountId = cold.get(SID)!.account.accountId;
-  cold.markManagedSession(SID);
-  cold.close();
-  const h = f.boot(home, { manualMailbox: true });
-  h.bindAccount(SID, accountId);
-  const { store, mailbox } = h.dual.local;
-  const recovery = h.manager.coordinator.recovery;
-  const before = store.receipts.blocked(SID);
-  expect(before).toHaveLength(1);
-  const native = vi.spyOn(recovery.legacy, 'native');
-  vi.spyOn(h.dual.local, 'evidence').mockImplementation(async () => {
-    native.mockImplementationOnce(async id => {
-      if (result === 'review') {
-        expect(store.saveLegacyDecision(id, undefined, JSON.stringify(['session', id]), 'review', 'native:fixture')).toBe(true);
-      }
-      return result === 'stable';
-    });
-    return found;
-  });
-  await recovery.startRecovery();
-  await recovery.ownerChecksDone();
-  expect(native).toHaveBeenCalledWith(SID);
-  if (result === 'uncertain') {
-    expect(store.legacyDecision(SID)).toBeUndefined();
-    expect(store.receipts.blocked(SID)).toEqual(before);
-    expect(mailbox.messageState(SID, M(5))).toBe('unknown');
-  } else {
-    expect(store.receipts.blocked(SID)).toHaveLength(0);
-    expect(mailbox.messageState(SID, M(5))).toBe(found === 'present' ? 'confirmed' : 'pending');
-    if (result === 'review') {
-      expect(store.legacyDecision(SID)?.decision).toBe('review');
-      expect(recovery.legacy.inspect(SID).decision).toBe('review');
-    }
-  }
-  expect(f.starts()).toHaveLength(0);
-});
 
 it.each(['present', 'absent', 'unknown'] as const)('受管会话冷核对 %s：只查原号，不启普通运行器', async found => {
   const home = await crashOnSend(1, [], true);
@@ -160,15 +81,10 @@ it.each(['present', 'absent', 'unknown'] as const)('受管会话冷核对 %s：�
   h.bindAccount(SID, accountId);
   const { mailbox } = h.dual.local;
   const recovery = h.manager.coordinator.recovery;
-  const native = vi.spyOn(recovery.legacy, 'native');
-  const evidence = vi.spyOn(h.dual.local, 'evidence').mockImplementation(async () => {
-    native.mockClear();
-    return found;
-  });
+  const evidence = vi.spyOn(h.dual.local, 'evidence').mockResolvedValue(found);
   await recovery.startRecovery();
   await recovery.ownerChecksDone();
   expect(evidence).toHaveBeenCalledWith(SID, [M(5)]);
-  if (found !== 'unknown') expect(native).toHaveBeenCalledWith(SID);
   expect(mailbox.isIsolated(SID)).toBe(false);
   expect(mailbox.ownerHeld(SID)).toBe(true);
   expect(f.starts()).toHaveLength(0);

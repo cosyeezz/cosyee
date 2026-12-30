@@ -174,19 +174,12 @@ it('原版 fake-pi 扩展保留锁定的写工具，渲染思考/正文/工具�
   expect((await s.rewind!({ dropTurns: 1 })).id).toMatch(/\.fork$/);
 });
 
-it('原版 fake-pi 计划审批时禁止编辑及 shell 写入，批准后结束，限额错误分类', async () => {
+it('原版 fake-pi 限额错误分类', async () => {
   const spec = await f.spec();
   spec.resources.cosyeeTools = cosyeeTools;
   const s = await driver.start(spec, emit);
-  await s.prompt(turn('plan'));
-  await vi.waitFor(() => expect(f.events.some(e => e.kind === 'request')).toBe(true));
-  const req = f.events.find(e => e.kind === 'request')!;
-  expect(req.data.kind).toBe('plan');
-  expect((await trace()).filter(m => m.toolName).map(m => m.blocked)).toEqual([true, true, false, true]);
-  expect(await s.reply(req.data.requestId, { kind: 'approve' })).toEqual({ ok: true });
-  await ended();
   await s.prompt(turn('limit'));
-  await ended(2);
+  await ended();
   expect(f.events.filter(e => e.kind === 'turn.end').at(-1)?.data.error?.code).toBe('QUOTA_EXCEEDED');
 });
 
@@ -363,23 +356,19 @@ it('Pi 认证失败回写 noteAuth(false) 并报 AUTH_REQUIRED；非认证错误
   } finally { await d.dispose(); }
 });
 
-it('原版 fake-pi 的计划模式、提问和计划审批经同一私有管道往返', async () => {
+it('原版 fake-pi 的提问经同一私有管道往返', async () => {
   const spec = await f.spec();
   spec.resources.cosyeeTools = cosyeeTools;
   const s = await driver.start(spec, emit);
   const child = children.at(-1)!;
   expect((await s.inventory()).mcp).toContainEqual(expect.objectContaining({
     name: 'cosyee', state: 'connected',
-    toolIds: expect.arrayContaining(['mcp__cosyee__AskUserQuestion', 'mcp__cosyee__ExitPlanMode']),
+    toolIds: expect.arrayContaining(['mcp__cosyee__AskUserQuestion']),
   }));
   await s.prompt(turn('hold'));
   const send = (cmd: object) => child.stdin!.write(JSON.stringify(cmd) + '\n');
   const waitFor = <T extends DriverEvent['kind']>(kind: T, n = 1) => vi.waitFor(() =>
     expect(f.events.filter(e => e.kind === kind)).toHaveLength(n), { interval: 5 });
-
-  send({ type: 'test_call_tool', id: 'enter', name: 'EnterPlanMode', args: {} });
-  await vi.waitFor(() => expect(f.events).toContainEqual(expect.objectContaining({
-    kind: 'settings', data: { permissionMode: 'plan' } })), { interval: 5 });
 
   const question = { question: '选哪个', options: [{ label: '甲' }, { label: '乙' }] };
   send({ type: 'test_call_tool', id: 'ask', name: 'AskUserQuestion', args: { questions: [question] } });
@@ -388,14 +377,6 @@ it('原版 fake-pi 的计划模式、提问和计划审批经同一私有管道�
   expect(ask.data).toMatchObject({ kind: 'question', questions: [question] });
   expect(await s.reply(ask.data.requestId, { kind: 'answer', answers: { 选哪个: '甲' } })).toEqual({ ok: true });
   await waitFor('request.closed');
-
-  send({ type: 'test_call_tool', id: 'plan', name: 'ExitPlanMode', args: { plan: '先读文件' } });
-  await waitFor('request', 2);
-  const plan = f.events.filter(e => e.kind === 'request')[1];
-  expect(plan.data).toMatchObject({ kind: 'plan', plan: '先读文件' });
-  expect(await s.reply(plan.data.requestId, { kind: 'approve' })).toEqual({ ok: true });
-  await vi.waitFor(() => expect(f.events.filter(e => e.kind === 'request.closed')).toHaveLength(2), { interval: 5 });
-  expect(f.events).toContainEqual(expect.objectContaining({ kind: 'settings', data: { permissionMode: 'auto' } }));
 });
 
 it('Pi 模型档位动态读取并合并账号自定义能力；非推理模型无强度选项', async () => {
@@ -627,7 +608,7 @@ it('运行中停用工具立即拦住调用，已列出的工具清单不变', a
   const listed = () => rpc.request('test_state_tools', {});
   const gate = (toolName: string) => rpc.request('test_gate', { toolName });
   const before = await listed();
-  const name = 'EnterPlanMode';
+  const name = 'Inspect';
   expect(before.activeTools).toContain(name);
   expect([await gate(name), await gate('ls')]).toEqual([{}, {}]);
   const resources = { ...spec.resources, tools: { disable: ['mcp__cosyee__' + name, 'ls'] } };

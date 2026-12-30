@@ -136,7 +136,7 @@ describe('StopStore 持久化与重启恢复', () => {
     const snapshot = {
       phase: 'switching-back', target, originalAccount: 'a',
       originalBinding: { kind: 'engine', binding: { engine: 'pi', nativeId: 'native' } },
-      originalConfig: { ...cfg, engine: 'pi', model: 'provider/original', permissionMode: 'plan' },
+      originalConfig: { ...cfg, engine: 'pi', model: 'provider/original', permissionMode: 'auto' },
     } as const;
     const info: StopInfo = {
       kind: 'rate_limit', reason: 'limit', attempts: 1, state: 'compacting', at: 1,
@@ -201,7 +201,7 @@ describe('StopStore 持久化与重启恢复', () => {
         target: { account: 'b', model: 'provider/compact' },
         originalAccount: 'a',
         originalBinding: { kind: 'engine', binding: { engine, nativeId: 'native' } },
-        originalConfig: { engine, model: 'provider/original', effort: effort as never, permissionMode: 'plan' },
+        originalConfig: { engine, model: 'provider/original', effort: effort as never, permissionMode: 'auto' },
       },
     });
     for (const effort of ['none', 'minimal', 'max', 'custom-1']) {
@@ -233,7 +233,7 @@ describe('StopStore 持久化与重启恢复', () => {
       stops.set(SID, stopWith(engine, effort));
       expect(Boolean(stops.get(SID)?.quotaCompact), `${engine}:${effort}`).toBe(kept);
       if (engine === 'agy' && effort === 'max') {
-        expect(stops.get(SID)?.quotaCompact?.originalConfig).toEqual({ engine, model: 'provider/original', effort: 'medium', permissionMode: 'plan' });
+        expect(stops.get(SID)?.quotaCompact?.originalConfig).toEqual({ engine, model: 'provider/original', effort: 'medium', permissionMode: 'auto' });
       }
       await stores.close();
     }
@@ -459,7 +459,7 @@ describe('Manager 错误停止与自动重试', () => {
     fake.queue = [];
 
     // idle 但有待回应 prompt → 跳过
-    fake.prompts = [{ kind: 'plan', id: 'p1', plan: 'p', at: now }];
+    fake.prompts = [{ kind: 'question', id: 'p1', questions: [{ question: '继续？', options: [] }], at: now }];
     await m.coordinator.retry.poll();
     expect(fake.sent).toHaveLength(0);
     fake.prompts = [];

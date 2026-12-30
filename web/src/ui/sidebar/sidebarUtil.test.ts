@@ -98,7 +98,7 @@ describe('sidebarUtil', () => {
     const shape = (list: SessionSummary[]) => nestOrigins(list).map((n) => [n.session.id, n.origins.map((o) => o.id)]);
 
     it('原会话收到接续会话下面，沿来源一路往前收，顺序沿用传入顺序', () => {
-      const c = from(mk('c', '执行'), 'b', 'plan');
+      const c = from(mk('c', '执行'), 'b', 'handoff');
       const b = from(mk('b', '交接后'), 'a');
       expect(shape([mk('x', '无关'), c, mk('a', '最早'), b])).toEqual([['x', []], ['c', ['b', 'a']]]);
     });
@@ -107,29 +107,22 @@ describe('sidebarUtil', () => {
       expect(shape([mk('a', '原'), from(mk('b', '新'), 'a')])).toEqual([['b', ['a']]]);
     });
 
-    it('只认 planFrom 的旧数据也能归并', () => {
-      const b: SessionSummary = { ...mk('b', '执行'), planFrom: { sessionId: 'a' } };
-      expect(shape([b, mk('a', '计划')])).toEqual([['b', ['a']]]);
-    });
-
     it('原会话不在列表里（置顶 / 删除 / 别的组）时照常单独显示', () => {
       expect(shape([from(mk('b', '新'), 'gone'), mk('x', 'x')])).toEqual([['b', []], ['x', []]]);
     });
 
     it('同一个原会话挂到每个接续会话下，各自继续往前收', () => {
-      const list = [from(mk('b1', '一'), 'a', 'send'), from(mk('b2', '二'), 'a', 'plan'),
+      const list = [from(mk('b1', '一'), 'a', 'send'), from(mk('b2', '二'), 'a', 'handoff'),
         from(mk('a', '原'), 'earliest'), mk('earliest', '最早')];
       expect(shape(list)).toEqual([['b1', ['a', 'earliest']], ['b2', ['a', 'earliest']]]);
     });
 
-    it('橙点会话执行中时截断 send 来源链，空闲后恢复，plan 和 handoff 照收', () => {
+    it('橙点会话执行中时截断 send 来源链，空闲后恢复，handoff 照收', () => {
       const a = { ...mk('a', '原'), dot: 'attention' as const, running: true };
       const b = from(mk('b', '新'), 'a', 'send');
       expect(shape([b, a])).toEqual([['b', []], ['a', []]]);
       expect(shape([b, { ...a, running: false }])).toEqual([['b', ['a']]]);
-      for (const kind of ['plan', 'handoff'] as const) {
-        expect(shape([from(b, 'a', kind), a])).toEqual([['b', ['a']]]);
-      }
+      expect(shape([from(b, 'a', 'handoff'), a])).toEqual([['b', ['a']]]);
     });
 
     it('来源成环时照常单独显示，不丢会话', () => {

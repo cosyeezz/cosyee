@@ -184,7 +184,6 @@ describe('Manager.entries.session', () => {
       ...testSessionPorts(dots2),
       claudePath: 'node',
       sessionStore: createSessionStore,
-      plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
       onSessionCreated: (id, cwd) => {
         expect(setSendOrigin).toHaveBeenCalledWith(id, TO);
         created.push([id, cwd]);
@@ -234,7 +233,6 @@ describe('Manager.entries.session', () => {
       store: store2,
       ...testSessionPorts(dots2),
       claudePath: 'node',
-      plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
       sessionStore: new SessionStore({ state: store2, enginesFile: path.join(dir, 'stage-send', 'session-engines.json') }),
       evolve: { onStageSessionContinued } as any,
       onSessionCreated: (id, cwd) => {

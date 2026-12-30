@@ -13,8 +13,6 @@ import { MEDIAN_TOOL_WEIGHT, STATIC_TOOL_WEIGHTS } from './toolWeights.js';
 /** CLI 2.1.332 静态默认懒加载表（含实验性条件懒加载工具） */
 export const STATIC_DEFERRED_TOOLS: ReadonlySet<string> = new Set([
   // 默认懒加载（shouldDefer）
-  'EnterPlanMode',
-  'ExitPlanMode',
   'SendToProject',
   'SendToProjectContext',
   'McpTaskCheck',

@@ -1,3 +1,4 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { afterEach, expect, it, vi } from 'vitest';
 import { Session } from '../../engine/runtime/session.js';
 import { DrainController } from './drain.js';
@@ -48,6 +49,24 @@ it('重试透传指定会话的失败，恢复只释放该会话的恢复暂扣'
   expect(retry).toHaveBeenCalledTimes(1);
 });
 
+it('旧卡只终止中断轮，用户手动新发可启动新轮', async () => {
+  f = crashFixture('claude', 'normal');
+  const h = f.boot(undefined, { manualMailbox: true });
+  h.bindAccount(SID, 'a');
+  h.store.save({ sessionId: SID, kind: 'chat', cwd: h.cwd, model: 'sonnet', createdAt: 1,
+    account: { machine: 'local', type: 'claude', accountId: 'a' } } as never);
+  h.store.start(SID, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
+  mkdirSync(h.promptStore.dir, { recursive: true });
+  writeFileSync(h.promptStore.filePath(SID), JSON.stringify({ prompts: [{ id: 'p', kind: 'plan', createdAt: 2 }] }));
+  await h.mainMailbox.start();
+  expect(h.store.inflightTurnId(SID)).toBeUndefined();
+  expect(f.received()).toEqual([]);
+  await h.manager.handle({ send: vi.fn() } as never, { t: 'send', sessionId: SID, id: '11111111-1111-4111-8111-111111111111',
+    isNew: false, cwd: h.cwd, text: '新发' });
+  await until(() => f.received().length);
+  expect(f.received()).toEqual(['新发']);
+});
+
 it('协调器配置冷会话不启动、不移除停止记录', async () => {
   f = crashFixture();
   const h = f.boot();
@@ -65,8 +84,8 @@ it('未绑定草稿只改配置不抢占首次发送的引擎绑定', async () =
   const h = f.boot();
   expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
   const bind = vi.spyOn(h.sessionStore, 'bind');
-  const result = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'plan' } }, { by: 'user' });
-  expect(result).toMatchObject({ status: 'done', configured: { fields: { permissionMode: { ok: true, actual: 'plan' } } } });
+  const result = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'auto' } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { permissionMode: { ok: true, actual: 'auto' } } } });
   expect(bind).not.toHaveBeenCalled();
   expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
 });

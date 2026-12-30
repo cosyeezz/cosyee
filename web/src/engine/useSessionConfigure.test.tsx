@@ -67,11 +67,9 @@ it('两个会话的配置完成后都不再延后提交', async () => {
 it('只提交有改动的宿主配置字段', () => {
   expect(settingChanges(base, { ...base, model: 'y', effort: 'high' })).toEqual(['model', 'effort']);
   expect(settingChanges(base, { ...base, effort: 'high', ultracode: true })).toEqual(['effort', 'ultracode']);
-  expect(settingChanges(base, { ...base, permissionMode: 'plan' })).toEqual(['permissionMode']);
   expect(settingChanges(base, { ...base, model: '' })).toEqual([]);
   expect(settingChanges(base, { ...base, engine: 'pi' })).toEqual([]);
   expect(settingChanges(base, { ...base, engine: 'pi', ultracode: false, model: 'y' })).toEqual(['model']);
-  expect(settingChanges(base, { ...base, effort: 'high', ultracode: true, permissionMode: 'plan' })).toEqual(['effort', 'permissionMode', 'ultracode']);
 });
 
 it('默认档发 null，记实际值与生效时机', async () => {
@@ -145,27 +143,27 @@ it('连续改动逐个提交，前一个失败时只退回失败的部分', asyn
 it.each([
   ['后一个成功', true, { model: 'z', effort: 'medium' }],
   ['后一个也失败', false, { model: 'x', effort: 'medium' }],
-] as const)('夹在两次改模型之间的权限只按已确认的模型记忆，%s', async (_name, lastOk, final) => {
+] as const)('夹在两次改模型之间的超强模式只按已确认的模型记忆，%s', async (_name, lastOk, final) => {
   let answer!: (response: Response) => void;
   http.mockReturnValueOnce(new Promise(resolve => { answer = resolve; }))
-    .mockResolvedValueOnce(ok({ permissionMode: success }, 2))
+    .mockResolvedValueOnce(ok({ ultracode: success }, 2))
     .mockResolvedValueOnce(lastOk ? ok({ model: success }, 3) : new Response(null, { status: 500 }));
   const sent = vi.fn((actual: SessionConfig) => [actual, http.mock.calls.length]);
   const first = change({ model: 'y' });
   const prev = { ...base, model: 'y' };
-  const next: SessionConfig = { ...prev, permissionMode: 'plan' };
-  const second = api.configure('s', prev, next, ['permissionMode'], sent);
+  const next: SessionConfig = { ...prev, ultracode: true };
+  const second = api.configure('s', prev, next, ['ultracode'], sent);
   const third = change({ model: 'z' }, next);
   await Promise.resolve();
   expect(sent).not.toHaveBeenCalled();
   expect(http).toHaveBeenCalledTimes(1);
   answer(new Response(null, { status: 500 }));
   await Promise.all([first, second, third]);
-  expect(sent.mock.calls).toEqual([[{ ...base, permissionMode: 'plan' }]]);
-  expect(sent.mock.results[0].value).toEqual([{ ...base, permissionMode: 'plan' }, 2]);
-  expect(bodies()).toEqual([{ model: 'y' }, { permissionMode: 'plan' }, { model: 'z' }]);
-  expect(spies.restore.mock.calls).toEqual([['s', { model: final.model, permissionMode: 'plan' }]]);
-  expect(spies.publish.mock.calls).toEqual([['s', { ...final, permissionMode: 'plan' }]]);
+  expect(sent.mock.calls).toEqual([[{ ...base, ultracode: true }]]);
+  expect(sent.mock.results[0].value).toEqual([{ ...base, ultracode: true }, 2]);
+  expect(bodies()).toEqual([{ model: 'y' }, { ultracode: true }, { model: 'z' }]);
+  expect(spies.restore.mock.calls).toEqual([['s', { model: final.model, ultracode: true }]]);
+  expect(spies.publish.mock.calls).toEqual([['s', { ...final, ultracode: true }]]);
 });
 
 it('排队的配置自己也改了强度时保留这次改动，不被前面的失败退回', async () => {
@@ -246,8 +244,8 @@ it('404 不转发，失败后仍能提交', async () => {
   expect(http).toHaveBeenCalledOnce();
   expect(accepted).not.toHaveBeenCalled();
   expect(spies.restore).toHaveBeenCalledWith('s', { model: 'x' });
-  http.mockResolvedValueOnce(ok({ permissionMode: success }));
-  await change({ permissionMode: 'plan' });
+  http.mockResolvedValueOnce(ok({ ultracode: success }));
+  await change({ ultracode: true });
   expect(accepted).toHaveBeenCalledOnce();
 });
 

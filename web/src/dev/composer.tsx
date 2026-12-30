@@ -85,7 +85,7 @@ export default function ComposerDev() {
         onQueueSendNow={(id) => setLog((l) => [...l.slice(-9), `queue.sendNow ${id}`])}
         onQueueCancel={(id) => setLog((l) => [...l.slice(-9), `queue.cancel ${id}`])}
         onCall={() => setLog((l) => [...l.slice(-9), 'onCall'])}
-        planReview={review}
+        intentReview={review}
         placeholder={review ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
         quotes={quotes}
         onRemoveQuote={(i) => setQuotes((list) => list.filter((_, k) => k !== i))}

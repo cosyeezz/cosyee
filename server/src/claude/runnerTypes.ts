@@ -8,7 +8,6 @@ import {
   type DelegateAccountGroup,
   type DelegateBackendId,
   type PendingPrompt,
-  type PermissionMode,
   type PromptCountdownSettings,
   type RunStatus,
   type SessionConfig,
@@ -76,16 +75,10 @@ export interface RunnerHooks {
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
   onTurnOk?(): void;
-  /** 待用户回应的请求（AskUserQuestion / ExitPlanMode / EnterPlanMode / confirm_intent）变了（完整快照） */
+  /** 待用户回应的请求（AskUserQuestion / confirm_intent）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
   /** 会话纪要列表变了（完整快照） */
   onDecisions?(items: Decision[]): void;
-  /** 计划卡倒计时到点自动批准前触发（供 manager 提前记计划结局为 approved，避免 emitPrompts diff 误判 dropped） */
-  onPlanAutoApproved?(promptId: string, toolUseId?: string): void;
-  /** 会话权限模式由进程内触发变化（如 EnterPlanMode 经用户确认进入 plan） */
-  onMode?(permissionMode: PermissionMode): void;
-  /** 新引擎无人值守回合的临时权限模式，只同步界面，不写会话配置 */
-  onTemporaryMode?(permissionMode: PermissionMode): void;
   /** Claude 后台任务（子代理 / 后台命令）数量变化 */
   onBackgroundTasks?(count: number): void;
   /** 常驻后台任务（dev server / watch 等，不卡住一轮）数量变化 */
@@ -167,7 +160,7 @@ export interface RunnerInit {
   /** 纪要持久化存储（可选） */
   decisionStore?: DecisionStore;
   decisions?: import('../engine/host/decisions.js').DecisionHost;
-  /** 意图确认卡与计划卡的倒计时设置（每次创建确认卡时读取） */
+  /** 意图确认卡的倒计时设置（每次创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
 }
 // 第三方兼容服务的模型名可能带 / : @ +（provider/model、model:tag），一并放过；仍然排除空白与引号
@@ -176,7 +169,7 @@ const MODEL_RE = /^[A-Za-z0-9._:/@+[\]-]{1,120}$/;
 export function validateConfig(c: SessionConfig): void {
   if (!c || typeof c.model !== 'string' || !MODEL_RE.test(c.model)) throw new Error('model 不合法');
   if (!isMainEffort('claude', c.effort)) throw new Error('effort 不合法');
-  if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
+  if (c.permissionMode !== undefined && c.permissionMode !== 'auto') throw new Error('permissionMode 不合法');
 }
 
 /** 在工具边界停止当前轮的原因。 */

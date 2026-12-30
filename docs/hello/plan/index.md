@@ -1,2 +1,1 @@
-- 模型主动进入计划模式：EnterPlanMode 直接放行切 plan、模式同步（含 CLI status 兜底同步、订阅快照补发 mode）与交接提示注入 → enter-plan.md
-- 意图识别、划词回复暂停、纪要（notes.md、主会话仅追加、能力禁用、接手缺口、回读异常、历史标题兼容、追加帧隔离、工单转义、编号详情、发布凭据、旧归档、分支与交接）与网页旧计划只读：confirm_intent、record_decision、DecisionStore、prompt.hold、prompt.retime 意图操作条改时长 → intent-and-decisions.md
+- 意图识别、倒计时、划词回复暂停、普通提问、纪要追加与归档、接手缺口、回读异常与历史记录 → intent-and-decisions.md

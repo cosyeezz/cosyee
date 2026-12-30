@@ -121,7 +121,7 @@ it('S23: Claude 换号中用户选了原账号不支持的模型，退回后保�
   expect(f.inputs().some(t => t.setModel === 'opus')).toBe(false);
 }, 40_000);
 
-it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢复原模型和强度、保留计划模式', async () => {
+it('Claude 换号写入目标模型后退回，恢复原模型和强度', async () => {
   f = crashFixture('claude', 'normal');
   const h: Host = f.boot();
   const m = h.manager;
@@ -131,9 +131,8 @@ it('Claude 换号写入目标模型后用户只切换计划模式，退回后恢
   vi.spyOn(m.coordinator.recovery, 'resumeSession').mockImplementationOnce(async () => {
     const shown = h.sessionStore.configOf(SID)!;
     expect(shown).toMatchObject({ model: 'haiku', effort: 'high' });
-    expect((await patchConfig(m, SID, { permissionMode: 'plan' })).status).toBe(200);
     throw Error('目标账号已停用');
   });
   expect(await m.switchSessionAccount(SID, 'b', { force: true, model: 'haiku', effort: 'high' })).toMatchObject({ ok: false });
-  expect(h.sessionStore.configOf(SID)).toMatchObject({ ...CONFIG, permissionMode: 'plan' });
+  expect(h.sessionStore.configOf(SID)).toMatchObject(CONFIG);
 }, 40_000);

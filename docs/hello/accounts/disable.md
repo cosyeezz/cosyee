@@ -18,11 +18,11 @@ paths:
 - 闸门（服务端）：
   - 运行选路的 `delegateAccountsForGroup` / `delegateAccounts` 跳过停用账号，`kirocli` 组看 Claude 族的 Kiro 账号。界面委派状态另走 `subagentStateAccounts` 的公开候选，也排除停用行，不调运行列表探凭据。
   - 链式回退（delegate/routes.md）按 `accountCandidates` 判断类型是否可用：某类型的账号全部停用就等于没有可用账号，该类型在链里被跳过，「账号中途失效」提示的下一个可用类型同理。
-  - `Accounts.validateTarget` 返回 400「该账号已停用」：会话换账号（`validateAccountSwitch`）、草稿账号、计划交接、suggestAccount 都经它。
+  - `Accounts.validateTarget` 返回 400「该账号已停用」：会话换账号（`validateAccountSwitch`）、草稿账号、suggestAccount 都经它。
   - `Accounts.resolve` 保留已停用的原绑定，拒绝投递（409）。只有未绑定才跟随生效默认，须启用并通过校验或[显式换号](session-switch.md)。
   - `Accounts.setDefaultAccount`（设新会话默认账号）：400「该账号已停用，先启用再使用」。
   - `/api/delegate-default-account` 与旧接口 `/api/accounts/subagent`（`setSubagentClaude`）拒绝停用账号。
-- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标；非 Claude 族行菜单仍有「切换」项（仅非当前、未停用、已登录的行显示），服务端有五个独立 switch 接口，只有 Claude 族无切换菜单与全局 switch 路由（旧 `/api/accounts/switch` 已 404）；「停用 / 启用」按钮放在「用量」之后（Claude 行中间还有「续期」），当前账号的「停用」禁用。看板不显示停用账号；`useSessionAccount` 的 options / planAccounts / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
+- Web：`AccountManager` 卡片加 `is-disabled`（Sidebar.css，内容变淡、按钮不变淡），隐藏委派默认相关按钮和徽标；非 Claude 族行菜单仍有「切换」项（仅非当前、未停用、已登录的行显示），服务端有五个独立 switch 接口，只有 Claude 族无切换菜单与全局 switch 路由（旧 `/api/accounts/switch` 已 404）；「停用 / 启用」按钮放在「用量」之后（Claude 行中间还有「续期」），当前账号的「停用」禁用。看板不显示停用账号；`useSessionAccount` 的 options / draftAccounts / 切换框 targets 用过滤后的 `selectable`，`labelOf` 仍用全量列表。
 - 停用后取消该键的常规采集和自动重置探测，手动刷新也不能绕过。启用后重新登记该键的采集，先补目标的本地观测。独立的[手工连通性诊断](agy-reset-probe.md)不是采集入口。
 
 ## 踩坑

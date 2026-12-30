@@ -87,12 +87,15 @@ it('delegate 多项参数不合法：类型先于取消，账号先于续聊互�
   expect(jobs.list()).toEqual([]);
 });
 
-it('计划模式下显式指定 Explore 也不能续聊记录中的 implement', async () => {
+it('只读授权下显式指定 Explore 也不能续聊记录中的 implement', async () => {
   const { jobs, ctx, delegate, release } = setup();
   ctx.readOnly = true;
+  ctx.assignment = { requestId: 'req', valid: () => true,
+    authority: { instanceId: 'lease', check: () => true, restore: () => undefined,
+      started: vi.fn(), result: vi.fn(), notify: async () => false } };
   release();
   const result = await delegate({ ...resume, agent: 'Explore' });
   expect(result.isError).toBe(true);
-  expect(result.content[0].text).toContain('Plan mode is read-only');
+  expect(result.content[0].text).toContain('委派未获授权');
   expect(jobs.list()).toEqual([]);
 });

@@ -1,8 +1,8 @@
 import type { SessionOrigin, SessionSummary } from './protocol.ts';
 
-/** 旧摘要只有 planFrom 时仍能沿计划来源追溯。 */
-export function sessionOriginOf(s: Pick<SessionSummary, 'origin' | 'planFrom'>): SessionOrigin | undefined {
-  return s.origin ?? (s.planFrom && { sessionId: s.planFrom.sessionId, kind: 'plan' });
+export function sessionOriginOf(s: Pick<SessionSummary, 'origin'>): SessionOrigin | undefined {
+  const origin = s.origin;
+  return origin?.kind === 'handoff' || origin?.kind === 'send' ? origin : undefined;
 }
 
 /** 原会话按近到远排列。路径遇环时，环上的会话单独保留。 */

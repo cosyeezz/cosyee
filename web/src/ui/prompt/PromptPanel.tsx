@@ -1,5 +1,5 @@
 // 等用户回应的请求（AskUserQuestion 提问 / 发送前压缩选择 compact）：显示在输入框上方。
-// 意图确认由 PromptBar 处理，旧计划只在会话流中回看。
+// 意图确认由 PromptBar 处理。
 // 只显示队首一项；换项时用 key 重置内部状态。
 // 动效：整块从输入框上沿浮起；换到下一项时卡片交叉淡入；全部回应完先下沉淡出再卸载。
 import { useEffect, useRef, useState, type CSSProperties } from 'react';

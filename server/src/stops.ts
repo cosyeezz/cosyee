@@ -129,7 +129,7 @@ function cloneQuotaCompact(value: QuotaCompactSnapshot): QuotaCompactSnapshot | 
       model: c.model, effort,
       ...(c.engine && { engine: c.engine }),
       ...(typeof c.ultracode === 'boolean' && { ultracode: c.ultracode }),
-      ...((c.permissionMode === 'auto' || c.permissionMode === 'plan') && { permissionMode: c.permissionMode }),
+      ...(c.permissionMode === 'auto' && { permissionMode: c.permissionMode }),
     },
   };
 }

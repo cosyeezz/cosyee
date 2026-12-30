@@ -1177,7 +1177,6 @@ describe('选择执行账号额度', () => {
     const data = { ...accounts, quotas: { b: windows } };
     render({ ...props, engine, accounts: data, current: sampleSession({ engine, account: 'a' }) });
     expect(latestApi!.draftAccounts!.targets.map(t => t.quota)).toEqual([null, windows]);
-    expect(latestApi).not.toHaveProperty('planAccounts');
   });
 
   it('Pi 草稿无额度信息时返回 null', () => {

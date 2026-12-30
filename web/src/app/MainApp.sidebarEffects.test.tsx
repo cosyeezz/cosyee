@@ -511,7 +511,6 @@ describe('主会话轮末额度', () => {
     const { editor, props } = await editing();
     if (mode === '意图') {
       await emit({ t: 'prompts', sessionId: 's1', items: [
-        { kind: 'plan', id: 'old', plan: '旧计划', at },
         { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at },
       ] });
     }
@@ -1228,16 +1227,6 @@ describe('主会话轮末额度', () => {
     expect(readLastSession()?.id).toBe('s2');
   });
 
-  it('防线：后台模式从未打开的摘要继承模型与强度', async () => {
-    const props = watchComposer();
-    const config = { model: 'opus', effort: 'high' } as const;
-    vi.spyOn(api, 'sessions').mockResolvedValue([session, { ...session, id: 's2', config }]);
-    await mount([claude()]);
-    await emit({ t: 'mode', sessionId: 's2', permissionMode: 'plan' });
-    await act(async () => side().onSelectSession('s2'));
-    expect(props().config).toMatchObject({ ...config, permissionMode: 'plan' });
-  });
-
   it.each(['正文', '引用', '永久删除', '切回', '后分支', '删除前分支', '删除后分支', '同编号阶段', '重复点击'])('迟到分支：%s', async mode => {
     if (mode === '同编号阶段') vi.mocked<(props: EvolvePanelProps) => ReactElement | null>(EvolvePanel).mockImplementation(({ stageDock }) => <div role="dialog">{stageDock?.node}</div>);
     const view = vi.spyOn(flow, 'ConversationView');
@@ -1311,9 +1300,19 @@ describe('主会话轮末额度', () => {
       ? [expect.objectContaining({ sessionId: 's1', id: 'p', reply: { kind: 'intentConfirm' } })] : []);
   });
 
-  it.each(['意图换编号', '意图转旧计划', '意图结束', '新增意图'])('配置等待期间%s，保留反馈且不投递', async mode => {
+  it('旧快照中未知请求不阻塞普通发送，也不触发倒计时或回执', async () => {
     const { editor } = await editing();
-    const plan = { kind: 'plan', id: 'p', plan: '步骤', at } as const;
+    const legacy = { kind: 'obsolete', id: 'old', at, seconds: 10, deadline: Date.now() + 10000 };
+    await emit({ t: 'prompts', sessionId: 's1', items: [legacy] } as unknown as ServerMsg);
+    await tick(11000);
+    expect(host.querySelector('.cz-prompt-bar, .cz-prompt__card')).toBeNull();
+    act(() => editor().submit());
+    expect(sends().map(m => m.text)).toEqual(['原稿']);
+    expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t.startsWith('prompt.'))).toBe(false);
+  });
+
+  it.each(['意图换编号', '意图结束', '新增意图'])('配置等待期间%s，保留反馈且不投递', async mode => {
+    const { editor } = await editing();
     const intent = { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at } as const;
     if (mode !== '新增意图') await emit({ t: 'prompts', sessionId: 's1', items: [intent] });
     const finish = holdSetting();
@@ -1321,32 +1320,11 @@ describe('主会话轮末额度', () => {
     await Promise.resolve();
     act(() => editor().submit());
     expect(editorText()).toBe('原稿');
-    await emit({ t: 'prompts', sessionId: 's1', items: mode === '意图结束' ? [] : [mode === '意图转旧计划' ? plan : { ...intent, id: 'new' }] });
+    await emit({ t: 'prompts', sessionId: 's1', items: mode === '意图结束' ? [] : [{ ...intent, id: 'new' }] });
     await act(async () => { finish(true); await saving; });
     expect(editorText()).toBe('原稿');
     expect(sends()).toHaveLength(0);
     expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t === 'prompt.reply')).toBe(false);
-  });
-
-  it.each([false, true])('旧计划只读：不改输入路由，不换号、不交接、不计时，stale=%s', async stale => {
-    const { editor, props } = await editing();
-    const handoff = vi.spyOn(api, 'planHandoff');
-    const switchAccount = vi.spyOn(api, 'switchSessionAccount');
-    const countdown = vi.spyOn(api, 'setPromptCountdown');
-    await emit({ t: 'prompts', sessionId: 's1', items: [
-      { kind: 'plan', id: 'p', plan: '旧计划', at, stale, seconds: 10, deadline: Date.now() + 10000, held: true },
-    ] });
-    await act(async () => { await vi.dynamicImportSettled(); });
-    await tick(11000);
-    expect(host.querySelector('.cz-prompt-bar')).toBeNull();
-    expect(props().planReview).toBe(false);
-    expect(props().placeholder).toBeUndefined();
-    act(() => editor().submit());
-    expect(sends().map(m => m.text)).toEqual(['原稿']);
-    expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t.startsWith('prompt.'))).toBe(false);
-    expect(handoff).not.toHaveBeenCalled();
-    expect(switchAccount).not.toHaveBeenCalled();
-    expect(countdown).not.toHaveBeenCalled();
   });
 
   it('防线：切走同批从首条消息分支不能抢走选择', async () => {
@@ -1603,7 +1581,7 @@ describe('主会话轮末额度', () => {
     expect(composer().config).toMatchObject(config);
   });
 
-  it.each(['无更新', '服务端配置', '服务端模式'])('阶段修改默认模型不改变外层：%s', async update => {
+  it.each(['无更新', '服务端配置'])('阶段修改默认模型不改变外层：%s', async update => {
     const props = watchComposer();
     await mount([claude()]); await tick(5000);
     const before = props().config;
@@ -1613,10 +1591,9 @@ describe('主会话轮末额度', () => {
     expect(props().config.model).toBe('opus');
     const pushed = { ...before, model: 'haiku' };
     if (update === '服务端配置') await emit({ t: 'session.config', sessionId: 's1', config: pushed });
-    if (update === '服务端模式') await emit({ t: 'mode', sessionId: 's1', permissionMode: 'plan' });
     expect(props().config.model).toBe('opus');
     await stage.exit(true);
-    expect(props().config).toEqual(update === '无更新' ? before : update === '服务端配置' ? pushed : { ...before, permissionMode: 'plan' });
+    expect(props().config).toEqual(update === '无更新' ? before : pushed);
   });
 
   it('阶段落地同批关闭后不再命中单查缓存', async () => {

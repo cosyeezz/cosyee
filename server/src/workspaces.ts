@@ -4,7 +4,7 @@ import type { EngineId } from './engine/types.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { MAIN_ENGINES, delegatePolicy, isMainEngineId, isLockedTool, isMainEffort, storedMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type PlanStatus, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
+import { MAIN_ENGINES, delegatePolicy, isMainEngineId, isLockedTool, isMainEffort, storedMainEffort, DEFAULT_SPEECH_EDGE_VOICE, DEFAULT_SPEECH_END_SILENCE_MS, DEFAULT_SPEECH_MONTHLY_CAP_YUAN, DEFAULT_SPEECH_SETTINGS, DEFAULT_SPEECH_VOICE, DEFAULT_SPEECH_VOICE3, DEFAULT_SUBAGENTS, normalizeDisabledAgents, DEFAULT_AUXILIARY_MODELS_CONFIG, DEFAULT_AUXILIARY_TITLE_CONFIG, DEFAULT_AUXILIARY_TRANSLATE_CONFIG, DEFAULT_VIDEO_SETTINGS, copyAuxiliaryModelsConfig, copyAuxiliaryTitleConfig, copyAuxiliaryTranslateConfig, isTranslateLang, ACCOUNT_FAMILIES, isAccountFamily, CODEX_EFFORTS, DELEGATE_ACCOUNT_GROUPS, DELEGATE_BACKEND_IDS, DELEGATE_EFFORTS, SKILL_MODES, SKILL_STAGES, backendForGroup, isDelegateAccountGroup, isDelegateBackendId, sanitizeDelegateTuning, type AccountFamily, type AuxiliaryModelsConfig, type AuxiliaryTitleConfig, type AuxiliaryTranslateConfig, type CollabSettings, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateProbeRecord, type DelegateProbeStale, type DelegateTuning, type Effort, type HandoffChoice, type HandoffPref, type PeerOrigin, type ReplyMap, type SessionConfig, type SkillMode, type SkillStageKey, type SpeechBillingPolicy, type SpeechPronunciationRule, type SpeechProvider, type SpeechSettings, type StopInfo, type StopKind, type StopState, type SubagentConfig, type SubagentRoute, type SubagentRouteStep, type ToolProfile, type VideoSettings, type Workspace } from '@cosyee/shared';
 import { sanitizeIdleCompact, DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, DEFAULT_MAIL_SETTINGS, DEFAULT_VAULT_SETTINGS, isVaultAutoLock, type VaultSettings, type VaultSettingsPatch, DEFAULT_PROMPT_COUNTDOWN, MAIL_AI_BACKENDS, MAIL_SYNC_CHOICES, type IdleCompactSettings, type MailSettings, type PromptCountdownSettings, type SessionOrigin } from '@cosyee/shared';
 import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
@@ -14,28 +14,13 @@ import { isSafeId, sessionEntry } from './engine/shared/pathIds.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
-export interface PlanRecord {
-  promptId: string;
-  toolUseId?: string;
-  status: PlanStatus;
-  at: number;
-  handoffTo?: string;
-  auto?: boolean;
-}
-
-export const MAX_PLAN_SESSIONS = 2000;
-
-export interface PlanOrigin {
-  sessionId: string;
-  toolUseId?: string;
-}
+export const MAX_SEND_ORIGINS = 2000;
 
 interface UnknownSessionConfig {
   engine: string;
   model: string;
   effort: Effort;
   ultracode?: true;
-  permissionMode?: 'plan';
 }
 
 export interface PersistedState {
@@ -148,7 +133,7 @@ export interface PersistedState {
   inflight: Record<string, { cwd: string; at: number }>;
   /** 视频理解设置（时长上限、每日上限） */
   video?: VideoSettings;
-  /** 意图确认卡与计划卡的倒计时秒数（10–1800 整数；0 = 不倒计时） */
+  /** 意图确认卡的倒计时秒数（10–1800 整数；0 = 不倒计时） */
   promptCountdown?: PromptCountdownSettings;
   /** 语音设置（提供方、音色、语速、自定义热词） */
   speech?: SpeechSettings;
@@ -162,10 +147,6 @@ export interface PersistedState {
   delegateTuning?: DelegateTuning;
   /** 各委派后端上次探测启动成本时的 CLI 版本；第一次见到某个后端时直接记下当前版本当基线 */
   delegateProbe?: Partial<Record<DelegateBackendId, DelegateProbeRecord>>;
-  /** 按会话记录的计划结局（每会话最多 20 条，总会话上限 2000 淘汰最旧） */
-  plans: Record<string, PlanRecord[]>;
-  /** 转新会话执行时，新会话 id → 来源会话与计划块 tool_use id */
-  planOrigins: Record<string, PlanOrigin>;
   /** 账号「交给新会话」新建的会话：新会话 id → 原会话 id（只记本机交接新建） */
   handoffOrigins: Record<string, { sessionId: string }>;
   /** 本机 session_send 新建会话 id → 原会话 */
@@ -282,7 +263,6 @@ export function sanitizePromptCountdown(
 ): PromptCountdownSettings {
   const base: PromptCountdownSettings = {
     intentSeconds: validCountdownSeconds(current?.intentSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds,
-    planSeconds: validCountdownSeconds(current?.planSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds,
   };
   if (!isPlainObj(patch)) return base;
   return {
@@ -290,10 +270,6 @@ export function sanitizePromptCountdown(
       patch.intentSeconds === undefined
         ? base.intentSeconds
         : (validCountdownSeconds(patch.intentSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.intentSeconds),
-    planSeconds:
-      patch.planSeconds === undefined
-        ? base.planSeconds
-        : (validCountdownSeconds(patch.planSeconds) ?? DEFAULT_PROMPT_COUNTDOWN.planSeconds),
   };
 }
 
@@ -868,7 +844,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: Object.create(null), defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: Object.create(null), autoPinned: Object.create(null), deleted: Object.create(null), skillOverrides: {}, evolveEnabled: true, sessionConfigs: Object.create(null), forks: Object.create(null), replies: Object.create(null), disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, sessionProfiles: Object.assign(Object.create(null), profiles.sessionProfiles), accounts: { list: [], active: null, sessions: Object.create(null) }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: Object.create(null), inflight: Object.create(null), video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, auxiliary: copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: Object.create(null), planOrigins: Object.create(null), handoffOrigins: Object.create(null), sendOrigins: Object.create(null), sessionPeers: Object.create(null), sessionCreatedBy: Object.create(null), skillOptSessions: Object.create(null), collab: {} };
+  return { workspaces: [], current: null, unread: Object.create(null), defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: Object.create(null), autoPinned: Object.create(null), deleted: Object.create(null), skillOverrides: {}, evolveEnabled: true, sessionConfigs: Object.create(null), forks: Object.create(null), replies: Object.create(null), disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, sessionProfiles: Object.assign(Object.create(null), profiles.sessionProfiles), accounts: { list: [], active: null, sessions: Object.create(null) }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: Object.create(null), inflight: Object.create(null), video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, auxiliary: copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, handoffOrigins: Object.create(null), sendOrigins: Object.create(null), sessionPeers: Object.create(null), sessionCreatedBy: Object.create(null), skillOptSessions: Object.create(null), collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -968,7 +944,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       if (unknownEngine) {
         if (!ALL_EFFORT_VALUES.includes(c.effort as string)) continue;
         if (c.model.trim()) {
-          (s.unknownSessionConfigs ??= Object.create(null))[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
+          (s.unknownSessionConfigs ??= Object.create(null))[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}) };
         }
         continue;
       }
@@ -979,45 +955,12 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
         model: c.model,
         effort,
         ...(c.ultracode === true ? { ultracode: true } : {}),
-        ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' as const } : {}), // 只认 plan / auto，auto 是缺省不存
       };
     }
   }
   for (const [id, e] of entries(o.forks)) {
     if (!isSafeId(id) || !isSafeId(e.src) || e.src === id) continue;
     s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0) };
-  }
-  if (o.plans && typeof o.plans === 'object' && !Array.isArray(o.plans)) {
-    for (const [sid, v] of Object.entries(o.plans as Record<string, unknown>)) {
-      if (!isSafeId(sid) || !Array.isArray(v)) continue;
-      const list: PlanRecord[] = [];
-      for (const item of v) {
-        const r = item as Record<string, unknown> | null;
-        if (!r || typeof r !== 'object') continue;
-        if (typeof r.promptId !== 'string' || !r.promptId) continue;
-        if (!PLAN_STATUSES.includes(r.status as PlanStatus)) continue;
-        const rec: PlanRecord = {
-          promptId: r.promptId,
-          status: r.status as PlanStatus,
-          at: num(r.at, 0),
-        };
-        if (typeof r.toolUseId === 'string' && r.toolUseId.length > 0) rec.toolUseId = r.toolUseId;
-        if (typeof r.handoffTo === 'string' && isSafeId(r.handoffTo)) rec.handoffTo = r.handoffTo;
-        if (r.auto === true) rec.auto = true;
-        list.push(rec);
-      }
-      if (list.length > 0) s.plans[sid] = list.slice(-20);
-    }
-  }
-  if (o.planOrigins && typeof o.planOrigins === 'object' && !Array.isArray(o.planOrigins)) {
-    for (const [newId, v] of Object.entries(o.planOrigins as Record<string, unknown>)) {
-      const e = v as Record<string, unknown> | null;
-      if (!isSafeId(newId) || !e || typeof e !== 'object') continue;
-      if (typeof e.sessionId !== 'string' || !isSafeId(e.sessionId) || e.sessionId === newId) continue;
-      const origin: PlanOrigin = { sessionId: e.sessionId };
-      if (typeof e.toolUseId === 'string' && e.toolUseId.length > 0) origin.toolUseId = e.toolUseId;
-      s.planOrigins[newId] = origin;
-    }
   }
   for (const key of ['handoffOrigins', 'sendOrigins'] as const) {
     const origins = o[key];
@@ -1027,7 +970,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       return isSafeId(newId) && e && typeof e === 'object' &&
         typeof e.sessionId === 'string' && isSafeId(e.sessionId) && e.sessionId !== newId;
     });
-    for (const [newId, e] of entries.slice(key === 'sendOrigins' ? -MAX_PLAN_SESSIONS : 0)) {
+    for (const [newId, e] of entries.slice(key === 'sendOrigins' ? -MAX_SEND_ORIGINS : 0)) {
       s[key][newId] = { sessionId: (e as { sessionId: string }).sessionId };
     }
   }
@@ -1417,7 +1360,6 @@ export function sanitizeHandoffPrefs(raw: unknown, accountOk: (aid: string, engi
   }
   return out;
 }
-const PLAN_STATUSES: PlanStatus[] = ['pending', 'approved', 'handoff', 'dropped'];
 const STOP_KINDS: StopKind[] = ['rate_limit', 'transient', 'fatal', 'interrupted'];
 const STOP_STATES: StopState[] = ['waiting', 'retrying', 'compacting', 'gave_up', 'stopped'];
 
@@ -1527,12 +1469,12 @@ export class StateStore {
     return { ...next };
   }
 
-  /** 读取意图确认卡与计划卡的倒计时设置（副本） */
+  /** 读取意图确认卡的倒计时设置（副本） */
   getPromptCountdown(): PromptCountdownSettings {
     return sanitizePromptCountdown(this.data.promptCountdown, DEFAULT_PROMPT_COUNTDOWN);
   }
 
-  /** 更新意图确认卡与计划卡的倒计时设置（局部补丁，校验后原子落盘） */
+  /** 更新意图确认卡的倒计时设置（局部补丁，校验后原子落盘） */
   setPromptCountdown(patch: Partial<PromptCountdownSettings>): PromptCountdownSettings {
     const next = sanitizePromptCountdown(patch, this.getPromptCountdown());
     this.data.promptCountdown = next;
@@ -1543,7 +1485,6 @@ export class StateStore {
   /** 读取会话的跨机协同来源（副本） */
   sessionOriginOf(id: string): SessionOrigin | undefined {
     const state = this.state;
-    if (state.planOrigins[id]) return { sessionId: state.planOrigins[id].sessionId, kind: 'plan' };
     if (state.handoffOrigins[id]) return { sessionId: state.handoffOrigins[id].sessionId, kind: 'handoff' };
     if (state.sendOrigins[id]) return { sessionId: state.sendOrigins[id].sessionId, kind: 'send' };
     return undefined;
@@ -1589,11 +1530,11 @@ export class StateStore {
     return true;
   }
 
-  /** 启动补登记：按 planOrigins / handoffOrigins / sendOrigins 链式补齐从阶段会话派生的隐藏会话（不动阶段指针） */
+  /** 启动补登记：按 handoffOrigins / sendOrigins 链式补齐从阶段会话派生的隐藏会话（不动阶段指针） */
   inheritStageOrigins(): number {
     const map = this.data.skillOptSessions;
     if (!map) return 0;
-    const origins = [this.data.planOrigins, this.data.handoffOrigins, this.data.sendOrigins];
+    const origins = [this.data.handoffOrigins, this.data.sendOrigins];
     let added = 0;
     let progress = true;
     while (progress) {
@@ -1637,7 +1578,6 @@ export class StateStore {
       has(st.sessionProfiles) ||
       has(st.stops) ||
       has(st.inflight) ||
-      has(st.plans) ||
       has(st.skillOptSessions)
     );
   }
@@ -1661,7 +1601,6 @@ export class StateStore {
     drop(st.sessionProfiles);
     drop(st.stops);
     drop(st.inflight);
-    drop(st.plans);
     drop(st.skillOptSessions);
     if (dirty) this.save();
     return dirty;

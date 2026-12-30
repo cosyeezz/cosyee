@@ -48,7 +48,7 @@ describe('modelAvailable', () => {
 });
 
 describe('alignSessionConfig', () => {
-  const cfg: SessionConfig = { model: 'glm-5.2', effort: 'high', permissionMode: 'plan' };
+  const cfg: SessionConfig = { model: 'glm-5.2', effort: 'high', permissionMode: 'auto' };
 
   it('当前模型可用：原样返回同一个对象', () => {
     expect(alignSessionConfig({ model: 'sonnet', effort: 'low' }, API)).toEqual({ model: 'sonnet', effort: 'low' });
@@ -57,7 +57,7 @@ describe('alignSessionConfig', () => {
   });
 
   it('映射账号专属型号切到订阅账号：落到 sonnet，保留 permissionMode', () => {
-    expect(alignSessionConfig(cfg, SUB)).toEqual({ model: 'sonnet', effort: 'high', permissionMode: 'plan' });
+    expect(alignSessionConfig(cfg, SUB)).toEqual({ model: 'sonnet', effort: 'high', permissionMode: 'auto' });
   });
 
   it('订阅账号的型号切到映射账号：落到该账号第一个可用模型', () => {

@@ -793,12 +793,12 @@ describe('ContextPanel 工具', () => {
     const usage: ContextUsage = {
       ...mockContextUsage, tools: ['Read', id], toolTokensKnown: true,
       toolTokens: [{ name: 'Read', tokens: 10 }], deferred: [], mcpTools: [], mcpServers: [], disabledTools: [],
-      toolCatalog: { [id]: { runtime: { mode: 'disabled', enabled: false, registered: null, visible: null, blockedByPlan: true } } },
+      toolCatalog: { [id]: { runtime: { mode: 'disabled', enabled: false, registered: null, visible: null } } },
     };
     const el = render(<ContextPanel usage={usage} tools={['Read']} loading={false}
       onRefresh={() => undefined} onCompact={() => undefined} />);
     openFold(el, '工具');
-    expect(el.querySelector('[data-tool="' + id + '"]')?.getAttribute('aria-label')).toContain('计划模式禁止写入');
+    expect(el.querySelector('[data-tool="' + id + '"]')?.getAttribute('aria-label')).toContain('当前会话已拦截');
   });
   it('分别呈现当前会话许可、驱动可见性和配置开关，缺回执不误报已加载', () => {
     const prefix = 'mcp__cosyee__';
@@ -809,7 +809,7 @@ describe('ContextPanel 工具', () => {
       toolTokensKnown: false, toolTokens: [], deferred: [], mcpTools: [], mcpServers: [],
       toolLoad: { [b]: { load: 'deferred' } },
       toolCatalog: {
-        [a]: { runtime: { mode: 'disabled', enabled: false, registered: true, visible: false, blockedByPlan: true } },
+        [a]: { runtime: { mode: 'disabled', enabled: false, registered: true, visible: false } },
         [b]: { runtime: { mode: 'deferred', enabled: true, registered: true, visible: false } },
         [c]: { runtime: { mode: 'disabled', enabled: false, registered: false, visible: false, withheld: true } },
         [d]: { runtime: { mode: 'disabled', enabled: false, registered: true, visible: false } },
@@ -821,7 +821,7 @@ describe('ContextPanel 工具', () => {
       onRefresh={() => undefined} onCompact={() => undefined} onToolToggle={toggle} />);
     openFold(el, '工具');
     const chip = (n: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${n}"]`)!;
-    expect(chip(a).getAttribute('aria-label')).toContain('计划模式禁止写入');
+    expect(chip(a).getAttribute('aria-label')).toContain('当前会话已拦截');
     expect(chip(a).getAttribute('aria-pressed')).toBe('true');
     expect(chip(b).getAttribute('aria-label')).toContain('已注册，按需激活');
     expect(chip(c).getAttribute('aria-label')).toContain('未注册，缺少按需加载能力');
@@ -1475,12 +1475,12 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
       mcpTools: [],
       toolTokensKnown: false,
       toolTokens: [],
-      tools: ['read_file', 'ask_question', 'EnterPlanMode'],
+      tools: ['read_file', 'ask_question', 'record_decision'],
       disabledTools: [],
       toolCatalog: {
         read_file: { source: 'builtin', lockedReason: 'essential', active: true },
         ask_question: { source: 'builtin', lockedReason: 'fixed_builtin', active: true },
-        EnterPlanMode: { source: 'cosyee', active: true },
+        record_decision: { source: 'cosyee', active: true },
       },
     };
     const el = render(
@@ -1507,23 +1507,23 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     expect(onToolToggle).not.toHaveBeenCalled();
 
     // 可选工具可点击切换
-    expect(chip('EnterPlanMode').getAttribute('aria-disabled')).toBeNull();
-    act(() => chip('EnterPlanMode').click());
-    expect(onToolToggle).toHaveBeenCalledWith('EnterPlanMode', false);
+    expect(chip('record_decision').getAttribute('aria-disabled')).toBeNull();
+    act(() => chip('record_decision').click());
+    expect(onToolToggle).toHaveBeenCalledWith('record_decision', false);
   });
 
   it('liveDisabled / bootTools / runningTools 正确呈现实时状态', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       toolTokensKnown: false,
-      tools: ['read_file', 'EnterPlanMode', 'mcp__cosyee__confirm_intent'],
-      disabledTools: ['EnterPlanMode'],
-      liveDisabled: ['EnterPlanMode'],
-      bootTools: ['read_file', 'EnterPlanMode'],
+      tools: ['read_file', 'record_decision', 'mcp__cosyee__confirm_intent'],
+      disabledTools: ['record_decision'],
+      liveDisabled: ['record_decision'],
+      bootTools: ['read_file', 'record_decision'],
       runningTools: ['read_file'],
       toolCatalog: {
         read_file: { source: 'builtin', lockedReason: 'essential', active: true },
-        EnterPlanMode: { source: 'cosyee', active: false },
+        record_decision: { source: 'cosyee', active: false },
         mcp__cosyee__confirm_intent: { source: 'cosyee', active: true },
       },
     };
@@ -1539,7 +1539,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     );
     openFold(el, '工具');
     const chip = (name: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${name}"]`)!;
-    expect(chip('EnterPlanMode').getAttribute('aria-label')).toContain('已停用，压缩后释放');
+    expect(chip('record_decision').getAttribute('aria-label')).toContain('已停用，压缩后释放');
     expect(chip('mcp__cosyee__confirm_intent').getAttribute('aria-label')).toContain('待启用，压缩重建后加载');
     expect(chip('read_file').getAttribute('aria-label')).toContain('调用执行中');
   });

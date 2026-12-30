@@ -780,7 +780,7 @@ describe('委派停滞看门狗', () => {
     expect(await result).toMatchObject({ message: 'Pi 超过 15 分钟没有输出，已停止', sessionId: sid, accountId: 'first' });
     expect(vi.getTimerCount()).toBe(0);
   });
-  it.each(['首包', '输出', '工具', '取消', '正常结束', '审批', '压缩'])('%s', async mode => {
+  it.each(['首包', '输出', '工具', '取消', '正常结束', '问答', '压缩'])('%s', async mode => {
     const { f, backend } = await setupBackend();
     vi.useFakeTimers();
     const ac = new AbortController();
@@ -795,8 +795,8 @@ describe('委派停滞看门狗', () => {
     if (mode === '正常结束') {
       await f.release('wait');
       expect(await result).toMatchObject({ stopReason: 'end_turn' });
-    } else if (mode === '审批' || mode === '压缩' || mode === '取消') {
-      if (mode === '审批') session.emit('request', { kind: 'plan', requestId: 'p', plan: 'ok', at: Date.now() });
+    } else if (mode === '问答' || mode === '压缩' || mode === '取消') {
+      if (mode === '问答') session.emit('request', { kind: 'question', requestId: 'p', questions: [], at: Date.now() });
       if (mode === '压缩') session.emit('compaction', { phase: 'running' });
       if (mode !== '取消') await vi.advanceTimersByTimeAsync(31 * 60_000);
       expect(session.live).toBe(true);

@@ -20,7 +20,6 @@ export interface PromptReplyHandlers {
 /** 从 PromptReply 提取用户输入文本（请求失效时放回输入框） */
 export function promptReplyFallbackText(reply: PromptReply): string {
   if (reply.kind === 'intentCorrect') return reply.text.trim();
-  if (reply.kind === 'revise') return reply.feedback.trim();
   if (reply.kind === 'answer') {
     const entries = Object.entries(reply.answers)
       .map(([q, a]) => [q.trim(), a.trim()] as const)
@@ -40,8 +39,8 @@ export function createPromptReplyTracker(
   const pending = new Map<string, PendingPromptReply>();
 
   const send = (sessionId: string, id: string, reply: PromptReply): string | undefined => {
-    // 拒绝旧回调（包括等待换号后才到达的批准），不生成请求、不入重连队列。
-    if (reply.kind === 'approve' || reply.kind === 'revise') return;
+    // 未知回调不生成请求号，也不进入重连队列。
+    if (!['answer', 'skip', 'intentConfirm', 'intentCorrect', 'compactChoice'].includes(reply.kind)) return;
     const reqId = genReqId();
     pending.set(reqId, { sessionId, id, reply });
     sendMsg({ t: 'prompt.reply', sessionId, id, reply, reqId });

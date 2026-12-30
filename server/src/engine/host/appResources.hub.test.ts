@@ -17,7 +17,7 @@ const overrides = { overrides: {}, source: { file: 'tools.json', stamp: 'missing
 function fixture(settings?: ResourceRequest['policy'], ephemeral = false) {
   const c: AppResourceContext = { engine: 'claude', accountId: 'a', onNativeId: vi.fn(), hubRoleTools: () => role,
     init: { cwd, sessionId, isNew: true, account: { id: 'a', dir: cwd },
-      config: { model: 'test', effort: 'medium', permissionMode: 'plan' },
+      config: { model: 'test', effort: 'medium', permissionMode: 'auto' },
       hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() },
       sessionSend: vi.fn(async () => ({ ok: false as const, error: 'offline' })),
     } };

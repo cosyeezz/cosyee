@@ -32,7 +32,7 @@ export interface BackendRunOptions {
   account?: { id: string; dir: string | null };
   /** 发起委派的主会话 id：Claude 后端作为 COSYEE_SESSION_ID 传给子进程（hello 事件归到该会话） */
   parentSessionId?: string;
-  /** 主会话处于计划模式（只读） */
+  /** 委派授权要求只读 */
   readOnly?: boolean;
   /** 智能体本身是只读的（内置 Explore / Plan）；仅 Claude / Pi 等按工具集限制的后端使用，Codex 委派不读取此字段 */
   agentReadOnly?: boolean;

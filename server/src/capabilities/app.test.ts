@@ -20,11 +20,11 @@ async function fixture(engine: 'codex' | 'claude', before?: SkillMode, intent?: 
     +'private-fixture-document \x24{SKILL_DIR} \x24{CLAUDE_SKILL_DIR}');
   const tools=createAppTools();
   const service=new CapabilityService({state:join(cwd,'state')});
-  let account='fake',plan=false,deny=false;
+  let account='fake',deny=false;
   const modes:Record<string,SkillMode>=before?{contracts:before}:{};
   const session=service.open({
     current:()=>({engine,account,session:sessionId,project:cwd,environment:'local'}),
-    allowed:()=>!deny,active:()=>true,native:()=>[],home,modes:()=>modes,plan:()=>plan,
+    allowed:()=>!deny,active:()=>true,native:()=>[],home,modes:()=>modes,
     status:()=>tools.inspect(sessionId),
   });
   if (before==='on') {
@@ -51,8 +51,7 @@ async function fixture(engine: 'codex' | 'claude', before?: SkillMode, intent?: 
   const call=(name:string,args:Record<string,unknown>,signal?:AbortSignal)=>tools.callTool({sessionId,name,args},{signal});
   const done=()=>{off();service.close()};
   return {request,session,service,tools,send,context,boot,call,row,edit,done,sessionId,dir,
-    switchAccount:()=>{account='other'}, deny:()=>{deny=true;session.refresh()},
-    plan:()=>{plan=true;context.init.config.permissionMode='plan';session.refresh()}};
+    switchAccount:()=>{account='other'}, deny:()=>{deny=true;session.refresh()}};
 }
 
 describe('host boundary with existing CLI contracts and no CLI processes',()=>{
@@ -129,10 +128,10 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
     expect(JSON.stringify(f.session.activity())).not.toContain('private-fixture-document');
     f.done();
   });
-  it.each(['claude','codex'] as const)('rejects a stopped, read-only or stale %s invocation without re-dispatch',async engine=>{
+  it.each(['claude','codex'] as const)('rejects a stopped, denied or stale %s invocation without re-dispatch',async engine=>{
     const f=await fixture(engine);
     await expect(f.call('session_send',{},AbortSignal.abort())).rejects.toThrow();
-    f.plan();
+    f.deny();
     await expect(f.call('session_send',{})).rejects.toThrow();
     expect(f.send).not.toHaveBeenCalled();
     f.switchAccount();

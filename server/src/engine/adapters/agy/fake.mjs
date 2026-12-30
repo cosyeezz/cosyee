@@ -108,9 +108,7 @@ for await (let line of createInterface({ input: process.stdin })) {
         // 钩子由步骤自己给出
       } else if (pretool) {
         preToolUse(pretool.name, pretool.args ?? {});
-      } else if (toolCall) {
-        if (toolCall.name === 'cosyee/ExitPlanMode') preToolUse('mcp_cosyee_ExitPlanMode');
-      } else if (text.includes('[COSYEE_COMPACT]')) {
+      } else if (toolCall || text.includes('[COSYEE_COMPACT]')) {
         // 摘要请求不执行业务工具钩子
       } else if (!text.startsWith('usage-') && !text.startsWith('ask-form') &&
         !['steer', 'ask', 'quota', 'quota-no-reset', 'unknown-component'].includes(text)) preToolUse('run_command');

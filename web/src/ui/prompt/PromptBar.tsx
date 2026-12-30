@@ -12,7 +12,7 @@ import {
 } from '../kit';
 import './PromptBar.css';
 
-export type InlinePrompt = Extract<PendingPrompt, { kind: 'intent' | 'plan' }>;
+export type InlinePrompt = Extract<PendingPrompt, { kind: 'intent' }>;
 
 export interface PromptBarProps {
   prompt: InlinePrompt;
@@ -61,20 +61,14 @@ function useBarRemaining(seconds: number, deadline: number | null | undefined, f
   return s;
 }
 
-export function PromptBar(props: PromptBarProps) {
-  // 兼容旧数据和预览调用方，计划不能挂载计时器或操作控件。
-  if (props.prompt.kind !== 'intent') return null;
-  return <IntentBar {...props} prompt={props.prompt} />;
-}
-
-function IntentBar({
+export function PromptBar({
   prompt,
   more = 0,
   onReply,
   onPauseToggle,
   onLocate,
   onRetime,
-}: PromptBarProps & { prompt: Extract<InlinePrompt, { kind: 'intent' }> }) {
+}: PromptBarProps) {
   const total = prompt.seconds;
   const timed = total > 0;
   const paused = !!prompt.paused;

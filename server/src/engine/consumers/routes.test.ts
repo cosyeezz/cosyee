@@ -100,7 +100,7 @@ it('会话路径解码一次，不再接受配置写入', async () => {
   const { main, request } = await setup();
   const path = routes.session(main.id);
   expect((await request(path))?.body).toMatchObject({
-    info: { sessionId: main.id }, capabilities: expect.arrayContaining([expect.objectContaining({ id: 'plan' })]),
+    info: { sessionId: main.id }, capabilities: expect.not.arrayContaining([expect.objectContaining({ id: 'plan' })]),
   });
   const result = await request(path, 'PATCH', {
     account: { ...(await main.session.info()).account, accountId: 'second' }, model: 'missing',

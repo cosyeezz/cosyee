@@ -19,7 +19,6 @@ const ENGINES = ['claude', 'codex', 'codebuddy', 'agy', 'pi', 'dsh', 'kirocli'] 
 
 type Scenario = {
   name: string;
-  permissionMode?: 'auto' | 'plan';
   disabledTools?: string[];
   delegateEnabled?: boolean;
   unattended?: boolean;
@@ -30,13 +29,12 @@ type Scenario = {
 };
 
 const SCENARIOS: readonly Scenario[] = [
-  { name: 'default', permissionMode: 'auto', delegateEnabled: true },
-  { name: 'plan', permissionMode: 'plan', delegateEnabled: true },
-  { name: 'noDelegate', permissionMode: 'auto', disabledTools: ['mcp__cosyee__delegate'], delegateEnabled: false },
-  { name: 'noNotes', permissionMode: 'auto', disabledTools: ['mcp__cosyee__record_decision'], delegateEnabled: true },
-  { name: 'unattended', permissionMode: 'auto', unattended: true, delegateEnabled: true },
-  { name: 'minimal', permissionMode: 'auto', delegateEnabled: true, noGlobal: true, noClaudeMd: true },
-  { name: 'customized', permissionMode: 'auto', delegateEnabled: true, customGuidance: true, customTools: true },
+  { name: 'default', delegateEnabled: true },
+  { name: 'noDelegate', disabledTools: ['mcp__cosyee__delegate'], delegateEnabled: false },
+  { name: 'noNotes', disabledTools: ['mcp__cosyee__record_decision'], delegateEnabled: true },
+  { name: 'unattended', unattended: true, delegateEnabled: true },
+  { name: 'minimal', delegateEnabled: true, noGlobal: true, noClaudeMd: true },
+  { name: 'customized', delegateEnabled: true, customGuidance: true, customTools: true },
 ];
 
 describe('七引擎 × 五场景真实启动提示词现状快照', () => {
@@ -142,7 +140,7 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
       it(`${engine} / ${scenario.name}`, async () => {
         const { claudeDir, cosyeeDir, pluginDir, cwd, normalize } = setupFixture(scenario);
         const decisionStore = new DecisionStore(cosyeeDir);
-        const config = { model: 'sonnet', effort: 'medium', permissionMode: scenario.permissionMode ?? 'auto' } as const;
+        const config = { model: 'sonnet', effort: 'medium', permissionMode: 'auto' } as const;
         const skillOverrides = {
           'cosyee:hello': 'on',
           'proj-skill': 'on',
@@ -183,7 +181,6 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           kind: 'chat',
           ephemeral: false,
           unattended: scenario.unattended ?? false,
-          permissionMode: scenario.permissionMode,
         });
         const resolved = await tools.resources.resolve(request);
         const prompt = normalize(resolved.systemPrompt ?? '');
@@ -221,7 +218,6 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
 
     const res = composeMainPrompt({
       engine: 'codex',
-      permissionMode: 'auto',
       toolsPolicy: {},
       cwd,
       configDir: claudeDir,

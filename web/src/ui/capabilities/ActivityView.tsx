@@ -10,7 +10,7 @@ const phases:Record<CapabilityStage,string>={
 };
 const reason:Partial<Record<NonNullable<CapabilityActivity['reason']>,string>>={
   invalid:'内容无效', stale:'版本已变化',failed:'请求失败',interrupted:'操作已中断',manual:'需要手动点名',
-  plan:'计划限制',disabled:'已禁用',scope:'作用域已变化',policy:'权限限制',collision:'名称冲突',
+  disabled:'已禁用',scope:'作用域已变化',policy:'权限限制',collision:'名称冲突',
   duplicate:'本轮已加载或正在调用',restart:'启动清单未生效',missing:'当前资源不可用',
 };
 const clock = (at:number) => new Date(at).toLocaleTimeString('zh-CN',{hour12:false});

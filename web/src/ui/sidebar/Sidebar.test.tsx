@@ -188,27 +188,27 @@ describe('Sidebar', () => {
   it('接续会话：原会话收在它下面，「⋯」左边的展开按钮展开 / 收起；选中收起的原会话时自动展开', () => {
     const sessions = [
       s('c', 'Exec', { origin: { sessionId: 'b', kind: 'handoff' } }),
-      s('a', 'Plan'),
-      s('b', 'Handoff', { origin: { sessionId: 'a', kind: 'plan' } }),
+      s('a', 'Original'),
+      s('b', 'Handoff', { origin: { sessionId: 'a', kind: 'handoff' } }),
     ];
     mount(<Sidebar {...props({ sessions })} />);
     expect(listTitles()).toEqual(['Exec']);
     const toggle = byLabel('展开原会话（2）')!;
     expect(toggle.nextElementSibling?.getAttribute('aria-label')).toBe('更多操作');
     click(toggle);
-    expect(listTitles()).toEqual(['Exec', 'Handoff', 'Plan']);
+    expect(listTitles()).toEqual(['Exec', 'Handoff', 'Original']);
     expect(document.querySelectorAll('.cz-sidebar__origins .cz-sidebar__row.is-nested').length).toBe(2);
     click(byLabel('收起原会话')!);
     expect(listTitles()).toEqual(['Exec']);
     // 搜索时平铺
     click(byLabel('搜索')!);
-    typeInto(document.querySelector('input') as HTMLInputElement, 'plan');
-    expect(listTitles()).toEqual(['Plan']);
+    typeInto(document.querySelector('input') as HTMLInputElement, 'original');
+    expect(listTitles()).toEqual(['Original']);
   });
 
   it('接续会话在置顶区（新会话执行 / 交给新会话后自动置顶）：原会话从工作空间列表收到置顶行下面，组头删除不带它', () => {
     const onDeleteSessions = vi.fn();
-    const exec = s('n', 'New', { pinned: 'auto', origin: { sessionId: 'o', kind: 'plan' } });
+    const exec = s('n', 'New', { pinned: 'auto', origin: { sessionId: 'o', kind: 'handoff' } });
     const sessions = [exec, s('o', 'Old'), s('a', 'Alpha', { origin: { sessionId: 'o', kind: 'send' } })];
     mount(<Sidebar {...props({ sessions, pinned: [exec], onDeleteSessions })} />);
     const pinnedTitles = () =>

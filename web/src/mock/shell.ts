@@ -47,9 +47,8 @@ function buildSessions(cwd: string): SessionSummary[] {
       lastModel: 'claude-sonnet-5-5-20260101',
       createdBy: 'mac-mini',
       talk: true,
-      plan: { status: 'pending', toolUseId: 'tu_plan_mock', at: now - 35 * MIN },
     }),
-    // 接续会话：s3 由 s7 交给新会话而来，s7 又是 s9 写完计划后新会话执行的——侧栏 s7、s9 收在 s3 下面
+    // 接续会话：s3 由 s7 交给新会话而来，s7 又是 s9 交接的——侧栏 s7、s9 收在 s3 下面
     mk('s3', '重构 WebSocket 重连逻辑并补充单元测试，处理断线后的会话订阅恢复', now - 3 * HOUR, null, {
       engine: 'pi',
       config: { model: 'sonnet', effort: 'medium' },
@@ -77,8 +76,7 @@ function buildSessions(cwd: string): SessionSummary[] {
     }),
     mk('s7', '后端鉴权与 Origin 校验', new Date(year, 2, 3, 16, 45).getTime(), null, {
       engine: 'codex',
-      origin: { sessionId: 's9', kind: 'plan' },
-      planFrom: { sessionId: 's9' },
+      origin: { sessionId: 's9', kind: 'handoff' },
     }),
     mk('s8', '', new Date(year, 0, 2, 9, 5).getTime(), null, { engine: 'agy' }),
     mk('s9', '初始化 monorepo 骨架', new Date(year - 1, 10, 28, 21, 0).getTime(), null, { engine: 'pi' }),
@@ -266,8 +264,8 @@ export function mockPinned(): SessionSummary[] {
       dot: 'attention',
       pinned: 'auto',
       engine: 'codex',
-      // 置顶的接续会话：s6 写完计划后在新会话执行，s6 从工作空间列表收到这一行下面
-      origin: { sessionId: 's6', kind: 'plan' },
+      // 置顶的接续会话：s6 交给新会话，s6 从工作空间列表收到这一行下面
+      origin: { sessionId: 's6', kind: 'handoff' },
       config: { model: 'opus', effort: 'high' },
       account: '工作',
     },

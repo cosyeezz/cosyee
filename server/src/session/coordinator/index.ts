@@ -1,8 +1,6 @@
 import type { CompactTarget, QuotaCompactSnapshot, StopInfo, SessionConfig, QueueMode, CosyeeUserEvent } from '@cosyee/shared';
 import type { Accepted, CommandResult, Coordinator, SessionCommand, Trigger, StopDisposition } from '../types.js';
-import { planHandoff, type PlanPorts } from './planHandoff.js';
 import { HANDOFF_BLOCKED, handoffBlocked, type ActiveHandoff, type Handoff, type HandoffOptions } from './handoff.js';
-import { HttpError } from '../../workspaces.js';
 import type { SwitchAccount, SwitchAccountResult } from './switchAccount.js';
 import { Configuration, type ConfigPorts } from './configure.js';
 import { Drains, type DrainPorts } from './drain.js';
@@ -12,7 +10,6 @@ import { Startup } from './startup.js';
 import type { RecoveryPorts } from './recovery.js';
 
 type Command<K extends SessionCommand['type']> = Extract<SessionCommand, { type: K }>;
-type Plan = { type: 'handoff'; sessionId: string; promptId: string; account?: string };
 type SwitchContext = { quota?: QuotaCompactSnapshot; loadSession?: boolean; organizing?: boolean; accepted?: boolean };
 type CompactResult = { ok: boolean; error?: string; busy?: boolean };
 type Manual = Command<'compact'> & { target?: never };
@@ -35,7 +32,6 @@ interface Ports extends DrainPorts {
   config: ConfigPorts;
   switches: Pick<SwitchAccount, 'start'>;
   handoffs: Pick<Handoff, 'handoffSession' | 'forget'>;
-  plan(): PlanPorts;
   manual(id: string, focus?: string, context?: ManualContext): Promise<void>;
   quota(id: string, target: CompactTarget, expected?: StopInfo): Promise<CompactResult>;
   recovery: RecoveryPorts;
@@ -59,24 +55,21 @@ class SessionCoordinator extends Drains implements Pick<Coordinator, 'run' | 'st
 
   // 带调用上下文的入口保留原协议结果和同目标换号的 Promise 身份。
   run(cmd: Command<'send'>, by: Trigger, context: SendContext): Promise<Accepted | void>;
-  run(cmd: Plan, by: Trigger): ReturnType<typeof planHandoff>;
   run(cmd: Command<'switch-account'>, by: Trigger, context: SwitchContext): Promise<SwitchAccountResult>;
   run(cmd: Command<'handoff'>, by: Trigger, context: HandoffOptions): ReturnType<Handoff['handoffSession']>;
   run(cmd: Command<'compact'> & { target: CompactTarget }, by: Trigger, context: { expected?: StopInfo }): Promise<CompactResult>;
   run(cmd: Manual, by: Trigger, context: ManualContext): Promise<void>;
   run(cmd: SessionCommand, by: Trigger): Promise<CommandResult>;
-  run(cmd: SessionCommand | Plan, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
+  run(cmd: SessionCommand, by: Trigger, context?: SwitchContext & HandoffOptions & { expected?: StopInfo } & Partial<ManualContext & SendContext>) {
     const id = cmd.sessionId;
     if (cmd.type === 'handoff' && handoffBlocked(this.source.recovery.dual, id)) {
-      if ('promptId' in cmd) return Promise.reject(new HttpError(409, HANDOFF_BLOCKED));
       return context ? Promise.resolve<SwitchAccountResult>({ ok: false, code: 409, error: HANDOFF_BLOCKED })
         : Promise.resolve<CommandResult>({ status: 'failed', code: 409, error: HANDOFF_BLOCKED });
     }
     if (this.closed && context && cmd.type === 'send') return Promise.reject(new Error('会话已关闭'));
-    if (this.closed && !context && !('promptId' in cmd)) {
+    if (this.closed && !context) {
       return Promise.resolve<CommandResult>({ status: 'failed', code: 409, error: '会话已关闭' });
     }
-    if (cmd.type === 'handoff' && 'promptId' in cmd) return planHandoff(this.source.plan(), id, cmd.promptId, { account: cmd.account });
     let task: Promise<SwitchAccountResult | CompactResult | void>;
     switch (cmd.type) {
       case 'send': {

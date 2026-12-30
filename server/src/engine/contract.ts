@@ -498,7 +498,6 @@ export interface DriverSession {
   rewound?(to: { anchor?: string; dropTurns: number }): Promise<boolean>;
   fork?(at: { anchor?: string; dropTurns: number }): Promise<NativeSessionRef>;
   compact?(o: DriverCompactOptions): Promise<void>;
-  plan?(on: boolean): Promise<void>;
   stopBackground?(taskId: string): Promise<boolean>;
   /** 等进程真正退出才 resolve：同一原生会话同一时刻只能有一个写入者 */
   close(o?: { drain?: boolean; fastCancel?: boolean }): Promise<void>;
@@ -558,7 +557,7 @@ export interface HostServices {
   api(sessionId: string): Promise<{ url: string; token: string }>;
   /**
    * 调用本引擎适配器的 hostCall；op 由引擎约定，未知 op 报 UNSUPPORTED。
-   * Claude 的 compactContext 入参为 { phase: 'before' | 'after'; planMode: boolean }，返回 string | null；
+   * Claude 的 compactContext 入参为 { phase: 'before' | 'after' }，返回 string | null；
    * toolGate 在每次执行工具前询问，返回拒绝理由或 null；
    * rewriteCommand 在每次执行 Bash 前询问，入参为钩子输入，返回改写后的完整工具参数或 null；
    * toolBatch 在主代理每批工具执行完后询问，入参为 { name, input }[]，返回要附带的提醒或 null。
@@ -577,7 +576,7 @@ export interface ResourceRequest {
   systemPrompt?: string;
   /** 会话属性；必填，资源层只读它。 */
   spec: SessionSpec;
-  /** 权限模式：资源层按它（例如 plan）裁剪工具 */
+  /** 会话权限模式 */
   permissionMode?: PermissionMode;
   /** 沙箱里的路径映射；宿主机为空 */
   paths?: PathMap;

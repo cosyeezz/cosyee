@@ -460,7 +460,7 @@ export function runParams(run: SubagentRun, _cfg?: SubagentConfig | null): { mod
   return { model, effort };
 }
 
-// ───────────── AskUserQuestion / ExitPlanMode 的展示 ─────────────
+// ───────────── AskUserQuestion 的展示 ─────────────
 
 export interface AskQuestionView {
   question: string;
@@ -504,36 +504,13 @@ export function parseAskAnswers(text: string): Record<string, string> | null {
   return Object.keys(out).length ? out : null;
 }
 
-/** ExitPlanMode 输入里的 plan 文本 */
-export function planOf(input: unknown): string {
-  const p = input && typeof input === 'object' ? (input as Record<string, unknown>).plan : undefined;
-  return typeof p === 'string' ? p : '';
-}
-
-/**
- * ExitPlanMode 的结果：已批准 / 未批准（带意见）；还没结果或无法判断返回 null。
- * 批准文案以 "User has approved" 开头；否认文案里用户意见跟在 "the user said:" 之后。
- */
-export function planVerdict(text: string, isError: boolean): { approved: boolean; feedback?: string } | null {
-  const t = text.trim();
-  if (!t) return null;
-  if (!isError && /approved/i.test(t)) return { approved: true };
-  const m = /(?:the user said|user said|feedback)\s*:\s*([\s\S]+)$/i.exec(t);
-  const feedback = (m ? m[1]! : t).trim();
-  return { approved: false, feedback: feedback || undefined };
-}
-
-/** 工具步骤的一行摘要：这两个交互工具用专门措辞，其余沿用 step.summary（没有则工具名） */
+/** 工具步骤的一行摘要：提问工具用专门措辞，其余沿用 step.summary（没有则工具名） */
 export function toolLine(step: Pick<ToolStep, 'name' | 'input' | 'summary'>): string {
   if (step.name === 'AskUserQuestion') {
     const qs = parseAskQuestions(step.input);
     if (qs.length === 0) return step.summary || toolLabel(step.name);
     const first = plainFirstLine(qs[0]!.question, 80);
     return qs.length > 1 ? `提问：${first}（等 ${qs.length} 个问题）` : `提问：${first}`;
-  }
-  if (step.name === 'ExitPlanMode') {
-    const line = plainFirstLine(planOf(step.input), 60);
-    return line ? `计划：${line}` : '计划';
   }
   return step.summary || toolLabel(step.name);
 }

@@ -31,15 +31,17 @@ it.each([undefined, 'bad', '258400', 0, -1, NaN, 258400])('用量窗口：正式
   await s.close();
 });
 
-it.each(['agentMessage', 'plan'])('%s 完成只补严格前缀的尾巴，条目和轮末清空', async type => {
+it('agentMessage 完成只补严格前缀的尾巴，忽略旧计划帧，条目和轮末清空', async () => {
   const f = await fixture('codex');
   const s = await f.start();
   const session = s as unknown as { update(method: string, p: unknown): void; turnId: string; delta: Map<string, string> };
   await s.prompt(prompt('hold'));
   await f.wait('turn.start');
   const send = (method: string, data: object) => session.update(method, { threadId: s.native!.id, turnId: session.turnId, ...data });
-  const chunk = (itemId: string, delta: string) => send(type === 'plan' ? N.planDelta : N.agentMessageDelta, { itemId, delta });
-  const end = (id: string, text: string) => send(N.itemCompleted, { item: { type, id, text } });
+  const chunk = (itemId: string, delta: string) => send(N.agentMessageDelta, { itemId, delta });
+  const end = (id: string, text: string) => send(N.itemCompleted, { item: { type: 'agentMessage', id, text } });
+  send('item/plan/delta', { itemId: 'old', delta: '旧计划' });
+  send(N.itemCompleted, { item: { type: 'plan', id: 'old', text: '旧计划' } });
   chunk('a', '甲'); chunk('b', '乙'); chunk('a', '丙');
   end('a', '甲丙尾'); end('b', '乙');
   chunk('c', '丁'); end('c', '不同');
@@ -126,20 +128,16 @@ it('仅一名写入者，原生目标轮插话，按轮分叉及回退，失败�
   expect((await f.wire()).find(l => l.method === 'thread/resume')?.params.developerInstructions).toBe('replacement');
 });
 
-it('同轮审批校验补丁，计划只读，提问仅可答一次', async () => {
+it('同轮审批校验补丁，提问仅可答一次', async () => {
   const f = await fixture('codex');
   const s = await f.start();
   await s.prompt(prompt('allow'));
   expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
-  await s.plan!(true);
-  await s.prompt(prompt('plan'));
-  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok' });
-  await s.plan!(false);
   await s.prompt(prompt('question'));
   const q = await f.wait('request');
   expect(await s.reply(q.requestId, { kind: 'answer', answers: { 'Color?': 'red' } })).toEqual({ ok: true });
   expect(await s.reply(q.requestId, { kind: 'skip' })).toMatchObject({ reason: 'stale' });
-  expect(await f.wait('turn.end', 3)).toMatchObject({ outcome: 'ok' });
+  expect(await f.wait('turn.end', 2)).toMatchObject({ outcome: 'ok' });
 });
 
 it.each(['ok', 'inject-fail', 'failed', 'declined', 'turn-error', 'error', 'timeout', 'delayed-interrupt'])('压缩 %s 仅在确认成功后产生边界', async mode => {
@@ -232,10 +230,9 @@ it('锁定桥工具不受禁用影响，unattended 读取 ResolvedResources 生�
   const s = await f.start({ resources: { ...base, tools: {
     only: ['mcp__cosyee__Read', 'mcp__cosyee__ExitPlanMode'],
     disable: ['mcp__cosyee__ExitPlanMode', 'Write'],
-    disableCategories: ['plan'],
   } } });
   const url = (await f.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'].url;
-  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read', 'ExitPlanMode']);
+  expect((await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name)).toEqual(['Read']);
   await s.close();
 
   const g = await fixture('codex');

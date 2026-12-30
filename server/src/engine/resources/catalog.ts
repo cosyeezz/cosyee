@@ -8,7 +8,7 @@ import { adapterPolicy } from '../adapters/declarations.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
 import { RECORD_NOTE_TOOL } from '../../notes/prompts.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
-import { toolAllowed, toolCategory } from './tools.js';
+import { retiredTool, toolAllowed, toolCategory } from './tools.js';
 
 const string = { type: 'string', minLength: 1 };
 const boolean = { type: 'boolean' };
@@ -20,8 +20,6 @@ const schema = (properties: Record<string, unknown>, required: string[] = []) =>
 // 与 delegate/mcp 的调用参数一致。动态角色描述、覆盖和 Vault 定义由宿主注入。
 const schemas: Record<string, Record<string, unknown>> = {
   Skill: schema({ skill: string, args: { type: 'string' } }, ['skill']),
-  EnterPlanMode: schema({}),
-  ExitPlanMode: schema({ plan: string, planFilePath: string }, ['plan']),
   AskUserQuestion: schema({
     questions: {
       type: 'array', minItems: 1, maxItems: 4,
@@ -54,7 +52,7 @@ function legacyEngine(type: string) {
 }
 
 export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
-  // 按属性决定是否带宿主自带工具。Claude 已有原生 Skill、提问和计划工具，Agy 自带提问。
+  // 按属性决定是否带宿主自带工具。Claude 已有原生 Skill 和提问工具，Agy 自带提问。
   if (!r.spec.policy.hostTools) return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
@@ -68,7 +66,7 @@ export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
 
 const claude = [
   'Read', 'Glob', 'Grep', 'Bash', 'PowerShell', 'Write', 'Edit', 'NotebookEdit', 'WebFetch', 'WebSearch',
-  'Agent', 'ToolSearch', 'Skill', 'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'Monitor', 'TaskStop',
+  'Agent', 'ToolSearch', 'Skill', 'AskUserQuestion', 'Monitor', 'TaskStop',
   'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskOutput', 'TodoWrite',
 ];
 
@@ -112,7 +110,7 @@ export function toolCatalog(
     tools.set(id, { ...old, ...tool, id, category });
   }
   const available = new Set(bridge.map(t => bridgeId(t.name)));
-  return [...tools.values()].map(tool => {
+  return [...tools.values()].filter(tool => !retiredTool(tool.id)).map(tool => {
     const locked = tool.locked ?? lock(type, tool.id);
     return {
       ...tool, locked,

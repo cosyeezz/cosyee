@@ -87,8 +87,8 @@ describe('cosyee:evolve 插件', () => {
     const md = fs.readFileSync(mdPath, 'utf8');
     expect(md).toMatch(/^---\nname: evolve\ndescription: /);
     expect(md).toContain('不要自动触发');
-    expect(md).toContain('EnterPlanMode');
-    expect(md).toContain('ExitPlanMode');
+    expect(md).toContain('未经用户批准，不得执行写入');
+    expect(md).toContain('按条目编号部分批准');
     expect(md).toContain('不改的问题及去向');
     expect(md).toContain('可以删的');
     expect(md).toContain('出厂更新的三方对比');

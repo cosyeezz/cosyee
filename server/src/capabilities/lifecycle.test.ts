@@ -22,7 +22,7 @@ function setup(){
   const service=new CapabilityService({state:join(root,'state'),generation:()=>generation});
   const current=()=>({environment:'local',engine:'pi',account:'one',session,project});
   const open=()=>service.open({current,home,native:()=>[],active:()=>true,modes:()=>({'cosyee:browser':'off'}),
-    plan:()=>false,allowed:()=>true});
+    allowed:()=>true});
   const manager=new Manager({ sessionStore: testSessionStore(),dual:testDual(),capabilities:service} as never) as any;
   const account={id:'one',dir:home};
   return {service,project,session,manager,account,open,set:(value?:number)=>{generation=value}};
@@ -89,7 +89,7 @@ it('withdrawal and later untrusted delivery cannot consume a saved local mention
     await f.manager.queueCancel(client,f.session,held);
     expect(box.queue(f.session)).toMatchObject([{id:'remaining'}]);
     expect(session.expand(message,held)).toBe(message);
-    f.manager.validateSessionConfig=vi.fn();
+    f.manager.sessionConfigOf=()=>({engine:'pi',model:'test',effort:'medium'});
     f.manager.requireSessionBinding=vi.fn();
     f.manager.sendInternal=vi.fn();
     f.manager.dots={viewed:vi.fn()};
@@ -97,8 +97,8 @@ it('withdrawal and later untrusted delivery cannot consume a saved local mention
     for(const clientCase of [{trustedUserInput:false},{trustedUserInput:true,peer:'source'},{trustedUserInput:true,replyTo:['source']}]){
       const id=randomUUID();
       f.service.accept(f.session,id,message);
-      f.manager.send({...client,trustedUserInput:clientCase.trustedUserInput},
-        {sessionId:f.session,id,text:message,config:{},cwd:f.project,...clientCase});
+      await f.manager.send({...client,trustedUserInput:clientCase.trustedUserInput},
+        {sessionId:f.session,id,text:message,cwd:f.project,...clientCase});
       expect(session.expand(message,id)).toBe(message);
     }
     const id=randomUUID();

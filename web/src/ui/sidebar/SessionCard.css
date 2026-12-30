@@ -155,13 +155,6 @@
   .cz-scard__dot--waiting { animation: none; }
 }
 :root[data-motion="reduce"] .cz-scard__dot--waiting { animation: none; }
-.cz-scard__plan {
-  color: var(--text-3);
-}
-.cz-scard__plan::before {
-  content: "·";
-  margin-right: var(--sp-1);
-}
 
 .cz-scard__pin {
   flex: none;

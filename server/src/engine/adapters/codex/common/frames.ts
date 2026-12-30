@@ -18,7 +18,6 @@ export type EngineEvent =
   | { type: 'compactEnd'; summary?: string }
   | { type: 'turnEnd'; stopReason: string; error?: string }
   | { type: 'rateLimit'; resetsAt?: number; text: string }
-  | { type: 'mode'; mode: 'plan' | 'auto' }
   | { type: 'subagent'; parentToolId: string; event: EngineEvent };
 
 
@@ -27,9 +26,9 @@ const agyNames = new Map(Object.entries({
   view_file: 'Read', read_file: 'Read', replace_file_content: 'Edit', edit_file: 'Edit',
   write_file: 'Write', write_to_file: 'Write', multi_replace_file_content: 'MultiEdit',
   run_command: 'Bash', list_dir: 'LS', search_web: 'WebSearch',
-  ask_question: 'AskUserQuestion', exit_plan_mode: 'ExitPlanMode', enter_plan_mode: 'EnterPlanMode',
+  ask_question: 'AskUserQuestion',
 }));
-const native = new Set(['Skill', 'AskUserQuestion', 'ExitPlanMode', 'EnterPlanMode']);
+const native = new Set(['Skill', 'AskUserQuestion']);
 
 export function bareToolName(name: string) {
   return name.replace(/^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/, '');
@@ -346,9 +345,6 @@ export class CcShaper {
       case 'rateLimit':
         emit({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: e.resetsAt }, message: e.text });
         break;
-      case 'mode':
-        emit({ type: 'system', subtype: 'status', status: null, permissionMode: e.mode });
-        break;
       case 'subagent': {
         let child = this.children.get(e.parentToolId);
         if (!child) {
@@ -374,16 +370,4 @@ export class CcShaper {
     }
     return out;
   }
-}
-
-
-// 仅放行无 shell 展开、无重定向、无程序执行选项的只读命令。
-function safeCommand(command: string) {
-  return /^(?:pwd|ls|cat|head|tail|wc|grep|git (?:status|diff|log|show|ls-files))(?: +[a-zA-Z0-9_./:-]+)*$/.test(command.trim())
-    && !/ (?:--(?:ext-diff|textconv|output|exec|open-files-in-pager)|-O)/.test(command);
-}
-
-export function planReason(mode: string | undefined, tool: { name: string; input: Record<string, unknown> }) {
-  if (mode === 'plan' && (['Edit', 'MultiEdit', 'Write', 'PowerShell'].includes(tool.name) ||
-      (tool.name === 'Bash' && !safeCommand(String(tool.input.command))))) return 'Plan mode is read-only.';
 }

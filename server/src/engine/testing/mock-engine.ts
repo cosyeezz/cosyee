@@ -16,8 +16,8 @@ import { blockEditForReadOnly, toolAllowed, type EffectiveToolPolicy } from '../
 import { buildSessionSpec } from '../spec.js';
 import { installFixtureProfile } from './specFixture.js';
 
-type MockCap = 'steer' | 'ask' | 'plan' | 'background' | 'quota' | 'effort' | 'images';
-const defaults: MockCap[] = ['steer', 'ask', 'plan', 'background', 'quota', 'effort', 'images'];
+type MockCap = 'steer' | 'ask' | 'background' | 'quota' | 'effort' | 'images';
+const defaults: MockCap[] = ['steer', 'ask', 'background', 'quota', 'effort', 'images'];
 const machine = 'test-machine';
 const type = 'scripted';
 const unavailableAccount: AccountRef = { machine, type, accountId: 'disabled' };
@@ -168,7 +168,6 @@ class MockEngine implements Engine {
     add('Edit', 'edit');
     add('Shell', 'shell');
     if (this.caps.includes('ask')) add('AskUserQuestion', 'ask');
-    if (this.caps.includes('plan')) add('ExitPlanMode', 'plan');
     const mcp: EngineMcpInfo[] = [];
     const servers = new Set(ephemeral ? [] : ['example']);
     for (const spec of policy.mcp?.add ?? []) servers.add(spec.name);
@@ -489,9 +488,8 @@ class MockSession implements EngineSession {
           this.emit('phase', { phase: null });
           break;
         }
-        case 'question':
-        case 'plan': {
-          const category = step.kind === 'question' ? 'ask' : 'plan';
+        case 'question': {
+          const category = 'ask';
           if (!this.engine.inventory(this).tools.some((t) => t.category === category && t.enabled)) {
             this.finish({ outcome: 'error', error: fault('UNSUPPORTED', '交互工具不可用').error });
             return;
@@ -581,7 +579,7 @@ class MockSession implements EngineSession {
     this.check();
     const r = this.mirror.requests.find((r) => r.requestId === id);
     if (!r) return { ok: false, reason: 'stale' };
-    const valid = r.kind === 'question' ? ['answer', 'skip'] : ['approve', 'revise'];
+    const valid = ['answer', 'skip'];
     if (!valid.includes(reply.kind)) return { ok: false, reason: 'invalid' };
     this.emit('request.closed', { requestId: id, reason: 'answered' });
     this.advance();
@@ -697,10 +695,6 @@ class MockSession implements EngineSession {
   ): Promise<CapabilityOps[C][O] extends { out: infer R } ? R : never>;
   async invoke(cap: string, op: string, payload: unknown): Promise<unknown> {
     this.check();
-    if (cap === 'plan' && op === 'set' && this.engine.caps.includes('plan')) {
-      this.emit('settings', { permissionMode: (payload as { on: boolean }).on ? 'plan' : 'auto' });
-      return {};
-    }
     if (cap === 'background' && op === 'stop' && this.engine.caps.includes('background')) {
       const ok = this.task === (payload as { taskId: string }).taskId;
       if (ok) this.background('stopped');

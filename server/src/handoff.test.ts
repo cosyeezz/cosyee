@@ -126,7 +126,6 @@ function makeHarness(opts: {
     sessionStore,
     accounts,
     stops,
-    plans: { upsert: () => {}, get: () => undefined, forget: () => {} },
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.suggestAccount ? { suggestAccount: opts.suggestAccount } : {}),
     sessionDefaults: () => (opts.sessionDefaults === undefined ? { model: 'sonnet', effort: 'medium' } : opts.sessionDefaults),
@@ -1807,7 +1806,7 @@ describe('到点后的动作：retry-action 校验与到点交接', () => {
 
 describe('额度压缩与原账号续跑', () => {
   const compact = { account: 'acc-b', model: 'haiku' };
-  const original = { model: 'opus', effort: 'high', permissionMode: 'plan', ultracode: true } as const;
+  const original = { model: 'opus', effort: 'high', permissionMode: 'auto', ultracode: true } as const;
 
   function setup(bound: string | null = null, deferRecover = false) {
     const h = makeHarness({ deferRecover });

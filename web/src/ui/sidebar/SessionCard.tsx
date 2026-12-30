@@ -22,7 +22,6 @@ import {
   type ApiModelMap,
   type DelegateBackendId,
   type PinKind,
-  type PlanBrief,
   type SessionConfig,
   type SessionDetail,
   type SessionDot,
@@ -43,7 +42,6 @@ import {
   peekSessionDetail,
   type SessionDetailLoader,
 } from './sessionDetail';
-import { PLAN_STATUS_TEXT } from './PlanMark';
 import { displayTitle, workspaceName } from './sidebarUtil';
 import { hasOpenLayer, useDismiss } from './useDismiss';
 import './SessionCard.css';
@@ -72,7 +70,6 @@ export interface SessionCardTarget {
   account?: string | null;
   config?: SessionConfig;
   lastModel?: string;
-  plan?: PlanBrief;
   persistent?: number;
   workspaceLabel?: string;
   /** 会话引擎；缺省 = claude */
@@ -777,9 +774,6 @@ function SessionCardBody({
               <span className={`cz-scard__dot cz-scard__dot--${status.cls}`} />
               <span>{status.text}</span>
             </span>
-            {target.kind === 'session' && target.plan && (
-              <span className="cz-scard__plan">{PLAN_STATUS_TEXT[target.plan.status]}</span>
-            )}
           </span>
           {pin && <span className={`cz-scard__pin${target.pinned === 'manual' ? ' is-manual' : ''}`}>{pin}</span>}
         </div>

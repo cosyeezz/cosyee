@@ -18,9 +18,9 @@ const events: EngineEvent[] = ([
   { kind: 'settings', data: { model: 'm1', effort: 'low' } },
   { kind: 'phase', data: { phase: 'tool', toolUseId: 't' } },
   { kind: 'queue', data: { items: [{ at: 10, messageId: 'later', content: [], mode: 'queue' }] } },
-  { kind: 'request', data: { kind: 'plan', requestId: 'p', plan: '第一版', at: 11 } },
+  { kind: 'request', data: { kind: 'question', requestId: 'p', questions: [{ question: '第一版', options: [] }], at: 11 } },
   { kind: 'request', data: { kind: 'question', requestId: 'q', questions: [], at: 12 } },
-  { kind: 'request', data: { kind: 'plan', requestId: 'p', plan: '第二版', at: 13 } },
+  { kind: 'request', data: { kind: 'question', requestId: 'p', questions: [{ question: '第二版', options: [] }], at: 13 } },
   { kind: 'usage', data: usage },
   { kind: 'background', data: { tasks: [{ taskId: 'b', state: 'running' }] } },
   { kind: 'context', data: { usedTokens: 10, windowTokens: null, percent: null, estimated: true, asOf: 12 } },
@@ -84,7 +84,7 @@ describe('Engine 会话状态镜像', () => {
     const active = fold(events.slice(0, 14));
     expect(active).toMatchObject({
       status: 'running', turn, lastTurn: null, phase: 'tool', phaseToolUseId: 't',
-      queue: [{ messageId: 'later' }], requests: [{ requestId: 'p', plan: '第二版' }, { requestId: 'q' }],
+      queue: [{ messageId: 'later' }], requests: [{ requestId: 'p', questions: [{ question: '第二版' }] }, { requestId: 'q' }],
       background: [{ taskId: 'b', state: 'running' }], context: { usedTokens: 10, percent: null, estimated: true },
       compaction: { phase: 'running' }, egress: { mode: 'proxy', state: 'ok' },
     });

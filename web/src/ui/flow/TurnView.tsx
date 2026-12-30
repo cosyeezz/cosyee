@@ -12,7 +12,6 @@ import type { InlineDivider } from './dividers';
 import { FlowDivider } from './FlowDivider';
 import { Markdown } from './Markdown';
 import { NeuralIcon } from './NeuralIcon';
-import { PlanHandoffNote, turnPlanHandoffs } from './PlanHandoffNote';
 import { DoneIcon, ErrorIcon, OrbitIcon, StoppedIcon, WaitingIcon } from './StatusIcons';
 import { REVEAL_PROMPT } from './replyAnchor';
 import { StepView } from './Steps';
@@ -144,14 +143,14 @@ export interface TurnViewProps {
   dividers?: readonly InlineDivider[];
   /** 从这条回复之后分支：stay=true 表示分支完留在当前会话 */
   onForkAfter?: (stay: boolean) => void;
-  /** 是否会话里的最后一轮（已处理的意图/计划块：最后一轮默认展开，非最后一轮默认折叠） */
+  /** 是否会话里的最后一轮（已处理的意图块：最后一轮默认展开，非最后一轮默认折叠） */
   isLast?: boolean;
 }
 
 const NO_DIVIDERS: readonly InlineDivider[] = [];
 
 export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, onForkAfter, isLast = true }: TurnViewProps) {
-  const { focusTool, planHandoffs, planBrief, pendingPrompts } = useFlowMeta();
+  const { focusTool, pendingPrompts } = useFlowMeta();
   const promptSteps = useMemo(() => turn.steps.filter(isPromptToolStep), [turn.steps]);
   const hasPendingPrompt = useMemo(
     () => !!pendingPrompts?.size && promptSteps.some((s) => pendingPrompts.get(s.id)?.kind === 'intent'),
@@ -160,7 +159,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
   const [expanded, setExpanded] = useState(() => hasPendingPrompt);
   // 每次跳转产生新对象，允许手动折叠后再次跳到同一张卡。
   const [reveal, setReveal] = useState<{ id: string } | null>(null);
-  // 回合收起时，意图/计划块在原地展开（不展开整轮：整轮展开会插入全部步骤，贴底把视口带到最新执行点）
+  // 回合收起时，意图块在原地展开（不展开整轮：整轮展开会插入全部步骤，贴底把视口带到最新执行点）
   const [openPrompts, setOpenPrompts] = useState<ReadonlySet<string>>(() => new Set());
   const togglePrompt = (id: string) => {
     const next = new Set(openPrompts);
@@ -174,7 +173,6 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
     }
     setOpenPrompts(next);
   };
-  const handoffs = useMemo(() => turnPlanHandoffs(turn, planHandoffs), [turn, planHandoffs]);
   const rootRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const root = rootRef.current;
@@ -248,7 +246,7 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
       )}
 
       {!open && promptSteps.map((s) => {
-        const resolved = resolvePromptStep(s, { pendingPrompts, planHandoffs, planBrief, turnActive: active });
+        const resolved = resolvePromptStep(s, { pendingPrompts, turnActive: active });
         return (
           <PromptBlock
             key={s.id}
@@ -256,7 +254,6 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
             status={resolved.status}
             text={resolved.text}
             note={resolved.note}
-            planFilePath={resolved.planFilePath}
             folded={!openPrompts.has(s.id)}
             onToggle={() => togglePrompt(s.id)}
             toolUseId={s.id}
@@ -264,10 +261,6 @@ export const TurnView = memo(function TurnView({ turn, dividers = NO_DIVIDERS, o
           />
         );
       })}
-
-      {handoffs.map((h) => (
-        <PlanHandoffNote key={h.toolUseId} to={h.to} />
-      ))}
 
       <TurnBrowserCards turnId={turn.id} />
       <TurnVaultCards turnId={turn.id} />

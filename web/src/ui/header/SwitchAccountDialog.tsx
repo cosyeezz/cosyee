@@ -50,7 +50,7 @@ export interface SwitchAccountDialogProps {
   /** 可选的账号；会话切换框里含会话当前的账号（current），排第一 */
   targets: SwitchAccountTarget[];
   initial?: string | null;
-  /** 只选账号、不切换（计划卡 / 草稿底栏「选择账号」）：标题与按钮换成「选择」，不显示模型 / 思考程度、风险信息与「立即执行」，由调用方决定何时切换 */
+  /** 只选账号、不切换（草稿底栏「选择账号」）：标题与按钮换成「选择」，不显示模型 / 思考程度、风险信息与「立即执行」，由调用方决定何时切换 */
   pickOnly?: boolean;
   /** 会话有停止记录（额度或出错停下）：多出「立即执行」，切号后马上重试 */
   stopped?: boolean;

@@ -2,7 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import type { PlanStatus, SessionSummary } from '@cosyee/shared';
+import type { SessionSummary } from '@cosyee/shared';
 import { PinnedRail } from './PinnedRail';
 import { SessionRow } from './SessionRow';
 import { SessionCardProvider, COLD_DELAY_MS } from './SessionCard';
@@ -41,39 +41,7 @@ const mkSession = (id: string, over: Partial<SessionSummary> = {}): SessionSumma
   ...over,
 });
 
-describe('计划标记四态与等待后台点', () => {
-  it('SessionRow 渲染计划四态标记（含 title、class 与 handoff 小箭头）', () => {
-    const cases: { status: PlanStatus; title: string; arrow: boolean }[] = [
-      { status: 'pending', title: '计划：待审批', arrow: false },
-      { status: 'approved', title: '计划：已执行', arrow: false },
-      { status: 'handoff', title: '计划：已转新会话执行', arrow: true },
-      { status: 'dropped', title: '计划：未执行', arrow: false },
-    ];
-    const el = mount(
-      <div>
-        {cases.map((c) => (
-          <SessionRow
-            key={c.status}
-            session={mkSession(c.status, { plan: { status: c.status, at: 1 } })}
-            active={false}
-            now={Date.now()}
-            onSelect={() => {}}
-            onTogglePin={() => {}}
-            onDelete={() => {}}
-          />
-        ))}
-      </div>,
-    );
-    for (const c of cases) {
-      const mark = el.querySelector<HTMLElement>(`.cz-plan-mark[data-plan-status="${c.status}"]`);
-      expect(mark, c.status).not.toBeNull();
-      expect(mark!.className).toContain(`cz-plan-mark--${c.status}`);
-      expect(mark!.getAttribute('title')).toBe(c.title);
-      expect(mark!.querySelector('.icon-plan')).not.toBeNull();
-      expect(mark!.querySelector('.cz-plan-mark__arrow') !== null).toBe(c.arrow);
-    }
-  });
-
+describe('等待后台点', () => {
   it('SessionRow 等待后台状态（data-state=waiting）禁用删除，persistent>0 显示常驻任务图标', () => {
     const el = mount(
       <SessionRow
@@ -98,7 +66,7 @@ describe('计划标记四态与等待后台点', () => {
     expect(del!.getAttribute('aria-disabled')).toBe('true');
   });
 
-  it('PinnedRail 渲染等待后台头像状态、计划标记与悬停提示', () => {
+  it('PinnedRail 渲染等待后台头像状态与悬停提示', () => {
     const el = mount(
       <PinnedRail
         open
@@ -107,7 +75,6 @@ describe('计划标记四态与等待后台点', () => {
             title: '重构任务',
             dot: 'waiting',
             pinned: 'manual',
-            plan: { status: 'handoff', handoffTo: 'p2', at: 1 },
           }),
         ]}
         workspaces={[]}
@@ -118,17 +85,13 @@ describe('计划标记四态与等待后台点', () => {
     const avatar = el.querySelector('.cz-prail__btn .ui-session-avatar')!;
     expect(avatar.getAttribute('data-state')).toBe('waiting');
     expect(el.querySelector('.cz-prail__dot')).toBeNull();
-    const mark = el.querySelector('.cz-prail__plan');
-    expect(mark).not.toBeNull();
-    expect(mark!.getAttribute('title')).toBe('计划：已转新会话执行');
     const btn = el.querySelector<HTMLButtonElement>('.cz-prail__btn');
     expect(btn!.getAttribute('title')).toContain('等待后台');
-    expect(btn!.getAttribute('title')).toContain('计划：已转新会话执行');
     expect(btn!.getAttribute('aria-label')).toContain('重构任务');
     expect(btn!.getAttribute('aria-label')).toContain('等待后台');
   });
 
-  it('SessionCard 状态行显示等待后台状态、引擎信息与计划状态文案', async () => {
+  it('SessionCard 状态行显示等待后台状态、引擎信息', async () => {
     vi.useFakeTimers();
     const loader = vi.fn(async () => ({
       createdAt: null,
@@ -149,7 +112,6 @@ describe('计划标记四态与等待后台点', () => {
             session={mkSession('c1', {
               engine: 'codex',
               dot: 'waiting',
-              plan: { status: 'pending', at: 1 },
               persistent: 1,
             })}
             active={false}
@@ -176,7 +138,6 @@ describe('计划标记四态与等待后台点', () => {
     expect(card!.querySelector('.cz-scard__dot--waiting')).not.toBeNull();
     expect(card!.textContent).toContain('Codex');
     expect(card!.textContent).toContain('等待后台');
-    expect(card!.textContent).toContain('计划：待审批');
     expect(card!.textContent).toContain('1 个任务');
   });
 

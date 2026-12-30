@@ -14,8 +14,8 @@ export interface ClaudeOptions extends AccountOptions {
   version(): Promise<string>;
   legacy?(id: string): LegacySession | undefined;
   messageMeta?: ClaudeMessageMeta;
-  /** 仅在压缩钩子调用。自动压缩前有清单才暂缓一次，压缩后补回委派、计划和纪要。 */
-  compactContext?(q: { sessionId: string; accountId: string; phase: 'before' | 'after'; planMode: boolean }): Promise<string | null>;
+  /** 仅在压缩钩子调用。自动压缩前有清单才暂缓一次，压缩后补回委派和纪要。 */
+  compactContext?(q: { sessionId: string; accountId: string; phase: 'before' | 'after' }): Promise<string | null>;
   /** 每次执行工具前询问，返回拒绝理由 */
   toolGate?(sessionId: string): string | null;
   /** 每次执行 Bash 前询问，返回改写后的完整参数；null 表示照原样执行 */
@@ -68,10 +68,10 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
     async hostCall(op, payload, ctx) {
       if (!ctx.sessionId || o.accounts.dirFor(ctx.accountId) === undefined) throw fault('INVALID_ARGUMENT', '无效的 Claude 会话');
       if (op === 'compactContext') {
-        const data = payload as { phase: string; planMode: boolean };
+        const data = payload as { phase: string };
         if (data?.phase !== 'before' && data?.phase !== 'after') throw fault('INVALID_ARGUMENT', '无效的压缩阶段');
         return o.compactContext?.({ sessionId: ctx.sessionId, accountId: ctx.accountId,
-          phase: data.phase, planMode: data.planMode === true }) ?? null;
+          phase: data.phase }) ?? null;
       }
       if (op === 'toolGate') return o.toolGate?.(ctx.sessionId) ?? null;
       if (op === 'toolBatch') return o.toolBatch?.(ctx.sessionId, payload as { name: string; input: unknown }[]) ?? null;

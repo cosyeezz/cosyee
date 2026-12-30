@@ -39,4 +39,3 @@ paths:
 ## 关键变更
 
 - 2026-12-17（未提交）：engine-v2 Agy 适配器落地自定义 Agent 显式工具白名单/策略迁移、宿主摘要压缩与自动压缩观测、日志回退检测、外部 MCP 整服裁剪和 5.10 节 elicitation 映射；方案见 [C.md](../../engine-v2/wiring/C.md)（`adapters/agy/{agents,driver,protocol,compact,hooks,usage}.ts`、`common/resources.ts`）。
-- a451bf63 让计划模式只额外拦写类和危险命令，避免 `cosyee/ExitPlanMode` 也被拦，导致无法提交审批。

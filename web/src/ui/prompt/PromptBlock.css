@@ -1,4 +1,4 @@
-/* 会话流里的意图确认 / 计划审批块：无底色，靠边框圈出范围；待处理时一段流光沿边框绕圈 */
+/* 会话流里的意图确认块：无底色，靠边框圈出范围；待处理时一段流光沿边框绕圈 */
 .cz-prompt-block {
   --beam-radius: var(--r-lg);
   --beam-size: 160px;
@@ -53,13 +53,5 @@
 }
 .cz-prompt-block__note-k { font-size: var(--fs-xs); color: var(--text-3); }
 .cz-prompt-block__note-v { font-size: var(--fs-md); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; }
-.cz-prompt-block__path {
-  overflow: hidden;
-  font-family: var(--font-mono);
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 :root[data-motion="reduce"] .cz-prompt-block { transition: none; }

@@ -17,7 +17,7 @@ export const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const LOCAL_COMMANDS = new Set([
   'add-dir', 'agents', 'bashes', 'clear', 'compact', 'config', 'context', 'cost', 'doctor',
   'exit', 'export', 'fast', 'feedback', 'help', 'hooks', 'ide', 'install-github-app', 'login',
-  'logout', 'mcp', 'memory', 'migrate-installer', 'model', 'output-style', 'permissions', 'plan',
+  'logout', 'mcp', 'memory', 'migrate-installer', 'model', 'output-style', 'permissions',
   'plugin', 'plugins', 'privacy-settings', 'quit', 'release-notes', 'reload-plugins', 'resume',
   'rewind', 'sandbox', 'status', 'statusline', 'terminal-setup', 'todos', 'upgrade', 'usage', 'vim',
 ]);

@@ -26,7 +26,6 @@ import { Icon } from '../icons/Icon';
 import { TOUCH_QUERY, useMediaQuery } from '../layout/useMediaQuery';
 import { Menu, type MenuEntry } from '../menus/Menu';
 import { ModelMenu } from '../menus/ModelMenu';
-import { ModeMenu } from '../menus/ModeMenu';
 import { UsageMeter } from '../usage/UsageMeter';
 import { ChipPreview } from './ChipPreview';
 import { RewindPicker, type RewindTarget } from './RewindPicker';
@@ -152,10 +151,10 @@ export interface ComposerProps {
   footLeft?: ReactNode;
   /** 覆盖默认的占位提示 */
   placeholder?: string;
-  /** 计划 / 意图待确认：这里输入的内容作为修改/纠正意见发出（由外部 onSend 处理） */
-  planReview?: boolean;
+  /** 意图待确认：这里输入的内容作为纠正意见发出（由外部 onSend 处理） */
+  intentReview?: boolean;
   reviewTarget?: string;
-  /** 输入框从空变有字、或从有字变空时通知（意图确认卡 / 计划卡据此暂停倒计时） */
+  /** 输入框从空变有字、或从有字变空时通知（意图确认卡据此暂停倒计时） */
   onEmptyChange?: (empty: boolean) => void;
   /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
   getSttContext?: () => string[];
@@ -411,7 +410,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     const attempt = ++sendAttempt.current;
     let ready = latest.current.beforeSend?.() ?? true;
     if (typeof ready !== 'boolean') {
-      const { sessionKey: key, reviewTarget, planReview } = latest.current;
+      const { sessionKey: key, reviewTarget, intentReview } = latest.current;
       const editor = editorRef.current;
       const content = editor?.innerHTML;
       const quotes = JSON.stringify(availableQuotes.current);
@@ -421,7 +420,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         const current = latest.current;
         if (current.sessionKey !== key || current.disabled || current.lock || ownerRef.current.inactive) return;
         if (editor.innerHTML !== content || quotes !== JSON.stringify(availableQuotes.current)
-          || current.reviewTarget !== reviewTarget || current.planReview !== planReview) {
+          || current.reviewTarget !== reviewTarget || current.intentReview !== intentReview) {
           showHint('输入已修改，请重新发送');
           return;
         }
@@ -1382,7 +1381,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
             <button
               type="button"
               className="cz-composer__btn cz-composer__btn--send"
-              title={uploading > 0 ? '文件还在上传' : props.planReview ? '发送修改意见（Enter）' : '发送（Enter）'}
+              title={uploading > 0 ? '文件还在上传' : props.intentReview ? '发送修改意见（Enter）' : '发送（Enter）'}
               aria-label="发送"
               disabled={disabled || uploading > 0}
               onMouseDown={keepFocus}
@@ -1437,7 +1436,6 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
       <div className="cz-composer__foot">
         {props.footLeft && <div className="cz-composer__foot-left">{props.footLeft}</div>}
         <ModelMenu config={config} onChange={onConfigChange} disabled={disabled} ultracodeAvailable={props.ultracodeAvailable} modelMap={props.modelMap} modelList={props.modelList} onRefreshModels={props.onRefreshModels} />
-        <ModeMenu mode={config.permissionMode ?? 'auto'} onChange={(m) => onConfigChange({ ...config, permissionMode: m })} disabled={disabled} />
         {props.loadUsage && <UsageMeter load={props.loadUsage} running={running} usageTarget={props.usageTarget}
           usageSnapshot={props.usageSnapshot} />}
       </div>

@@ -182,13 +182,13 @@ describe('新会话首条消息指定执行账号', () => {
 describe('StateStore：新会话模型 / 账号记忆', () => {
   it('rememberModelChoice：写 defaults.model/effort 保留其它字段，并写 accountConfigs[account]', async () => {
     const s = store.state as any;
-    s.defaults = { ...s.defaults, permissionMode: 'plan', model: 'sonnet', effort: 'low' };
+    s.defaults = { ...s.defaults, permissionMode: 'auto', model: 'sonnet', effort: 'low' };
     store.rememberModelChoice({ model: 'opus', effort: 'high' } as any, 'acc2');
-    expect(s.defaults).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'plan' });
+    expect(s.defaults).toMatchObject({ model: 'opus', effort: 'high', permissionMode: 'auto' });
     expect(s.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
     // 不带账号只改 defaults
     store.rememberModelChoice({ model: 'haiku', effort: 'low' } as any);
-    expect(s.defaults).toMatchObject({ model: 'haiku', effort: 'low', permissionMode: 'plan' });
+    expect(s.defaults).toMatchObject({ model: 'haiku', effort: 'low', permissionMode: 'auto' });
     expect(s.accountConfigs.acc2).toEqual({ model: 'opus', effort: 'high' });
     await stores.close();
     await openStore();

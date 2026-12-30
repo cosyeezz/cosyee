@@ -38,7 +38,6 @@ export type MatrixEngine = (typeof ENGINES)[number];
 
 export const CONDITIONS = [
   'default',
-  'plan',
   'readOnly',
   'unattended',
   'textOnly',
@@ -65,7 +64,7 @@ export interface ToolProbe {
 export interface DiffDelta {
   condition: Condition;
   sessions: readonly SessionKind[];
-  /** 相对基准移除的工具（如 unattended 下公共规则已禁的 ask/plan，或 delegateAllow 放开的项） */
+  /** 相对基准移除的工具（如 unattended 下公共规则已禁的 ask，或 delegateAllow 放开的项） */
   remove?: readonly string[];
   /** 相对基准新增的工具（如 delegateAllow 中 tuning.deny 额外禁用的项） */
   add?: readonly string[];
@@ -94,8 +93,6 @@ export interface CapabilityLimit {
 export const SAMPLE_BRIDGE_TOOLS: readonly CosyeeToolSpec[] = [
   { name: 'Skill', category: 'other', description: 'Skill', inputSchema: { type: 'object' } },
   { name: 'AskUserQuestion', category: 'ask', description: 'Ask', inputSchema: { type: 'object' } },
-  { name: 'EnterPlanMode', category: 'plan', description: 'EnterPlan', inputSchema: { type: 'object' } },
-  { name: 'ExitPlanMode', category: 'plan', description: 'ExitPlan', inputSchema: { type: 'object' } },
   { name: 'delegate', category: 'agent', description: 'Delegate', inputSchema: { type: 'object' } },
   { name: 'delegate_send', category: 'agent', description: 'DelegateSend', inputSchema: { type: 'object' } },
   { name: 'request_compaction', category: 'other', description: 'Compact', inputSchema: { type: 'object' } },
@@ -650,7 +647,7 @@ export function codexNativeAllowedFromConfig(config: Record<string, unknown>, to
 }
 
 /**
- * 内存型 Fake Codex RPC 驱动：支持 ephemeral/textOnly、plan、readOnly 与普通会话对照，
+ * 内存型 Fake Codex RPC 驱动：支持 ephemeral/textOnly、readOnly 与普通会话对照，
  * 并记录每次真实 spawn 的命令行参数（spawnArgs）与 RPC 调用（rpcCalls）。
  */
 export function createFakeCodexDriver(workRoot: string) {
@@ -742,7 +739,7 @@ export function createFakeCodexDriver(workRoot: string) {
 }
 
 /**
- * 内存型 Fake Agy RPC 驱动：支持真实 AgySession.plan(true/false) 与开轮状态下的
+ * 内存型 Fake Agy RPC 驱动：支持开轮状态下的
  * session/request_permission 测试（含 textOnly 与普通会话对照）。
  */
 export function createFakeAgyDriver(workRoot: string) {
@@ -789,7 +786,7 @@ export function createFakeAgyDriver(workRoot: string) {
               result: {
                 sessionId: sid,
                 models: { currentModelId: 'gemini-3-pro', availableModels: [{ modelId: 'gemini-3-pro' }] },
-                modes: { availableModes: [{ id: 'auto' }, { id: 'plan' }] },
+                modes: { availableModes: [{ id: 'auto' }] },
               },
             });
           } else if (msg.method === 'session/prompt') {

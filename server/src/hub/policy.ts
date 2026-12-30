@@ -29,7 +29,7 @@ export interface HubChildGrant extends Binding {
 
 export interface HubExecution extends Binding {
   sessionId: string;
-  /** 引擎、工具锁、计划模式等已有检查的交集。 */
+  /** 引擎、工具锁等已有检查的交集。 */
   allowed: boolean;
   readOnly: boolean;
   runner: 'owner' | 'child';

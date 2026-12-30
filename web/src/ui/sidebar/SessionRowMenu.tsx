@@ -1,5 +1,5 @@
 // 会话行的操作菜单：行尾一个「⋯」按钮（悬停 / 聚焦时出现），右键整行也能打开。
-// 菜单项：置顶 / 取消置顶、切换账号（打开切换框）、交给新会话（打开交接框）、定位执行会话 / 定位计划来源（有计划互链时）、复制标题（有标题时）、复制会话 ID、删除会话（二次确认）。
+// 菜单项：置顶 / 取消置顶、切换账号（打开切换框）、交给新会话（打开交接框）、复制标题（有标题时）、复制会话 ID、删除会话（二次确认）。
 import type { SessionSummary } from '@cosyee/shared';
 import { copyText } from '../../core/browser';
 import type { MenuEntry } from '../menus/Menu';
@@ -35,7 +35,6 @@ export function sessionRowMenu({
   onArmDelete,
   onTogglePin,
   onDelete,
-  onLocate,
 }: {
   s: SessionSummary;
   running: boolean;
@@ -46,8 +45,6 @@ export function sessionRowMenu({
   onArmDelete: () => void;
   onTogglePin: () => void;
   onDelete: () => void;
-  /** 跳到某个会话（可带要高亮的工具行 id）；不传则不出现计划互链菜单项 */
-  onLocate?: (sessionId: string, toolUseId?: string) => void;
 }): MenuEntry[] {
   const pinned = s.pinned !== null;
   const items: MenuEntry[] = [
@@ -60,14 +57,6 @@ export function sessionRowMenu({
   if (account?.onHandoff) {
     const onHandoff = account.onHandoff;
     items.push({ key: 'handoff', icon: 'arrow-right', label: '交给新会话…', onSelect: () => onHandoff(s) });
-  }
-  if (onLocate) {
-    const to = s.plan?.status === 'handoff' ? s.plan.handoffTo : undefined;
-    if (to) items.push({ key: 'plan:to', icon: 'plan', label: '定位执行会话', onSelect: () => onLocate(to) });
-    if (s.planFrom) {
-      const from = s.planFrom;
-      items.push({ key: 'plan:from', icon: 'plan', label: '定位计划来源', onSelect: () => onLocate(from.sessionId, from.toolUseId) });
-    }
   }
   // 复制标题（新会话还没有标题时不出现）
   const title = s.title.trim();

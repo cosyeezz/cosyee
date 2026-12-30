@@ -44,11 +44,6 @@ function settings(args: string[], c: LocalDualContext | undefined, dir: string |
   };
   const plugin = c?.init.pluginDir?.();
   if (plugin) args.push('--plugin-dir', plugin);
-  if ((c?.config?.() ?? c?.init.config)?.permissionMode === 'plan') {
-    const mode = args.indexOf('--permission-mode');
-    if (mode < 0) throw fault('UNSUPPORTED', '不能以计划模式启动');
-    args[mode + 1] = 'plan';
-  }
   if (api || clearProxy || Object.keys(flags).length) {
     const file = writePrivateSettings('session-' + (c?.init.sessionId ?? (direct ? 'direct' : 'probe')), merged);
     args[i + 1] = file;

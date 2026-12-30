@@ -208,25 +208,21 @@ describe('SessionStore', () => {
     renameSpy.mockRestore();
   });
 
-  it('evicts oldest sessionConfigs beyond MAX_SESSION_CONFIGS while exempting permissionMode', () => {
+  it('evicts oldest sessionConfigs beyond MAX_SESSION_CONFIGS', () => {
     const dir = makeTempDir();
     const state = openState(path.join(dir, 'state.json'));
     const enginesFile = path.join(dir, 'session-engines.json');
     const store = new SessionStore({ state, enginesFile });
 
-    // Seed oldest as plan mode, second oldest as normal
-    store.setConfig('plan-old', { model: 'sonnet', effort: 'medium', permissionMode: 'plan' });
     store.setConfig('auto-old', { model: 'sonnet', effort: 'medium' });
 
     // Fill remaining up to MAX_SESSION_CONFIGS directly on state to keep test fast, then trigger eviction via setConfig
-    for (let i = 0; i < MAX_SESSION_CONFIGS - 2; i++) {
+    for (let i = 0; i < MAX_SESSION_CONFIGS - 1; i++) {
       state.state.sessionConfigs[`s-${i}`] = { model: 'sonnet', effort: 'medium' };
     }
     expect(Object.keys(state.state.sessionConfigs).length).toBe(MAX_SESSION_CONFIGS);
 
-    // Adding one more must evict 'auto-old' and preserve 'plan-old'
     store.setConfig('newest', { model: 'opus', effort: 'high' });
-    expect(store.configOf('plan-old')).toEqual({ model: 'sonnet', effort: 'medium', permissionMode: 'plan' });
     expect(store.configOf('auto-old')).toBeNull();
     expect(store.configOf('newest')).toEqual({ model: 'opus', effort: 'high' });
     expect(Object.keys(state.state.sessionConfigs).length).toBe(MAX_SESSION_CONFIGS);
@@ -246,7 +242,6 @@ describe('SessionStore', () => {
     store.setConfig(sid, { engine: 'codex', model: 'gpt-5', effort: 'medium' });
     state.state.unknownSessionConfigs = { [sid]: { engine: 'legacy-x', model: 'm', effort: 'medium' } };
     store.setFork(sid, dir, 'parent-1');
-    store.setOrigin('plan', sid, { sessionId: 'plan-src', toolUseId: 'tu-1' });
     store.setOrigin('handoff', sid, 'handoff-src');
     store.setOrigin('send', sid, 'send-src');
     store.setPeer(sid, { machine: 'peer-a', sessionId: 'peer-s', title: 'hi' });
@@ -262,7 +257,6 @@ describe('SessionStore', () => {
     expect(state.state.sessionConfigs[sid]).toBeUndefined();
     expect(state.state.unknownSessionConfigs?.[sid]).toBeUndefined();
     expect(state.state.forks[sid]).toBeUndefined();
-    expect(state.state.planOrigins[sid]).toBeUndefined();
     expect(state.state.handoffOrigins[sid]).toBeUndefined();
     expect(state.state.sendOrigins[sid]).toBeUndefined();
     expect(state.state.sessionPeers?.[sid]).toBeUndefined();
@@ -1090,7 +1084,7 @@ describe('SessionStore', () => {
     store.setConfig('copy-s', { model: 'sonnet', effort: 'medium' });
     const cfg = store.configOf('copy-s')!;
     cfg.model = 'mutated';
-    cfg.permissionMode = 'plan';
+    cfg.permissionMode = 'auto';
     expect(store.configOf('copy-s')).toEqual({ model: 'sonnet', effort: 'medium' });
 
     // LRU reorder: refreshing first key moves it to end so second key is evicted first

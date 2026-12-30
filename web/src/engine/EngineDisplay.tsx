@@ -31,7 +31,7 @@ type KnownCap = RequiredCap | OptionalCap;
 const labels: Record<KnownCap, string> = {
   session: '会话', queue: '排队', tools: '工具', skills: 'Skill', mcp: 'MCP', 'system-prompt': '系统提示词',
   models: '模型', accounts: '账号', usage: '用量', steer: '插话', rewind: '回退', fork: '分叉', compact: '压缩',
-  images: '图片', ask: '提问', plan: '计划模式', effort: '思考强度', quota: '额度', login: '登录',
+  images: '图片', ask: '提问', effort: '思考强度', quota: '额度', login: '登录',
   subagents: '子代理', background: '后台任务',
 };
 

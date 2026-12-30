@@ -24,7 +24,7 @@ export async function backgroundOutput(sid: string, taskId: string): Promise<str
 
 export const CODEBUDDY_DENIED_TOOLS = ADAPTER_DECLARATIONS.codebuddy.policy.excluded;
 
-/** tuningView 默认禁用里可放开的非底线项；原生子代理/团队/工作流、无人值守 ask/plan、锁定工具均不可放开 */
+/** tuningView 默认禁用里可放开的非底线项；原生子代理/团队/工作流、计划工具、无人值守 ask、锁定工具均不可放开 */
 const TUNABLE_DENIED = new Set([
   'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput',
   'CronCreate', 'CronDelete', 'CronList',
@@ -48,7 +48,7 @@ export async function codeBuddyArgs(dir: string, policy: ToolPolicy, systemPromp
   // ACP 的 --disallowedTools 无效。CODEBUDDY_CONFIG_DIR 保持账号目录以便恢复 projects。
   const file = path.join(dir, 'settings.json');
   if (policy.only?.some(id => !bridgeTool(id)) ||
-    policy.disableCategories?.some(c => !['ask', 'plan', 'agent', 'task'].includes(c)) && !policy.only)
+    policy.disableCategories?.some(c => !['ask', 'agent', 'task'].includes(c)) && !policy.only)
     throw fault('UNSUPPORTED', '无法验证 CodeBuddy 原生工具的白名单或类别过滤');
   const effectiveDenied = codeBuddyEffectiveDeniedTools(tuning);
   const policyDisable = nativeDisabled('codebuddy', policy.disable);

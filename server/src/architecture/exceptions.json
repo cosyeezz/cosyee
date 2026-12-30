@@ -221,8 +221,8 @@
     {
       "fact": "session-binding",
       "file": "server/src/workspaces.ts",
-      "count": 13,
-      "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
+      "count": 12,
+      "reason": "10 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
   "R6": []

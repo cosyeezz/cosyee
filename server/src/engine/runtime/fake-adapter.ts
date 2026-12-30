@@ -39,7 +39,6 @@ export function fakeAdapter(machine = 'local', optional = true) {
     add('Shell', 'shell');
     if (optional) {
       add('Ask', 'ask');
-      add('Plan', 'plan');
     }
     for (const m of resources.mcp) add('mcp__' + m.name + '__tool', 'other', m.name);
     return { tools, mcp: resources.mcp.map((m) => ({ name: m.name, state: 'connected',
@@ -89,7 +88,7 @@ export function fakeAdapter(machine = 'local', optional = true) {
             { type: 'tool_result', tool_use_id: id, content: step.result },
           ] } } });
         }
-        if (step.kind === 'question' || step.kind === 'plan') {
+        if (step.kind === 'question') {
           pending = barrier();
           emit({ kind: 'request', data: { ...step, requestId: randomUUID(), at: Date.now() } });
           await pending.wait;
@@ -130,7 +129,6 @@ export function fakeAdapter(machine = 'local', optional = true) {
         pending?.release();
         return { ok: true };
       },
-      async plan() {},
       async stopBackground(id) { if (id !== task) return false; task = undefined; return true; },
       async rewind() { return native; },
       async fork() { return { kind: 'fake', id: randomUUID() }; },
@@ -147,7 +145,7 @@ export function fakeAdapter(machine = 'local', optional = true) {
     };
   }
 
-  const caps = optional ? ['background', 'ask', 'plan', 'steer', 'images', 'quota', 'effort', 'rewind', 'fork', 'compact'] : [];
+  const caps = optional ? ['background', 'ask', 'steer', 'images', 'quota', 'effort', 'rewind', 'fork', 'compact'] : [];
   const adapter: EngineAdapter = {
     type, label: '模拟驱动', icon: 'test', history: 'runtime',
     capabilities: [...REQUIRED_CAPS, ...caps].map((id) => ({ id, version: 1 })),

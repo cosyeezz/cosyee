@@ -1,5 +1,5 @@
 // 会话行：主按钮（引擎头像与状态 + 标题 + 时间）+ 悬停时出现的「⋯」操作菜单（置顶、切换账号、删除），右键整行也能打开。
-// 接续会话（计划新会话执行 / 交给新会话）在「⋯」左边多一个展开按钮，展开后原会话缩进列在本行下面。
+// 接续会话（交给新会话）在「⋯」左边多一个展开按钮，展开后原会话缩进列在本行下面。
 import { memo, useMemo, useRef, useState, type MouseEvent } from 'react';
 import type { SessionSummary } from '@cosyee/shared';
 import { ACTION_ICON_SIZE, OriginToggle, useDeletePreview } from './ActionButtons';
@@ -8,12 +8,11 @@ import { rowAccountText, sessionRowMenu, type RowAccountMenu } from './SessionRo
 import { Icon } from '../icons/Icon';
 import { SessionAvatar } from '../kit/SessionAvatar';
 import { formatLastActive } from './formatTime';
-import { PlanMark } from './PlanMark';
 import { useSessionCard, useSessionCardTarget, type SessionCardTarget } from './SessionCard';
 import { displayTitle, type DeletePreview } from './sidebarUtil';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
 
-/** 行内标记图标尺寸（跨机、互动、计划、常驻后台任务） */
+/** 行内标记图标尺寸（跨机、互动、常驻后台任务） */
 const MARK_SIZE = 13;
 
 export interface SessionRowProps {
@@ -27,8 +26,6 @@ export interface SessionRowProps {
   onDelete: (s: SessionSummary) => void;
   /** 「切换账号」子菜单与行上账号名；不传则没有 */
   account?: RowAccountMenu;
-  /** 菜单里「定位执行会话 / 定位计划来源」：跳到会话并高亮计划工具行；不传则没有 */
-  onLocate?: (sessionId: string, toolUseId?: string) => void;
   /** 收在本行下面的原会话个数（接续会话折叠）；大于 0 且传了 onToggleOrigins 时「⋯」左边出现展开按钮 */
   originCount?: number;
   relatedDeleteCount?: number;
@@ -40,7 +37,7 @@ export interface SessionRowProps {
 }
 
 export const SessionRow = memo(function SessionRow({
-  session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account, onLocate,
+  session: s, active, now, workspaceLabel, onSelect, onTogglePin, onDelete, account,
   originCount = 0, relatedDeleteCount = 0, onPreviewDelete, originsOpen = false, onToggleOrigins, nested = false,
 }: SessionRowProps) {
   const hasOrigins = originCount > 0 && !!onToggleOrigins;
@@ -80,11 +77,10 @@ export const SessionRow = memo(function SessionRow({
     account: account ? ((s.account ?? account.active) ? account.labelOf((s.account ?? account.active)!) : null) : null,
     config: s.config,
     lastModel: s.lastModel,
-    plan: s.plan,
     persistent: s.persistent,
     workspaceLabel,
     engine,
-  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, running, s.pinned, s.account, account, s.config, s.lastModel, s.plan, s.persistent, workspaceLabel, engine]);
+  }), [s.id, s.cwd, s.title, s.lastActiveAt, s.dot, running, s.pinned, s.account, account, s.config, s.lastModel, s.persistent, workspaceLabel, engine]);
   // 菜单开着时不弹悬浮卡，免得盖住菜单
   const cardProps = useSessionCardTarget(menu ? null : target);
 
@@ -109,7 +105,7 @@ export const SessionRow = memo(function SessionRow({
       >
         <SessionAvatar engine={engine} dot={s.dot} seed={s.id} />
         <span className="cz-sidebar__row-body">
-          {/* 标题前的标记统一为 13px 线条图标、弱色，顺序：跨机 → 互动 → 计划 */}
+          {/* 标题前的标记统一为 13px 线条图标、弱色，顺序：跨机 → 互动 */}
           <span className="cz-sidebar__row-head">
             {isRemote && (
               <span className="cz-sidebar__mark cz-sidebar__mark--remote" title="跨机会话" aria-label="跨机会话">
@@ -121,7 +117,6 @@ export const SessionRow = memo(function SessionRow({
                 <Icon name="talk" size={MARK_SIZE} />
               </span>
             )}
-            {s.plan && <PlanMark status={s.plan.status} className="cz-sidebar__plan" />}
             <span className="cz-sidebar__row-title">{displayTitle(s.title)}</span>
           </span>
           {sub && <span className="cz-sidebar__row-sub">{sub}</span>}
@@ -178,7 +173,6 @@ export const SessionRow = memo(function SessionRow({
             onArmDelete: armWithPreview,
             onTogglePin: () => onTogglePin(s),
             onDelete: () => onDelete(s),
-            onLocate,
           })}
         />
       )}

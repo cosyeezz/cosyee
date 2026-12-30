@@ -84,7 +84,6 @@ describe('isWaitTool 与 skillTargetFromSummary', () => {
     expect(isWaitTool('mcp__cosyee__delegate', 'research something')).toBe(true);
     expect(isWaitTool('mcp__cosyee__delegate_send')).toBe(true);
     expect(isWaitTool('AskUserQuestion')).toBe(true);
-    expect(isWaitTool('ExitPlanMode')).toBe(true);
     expect(isWaitTool('Monitor')).toBe(true);
     expect(isWaitTool('TaskStop')).toBe(true);
     expect(isWaitTool('PermissionRequest')).toBe(true);

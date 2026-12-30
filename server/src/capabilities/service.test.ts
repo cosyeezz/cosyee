@@ -16,13 +16,13 @@ function prepare(engine='pi') {
   const write=(desc:string)=>fs.writeFileSync(path.join(folder,'SKILL.md'),
     '---\nname: archive\ndescription: '+desc+'\n---\ninternal-body \x24{SKILL_DIR}/references/pdf.md');
   write('离线合同归档');
-  let account='A', plan=false, allowed=true;
+  let account='A', allowed=true;
   const binding=()=>({engine, account, project, session:'room', environment:'fixture'});
   const request=vi.fn(async()=>({answers:{q0:{type:'binary',value:true}}}));
   const state=dir('state');
   const service=new CapabilityService({state,transport:request});
   const host:CapabilityHost={
-    current:binding, home, modes:()=>({}), plan:()=>plan,
+    current:binding, home, modes:()=>({}),
     allowed:()=>allowed, native:()=>[], active:()=>true,
   };
   const session=service.open(host);
@@ -33,7 +33,7 @@ function prepare(engine='pi') {
     return session.edit({revision:v.revision,id:v.items.find(x=>x.name===name)!.id,mode});
   }
   return {state,request,host,home,session,service,folder,project,write,change,
-    switchAccount:()=>{account='B'}, readOnly:()=>{plan=true}, revoke:()=>{allowed=false}};
+    switchAccount:()=>{account='B'}, revoke:()=>{allowed=false}};
 }
 function list(s:CapabilitySession){return s.view().items}
 describe('session capability service',()=>{
@@ -89,7 +89,7 @@ describe('session capability service',()=>{
   });
 
   it('retains only metadata and real tool receipt facts, revokes work, rejects stale versions',async()=>{
-    const {session,change,readOnly}=prepare();
+    const {session,change,revoke}=prepare();
     const first=session.view();
     const item=first.items.find(x=>x.name==='vault_save')!;
     expect(item.facts.visible).toBeNull();
@@ -110,7 +110,7 @@ describe('session capability service',()=>{
     expect(emit).toHaveBeenCalled();
     expect(()=>session.edit({id:item.id,mode:'resident',revision:first.revision})).toThrow();
     change('vault_save','resident');
-    readOnly();
+    revoke();
     expect(session.permitsTool('vault_save')).toBe(false);
     expect(()=>session.beginTool('vault_save')).toThrow();
     expect(JSON.stringify(session.view())).not.toContain('internal-body');

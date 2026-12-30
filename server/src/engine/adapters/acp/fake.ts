@@ -25,7 +25,6 @@ export function barrier() {
 
 export const cosyeeTools = [
   ['Inspect', 'read'], ['Search', 'read'], ['Change', 'edit'], ['AskUserQuestion', 'ask'],
-  ['EnterPlanMode', 'plan'], ['ExitPlanMode', 'plan'],
 ].map(([name, category]) => ({ name, category, description: name, inputSchema: { type: 'object' } }));
 
 /** 测试进程只看真实 argv、env、文件和 stdin。工具清单必须由连接的 MCP 返回。 */
@@ -306,8 +305,8 @@ export class FakeProcess {
           this.update({ sessionUpdate: 'tool_call_update', toolCallId: 't', status: 'completed', rawOutput: step.result });
         }
       }
-      if (step.kind === 'question' || step.kind === 'plan') {
-        await this.call!('tools/call', { name: step.kind === 'question' ? 'AskUserQuestion' : 'ExitPlanMode', arguments: step });
+      if (step.kind === 'question') {
+        await this.call!('tools/call', { name: 'AskUserQuestion', arguments: step });
       }
       if (step.kind === 'fail') {
         const error = { message: step.code, retryAt: step.retryAt };

@@ -38,14 +38,12 @@ describe('toolIconName', () => {
     ['TaskGet', 'tool-todo'],
     ['Skill', 'tool-skill'],
     ['AskUserQuestion', 'question'],
-    ['EnterPlanMode', 'mode-plan'],
     ['Monitor', 'pulse'],
     ['KillShell', 'shell-kill'],
     ['LSP', 'code'],
     ['CronCreate', 'schedule'],
     ['ListPlugins', 'plug'],
     ['SendUserFile', 'file-send'],
-    ['ExitPlanMode', 'mode-plan'],
   ])('%s -> %s', (name, icon) => {
     expect(toolIconName(name)).toBe(icon);
   });

@@ -20,12 +20,11 @@ export const CLAUDE_CONTROL_REQUESTS = [
 ] as const;
 const standardControls = ['get_context_usage', 'get_settings', 'rename_session'] as const;
 const standardWindows = ['measured', 'catalog'] as const;
-const common = ['steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login'] as const;
-const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const;
+const common = ['steer', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login'] as const;
+const acp = ['compact', 'ask', 'effort', 'login', 'background'] as const;
 
 interface HostPolicy {
   spawn?: 'sdk' | 'app-server' | 'rpc' | 'acp';
-  autoTurnExitPlan?: boolean;
   quotaSuffix?(retryAt: number | null, now: number, duration: (ms: number) => string): string;
   // 共享池只允许查询当前租约，取消也必须交给持有该租约的驱动。
   cancel: 'normal' | 'pool' | 'fast';
@@ -86,7 +85,6 @@ interface Declaration {
     prompt?: {
       prefix?: string;
       injectMemory?: boolean;
-      planByPermission?: boolean;
       omitSkills?: boolean;
       agentRestriction?: string;
       delegatePreview?(text: string): PromptSegment;
@@ -118,7 +116,7 @@ const declarations = {
     cli: { bin: 'claude', files: (s, env) => single(s.findClaude(env)), executable: true,
       windows: { name: '@anthropic-ai/claude-code', entry: 'cli.js' } },
     directory: 'bound', storage: claudeStorage, history: 'native',
-    host: { ...ordinary, spawn: 'sdk', autoTurnExitPlan: true, watchdog: 'progress', compactTimeoutMs: 600_000,
+    host: { ...ordinary, spawn: 'sdk', watchdog: 'progress', compactTimeoutMs: 600_000,
       compactRestart: { product: 'Claude Code', ignoreAwaited: true }, compactByHook: true,
       quotaSuffix: retryAt => retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached' },
     text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
@@ -134,7 +132,7 @@ const declarations = {
       delegate: { lockCoreTools: false, hostReadOnlyGuard: false },
       limitation: '设置和旧配置由宿主规范化桥名，SDK 清单仍须按完整 MCP 编号登记',
     },
-    optional: ['steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
+    optional: ['steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login', 'subagents'],
     forkScope: 'message', rewindMode: 'native', compact: 'native', controls: CLAUDE_CONTROL_REQUESTS, control: claudeMainControl, triggerWindowSources: standardWindows,
   },
   agy: {
@@ -153,7 +151,7 @@ const declarations = {
     policy: {
       catalog: agyCatalog, prompt: agyPrompt, hideIdleTools: true,
       differences: {
-        'host-blocked-native': '宿主接管子代理和计划控制，不交给原生命令',
+        'host-blocked-native': '宿主禁用原生子代理和计划工具，不交给原生命令',
         'delegate-baseline-subset': '委派 Agent 仅显式配置五项，任务管理由 CLI 补入',
       },
       taskActive: ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'],
@@ -199,7 +197,7 @@ const declarations = {
       differences: { 'chat-boot-active-native-subset': '主会话只激活四项，其余按需加载' },
       mainActive: ['read', 'bash', 'edit', 'write'],
     },
-    optional: ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', 'login'],
+    optional: ['compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'effort', 'login'],
     forkScope: 'message', rewindMode: 'fork', compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
   codebuddy: {
@@ -253,7 +251,7 @@ const declarations = {
       excluded: ['invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
         'ask_user_question', 'enter_plan_mode', 'exit_plan_mode', 'skill'],
     },
-    optional: ['compact', 'ask', 'plan', 'login', 'background'],
+    optional: ['compact', 'ask', 'login', 'background'],
     compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
   },
 } satisfies Record<MainEngineId, Declaration>;

@@ -156,7 +156,7 @@ const groups: Record<string, string[]> = {
   other: ['tool-plugin-manager', 'ptc-runtime', 'mcp-resources', 'tool-executor-ptc'],
 };
 
-/** tuningView 默认禁用插件里可放开的非底线项；原生子代理/团队/工作流、无人值守 plan-mode/user-questions 与 upstream-skills 不可放开 */
+/** tuningView 默认禁用插件里可放开的非底线项；原生子代理/团队/工作流、plan-mode、无人值守 user-questions 与 upstream-skills 不可放开 */
 const TUNABLE_PLUGINS = new Set([
   'session-log-deepseek', 'session-telemetry-otel', 'otel',
   'goal', 'tool-goal', 'goal-round-driver', 'command-goal',
@@ -179,7 +179,7 @@ export function disabledPlugins(policy: ToolPolicy, tuning?: DelegateTuningPolic
     for (const p of Object.values(groups).flat()) result.add(p);
   }
   for (const key of policy.disableCategories ?? []) {
-    if (['ask', 'plan', 'agent'].includes(key)) continue;
+    if (['ask', 'agent'].includes(key)) continue;
     if (policy.only) continue;
     if (!Object.hasOwn(groups, key)) unsupported();
     for (const p of groups[key]) if (!isLockedTool(p, 'dsh')) result.add(p);

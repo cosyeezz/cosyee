@@ -527,7 +527,7 @@ afterEach(async () => {
 it.each(['agy', 'pi', 'codex'] as const)('%s 额度压缩往返迁移并恢复原绑定形态', async engine => {
   const store = createQuotaStore();
   const stops = new StopStore(store);
-  const original: SessionConfig = { engine, model: 'original', effort: 'high', permissionMode: 'plan' };
+  const original: SessionConfig = { engine, model: 'original', effort: 'high' };
   let current = original;
   const target = { account: 'b', model: 'provider/compact' };
   const models = async () => [{ id: target.model, name: 'Compact' }];
@@ -841,12 +841,12 @@ it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/cla
 
   // 3. apply === 'session' 仅影响目标会话 S1，另一存活未绑定会话 S2 保留原快照不受污染
   const prevAgyProfileId = rAgy.profileId;
-  await manager.applyToolProfile({ tools: { EnterPlanMode: false } }, 'session', rCodex.sessionId);
+  await manager.applyToolProfile({ tools: { confirm_intent: false } }, 'session', rCodex.sessionId);
   expect(rCodex.liveApply).toHaveBeenCalledTimes(1);
-  expect(rCodex.liveDisabled).toContain('EnterPlanMode');
+  expect(rCodex.liveDisabled).toContain('mcp__cosyee__confirm_intent');
   expect(rAgy.liveApply).not.toHaveBeenCalled();
   expect(manager['profileIdOf'](rAgy.sessionId)).toBe(prevAgyProfileId);
-  expect(manager['profileOf'](rAgy.sessionId).disabledTools).not.toContain('EnterPlanMode');
+  expect(manager['profileOf'](rAgy.sessionId).disabledTools).not.toContain('confirm_intent');
 
   // 4. apply === 'new' 只影响之后新建的会话，所有存活会话保留各自的快照
   const before = [rPi, rAgy, rCodex, rClaude].map(r => [r.liveApply.mock.calls.length, manager['profileIdOf'](r.sessionId)]);
@@ -895,11 +895,11 @@ it('同引擎两个会话：session 只改目标会话，live 改全部，已恢
   expect(one.liveDisabled).toContain('ls');
   expect(two.liveApply).not.toHaveBeenCalled();
   expect(manager['denyForSession'](two.sessionId)).not.toContain('ls');
-  await manager.applyToolProfile({ tools: { EnterPlanMode: false } }, 'live');
-  for (const runner of [one, two]) expect(runner.liveDisabled).toContain('EnterPlanMode');
-  await manager.applyToolProfile({ tools: { ls: true, EnterPlanMode: true } }, 'live');
+  await manager.applyToolProfile({ tools: { confirm_intent: false } }, 'live');
+  for (const runner of [one, two]) expect(runner.liveDisabled).toContain('mcp__cosyee__confirm_intent');
+  await manager.applyToolProfile({ tools: { ls: true, confirm_intent: true } }, 'live');
   for (const runner of [one, two]) {
-    expect(runner.liveDisabled).not.toContain('EnterPlanMode');
+    expect(runner.liveDisabled).not.toContain('mcp__cosyee__confirm_intent');
     expect(runner.liveDisabled).not.toContain('ls');
   }
 });

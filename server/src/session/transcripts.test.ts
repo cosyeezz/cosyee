@@ -269,7 +269,7 @@ describe('Transcripts', () => {
 
     const EMPTY = '99999999-0000-4000-8000-000000000000';
     const b = await sessions.historyVersioned(EMPTY, CWD);
-    fs.appendFileSync(path.join(tmp, 'projects', encodeCwd(CWD), `${EMPTY}.jsonl`), '{"type":"mode","mode":"plan"}\n');
+    fs.appendFileSync(path.join(tmp, 'projects', encodeCwd(CWD), `${EMPTY}.jsonl`), '{"type":"mode","mode":"auto"}\n');
     const c = await sessions.historyVersioned(EMPTY, CWD, b.version);
     expect(c.version).not.toBe(b.version);
     expect(c.unchanged).toBeUndefined();

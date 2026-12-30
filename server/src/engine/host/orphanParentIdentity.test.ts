@@ -114,7 +114,6 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
                 return { tools: { ...now, enforced: true }, mcp: now, skills: now, systemPrompt: now, model: now, effort: now };
               },
               async reply() { return { ok: true }; },
-              async plan() {},
               async close() { emit({ kind: 'exit', data: { reason: 'closed' } }); },
             };
           },

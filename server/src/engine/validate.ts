@@ -104,5 +104,5 @@ export function validateEngineConfig(engine: EngineId, c: SessionConfig, models?
   if (mode === 'dynamic' && !isSafeEffortValue(c.effort)) throw new Error('effort 不合法');
   validateModelChange(engine, c.model, models);
   validateEffortChange(engine, c.model, c.effort, models);
-  if (c.permissionMode !== undefined && c.permissionMode !== 'auto' && c.permissionMode !== 'plan') throw new Error('permissionMode 不合法');
+  if (c.permissionMode !== undefined && c.permissionMode !== 'auto') throw new Error('permissionMode 不合法');
 }

@@ -28,7 +28,7 @@ import { upgradeToHttps } from '../core/speech/https';
 import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
-import { applyServerMode, resolveSessionConfig } from '../core/sessionConfig';
+import { withoutPermissionMode, resolveSessionConfig } from '../core/sessionConfig';
 import { fitCodexEffort, followsModelEffort, initialEffort, usesAccountCatalog } from '../core/effort';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
@@ -1403,10 +1403,11 @@ export function MainApp() {
         if (b.httpsUrl) void upgradeToHttps(b.httpsUrl);
         const savedEngine = rememberedDraftEngine(b);
         setDraftEngine(savedEngine);
-        setBoot(b);
+        const defaults = withoutPermissionMode(b.defaults);
+        setBoot({ ...b, defaults });
         setAuthCycle((n) => n + 1);
         if (!selRef.current) {
-          setConfig(usesAccountCatalog(savedEngine) ? b.defaults : engineDraftConfig(savedEngine));
+          setConfig(usesAccountCatalog(savedEngine) ? defaults : engineDraftConfig(savedEngine));
         }
       })
       .catch((e) => {
@@ -1530,7 +1531,7 @@ export function MainApp() {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
     } else if (m.t === 'session.config') {
-      engineConfigure.push(m.sessionId, m.config, m.revision ?? 0);
+      engineConfigure.push(m.sessionId, withoutPermissionMode(m.config), m.revision ?? 0);
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
       delegateEpoch.current += 1;
@@ -1719,7 +1720,7 @@ export function MainApp() {
       setDraftAcct(null);
       draftInitRef.current = null;
     }
-    setConfig(nextConfig);
+    setConfig(withoutPermissionMode(nextConfig));
     setDraftEpoch((n) => n + 1); // 沿用同一个草稿时也重新选回账号记忆的模型
   }, [boot, draftEngine, selRef, configRef, setSel, setConfig]);
   const newSession = useCallback(() => {
@@ -1971,7 +1972,7 @@ export function MainApp() {
       void waiting.then(ok => { if (ok) dispatch({ ...target, config: configs.current.get(target.id) ?? target.config }, text, mode, replyTo, original, immediate); });
       return;
     }
-    const cfg = target.config;
+    const cfg = withoutPermissionMode(target.config);
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
     const picked = target.isNew && pick?.id === target.id ? pick.account : undefined;
@@ -2076,8 +2077,7 @@ export function MainApp() {
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
   if (!promptRepliesRef.current) promptRepliesRef.current = createPromptReplyTracker((m) => socket.send(m), uuid);
 
-  // 旧计划只供会话流回看，不占用操作队列，也不触发语音提醒或倒计时。
-  const activePrompts = useMemo(() => view?.prompts?.filter(p => p.kind !== 'plan') ?? NO_PROMPTS, [view?.prompts]);
+  const activePrompts = view?.prompts ?? NO_PROMPTS;
   const headPrompt = activePrompts[0];
   const intentId = headPrompt?.kind === 'intent' ? headPrompt.id : undefined;
   // compact 随打字暂停；意图确认只随引用和划词回复暂停。
@@ -2159,19 +2159,6 @@ export function MainApp() {
     promptRepliesRef.current?.disconnect(queued);
     for (const [id, request] of rewindReq.current) if (!queued.has(request.reqId)) rewindReq.current.delete(id);
   }), []);
-  // 非当前会话可能尚未在本页发送过，按它自己的快照补齐模式更新的基线。
-  const applyMode = useCallback((m: Parameters<typeof applyServerMode>[0]) => {
-    const id = m.sessionId;
-    const selected = selRef.current?.id ?? null;
-    if (id !== selected && !configs.current.has(id)) {
-      const prev = stageViewRef.current?.prev;
-      const row = readSummary(id);
-      if (prev?.sel?.id === id) configs.current.set(id, prev.config);
-      else if (row) configs.current.set(id, resolveSessionConfig(row, boot?.defaults ?? FALLBACK_CONFIG));
-    }
-    const next = applyServerMode(m, selected, configRef.current, configs.current);
-    if (next) setConfig(next);
-  }, [boot, readSummary, configRef, selRef, stageViewRef, setConfig]);
   useEffect(() => socket.on((m) => {
     const rejected = rejectedSends.current.handle(m);
     if (rejected) {
@@ -2206,8 +2193,6 @@ export function MainApp() {
       } else if (m.sessionId === selRef.current?.id) {
         flash(`回退失败：${m.error ?? '未知原因'}`);
       }
-    } else if (m.t === 'mode') {
-      applyMode(m);
     } else if (m.t === 'prompt.reply.result') {
       promptRepliesRef.current?.handleResult(m, {
         currentSessionId: () => selRef.current?.id ?? null,
@@ -2215,7 +2200,7 @@ export function MainApp() {
         flash,
       });
     }
-  }), [flash, patch, recoverText, selRef, setSel, applyMode]);
+  }), [flash, patch, recoverText, selRef, setSel]);
 
   const onInterrupt = useCallback(() => {
     if (sel) socket.send({ t: 'interrupt', sessionId: sel.id });
@@ -2286,18 +2271,18 @@ export function MainApp() {
   }, [callState, flash]);
 
   const onConfigChange = useCallback((next: SessionConfig) => {
-    const c = { ...next, engine };
+    const c = { ...withoutPermissionMode(next), engine };
     const prev = ownerConfig();
     const stayed = watchSelection(sel?.id);
     const selected = stayed();
     if (selected) setConfig(c);
     if (sel) configs.current.set(sel.id, c);
     // 全局记忆：下次启动 / 新会话沿用
-    // 权限模式只属于当前会话：不进全局默认，新会话永远从自动模式开始
     // 同时记为模型菜单所用账号的最后一次配置（新会话切到该账号时选回）
     const acct = modelAccountRef.current;
-    const remember = ({ permissionMode: _pm, ...persistent }: SessionConfig) => {
+    const remember = (actual: SessionConfig) => {
       if (!selected || !stayed()) return;
+      const persistent = withoutPermissionMode(actual);
       api.saveDefaults(persistent, acct).catch(() => { /* 记忆失败不影响使用 */ });
       if (!accountCatalog) {
         const key = engine + ':' + (acct ?? '');
@@ -2321,7 +2306,6 @@ export function MainApp() {
       const pending = beforeExecution(sel.id, reply.kind === 'intentCorrect' ? reply.text : undefined);
       if (pending && !await pending) return;
     }
-    if (reply.kind === 'approve' || reply.kind === 'revise') return;
     promptRepliesRef.current!.send(sel.id, id, reply);
   }, [sel, beforeExecution]);
   const onRename = useCallback((title: string) => {
@@ -2641,10 +2625,10 @@ export function MainApp() {
     setDraftAcct(null);
     draftInitRef.current = null;
     setDraftEpoch((n) => n + 1);
-    setConfig((c) => ({
+    setConfig({
       ...(usesAccountCatalog(next) ? boot?.defaults ?? FALLBACK_CONFIG : engineDraftConfig(next)),
-      engine: next, permissionMode: c.permissionMode,
-    }));
+      engine: next,
+    });
     setBoot((b) => (b ? withRememberedDraftEngine(b, next) : b));
     api.saveDraftPrefs({ lastDraftEngine: next }).catch(() => {});
   };
@@ -2798,10 +2782,9 @@ export function MainApp() {
     el.classList.add('is-flash');
     window.setTimeout(() => el.classList.remove('is-flash'), 1400);
   }, [narrow]);
-  // 计划互跳：定位并高亮某个 tool_use（必要时先按需加载更早历史，并触发所属轮展开）
+  // 意图确认：定位并高亮某个 tool_use（必要时先按需加载更早历史，并触发所属轮展开）
   const [focusTool, setFocusTool] = useState<{ id: string; seq: number } | null>(null);
   const focusToolSeqRef = useRef(0);
-  const pendingToolJumpRef = useRef<{ sessionId: string; toolUseId: string } | null>(null);
   const scrollAndFlashTool = useCallback((toolUseId: string) => {
     const tryFlash = () => {
       const flowRoot = document.querySelector<HTMLElement>('.cz-app__flow');
@@ -2825,22 +2808,9 @@ export function MainApp() {
       triggerAndFlash();
     });
   }, [narrow, view?.hasMore, ensureLoaded]);
-  const onJumpSession = useCallback((sessionId: string, toolUseId?: string) => {
-    if (selRef.current?.id === sessionId) {
-      if (toolUseId) scrollAndFlashTool(toolUseId);
-      return;
-    }
-    pendingToolJumpRef.current = toolUseId ? { sessionId, toolUseId } : null;
-    if (!jumpToSession(sessionId)) {
-      pendingToolJumpRef.current = null;
-    }
-  }, [jumpToSession, scrollAndFlashTool]);
-  useEffect(() => {
-    const pending = pendingToolJumpRef.current;
-    if (!pending || !view || view.loading || view.id !== pending.sessionId) return;
-    pendingToolJumpRef.current = null;
-    scrollAndFlashTool(pending.toolUseId);
-  }, [view?.id, view?.loading, scrollAndFlashTool]);
+  const onJumpSession = useCallback((sessionId: string) => {
+    if (selRef.current?.id !== sessionId) jumpToSession(sessionId);
+  }, [jumpToSession, selRef]);
   const jumpToTurn = useCallback((index: number) => {
     const offset = view?.conv.turnOffset ?? 0;
     const localIdx = index - offset;
@@ -3570,7 +3540,7 @@ export function MainApp() {
     if (!list?.length) return undefined;
     const m = new Map<string, PendingPrompt>();
     for (const p of list) {
-      if ((p.kind === 'intent' || p.kind === 'plan') && p.toolUseId) m.set(p.toolUseId, p);
+      if (p.kind === 'intent' && p.toolUseId) m.set(p.toolUseId, p);
     }
     return m.size > 0 ? m : undefined;
   }, [view?.prompts]);
@@ -3626,17 +3596,14 @@ export function MainApp() {
       subagentConfig: subagents?.config ?? null,
       pricing,
       delegates: view?.delegates ?? NO_JOBS,
-      planHandoffs: current?.planHandoffs,
-      planBrief: current?.plan,
       pendingPrompts,
-      planFrom: current?.planFrom,
       peer: current?.peer,
       sessionId: current?.id,
       findSession,
       onJumpSession,
       focusTool,
     }),
-    [mcpKey, subagents?.config, pricing, view?.delegates, current?.planHandoffs, current?.plan, pendingPrompts, current?.planFrom, current?.peer, current?.id, findSession, onJumpSession, focusTool],
+    [mcpKey, subagents?.config, pricing, view?.delegates, pendingPrompts, current?.peer, current?.id, findSession, onJumpSession, focusTool],
   );
 
   // 输入框是浮在会话流上的磨砂卡片：量出它的高度，会话流底部按 --composer-h 让出位置
@@ -3937,7 +3904,7 @@ export function MainApp() {
           beforeSend={beforeSend}
           draftWrites={draftWrites}
           onSend={onSend}
-          planReview={!!intentId}
+          intentReview={!!intentId}
           reviewTarget={intentId ? `intent:${intentId}` : undefined}
           onEmptyChange={setComposerEmpty}
           placeholder={intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
@@ -4371,7 +4338,6 @@ export function MainApp() {
             onDeleteSession={onSidebarDeleteSession}
             rowAccountOf={acctUi.rowAccountOf}
             modelMapOf={accountModelMapOf}
-            onLocateSession={onJumpSession}
             onRestoreSession={onSidebarRestoreSession}
             onPurgeSession={onSidebarPurgeSession}
             onDeleteSessions={onSidebarDeleteSessions}

@@ -1924,58 +1924,13 @@ describe('DelegateJobs', () => {
     s.calls[1]!.finish('more');
   });
 
-  it('计划模式（ctx.readOnly）：拒绝可写智能体（含 implement）及续聊，放行内置 Explore / Plan / research / verify', async () => {
-    const idStore = new Map<string, DelegateIdRecord>();
-    const ids = {
-      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
-      readId: async (id: string) => idStore.get(id) ?? null,
-    };
-    const s = setup({ ids });
-    const roCtx = makeCtx({ readOnly: true });
-
-    // 计划模式下 implement 被拒，动态列出计划模式可用的类型
-    const err1 = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'implement' }, 'toolu_1', sig(), roCtx);
-    expect(err1.isError).toBe(true);
-    expect(text(err1)).toBe('Plan mode is read-only: only Explore, Plan, research, verify, ui-review can run now. Exit plan mode to delegate implementation work.');
-
-    // 内置 Explore 放行
-    const okExplore = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'Explore' }, 'toolu_2', sig(), roCtx);
-    expect(okExplore.isError).toBeUndefined();
-    const exploreId = s.jobs.list()[0]!.conversationId;
+  it.each(['Explore', 'verify', 'ui-review', 'implement'])('内置 %s 保留自身只读约束', async agent => {
+    const s = setup();
+    const result = await s.tool('delegate', { description: 'd', prompt: 'p', agent }, 'toolu_1', sig(), ctx);
+    expect(result.isError).toBeUndefined();
     await until(() => s.calls.length === 1);
-    s.calls[0]!.finish('found');
-
-    // 内置 verify 在计划模式放行，但 agentReadOnly 不为 true
-    const okVerify = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'verify' }, 'toolu_v', sig(), roCtx);
-    expect(okVerify.isError).toBeUndefined();
-    await until(() => s.calls.length === 2);
-    expect(s.calls[1]!.o.agentReadOnly).toBeUndefined();
-    s.calls[1]!.finish('passed');
-
-    // 内置 ui-review 在计划模式放行，且 agentReadOnly 为 true
-    const okUiReview = await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'ui-review' }, 'toolu_ur', sig(), roCtx);
-    expect(okUiReview.isError).toBeUndefined();
-    await until(() => s.calls.length === 3);
-    expect(s.calls[2]!.o.agentReadOnly).toBe(true);
-    s.calls[2]!.finish('looks fine');
-
-    // 正常模式启动一个 implement，完成后切到计划模式续聊被拒
-    await s.tool('delegate', { description: 'd', prompt: 'p', agent: 'implement' }, 'toolu_3', sig(), ctx);
-    const implId = s.jobs.list()[3]!.conversationId;
-    await until(() => s.calls.length === 4);
-    s.calls[3]!.finish('edited');
-
-    const errSend = await s.tool('delegate_send', { conversation_id: implId, message: 'more' }, 'toolu_4', sig(), roCtx);
-    expect(errSend.isError).toBe(true);
-    expect(text(errSend)).toContain('Plan mode is read-only');
-
-    // 模拟重启后从 id 记录恢复的会话：Explore 允许在计划模式续聊，implement 拒绝
-    const s2 = setup({ ids });
-    const errRestored = await s2.tool('delegate_send', { conversation_id: implId, message: 'more' }, 'toolu_5', sig(), roCtx);
-    expect(errRestored.isError).toBe(true);
-    expect(text(errRestored)).toContain('Plan mode is read-only');
-    const okRestored = await s2.tool('delegate_send', { conversation_id: exploreId, message: 'more' }, 'toolu_6', sig(), roCtx);
-    expect(okRestored.isError).toBeUndefined();
+    expect(s.calls[0]!.o.agentReadOnly).toBe(agent === 'Explore' || agent === 'ui-review' ? true : undefined);
+    s.calls[0]!.finish('done');
   });
 
   it('jobs 持久化与重启恢复：running 变 error 并生成中断待送达通知；已完成任务保留在 list 中', async () => {

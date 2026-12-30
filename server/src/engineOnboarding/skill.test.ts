@@ -24,7 +24,7 @@ function mkTmp(): string {
 /** 剥离允许保留的机器标识（skill 全名、命令名、插件目录名）后再查品牌词 */
 const stripAllowed = (text: string): string =>
   text
-    .replace(/`(?:agy|agy\.exe|cosyee\/ExitPlanMode)`/g, '') // 引擎 id、可执行文件和 ACP 权限请求名
+    .replace(/`(?:agy|agy\.exe)`/g, '') // 引擎 id 和可执行文件
     .replace(/cosyee[:-]/g, '')
     .replace(/claude-plugin/g, '')
     .replace(/\.(cosyee|claude)\b/g, '')

@@ -1739,7 +1739,6 @@ function toolRuntimeLabel(runtime: ToolCatalogEntry['runtime'], enabled: boolean
   if (!runtime) return null;
   if (!enabled) return runtime.visible ? '已停用，定义仍可见' : '已停用';
   if (runtime.withheld) return '未注册，缺少按需加载能力';
-  if (runtime.blockedByPlan) return '计划模式禁止写入';
   if (!runtime.enabled) return '当前会话已拦截';
   if (runtime.registered === false) return '尚未注册';
   if (runtime.registered && runtime.visible === false) return deferred ? '已注册，按需激活' : '已注册，未激活';
@@ -1873,7 +1872,7 @@ function ToolItem({
         <span className='cz-ctx__tip-k'>{hostBlocked || profileDiffers ? '说明' : '停用'}</span>
         <span className='cz-ctx__tip-why'>
           {hostBlocked
-            ? '与 Cosyee 委派或计划体系冲突，已由宿主永久拦截接管。'
+            ? '与 Cosyee 委派体系冲突，已由宿主永久拦截接管。'
             : fixedBuiltin
               ? 'CLI 固定内置工具，无法从模型请求中卸载，已锁定开关。'
               : locked

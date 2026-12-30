@@ -1,4 +1,5 @@
 import { testDrainGate } from '../testing/drainGate.js';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
@@ -123,23 +124,19 @@ it.each(['question', 'plan'] as const)('重启恢复旧 %s 卡，仅问题可答
   await first.stop();
   const id = randomUUID();
   const input = kind === 'plan' ? { plan: '执行方案' } : { questions: [{ question: '选择', options: [{ label: '甲' }] }] };
-  new PromptStore(dir).write(sessionId, { prompts: [{ id, kind, input, createdAt: 100 }], notes: [] });
   const promptStore = new PromptStore(dir);
+  mkdirSync(join(dir, 'prompts'), { recursive: true });
+  writeFileSync(promptStore.filePath(sessionId), JSON.stringify({ prompts: [{ id, kind, input, createdAt: 100 }], notes: [] }));
   const h = await open({ agy: true, database, promptStore });
-  expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
   if (kind === 'plan') {
-    const before = promptStore.read(sessionId);
-    expect(h.main.reply(id, { kind: 'approve' })).toBe(false);
-    expect(h.main.reply(id, { kind: 'revise', feedback: '重写' })).toBe(false);
+    expect(h.main.promptItems()).toEqual([]);
     expect(h.main.reply(id, { kind: 'skip' })).toBe(false);
-    expect(h.main.alive).toBe(false);
-    await h.main.holdForHandoff();
-    expect(h.main.canReset()).toBe(false);
-    expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
-    expect(promptStore.read(sessionId)).toEqual(before);
     expect(h.asked()).toEqual([]);
+    await h.main.send('新消息', config, randomUUID(), 'next');
+    await expect.poll(h.asked).toEqual(['新消息']);
     return;
   }
+  expect(h.main.promptItems()).toMatchObject([{ id, kind, stale: true }]);
   const reply = { kind: 'answer' as const, answers: { 选择: '甲' } };
   expect(h.main.reply(id, reply)).toBe(true);
   expect(h.main.reply(id, reply)).toBe(false);

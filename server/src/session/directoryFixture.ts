@@ -99,7 +99,7 @@ export function mixedDirectory() {
     isDraft: id => id === 'draft',
     hiddenOf: id => id === 'stage' ? { target: 'skill:cosyee:browser', stage: 'struct' } : null,
     persistentOf: id => id === 'pi' ? 2 : 0,
-    planOf: id => id === 'dsh' ? { origin: { kind: 'handoff', sessionId: 'claude' } } : null,
+    originOf: id => id === 'dsh' ? { kind: 'handoff', sessionId: 'claude' } : undefined,
   });
   for (const [i, id] of [...engines, 'stage', 'removed', 'released'].entries()) {
     const at = epoch + (i + 1) * 1000;

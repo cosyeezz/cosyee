@@ -28,12 +28,25 @@ export function intentData<T>(kind: string, row: Record<string, unknown>): T {
   return d;
 }
 
-export function sessionData(raw: unknown): RecordData {
-  const d: RecordData = JSON.parse(String(raw));
+function rawSession(raw: unknown) {
+  const d: unknown = JSON.parse(String(raw));
   if (!object(d) || !text(d.cwd) || !object(d.account) || !text(d.account.type) || !text(d.account.machine)
       || typeof d.account.accountId !== 'string' || (d.requests !== undefined && (!Array.isArray(d.requests)
-        || !d.requests.every(r => object(r) && text(r.requestId))))) throw new DamagedRecord('会话记录损坏');
+        || !d.requests.every(r => object(r) && text(r.requestId) && (r.kind === 'plan' || r.kind === 'question'))))) {
+    throw new DamagedRecord('会话记录损坏');
+  }
   return d;
+}
+
+export function hasRetiredRequest(raw: unknown): boolean {
+  const { requests } = rawSession(raw);
+  return Array.isArray(requests) && requests.some(r => r.kind === 'plan');
+}
+
+export function sessionData(raw: unknown): RecordData {
+  const d = rawSession(raw);
+  if (Array.isArray(d.requests) && d.requests.length) d.requests = d.requests.filter(r => r.kind === 'question');
+  return d as unknown as RecordData;
 }
 
 export function compactionData(raw: unknown) {
@@ -69,7 +82,7 @@ const configChecks = {
   effort: { optional: false, valid: string },
   engine: { optional: true, valid: isMainEngineId },
   ultracode: { optional: true, valid: v => typeof v === 'boolean' },
-  permissionMode: { optional: true, valid: v => v === 'auto' || v === 'plan' },
+  permissionMode: { optional: true, valid: v => v === 'auto' },
 } satisfies ConfigChecks;
 export type InputConfigField = keyof SessionConfig;
 const configFields = Object.keys(configChecks) as InputConfigField[];
@@ -85,6 +98,7 @@ function validConfig(config: unknown) {
 export function inputItem(raw: unknown, id: unknown): EngineQueueItem {
   const item: EngineQueueItem = JSON.parse(String(raw));
   const meta = item?.meta, config = meta?.config;
+  // 旧受限原件按非法权限隔离，不得将其改为自动权限后重放。
   if (!item || !text(item.messageId) || item.messageId !== id || !content(item.content)
       || (item.mode !== 'queue' && item.mode !== 'steer' && item.mode !== 'now') || typeof item.at !== 'number'
       // 未知状态和暂扣原因仍要展示；是否放行由信箱按白名单判断。

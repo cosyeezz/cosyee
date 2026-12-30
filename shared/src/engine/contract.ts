@@ -90,7 +90,6 @@ export const OPTIONAL_CAPS = [
   'images',
   /** 原生或经 Cosyee 工具提问 */
   'ask',
-  'plan',
   'effort',
   'quota',
   'login',
@@ -118,7 +117,6 @@ export interface CapabilityOps {
   fork: { create: { in: { messageId?: string; title?: string; track?: boolean }; out: { sessionId: string } } };
   /** 立即返回受理结果，过程看 compaction 事件 */
   compact: { start: { in: { focus?: string }; out: Record<string, never> } };
-  plan: { set: { in: { on: boolean }; out: Record<string, never> } };
   subagents: { history: { in: { toolUseId: string; query?: HistoryQuery }; out: HistoryPage } };
   background: { stop: { in: { taskId: string }; out: { ok: boolean } } };
 }
@@ -201,7 +199,6 @@ export interface UsageAmount {
 
 export type ToolCategory =
   | 'ask'
-  | 'plan'
   | 'shell'
   | 'edit'
   | 'read'
@@ -228,7 +225,7 @@ export interface EngineToolInfo {
 }
 
 /**
- * 三者同时给出时：先按 only 圈定，再按 unattended 移除 ask/plan（不受 locked 豁免），
+ * 三者同时给出时：先按 only 圈定，再按 unattended 移除 ask（不受 locked 豁免），
  * 最后由 disable 和 disableCategories 过滤（锁定工具保留）。
  * unattended 由解析器写入最终策略；驱动不得只凭三个名单推断无人值守。
  */
@@ -236,7 +233,7 @@ export interface ToolPolicy {
   only?: string[];
   disable?: string[];
   disableCategories?: ToolCategory[];
-  /** 无人值守：移除 ask/plan，且不受 locked 豁免；由解析器写入最终策略 */
+  /** 无人值守：移除 ask，且不受 locked 豁免；由解析器写入最终策略 */
   unattended?: true;
 }
 
@@ -295,7 +292,7 @@ export interface OpenSession {
   kind?: SessionKind;
   parent?: { sessionId?: string; toolUseId?: string; taskId?: string };
   title?: string;
-  /** 无人答复（委派、自动化）：提问类和计划类工具必须从模型工具表里去掉 */
+  /** 无人答复（委派、自动化）：提问类工具必须从模型工具表里去掉 */
   unattended?: boolean;
   /** 一问一答：不进列表、不留历史，默认关掉全部工具、Skill 和 MCP */
   ephemeral?: boolean;
@@ -418,33 +415,21 @@ export interface EngineQueueItem {
   state?: 'pending' | 'started' | 'held';
 }
 
-/** 引擎只产生这两种请求；确认意图、保险箱、浏览器接管等卡片归上层 */
-export type EngineRequest =
-  | {
-      kind: 'question';
-      requestId: string;
-      toolUseId?: string;
-      questions: AskQuestion[];
-      at: number;
-      /** 提问的进程已退出：答复会作为新消息续接 */
-      stale?: boolean;
-    }
-  | {
-      kind: 'plan';
-      requestId: string;
-      toolUseId?: string;
-      plan: string;
-      planFilePath?: string;
-      at: number;
-      stale?: boolean;
-    };
+/** 引擎只产生提问；确认意图、保险箱、浏览器接管等卡片归上层 */
+export type EngineRequest = {
+  kind: 'question';
+  requestId: string;
+  toolUseId?: string;
+  questions: AskQuestion[];
+  at: number;
+  /** 提问的进程已退出：答复会作为新消息续接 */
+  stale?: boolean;
+};
 
 export type EngineReply =
   /** 键是问题原文，值是选项文字或自由输入，多选用 ", " 连接 */
   | { kind: 'answer'; answers: Record<string, string> }
-  | { kind: 'skip'; message?: string }
-  | { kind: 'approve' }
-  | { kind: 'revise'; feedback: string };
+  | { kind: 'skip'; message?: string };
 
 export interface ReplyResult {
   ok: boolean;

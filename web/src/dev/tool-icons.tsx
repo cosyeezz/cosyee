@@ -5,7 +5,7 @@ import { Icon } from '../ui/icons/Icon';
 import { toolIconName } from '../ui/flow/toolIcon';
 
 const GROUPS: [string, string[]][] = [
-  ['交互与计划', ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode', 'SetGoal']],
+  ['交互', ['AskUserQuestion', 'SetGoal']],
   ['文件与代码', ['LS', 'LSP']],
   ['后台命令', ['BashOutput', 'KillShell', 'Monitor', 'Sleep']],
   ['子代理与协作', ['ListPeers', 'SubagentHandback', 'Workflow', 'TeamCreate']],

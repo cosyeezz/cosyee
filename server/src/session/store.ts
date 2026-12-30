@@ -11,9 +11,8 @@ import { isSafeId } from '../engine/shared/pathIds.js';
 import { writeJsonAtomicSync } from '../state.js';
 import {
   HttpError,
-  MAX_PLAN_SESSIONS,
+  MAX_SEND_ORIGINS,
   sanitizePeerOrigin,
-  type PlanOrigin,
   type StateStore,
 } from '../workspaces.js';
 
@@ -45,7 +44,7 @@ export interface SessionBindingInput {
   nativeId?: string;
 }
 
-export type OriginKind = 'plan' | 'handoff' | 'send';
+export type OriginKind = 'handoff' | 'send';
 
 export interface ForkRecord {
   cwd: string;
@@ -733,7 +732,8 @@ export class SessionStore {
     if (boundEngine && (cfg.engine ?? DEFAULT_ENGINE) !== boundEngine) {
       return null;
     }
-    return { ...cfg };
+    const { permissionMode: _, ...config } = cfg;
+    return config;
   }
 
   setConfig(id: string, c: SessionConfig): void {
@@ -747,7 +747,7 @@ export class SessionStore {
       cur.model === c.model &&
       cur.effort === c.effort &&
       !!cur.ultracode === !!c.ultracode &&
-      (cur.permissionMode ?? 'auto') === (c.permissionMode ?? 'auto')
+      cur.permissionMode === undefined
     ) {
       return;
     }
@@ -757,17 +757,8 @@ export class SessionStore {
       model: c.model,
       effort: c.effort,
       ...(c.ultracode ? { ultracode: true } : {}),
-      ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' as const } : {}), // auto 是缺省，不存
     };
-    // 淘汰最旧的条目；带非默认权限模式的不淘汰，避免模式回落成 auto
-    const keys = Object.keys(configs);
-    let excess = keys.length - MAX_SESSION_CONFIGS;
-    for (const k of keys) {
-      if (excess <= 0) break;
-      if (configs[k]?.permissionMode) continue;
-      delete configs[k];
-      excess--;
-    }
+    for (const k of Object.keys(configs).slice(0, -MAX_SESSION_CONFIGS)) delete configs[k];
     this.state.save();
   }
 
@@ -798,48 +789,21 @@ export class SessionStore {
     this.state.save();
   }
 
-  // ── 三种来源关系（plan / handoff / send） ──
+  // ── 来源关系（handoff / send） ──
 
   originOf(id: string): SessionOrigin | undefined {
     const st = this.state.state;
-    if (st.planOrigins[id]) return { sessionId: st.planOrigins[id].sessionId, kind: 'plan' };
     if (st.handoffOrigins[id]) return { sessionId: st.handoffOrigins[id].sessionId, kind: 'handoff' };
     if (st.sendOrigins[id]) return { sessionId: st.sendOrigins[id].sessionId, kind: 'send' };
     return undefined;
   }
 
-  planOriginOf(id: string): PlanOrigin | undefined {
-    const p = this.state.state.planOrigins[id];
-    return p ? { ...p } : undefined;
-  }
-
-  setOrigin(kind: 'plan', newId: string, origin: PlanOrigin): void;
-  setOrigin(kind: 'handoff' | 'send', newId: string, fromId: string): void;
-  setOrigin(kind: OriginKind, newId: string, value: PlanOrigin | string): void {
+  setOrigin(kind: OriginKind, newId: string, fromId: string): void {
     const st = this.state.state;
-    if (kind === 'plan') {
-      const origin = value as PlanOrigin;
-      delete st.planOrigins[newId];
-      st.planOrigins[newId] = {
-        sessionId: origin.sessionId,
-        ...(origin.toolUseId ? { toolUseId: origin.toolUseId } : {}),
-      };
-      const keys = Object.keys(st.planOrigins);
-      let excess = keys.length - MAX_PLAN_SESSIONS;
-      for (const k of keys) {
-        if (excess <= 0) break;
-        delete st.planOrigins[k];
-        excess--;
-      }
-      this.state.save();
-      return;
-    }
-
-    const fromId = value as string;
     const origins = kind === 'handoff' ? st.handoffOrigins : st.sendOrigins;
     delete origins[newId];
     origins[newId] = { sessionId: fromId };
-    for (const k of Object.keys(origins).slice(0, -MAX_PLAN_SESSIONS)) delete origins[k];
+    for (const k of Object.keys(origins).slice(0, -MAX_SEND_ORIGINS)) delete origins[k];
     this.state.save();
   }
 
@@ -851,10 +815,6 @@ export class SessionStore {
         delete origins[id];
         dirty = true;
       }
-    }
-    if (id in st.planOrigins) {
-      delete st.planOrigins[id];
-      dirty = true;
     }
     if (dirty) this.state.save();
     return dirty;
@@ -925,7 +885,6 @@ export class SessionStore {
       hasKey(st.sessionConfigs) ||
       hasKey(st.unknownSessionConfigs) ||
       hasKey(st.forks) ||
-      hasKey(st.planOrigins) ||
       hasKey(st.handoffOrigins) ||
       hasKey(st.sendOrigins) ||
       hasKey(st.sessionPeers) ||
@@ -959,7 +918,6 @@ export class SessionStore {
     drop(st.sessionConfigs);
     drop(st.unknownSessionConfigs);
     drop(st.forks);
-    drop(st.planOrigins);
     drop(st.handoffOrigins);
     drop(st.sendOrigins);
     drop(st.sessionPeers);

@@ -1,4 +1,4 @@
-// 意图确认 / 计划审批「进会话流」预览页：http://127.0.0.1:5273/?dev=prompt-inline&theme=dark|light&kind=intent|plan|stale&w=1280|768|390
+// 意图确认「进会话流」预览页：http://127.0.0.1:5273/?dev=prompt-inline&theme=dark|light&w=1280|768|390
 // 直接使用正式组件 PromptBlock + PromptBar + Composer；倒计时在本页本地模拟。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import type { SessionConfig } from '@cosyee/shared';
@@ -11,9 +11,7 @@ import { PROMPT_BLOCK_STATUS_LABEL, PromptBlock, type PromptBlockStatus } from '
 import { MOCK_SKILLS, MOCK_SLASH_COMMANDS, mockPick, mockPreviewInfo, mockPreviewRawUrl, mockUpload } from '../mock/composer';
 import './prompt-inline.css';
 
-type Kind = 'intent' | 'plan' | 'stale';
-
-const INTENT_TEXT = `**目标**：把意图确认和计划审批从输入框上方的弹窗，改成会话流里的一块正文。
+const INTENT_TEXT = `**目标**：把意图确认从输入框上方的弹窗，改成会话流里的一块正文。
 
 **展示**
 - 内容在会话流里用正常正文字号显示，不再限高
@@ -23,44 +21,18 @@ const INTENT_TEXT = `**目标**：把意图确认和计划审批从输入框上�
 - 倒计时条移到输入框上方，带暂停 / 继续
 - 在输入框打字不再暂停倒计时`;
 
-const PLAN_TEXT = `## 目标
-待确认的理解 / 计划作为会话流里的一块正文出现，输入框上方只留一条「倒计时 + 暂停 + 确认」的操作条。
-
-## 改动清单
-
-| 改什么 | 为什么 | 代价 |
-|---|---|---|
-| 流内块 PromptBlock | 内容进流、正文可读 | TurnView 小改 |
-| 操作条 PromptBar | 倒计时上移、手动暂停 | 账号 / 新会话逻辑搬家 |
-| 去掉打字暂停 | 用户要求 | 一处逻辑 |
-
-## 细节
-1. 块挂在对应工具步骤处，待处理时边框流光。
-2. 操作条顶沿一条细进度线，暂停时停住。
-3. 输入框发送仍作为纠正 / 修改意见。
-
-\`\`\`ts
-holdPrompt(id: string, hold: boolean, manual?: boolean): boolean
-\`\`\`
-
-## 验证
-- 打字不暂停；手动暂停刷新后仍暂停
-- 超时自动确认后块显示「超时自动确认」`;
-
-const SECONDS: Record<Kind, number> = { intent: 60, plan: 180, stale: 0 };
 
 export default function PromptInlineDev() {
   const params = new URLSearchParams(location.search);
-  const [kind, setKind] = useState<Kind>((params.get('kind') as Kind) || 'intent');
   const [width, setWidth] = useState<number>(Number(params.get('w')) || 1280);
   const [theme, setTheme] = useState<'dark' | 'light'>(params.get('theme') === 'light' ? 'light' : 'dark');
   const [reduce, setReduce] = useState(params.get('motion') === 'reduce');
   const [history, setHistory] = useState(true);
-  const [status, setStatus] = useState<PromptBlockStatus>(kind === 'stale' ? 'stale' : 'pending');
+  const [status, setStatus] = useState<PromptBlockStatus>('pending');
   const [note, setNote] = useState('');
-  const [left, setLeft] = useState(SECONDS[kind]);
+  const [left, setLeft] = useState(60);
   const [paused, setPaused] = useState(false);
-  const [spans, setSpans] = useState<Record<Kind, number>>(SECONDS);
+  const [total, setTotal] = useState(60);
   const [histFolded, setHistFolded] = useState(true);
   const [config, setConfig] = useState<SessionConfig>({ model: 'sonnet', effort: 'medium' });
   const blockRef = useRef<HTMLElement | null>(null);
@@ -72,16 +44,14 @@ export default function PromptInlineDev() {
     else delete document.documentElement.dataset.motion;
   }, [reduce]);
 
-  const reset = useCallback((k: Kind) => {
-    setKind(k);
-    setStatus(k === 'stale' ? 'stale' : 'pending');
+  const reset = useCallback(() => {
+    setStatus('pending');
     setNote('');
-    setLeft(spans[k]);
+    setLeft(total);
     setPaused(false);
-  }, [spans]);
+  }, [total]);
 
-  const pending = kind === 'intent' && status === 'pending';
-  const total = spans[kind];
+  const pending = status === 'pending';
   // 只模拟意图确认倒计时。
   useEffect(() => {
     if (!pending || paused || total <= 0) return;
@@ -96,7 +66,7 @@ export default function PromptInlineDev() {
   useEffect(() => {
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [kind, status]);
+  }, [status]);
 
   const onSend = (text: string) => {
     if (!pending) return undefined;
@@ -108,14 +78,12 @@ export default function PromptInlineDev() {
   };
 
   const locate = () => blockRef.current?.scrollIntoView({ block: 'start', behavior: reduce ? 'auto' : 'smooth' });
-  const isIntent = kind === 'intent';
-  const resultChoices: PromptBlockStatus[] = isIntent ? ['confirmed', 'timeout', 'corrected'] : ['approved', 'auto', 'revised', 'handoff'];
+  const resultChoices: PromptBlockStatus[] = ['confirmed', 'timeout', 'corrected'];
 
   const barPrompt = useMemo<InlinePrompt | null>(() => {
     const held = paused;
     const deadline = total > 0 && !held ? Date.now() + left * 1000 : null;
     const remainingMs = held && total > 0 ? left * 1000 : undefined;
-    if (!isIntent) return null;
       return {
         kind: 'intent',
         id: 'dev-intent',
@@ -127,20 +95,13 @@ export default function PromptInlineDev() {
         paused,
         remainingMs,
       };
-  }, [isIntent, total, left, paused]);
+  }, [total, left, paused]);
 
   return (
     <div className="pi-page">
       <div className="pi-ctl">
         <span className="pi-ctl__group">
-          {(['intent', 'plan', 'stale'] as Kind[]).map((k) => (
-            <button key={k} type="button" className={kind === k ? 'is-on' : ''} onClick={() => reset(k)}>
-              {k === 'intent' ? '意图确认' : k === 'plan' ? '计划审批' : '重启前计划'}
-            </button>
-          ))}
-        </span>
-        <span className="pi-ctl__group">
-          <button type="button" className={pending ? 'is-on' : ''} onClick={() => reset(kind)}>待处理（重来）</button>
+          <button type="button" className={pending ? 'is-on' : ''} onClick={reset}>待处理（重来）</button>
           {resultChoices.map((s) => (
             <button
               key={s}
@@ -148,7 +109,7 @@ export default function PromptInlineDev() {
               className={status === s ? 'is-on' : ''}
               onClick={() => {
                 setStatus(s);
-                setNote(s === 'corrected' ? '第二点不对：倒计时条不要进度线，只要数字' : s === 'revised' ? '先只做任务 A，弹窗统一另起计划' : '');
+                setNote(s === 'corrected' ? '第二点不对：倒计时条不要进度线，只要数字' : '');
               }}
             >
               {PROMPT_BLOCK_STATUS_LABEL[s].text}
@@ -182,26 +143,22 @@ export default function PromptInlineDev() {
               </>
             )}
             <div className="cz-flow__user">
-              <div className="cz-flow__bubble">意图确认和计划审批别再弹窗了，放进会话流里，倒计时挪到输入框上面，要能手动暂停</div>
+              <div className="cz-flow__bubble">意图确认别再弹窗了，放进会话流里，倒计时挪到输入框上面，要能手动暂停</div>
             </div>
-            <Markdown text={isIntent ? '请确认以下意图识别结果：' : '调研完了，计划如下：'} />
+            <Markdown text="请确认以下意图识别结果：" />
             <PromptBlock
-              key={kind}
-              kind={isIntent ? 'intent' : 'plan'}
+              kind="intent"
               status={status}
-              text={isIntent ? INTENT_TEXT : PLAN_TEXT}
+              text={INTENT_TEXT}
               note={note || undefined}
-              planFilePath={!isIntent ? '~/.claude/plans/valiant-twirling-hoare.md' : undefined}
               blockRef={blockRef}
             />
-            {status !== 'pending' && status !== 'stale' && (
+            {status !== 'pending' && (
               <Markdown
                 text={
-                  status === 'corrected' || status === 'revised'
+                  status === 'corrected'
                     ? '收到，按你的意见调整。'
-                    : status === 'handoff'
-                      ? '已在新会话里按计划执行，当前会话保留。'
-                      : '好的，开始执行。'
+                    : '好的，开始执行。'
                 }
               />
             )}
@@ -214,7 +171,7 @@ export default function PromptInlineDev() {
               prompt={barPrompt}
               onPauseToggle={(_id, next) => setPaused(next)}
               onReply={() => setStatus('confirmed')}
-              onRetime={(_p, sec) => { setSpans((m) => ({ ...m, [kind]: sec })); setLeft(sec); setPaused(false); }}
+              onRetime={(_p, sec) => { setTotal(sec); setLeft(sec); setPaused(false); }}
               onLocate={locate}
             />
           )}

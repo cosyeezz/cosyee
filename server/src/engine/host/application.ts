@@ -217,7 +217,6 @@ export class DualApplication {
           compactContext: runner.compactContext, toolGate: runner.toolGate, toolBatch: runner.toolBatch,
           requestCompaction: runner.requestCompaction,
           config: () => runner.config,
-          onPromptMode: (mode: string | undefined) => { runner.promptPermissionMode = mode; },
         };
         const opened = await local.open(registration);
         if (engineTools(engine).route === 'sdk') this.toolOwners.set(runner, registration);

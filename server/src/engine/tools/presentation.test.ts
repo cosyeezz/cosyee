@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ContextUsage, EngineToolSnapshot, EngineToolStatus } from '@cosyee/shared';
-import { engineToolLoad } from '../kit/catalog.js';
+import { buildToolCatalog, engineToolLoad } from '../kit/catalog.js';
 import { claudeSdk } from './hosted.js';
 import { presentHostTools, presentSessionPolicy } from './presentation.js';
 
@@ -61,16 +61,13 @@ it('does not infer SDK visibility from an inherited catalog or another session',
   expect(a.toolCatalog?.[tool.id]?.runtime).toMatchObject({ registered: null, visible: null });
 });
 
-it('does not report a withheld tool as loaded or convert a temporary plan restriction to a saved switch', () => {
+it('does not report a withheld tool as loaded', () => {
   const state = usage();
   const missing = entry('vault_get', { registered: false, mode: 'disabled', enabled: false });
-  const plan = entry('session_send', { mode: 'disabled', enabled: false, permission: 'write', blockedByPlan: true });
   const off = entry('record_decision', { mode: 'disabled', enabled: false });
   state.disabledTools = [off.id];
-  presentHostTools(state, { driver: native, tools: [plan, off, missing], running: [], withheld: [missing.id] });
+  presentHostTools(state, { driver: native, tools: [off, missing], running: [], withheld: [missing.id] });
   expect(state.disabledTools).toEqual([off.id]);
-  expect(state.tools).toContain(plan.id);
-  expect(state.toolCatalog?.[plan.id]?.runtime?.blockedByPlan).toBe(true);
   expect(state.toolLoad?.[missing.id]).toEqual({ load: 'unknown' });
   expect(state.toolCatalog?.[missing.id]?.runtime?.withheld).toBe(true);
   expect(state.toolCatalog?.[off.id]?.runtime).toMatchObject({ enabled: false, registered: true, visible: false });
@@ -109,9 +106,15 @@ it('preserves the saved off switch and normalizes only the managed names in an o
 
 describe('引擎加载策略', () => {
   const aux = 'mcp__cosyee__delegate_agents';
+  it('旧进程和保存的开关不能重新发布已退役工具', () => {
+    const names = ['EnterPlanMode', 'mcp__cosyee__ExitPlanMode', 'exit_plan_mode'];
+    expect(engineToolLoad('pi', names)).toEqual({});
+    const catalog = buildToolCatalog({ engine: 'claude', tools: [names[0]], disabledTools: [names[1]], bootTools: [names[2]] });
+    for (const id of names) expect(catalog).not.toHaveProperty(id);
+  });
   it('Agy 区分常驻核心、按需桥和未收录工具', () => {
-    expect(engineToolLoad('agy', ['EnterPlanMode', aux, 'WebFetch'])).toEqual({
-      EnterPlanMode: { load: 'resident' }, [aux]: { load: 'deferred' }, WebFetch: { load: 'unknown' },
+    expect(engineToolLoad('agy', ['Skill', aux, 'WebFetch'])).toEqual({
+      Skill: { load: 'resident' }, [aux]: { load: 'deferred' }, WebFetch: { load: 'unknown' },
     });
   });
   it('Pi 根据搜索入口和当前激活集区分加载、待发现和兼容回退', () => {

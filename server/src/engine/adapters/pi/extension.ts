@@ -2,7 +2,7 @@
 export const extension = String.raw`import { connect } from 'node:net';
 import { createInterface } from 'node:readline';
 // 由 pi 加载。切换会话时 factory 重跑，模块本身会被缓存。
-const COSYEE_KIT_BARE = new Set(['Skill', 'EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion']);
+const COSYEE_KIT_BARE = new Set(['Skill', 'AskUserQuestion']);
 const COSYEE_PREFIX_RE = /^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/i;
 
 function parseJsonArray(raw) {
@@ -297,10 +297,8 @@ export default function extension(pi, sdk) {
   pi.on('agent_end', () => calls.clear());
   pi.on('tool_call', async ({ toolName, toolCallId, input }) => {
     try {
-      const matched = pi.getAllTools().filter(t => t.name === toolName);
-      const readOnly = matched.length > 0 && matched.every(t => t.annotations?.readOnlyHint === true);
       calls.delete(toolCallId);
-      const reason = await request('gate', { toolName, input, readOnly, reminderV17: true });
+      const reason = await request('gate', { toolName, input, reminderV17: true });
       if (typeof reason?.reminderTurn === 'string' && reason.reminderTurn) {
         if (typeof toolCallId === 'string' && toolCallId.trim()) calls.set(toolCallId, { turnId: reason.reminderTurn, toolName });
       } else if (reason) return { block: true, reason };

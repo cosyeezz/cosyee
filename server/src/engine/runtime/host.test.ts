@@ -4,7 +4,7 @@ import { fixture } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
 import { exposeHost } from './sandbox.js';
 
-const cosyeeTools: CosyeeToolSpec[] = ['read', 'ask', 'plan'].map((category) => ({
+const cosyeeTools: CosyeeToolSpec[] = ['read', 'ask'].map((category) => ({
   category, name: category, description: category, inputSchema: {},
 }));
 
@@ -31,7 +31,7 @@ it('工具、API 和适配器回调绑定账号与会话，工具白名单及取
     expect(api).toHaveBeenCalledWith(sessionId);
     await expect(guest.call('host.call', { op: 'test', payload: { accountId: 'b' }, sessionId }))
       .resolves.toEqual({ payload: { accountId: 'b' }, accountId: 'a', sessionId });
-    for (const name of ['ask', 'plan', 'other']) {
+    for (const name of ['ask', 'other']) {
       await expect(host.callTool({ ...call, name })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
     }
     await expect(host.api(other.sessionId)).rejects.toMatchObject({ code: 'SESSION_CLOSED' });

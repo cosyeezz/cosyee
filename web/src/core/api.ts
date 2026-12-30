@@ -661,9 +661,6 @@ export const api = {
   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
   forkSession: (id: string, cwd: string, targetId?: string) =>
     req<{ sessionId: string }>('POST', `/api/sessions/${id}/fork`, targetId !== undefined ? { cwd, targetId } : { cwd }),
-  /** 计划审批卡「新会话执行」：中断原会话，在同一工作区新开 auto 会话按计划执行；account = 新会话固定到该账号 */
-  planHandoff: (id: string, promptId: string, account?: string) =>
-    req<{ sessionId: string; cwd: string }>('POST', `/api/sessions/${id}/plan-handoff`, account ? { promptId, account } : { promptId }),
   viewed: (id: string, cwd: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/viewed`, { cwd }),
   git: (cwd: string) => req<{ branch: string | null }>('GET', `/api/git?${q({ cwd })}`),
   turnEnd: (session: string) => req<void>('POST', '/api/accounts/turn-end', { session }),
@@ -1160,7 +1157,7 @@ export const api = {
     req<EvolveIssue>('POST', `/api/evolve/issues/${encodeURIComponent(id)}`, patch),
   evolveReport: (input: EvolveReportInput) => req<{ ok: true; issue?: EvolveIssue; ignored?: true }>('POST', '/api/evolve/report', input),
   evolveList: (target?: string) => req<EvolveListResult>('GET', `/api/evolve/list${target ? `?${q({ target })}` : ''}`),
-  /** 意图确认卡 / 计划卡倒计时（秒；0 = 不倒计时，否则 10–1800） */
+  /** 意图确认卡倒计时（秒；0 = 不倒计时，否则 10–1800） */
   promptCountdown: () => req<PromptCountdownSettings>('GET', '/api/prompt-countdown'),
   setPromptCountdown: (patch: Partial<PromptCountdownSettings>) => req<PromptCountdownSettings>('POST', '/api/prompt-countdown', patch),
   /** 会话纪要（record_decision 记的） */

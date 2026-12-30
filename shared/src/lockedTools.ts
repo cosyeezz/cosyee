@@ -6,8 +6,6 @@ import { engineTools } from './protocol.ts';
 /** Cosyee 宿主桥裸名工具（统一归一化为裸名） */
 const COSYEE_KIT_BARE_TOOLS = new Set([
   'Skill',
-  'EnterPlanMode',
-  'ExitPlanMode',
   'AskUserQuestion',
 ]);
 
@@ -36,7 +34,7 @@ const COSYEE_PREFIX_RE = /^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/;
 /**
  * 归一化 Cosyee 桥工具名：
  * - `mcp_cosyee_<x>` 或桥裸名（confirm_intent / vault_* / delegate* / request_compaction 等）→ `mcp__cosyee__<x>`
- * - `Skill / EnterPlanMode / ExitPlanMode / AskUserQuestion`（及带 Cosyee 前缀的形式）→ 裸名
+ * - `Skill / AskUserQuestion`（及带 Cosyee 前缀的形式）→ 裸名
  * - 其余原生工具或外部 MCP（`mcp__<other>__<tool>`）原样返回
  */
 export function canonicalCosyeeToolName(name: string): string {
@@ -59,7 +57,6 @@ const DELEGATE_AUX_CANONICAL = new Set([
 /** 全引擎通用的宿主桥锁定工具（归一化名） */
 export const COMMON_LOCKED_BRIDGE_TOOLS: readonly string[] = [
   'Skill',
-  'ExitPlanMode',
   'mcp__cosyee__delegate',
   'mcp__cosyee__delegate_send',
   'mcp__cosyee__delegate_stop',
@@ -83,7 +80,6 @@ export const LOCKED_TOOLS: readonly string[] = [
   'TaskStop',
   'WebFetch',
   'WebSearch',
-  'ExitPlanMode',
   'mcp__cosyee__delegate',
   'mcp__cosyee__request_compaction',
 ];
@@ -125,6 +121,7 @@ export const FIXED_BUILTIN_TOOLS_BY_ENGINE: Readonly<Record<string, readonly str
 
 /** 宿主永久封禁的原生工具（不允许开启也不作为用户可切换开关） */
 export const HOST_BLOCKED_TOOLS_BY_ENGINE: Readonly<Record<string, readonly string[]>> = {
+  claude: ['EnterPlanMode', 'ExitPlanMode'],
   agy: [
     'invoke_subagent',
     'define_subagent',
@@ -142,7 +139,6 @@ export const HOST_BLOCKED_TOOLS: readonly string[] = Object.values(HOST_BLOCKED_
 
 /** 全引擎通用的可选宿主桥工具（归一化名） */
 const UNIVERSAL_OPTIONAL_BRIDGE_TOOLS = new Set([
-  'EnterPlanMode',
   'mcp__cosyee__confirm_intent',
   'mcp__cosyee__record_decision',
   'mcp__cosyee__session_send',

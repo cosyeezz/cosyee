@@ -33,7 +33,7 @@ paths:
 
 Pi 主会话的底层 open 必须显式给出账号和可信目录。复用或认领前核对该账号 sessions 下的 JSONL 文件，缺失、空文件、链接或设备名均拒绝。文件检查不证明内容可由官方驱动继续。显式配置 enginePlacement 时，Manager 将 Pi 送入 DualApplication。未配置时保留原 Pi RPC 路径。缺少绑定或目录时拒绝，旧路径格式不能直接当作新文件编号。
 
-委派后端注销或账号快照更新会使旧模型查询失效。注销后仍可停止在途任务，禁止用旧句柄发起下一轮。权限测试用可撤销的 record_decision，delegate 属于锁定工具，计划模式另外限制可选角色。
+委派后端注销或账号快照更新会使旧模型查询失效。注销后仍可停止在途任务，禁止用旧句柄发起下一轮。权限测试用可撤销的 record_decision，delegate 属于锁定工具，委派仍须遵守角色权限。
 
 直连 Pi 需要进程内 piLaunch 按账号即时返回授权的启动命令、前置参数、目录和可选提供方。localProcess 从本机注册表复核会话和工作目录，piLaunch.ts 复用 accounts/pi-env.ts 的账号环境：保留代理与用户目录，去掉各家密钥和内部变量。仅空工具、空提示的临时模型探测使用驱动的进程内标记，标记不进入子进程。不得从 HTTP、WS 或字符串环境参数构造该标记。VM 由沙箱放置处理。分支续接时，`runtime/sandbox.ts` 只在发给客体的启动副本上替换来源，不改持久父会话。客体不走直连 `piLaunch`，`engine-host/drivers.ts` 在 Pi 启动前消费驱动的 `COSYEE_PI_PARENT_SESSION`，将来源交给子进程；空来源省略会话号。
 

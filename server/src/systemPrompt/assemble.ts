@@ -18,17 +18,12 @@ export const REPLY_PROMPT = [
   '- 让用户执行的命令放进标了 shell 语言的代码块（如 ```powershell）。',
 ].join('\n');
 
-/** 主会话【工作方式】块的各行常量（按 planMode / intentTools 开关取行） */
+/** 主会话【工作方式】块的各行常量（按 intentTools 开关取行） */
 export const WORK_PROMPT = {
   heading: '【工作方式】',
   discuss: '- 讨论：按主题分类讲清楚；某一类里有需要用户选的，就地写出选项和推荐，不集中罗列到末尾。',
   intent:
     '- 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。',
-  planWithIntent:
-    '- 计划模式：confirm_intent 通过后，凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再走一遍 confirm_intent 后重新提交。',
-  planNoIntent:
-    '- 计划模式：凡是要改代码、配置的工作（含修复）直接进入计划模式写方案，方案会保存，丢了上下文也能接着做；几行以内的小改可跳过计划。方案卡倒计时内无反馈会自动执行。不为澄清而进入；方案被打回且还在讨论时，用文字讨论，定了再重新提交。',
-  planFormat: '- 方案格式：一句目标 → 改动清单表（改什么 / 为什么 / 代价）→ 细节 → 执行交接。',
   decision:
     '- 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。',
 } as const;
@@ -64,7 +59,6 @@ export function visibleSkills(scope: SkillScope) {
 
 export interface MainPromptOptions extends SkillScope {
   engine?: EngineId;
-  planMode: boolean;
   intentTools: boolean;
   notesPrompt?: string;
   delegate: { enabled: ReadonlySet<string>; template: string } | null;
@@ -109,9 +103,6 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
 
   const workLines: string[] = [WORK_PROMPT.heading, WORK_PROMPT.discuss];
   if (opts.intentTools) workLines.push(WORK_PROMPT.intent);
-  if (opts.planMode && opts.intentTools) workLines.push(WORK_PROMPT.planWithIntent);
-  if (opts.planMode && !opts.intentTools) workLines.push(WORK_PROMPT.planNoIntent);
-  if (opts.planMode) workLines.push(WORK_PROMPT.planFormat);
   if (opts.notesPrompt) workLines.push(opts.notesPrompt);
   else if (opts.notesPrompt === undefined && opts.intentTools) workLines.push(WORK_PROMPT.decision);
   segs.push({
@@ -182,7 +173,7 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
       }
     }
     const lines = [
-      `用 ${kit}EnterPlanMode 进入计划模式，用 ${kit}ExitPlanMode 提交完整方案，用 ${kit}AskUserQuestion 提问。`,
+      `用 ${kit}AskUserQuestion 提问。`,
       '工具返回等待用户回应时，结束本轮，收到下一轮结果后再继续。',
     ];
     if (prompt?.agentRestriction) lines.push(prompt.agentRestriction);

@@ -221,15 +221,6 @@ async function handle(cmd) {
       reply({});
       if (cmd.type === 'prompt') send({ type: 'agent_start' });
       if (cmd.message === 'hold') return;
-      if (cmd.message === 'plan') {
-        await tools.get('EnterPlanMode').execute('enter', {});
-        for (const [toolName, command] of [['write'], ['edit'], ['bash', 'ls'], ['bash', 'ls > x']]) {
-          const gate = await hooks.tool_call({ toolName, input: { command } });
-          log({ toolName, blocked: !!gate?.block });
-        }
-        const res = await tools.get('ExitPlanMode').execute('exit', { plan: 'Test plan' });
-        log({ plan: res.content[0].text });
-      }
       send({ type: 'message_start', message: { role: 'assistant' } });
       if (cmd.message === 'limit') {
         send({ type: 'message_end', message: { role: 'assistant', stopReason: 'error', errorMessage: '429 quota exceeded' } });

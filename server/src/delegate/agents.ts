@@ -131,8 +131,8 @@ export function isReadOnlyAgent(a: DelegateAgent): boolean {
   return a.source === 'builtin' && (a.name === 'Explore' || a.name === 'Plan' || a.name === 'research' || a.name === 'ui-review');
 }
 
-/** 计划模式下允许运行的内置智能体（只读 + verify）；不改代码，也不算并行写冲突的写入方 */
-export function allowedInPlanMode(a: DelegateAgent): boolean {
+/** 不改代码的内置角色（只读 + verify），不算并行写冲突的写入方 */
+export function isNonWritingAgent(a: DelegateAgent): boolean {
   return isReadOnlyAgent(a) || (a.source === 'builtin' && a.name === 'verify');
 }
 

@@ -163,12 +163,11 @@ export class FakeClaude {
               rate_limit_info: { status: 'rejected', resetsAt: step.retryAt } });
             return result({ is_error: true, result: step.code === 'AUTH_REQUIRED' ? 'authentication_error' : 'usage limit' });
           }
-          case 'question':
-          case 'plan': {
+          case 'question': {
             const key = crypto.randomUUID();
             send({ type: 'control_request', request_id: key, request: { subtype: 'can_use_tool',
-              tool_name: step.kind === 'plan' ? 'ExitPlanMode' : 'AskUserQuestion',
-              input: step.kind === 'plan' ? { plan: step.plan } : { questions: step.questions } } });
+              tool_name: 'AskUserQuestion',
+              input: { questions: step.questions } } });
             await this.wait(key).entered;
             break;
           }

@@ -84,7 +84,7 @@ import { abortSessionSecretWaiters } from '../vault/mcp.js';
 import type { VaultService } from '../vault/index.js';
 import { BrowserCardStore } from '../browser/cards.js';
 import { canonicalModel } from '@cosyee/shared';
-import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PlanStatus, PromptCountdownSettings, PromptReply, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, VideoJobView, WaitingDetail } from '@cosyee/shared';
+import type { AppliedSettings, ClientMsg, Decision, DecisionArchiveVersion, HandoffChoice, HandoffPref, CliModel, ContextUsage, CosyeeUserEvent, DrainStateView, Effort, LedgerAccountKind, LedgerBackend, ModelEffortMeta, PeerOrigin, PendingPrompt, PromptCountdownSettings, PromptReply, QueueMode, ReplySource, ServerMsg, SessionConfig, SkillDetail, SkillMode, SkillSaveResult, StopInfo, VideoJobView, WaitingDetail } from '@cosyee/shared';
 import { readApiConfig, type ApiConfig } from '../accounts/api-config.js';
 import { DEFAULT_ID } from '../accounts/index.js';
 import { AccountSwitchLog, type AccountSwitchLogEntry } from '../accounts/switchLog.js';
@@ -120,14 +120,14 @@ import type { DotState, InflightPhase } from '../state.js';
 import { isCompactTarget, type StopStore } from '../stops.js';
 import type { CompactTarget, QuotaCompactSnapshot, StopResetAction } from '@cosyee/shared';
 import { ToolProfiles } from '../toolProfiles.js';
-import { AGENT_NAME_RE, HttpError, type PlanRecord, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
+import { AGENT_NAME_RE, HttpError, type StateStore, TOOL_NAME_RE, parseSubagents } from '../workspaces.js';
 import { type AlignAccount, alignSessionConfig, modelAvailable } from './accountAlign.js';
 import { AutoTitle, titleSeedText, type AutoTitleDeps } from './autotitle.js';
 import { CompressionHost } from './compressionHost.js';
 import { CompactAdvisor, type CompactLimits } from './compactAdvisor.js';
 import { DEFAULT_PROMPT_COUNTDOWN, IDLE_COMPACT_DEFAULT, sanitizeIdleCompact, type IdleCompactSettings } from '@cosyee/shared';
 import { type Announced } from './notices.js';
-import { sanitizeQuestions } from '../engine/shared/planReply.js';
+import { sanitizeQuestions } from '../engine/shared/questionReply.js';
 import { createDecisionHost, type DecisionHost } from '../engine/host/decisions.js';
 import type { ToolResults } from '../toolResults/index.js';
 import { renderNotes, type NoteFile } from '../notes/index.js';
@@ -271,8 +271,6 @@ export interface ManagerOptions {
   accountModels?: AccountModelSources;
   /** 回复关系（回复消息 id → 被回复原文列表）的记录；不传则不记录（旧测试） */
   replies?: ReplyStore;
-  /** 计划记录（计划结局）；不传则不记录（旧测试） */
-  plans?: PlanStore;
   /** 委派执行过程的落盘；不传则不记（旧测试） */
   delegateRecord?: DelegateRecorder;
   isHubProtected?(sessionId: string): boolean;
@@ -332,7 +330,7 @@ export interface ManagerOptions {
   prompts?: PromptStore;
   /** 主会话纪要持久化存储；不传时若 dots.stateDir 可用则自动创建 */
   decisions?: DecisionStore;
-  /** 意图确认卡与计划卡的倒计时设置（创建确认卡时读取） */
+  /** 意图确认卡的倒计时设置（创建确认卡时读取） */
   promptCountdown?: () => PromptCountdownSettings;
   /** 截短的工具结果全文，永久删除会话时一并删 */
   toolResults?: Pick<ToolResults, 'deleteSession'>;
@@ -393,12 +391,6 @@ export type PeerTurnEvent =
   | { kind: 'end'; info?: TurnEndInfo };
 
 export type PeerTurnListener = (sessionId: string, ev: PeerTurnEvent) => void;
-
-export interface PlanStore {
-  upsert(sessionId: string, rec: { promptId: string; toolUseId?: string; status: PlanStatus; at: number; handoffTo?: string; auto?: boolean }): void;
-  get(sessionId: string, promptId: string): PlanRecord | undefined;
-  forget(sessionId: string): void;
-}
 
 export interface AccountModelSources {
   /** state.json accountConfigs[账号]：该账号上次使用的模型 / 强度 */
@@ -500,7 +492,7 @@ const DELEGATE_SEND_MAX = 100_000;
 /** 临时账号不能因引擎缺失结束事件而一直占用会话。 */
 const QUOTA_COMPACT_TIMEOUT_MS = 10 * 60_000;
 
-/** 仅将重启前的普通问答转换为续接消息；旧计划只读。 */
+/** 仅将重启前的普通问答转换为续接消息。 */
 export function formatStalePromptReply(
   persisted: PersistedPrompt,
   reply: PromptReply,
@@ -787,9 +779,6 @@ export class Manager {
       modelError: key => this.modelLists.get(key)?.length ? undefined : this.modelBlocks.get(key) ?? '模型不可用',
     };
   }
-  private readonly plans?: PlanStore;
-  /** 刚执行过 planHandoff 的原会话：随后收到的中断回合结束跳过蓝点 */
-  private handoffQuiet = new Set<string>();
   /** 回合结束后仍在等后台时的明细（供订阅快照补发） */
   private waitingOf = new Map<string, WaitingDetail>();
   /** 各会话当前运行中的常驻后台任务数（dev server / watch 等） */
@@ -1090,7 +1079,6 @@ export class Manager {
     this.accountModels = opts.accountModels;
     this.replies = opts.replies;
     this.getPendingRemoteTask = opts.getPendingRemoteTask;
-    this.plans = opts.plans;
     this.delegateRecord = opts.delegateRecord;
     this.isHubProtected = opts.isHubProtected;
     if (opts.hubDatabasePath) this.earlyOwners = earlyOwnerIndex(opts.hubDatabasePath);
@@ -1169,18 +1157,6 @@ export class Manager {
           source: message.source, auto: message.auto, machine: message.machine,
         });
       },
-      plan: () => ({
-        runners: this.runners, cwdOf: this.cwdOf, stops: this.stops, sessions: this.sessions,
-        promptStore: this.promptStore, sessionStore: this.sessionStore, accounts: this.accounts,
-        plans: this.plans, pins: this.pins, dots: this.dots, engineAccount: this.engineAccount,
-        knownBinding: id => this.knownBinding(id), fallback: id => this.defaultFallbackConfig(id),
-        now: this.now, inherit: (id, target, cwd) => this.inheritStageSession(id, target, cwd, true),
-        emitPrompts: id => this.emitPrompts(id),
-        quiet: id => { this.handoffQuiet.add(id); abortSessionSecretWaiters(id); },
-        copyNotes: (...params) => this.copyNotes(...params), queueInitNote: (...params) => this.queueInitNote(...params),
-        send: (...params) => this.sendInternal(...params), pinsChanged: () => this.changes.scope('pins'),
-        changed: (id, cwd) => this.changed(id, cwd),
-      }),
       manual: async (id, focus, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
         if (!cwd) throw new HttpError(404, '会话不存在');
@@ -1224,13 +1200,17 @@ export class Manager {
           { by: 'system', reason: 'quota' }, { expected: stop }),
       },
       recovery: {
+        hasRetiredPrompt: id => {
+          const { store } = this.dual.local;
+          const turn = store.inflightTurnId(id);
+          const since = turn ? store.recoveryTurn(id, turn)?.startedAt : store.receipts.blocked(id)[0]?.item.at;
+          return this.promptStore?.hasRetiredPrompt(id, since) ?? false;
+        },
         dual: this.dual, dots: this.dots, sessions: this.sessions, store: this.store, stops: this.stops,
         sessionStore: this.sessionStore, cwdOf: this.cwdOf, runners: this.runners, retrying: this.retrying,
         dirExists, now: () => this.now(), track: id => this.trackSessionWork(id),
         purging: id => this.purging.has(id), checkNotPurging: id => this.checkNotPurging(id),
         switching: id => this.activeAccountSwitches.has(id),
-        legacyPrompts: id => this.promptStore?.recoveryPrompts(id) ?? [],
-        legacySessions: () => this.promptStore?.listSessions(true) ?? [],
         prompt: (id, answered) => answered ? this.mergedPromptItems(id).some(p => p.id !== answered) : this.hasPendingPrompt(id),
         matches: (id, target) => this.matchesMailbox(id, target),
         unavailable: id => this.stopUnavailableEngine(id), directoryReady: id => this.accounts?.directoryReady?.(id),
@@ -1352,9 +1332,6 @@ export class Manager {
       cwdOf: id => this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? this.dual.record(id)?.cwd
         ?? this.dots.getInflight?.(id)?.cwd ?? this.stops?.get(id)?.cwd,
     }) : undefined);
-    this.dual.whenReady?.(({ mailbox }) => {
-      mailbox.legacyGuard = id => this.coordinator.recovery.legacyTicket(id);
-    });
     if (this.decisionStore) this.decisions = createDecisionHost({
       store: this.decisionStore, now: this.now,
       onChange: (sessionId, items, archived) => this.emit(sessionId, { t: 'decisions', sessionId, items, archived }),
@@ -1791,13 +1768,11 @@ export class Manager {
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
           if (typeof msg.hold !== 'boolean') throw new Error('hold 不合法');
           if (msg.manual !== undefined && typeof msg.manual !== 'boolean') throw new Error('manual 不合法');
-          if (this.runners.get(msg.sessionId)?.promptItems?.().some(p => p.id === msg.id && p.kind === 'plan')) break;
           this.runners.get(msg.sessionId)?.holdPrompt(msg.id, msg.hold, msg.manual === true);
           break;
         case 'prompt.retime':
           this.requireId(msg.sessionId);
           if (typeof msg.id !== 'string' || !msg.id) throw new Error('请求 id 不合法');
-          if (this.runners.get(msg.sessionId)?.promptItems?.().some(p => p.id === msg.id && p.kind === 'plan')) break;
           this.runners.get(msg.sessionId)?.retimePrompt(msg.id, msg.seconds);
           break;
         case 'delegate.stop':
@@ -1856,13 +1831,8 @@ export class Manager {
     return out;
   }
 
-  // 内部恢复仍须看见旧计划，不能因为不再下发审批卡而放行在途任务。
-  private visiblePromptItems(id: string, runnerItems?: PendingPrompt[]): PendingPrompt[] {
-    return this.mergedPromptItems(id, runnerItems).filter(p => p.kind !== 'plan');
-  }
-
   private emitPrompts(id: string, runnerItems?: PendingPrompt[]): void {
-    const items = this.visiblePromptItems(id, runnerItems);
+    const items = this.mergedPromptItems(id, runnerItems);
     this.emit(id, { t: 'prompts', sessionId: id, items });
     if (this.dots.setAttention?.(id, items.length > 0)) {
       const cwd = this.cwdOf.get(id) ?? this.runners.get(id)?.cwd;
@@ -1887,9 +1857,6 @@ export class Manager {
         }
         break;
       }
-      case 'revise':
-        if (typeof rp.feedback !== 'string') throw new Error('feedback 不合法');
-        break;
       case 'intentCorrect':
         if (typeof rp.text !== 'string') throw new Error('text 不合法');
         break;
@@ -1899,7 +1866,6 @@ export class Manager {
         }
         break;
       case 'skip':
-      case 'approve':
       case 'intentConfirm':
         break;
       default:
@@ -1911,8 +1877,7 @@ export class Manager {
     const target = items.find(p => p.id === msg.id);
     const stored = this.promptStore?.read(msg.sessionId).prompts ?? [];
     const persisted = stored.find(p => p.id === msg.id);
-    if (this.answeringPrompts.has(key) || rp.kind === 'approve' || rp.kind === 'revise' ||
-        target?.kind === 'plan' || persisted?.kind === 'plan') {
+    if (this.answeringPrompts.has(key)) {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       return;
     }
@@ -1925,7 +1890,7 @@ export class Manager {
     }
     // 活跃进程无此请求或命中磁盘重启残留的 stale prompt：统一走旧卡续跑
     const formatted = persisted ? formatStalePromptReply(persisted, msg.reply) : null;
-    if (!persisted || !formatted || items.some(p => p.kind === 'plan') || stored.some(p => p.kind === 'plan')) {
+    if (!persisted || !formatted) {
       this.safeSend(client, { t: 'prompt.reply.result', sessionId: msg.sessionId, id: msg.id, ...reqId, ok: false, reason: 'stale' });
       return;
     }
@@ -1976,21 +1941,9 @@ export class Manager {
     set.add(client);
 
     try {
-      // 换号关闭了旧驱动，但未答复的问答仍可能挂在原回合；先按当前绑定核实历史再入箱。
-      const recovery = this.coordinator.recovery;
-      // 未扫描的候选也会显示 review。native 先排除确定阻断；无扫描时同步复核并入箱。
-      const scan = recovery.legacy.native(id);
-      let verified: boolean;
-      if (scan) {
-        const permit = recovery.legacyTicket(id);
-        verified = await scan && permit();
-      } else {
-        verified = recovery.legacy.inspect(id).decision === 'allow';
-      }
-      // 查找目录或扫描期间可能换绑、出现旧计划，或同号问答已被替换。
-      const stored = this.promptStore?.read(id).prompts ?? [];
-      if (!verified || stored.some(p => p.kind === 'plan') || this.runners.get(id)?.promptItems?.().some(p => p.kind === 'plan') ||
-          !stored.some(p => p.id === persisted.id && p.kind === 'question' && isDeepStrictEqual(p, persisted))) {
+      // 查找目录期间同号问答可能已被替换，入箱前严格复核磁盘记录。
+      const stored = this.promptStore?.recoveryPrompts(id) ?? [];
+      if (!stored.some(p => p.id === persisted.id && isDeepStrictEqual(p, persisted))) {
         this.safeSend(client, { t: 'prompt.reply.result', sessionId: id, id: msg.id, ...reqId, ok: false, reason: 'stale' });
         return;
       }
@@ -2034,12 +1987,12 @@ export class Manager {
     const r = this.runners.get(id);
     const messages = this.sessions.snapshot(id, {
       status: r?.status ?? 'idle',
-      mode: r?.autoTurn ? 'auto' : (this.sessionStore.configOf(id)?.permissionMode ?? r?.config?.permissionMode),
+      mode: 'auto',
       waiting: this.waitingOf.get(id) ?? r?.waitingDetail?.(),
       stop: this.stops?.get(id) ?? null,
       handoff: this.handoffs.progress(id),
       replay: () => r?.snapshot(), compression: () => this.compression.snapshot(id),
-      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.visiblePromptItems(id),
+      queue: () => this.dual.local.mailbox.queue(id), prompts: () => this.mergedPromptItems(id),
       jobs: () => this.peekJobs(id)?.list() ?? [],
     }, omitImages);
     for (const message of messages) this.safeSend(client, message);
@@ -2559,7 +2512,7 @@ export class Manager {
   }
 
   private compactPaused(id: string) {
-    return this.dual.local.mailbox.blocksOrdinary(id) || this.coordinator.recovery.legacy.inspect(id).decision !== 'allow';
+    return this.dual.local.mailbox.blocksOrdinary(id);
   }
 
   private async submitInternal(
@@ -2889,7 +2842,7 @@ export class Manager {
     if (this.runners.get(id) !== r) return false;
     if (r.caps?.compact === 'host' && !this.sessionStore.binding(id).nativeId) return false;
     if (!r.resetPending || r.compactedAt <= r.liveChangedAt || !r.canReset()) return false;
-    // 压缩后带回的内容（委派状态、计划交接块、纪要）由旧进程的 SessionStart(compact) hook 送达，
+    // 压缩后带回的内容（委派状态、纪要）由旧进程的 SessionStart(compact) hook 送达，
     // CLI 会把它作为 hook_additional_context 写进会话记录，--resume 重建后照样在上下文里，这里不再补发（补发会重复）。
     this.runners.delete(id);
     r.shutdown(2000);
@@ -2908,8 +2861,7 @@ export class Manager {
     // 额度压缩自己负责切回和续跑，不能让普通压缩收尾投递消息或重建临时进程。
     if (this.quotaCompacts.has(id)) return;
 
-    if (this.handoffQuiet.delete(id)) this.dots.viewed(id);
-    else this.dots.turnFinished(id, this.hasSubscribers(id));
+    this.dots.turnFinished(id, this.hasSubscribers(id));
     this.pins?.touch(id);
     this.changed(id, cwd);
     this.notifyPeerTurnEnd(id, info);
@@ -3162,7 +3114,6 @@ export class Manager {
         : {}),
       account,
       agents: { configDir, cwd, disabled: this.profileOf(sessionId).disabledAgents },
-      readOnly: (savedCfg?.permissionMode ?? 'auto') === 'plan',
     };
   }
 
@@ -3243,7 +3194,6 @@ export class Manager {
     // 预览只反映会话当前配置与技能设置，不模拟 unattended 与请求级 policy。
     return composeMainPrompt({
       engine,
-      permissionMode: runner?.promptPermissionMode ?? (runner?.config ?? this.sessionStore.configOf(id))?.permissionMode,
       toolsPolicy: { disable },
       notesDir: id && this.decisionStore ? () => this.decisionStore!.notesDir(id, cwd) : undefined,
       disabledAgents: profile.disabledAgents,
@@ -3984,7 +3934,6 @@ export class Manager {
       current, home: localHome(),
       inventory: { vault: !!(this.vault && this.vaultCards) },
       active: () => !!getRunner?.()?.alive,
-      plan: () => !getRunner?.()?.autoTurn && (getRunner?.()?.config ?? this.sessionStore.configOf(id))?.permissionMode === 'plan',
       modes: () => this.skills?.get() ?? {},
       policyChanged: () => this.updateSkillContext(id),
       allowed: (kind, name) => {
@@ -4044,24 +3993,6 @@ export class Manager {
     let turnStop: StopInfo | null | undefined;
     const holder: { owner?: V2MainEngine } = {};
     const capabilities = this.openCapabilities(id, cwd, account, () => holder.owner);
-    // 工厂可能同步报告初始模式；成功返回后才有可用的 runner。空槽不代表旧实例仍有权写入。
-    let constructing = true;
-    let initialMode: SessionConfig['permissionMode'];
-    let initialTemporaryMode: SessionConfig['permissionMode'];
-    const publishMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
-      // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
-      capabilities?.refresh();
-      if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
-      this.emit(id, { t: 'mode', sessionId: id, permissionMode });
-    };
-    const applyMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
-      const cur = this.sessionStore.configOf(id) ?? runner.config;
-      if (cur) this.sessionStore.setConfig(id, { ...cur, permissionMode });
-      publishMode(permissionMode);
-      // 会话列表 / 阶段会话摘要里的 config 同步刷新
-      const cwdOfSession = this.cwdOf.get(id) ?? runner.cwd;
-      if (cwdOfSession) this.changed(id, cwdOfSession);
-    };
     const init: RunnerInit = {
       drainGate: this.coordinator.openGate(id),
       capabilities,
@@ -4108,7 +4039,7 @@ export class Manager {
       ...(this.evolve ? { evolve: this.evolve } : {}),
       ...(this.promptStore ? { promptStore: this.promptStore } : {}),
       ...(this.decisionStore ? { decisionStore: this.decisionStore } : {}),
-      promptCountdown: () => ({ ...(this.promptCountdown?.() ?? DEFAULT_PROMPT_COUNTDOWN), planSeconds: 0 }),
+      promptCountdown: () => this.promptCountdown?.() ?? DEFAULT_PROMPT_COUNTDOWN,
       hooks: {
         onEvent: (e) => {
           this.emit(id, { t: 'event', sessionId: id, e });
@@ -4194,24 +4125,6 @@ export class Manager {
           if (items.length) this.activeHandoffs.get(id)?.wake?.();
         },
         onDecisions: (items) => this.emit(id, { t: 'decisions', sessionId: id, items, archived: this.decisionStore?.archivedCount(id) ?? 0 }),
-        onMode: (permissionMode) => {
-          if (constructing) {
-            if (!this.runners.has(id)) {
-              initialMode = permissionMode;
-              initialTemporaryMode = undefined;
-            }
-            return;
-          }
-          if (this.runners.get(id) === runner) applyMode(permissionMode);
-        },
-        onTemporaryMode: (permissionMode) => {
-          // 临时模式只推界面，不写 configs；构造期以最后上报的界面模式为准。
-          if (constructing) {
-            if (!this.runners.has(id)) initialTemporaryMode = permissionMode;
-            return;
-          }
-          if (this.runners.get(id) === runner) publishMode(permissionMode);
-        },
         onBackgroundTasks: (count) => {
           const wasRunning = this.dots.isRunning(id);
           let dotChanged = this.dots.setBackground(id, count, 'claude');
@@ -4314,9 +4227,6 @@ export class Manager {
       },
     };
     const runner = this.createManagedRunner(factory, init, holder);
-    constructing = false;
-    if (initialMode !== undefined && !this.runners.has(id)) applyMode(initialMode);
-    if (initialTemporaryMode !== undefined && !this.runners.has(id)) publishMode(initialTemporaryMode);
     return runner;
   }
 
@@ -6093,16 +6003,6 @@ export class Manager {
     } finally { done(); }
   }
 
-  // ───────────── 计划：新会话执行 ─────────────
-  /**
-   * 计划审批卡片的「新会话执行」：中断原会话（拒掉这个 ExitPlanMode），在同一工作区新建一个 auto 会话，
-   * 首条消息是计划全文 + 计划文件路径 + 原会话记录路径。原会话保持计划模式、配置不动；
-   * 新会话默认沿用原账号，传 opts.account 时固定（pin）到该账号。
-   */
-  planHandoff(id: string, promptId: string, opts: { account?: string } = {}) {
-    return this.coordinator.run({ type: 'handoff', sessionId: id, promptId, account: opts.account }, { by: 'user' });
-  }
-
   /** 本进程里是否有这个会话的 CLI 进程（刚新建、会话文件还没写出来时也算） */
   hasLiveRunner(id: string): boolean {
     return this.runners.has(id) || this.replacingRunner.has(id);
@@ -6259,8 +6159,6 @@ export class Manager {
     if (!this.profiles.unbind(id)) this.profiles.gc();
     this.waitingOf.delete(id);
     this.persistentOf.delete(id);
-    this.handoffQuiet.delete(id);
-    this.plans?.forget(id);
     this.capabilities?.ingress.clear(id);
     this.promptStore?.delete(id);
     this.translationStore?.delete(id);
@@ -7060,7 +6958,7 @@ export class Manager {
     this.broadcast({ t: '2fa.changed' });
   }
 
-  /** 通知所有前端：意图确认卡 / 计划卡倒计时设置变了 */
+  /** 通知所有前端：意图确认卡倒计时设置变了 */
   notifyPromptCountdown(value: PromptCountdownSettings): void {
     this.broadcast({ t: 'promptCountdown', value });
   }

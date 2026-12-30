@@ -35,8 +35,8 @@ export function presentHostTools(usage: ContextUsage, state: EngineToolSnapshot)
     const id = t.id;
     if (!disabled.has(id)) names.add(id);
     const row = catalog[id] ??= { source: 'mcp:cosyee' };
-    const { mode, enabled, registered, visible, blockedByPlan } = t;
-    row.runtime = { mode, enabled, registered, visible, ...(blockedByPlan && { blockedByPlan }),
+    const { mode, enabled, registered, visible } = t;
+    row.runtime = { mode, enabled, registered, visible,
       ...(withheld.has(t.id) && { withheld: true }) };
     if (enabled && registered !== false && visible === null) delete row.active;
     else row.active = enabled && visible === true && registered !== false;

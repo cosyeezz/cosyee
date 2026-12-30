@@ -108,7 +108,6 @@ export function SessionHeader({ title, cwd, branch, session, engine = session?.e
       account: account?.label || null,
       config: session.config,
       lastModel: session.lastModel,
-      plan: session.plan,
       persistent: session.persistent,
       engine,
       hint: '点击标题改名',

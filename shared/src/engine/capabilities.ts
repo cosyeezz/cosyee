@@ -25,7 +25,7 @@ export interface CapabilityDefinition {
   category: string;
   permission: CapabilityAccess;
 }
-export type CapabilityLimit = 'disabled' | 'manual' | 'plan' | 'scope' | 'policy' | 'missing'
+export type CapabilityLimit = 'disabled' | 'manual' | 'scope' | 'policy' | 'missing'
   | 'uncontrolled' | 'restart' | 'unconfirmed' | 'collision';
 export interface CapabilityFacts {
   allowed: boolean;

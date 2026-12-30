@@ -33,10 +33,8 @@ const BY_NAME: Record<string, IconName> = {
   TaskGet: 'tool-todo',
   // 加载 skill：书 + 星光
   Skill: 'tool-skill',
-  // 交互：提问气泡、进出计划模式用清单、设定目标用旗帜
+  // 交互：提问气泡、设定目标用旗帜
   AskUserQuestion: 'question',
-  EnterPlanMode: 'mode-plan',
-  ExitPlanMode: 'mode-plan',
   SetGoal: 'flag',
   // 文件与代码：列目录、代码智能
   LS: 'folder-open',

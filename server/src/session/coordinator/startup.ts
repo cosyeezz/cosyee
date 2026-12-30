@@ -107,23 +107,18 @@ export class Startup extends Recovery {
     const { mailbox, store } = this.p.dual.local;
     const routes = this.startupRoutes, permits = this.startupPermits;
     const savedHandoffs = new Set<string>();
-    // 空队列也可能有旧卡或仅有 inflight.json。先快照编号，不能跨 await 持有 SQLite 游标。
-    const candidates = new Set([...Object.keys(this.p.dots.allInflight?.() ?? {}), ...(this.p.legacySessions?.() ?? [])]);
-    if (mailbox.gateClosed) for (const id of store.legacyPlanSessions()) candidates.add(id);
-    for (const { sessionId } of store.inflight() ?? []) candidates.add(sessionId);
-    for (const { sessionId } of store.receipts.pendingSessions()) candidates.add(sessionId);
-    for (const id of candidates) {
-      if (sessionEntry(this.p.store?.state.deleted, id) || mailbox.isIsolated(id)) continue;
-      try {
-        const scan = this.legacy.native(id);
-        if (scan && !await scan) {
-          if (this.closed) return;
-          continue; // 未取得稳定阴性结果；后续 take 和授权仍由同一门禁拦截。
-        }
-      } catch (error) { this.isolate(id, error); }
-      if (this.closed) return;
+    if (mailbox.gateClosed) {
+      // 先快照编号，不跨异步历史读取持有 SQLite 游标。
+      const candidates = new Set(Object.keys(this.p.dots.allInflight?.() ?? {}));
+      for (const { sessionId } of store.inflight() ?? []) candidates.add(sessionId);
+      for (const { sessionId } of store.receipts.pendingSessions()) candidates.add(sessionId);
+      for (const id of candidates) {
+        if (mailbox.blocksOrdinary(id) || sessionEntry(this.p.store?.state.deleted, id)) continue;
+        try { await this.inspectInterrupted(id); }
+        catch (error) { this.isolate(id, error); }
+        if (this.closed) return;
+      }
     }
-    const dropped = new Set<string>();
     // 旧整理指令不能被普通发送意图迁移抢先变成待投正文。
     if (mailbox.gateClosed) {
       const { handoffs } = this.p.dual.local;
@@ -134,7 +129,6 @@ export class Startup extends Recovery {
         try {
           if (record.state === 'writing' && record.writer) {
             this.p.dropWriter(record.s, record.writer);
-            dropped.add(record.s);
           }
         } catch (error) {
           this.isolate(record.s, error);
@@ -144,13 +138,7 @@ export class Startup extends Recovery {
       }
       for (const { session, data } of this.recoveryIntents<{ writer?: string }>('handoff')) {
         if (!data.writer || this.host.flow(session).handoff) continue;
-        this.guarded(session, () => { this.p.dropWriter(session, data.writer!); dropped.add(session); });
-      }
-      // 撤销整理轮会改变恢复代次，旧的阴性证明不能授权新边界。
-      for (const id of dropped) {
-        try { await this.legacy.native(id); }
-        catch (error) { this.isolate(id, error); }
-        if (this.closed) return;
+        this.guarded(session, () => this.p.dropWriter(session, data.writer!));
       }
     }
     // 开闸后的恢复失败只能重试业务收尾，不能重复启动信箱或重签原批次许可。
@@ -173,7 +161,6 @@ export class Startup extends Recovery {
           catch (e) { this.p.error(id, e instanceof Error ? e.message : '会话账号不可用，请重新选择账号'); }
         }
         const cwd = row?.cwd ?? first?.cwd;
-        if (!this.allowed(id)) return;
         if (this.p.stops?.get(id) && store.hasExternalInput(id)) this.externalRecovery.add(id);
         if (cwd && !this.p.cwdOf.has(id)) this.p.cwdOf.set(id, cwd);
         if (!this.drains.pendingFlows.has(id)) this.drains.syncFlowHolds(id, false);
@@ -184,7 +171,7 @@ export class Startup extends Recovery {
         for (const reason of reconcile) mailbox.clearHoldSync(id, reason);
         const reasons = reconcile.length ? mailbox.holdReasons(id) : held;
         const dot = this.p.dots.getInflight(id);
-        const recovering = store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
+        const recovering = this.retireInterrupted(id, store.inflightTurnId(id)) || store.hasAnyInflight(id) || mailbox.hasBlockedDelivery(id) || row?.requests?.length ||
           this.p.prompt(id) || (dot && ((!row && !first) || dot.phase === 'waiting-user')) || this.p.stops?.get(id) || sessionEntry(this.p.store?.state.deleted, id);
         const target = row ? ((!row.kind || row.kind === 'chat') && !row.ephemeral && row.account.machine === 'local' && isMainEngineId(row.account.type)
           ? { ...row.account, engine: row.account.type, cwd: row.cwd, isNew: false } : undefined)
@@ -271,7 +258,7 @@ export class Startup extends Recovery {
     for (const id of store.compactWorkSessions()) {
       if (this.closed) break;
       if (planned.has(id) || this.startupRoutes.has(id) || this.busy(id) ||
-          !this.guarded(id, () => !mailbox.blocksOrdinary(id) && !store.hasAnyInflight(id) && this.allowed(id))) continue;
+          !this.guarded(id, () => !mailbox.blocksOrdinary(id) && !store.hasAnyInflight(id))) continue;
       const prior = this.interruptedCompactions.get(id);
       if (prior) {
         // 启动失败清掉了错峰计时器；复用首次身份和记录号，解析中的申请由原恢复者完成。
@@ -289,15 +276,15 @@ export class Startup extends Recovery {
       index = this.deferCompaction(id, index);
     }
     // 没有开轮的首条消息不能凭旧状态点虚构中断回合。
-    const entries = p.dots.takeInflight((rec, id) => rec.phase !== 'waiting-user' && !planned.has(id) && !!this.guarded(id, () => !mailbox.blocksOrdinary(id) && this.legacy.take(id)))
-      .filter(({ id }) => this.guarded(id, () => !store.get(id) && !mailbox.opening(id)));
+    const entries = p.dots.takeInflight((rec, id) => rec.phase !== 'waiting-user' && !planned.has(id) && !mailbox.blocksOrdinary(id) && !p.dots.isLiveInflight?.(id))
+      .filter(({ id }) => this.guarded(id, () => !store.get(id) && !mailbox.opening(id) && !this.retireInterrupted(id)));
     for (const item of store.inflight() ?? []) {
       const id = item.sessionId;
       if (mailbox.blocksOrdinary(id) || planned.has(id)) continue;
       this.guarded(id, () => {
         const row = store.get(id);
         if (!row || row.account.machine !== 'local' || row.kind !== 'chat' || row.ephemeral) return;
-        if (!this.allowed(id) || row.requests?.length || p.prompt(id) || mailbox.hasBlockedDelivery(id) || sessionEntry(p.store?.state.deleted, id)) return;
+        if (row.requests?.length || p.prompt(id) || mailbox.hasBlockedDelivery(id) || sessionEntry(p.store?.state.deleted, id)) return;
         entries.push({ id, cwd: row.cwd, at: row.lastActiveAt, phase: item.tool ? 'tool-running' : 'generating' });
       });
     }
@@ -305,7 +292,7 @@ export class Startup extends Recovery {
       if (rec.phase === 'waiting-user' && rec.cwd && !mailbox.blocksOrdinary(id)) p.cwdOf.set(id, rec.cwd);
     }
     for (const { id, cwd, phase } of entries) this.guarded(id, () => {
-      if (this.closed || planned.has(id) || this.busy(id) || !this.allowed(id)) return;
+      if (this.closed || planned.has(id) || this.busy(id)) return;
       p.cwdOf.set(id, cwd);
       const flow = this.host.flow(id);
       const stop = p.stops?.get(id);
@@ -367,8 +354,6 @@ export class Startup extends Recovery {
       this.retire(id);
       return index;
     }
-    const permit = this.guarded(id, () => this.legacyTicket(id));
-    if (!permit) return index;
     entry.recordId = record.id;
     const waitForRelease = () => {
       if (this.isDeliveryIdle(id)) return false;
@@ -383,7 +368,7 @@ export class Startup extends Recovery {
       // 查历史模型期间解扣不能重复排期；仍被占用时由最后一次解扣重排原记录。
       let waiting = false;
       const ready = () => {
-        if (this.interruptedCompactions.get(id) !== entry || mailbox.blocksOrdinary(id) || !permit() || !entry.same()) return;
+        if (this.interruptedCompactions.get(id) !== entry || mailbox.blocksOrdinary(id) || !entry.same()) return;
         if (waitForRelease()) { waiting = true; return; }
         const row = store.get(id);
         if (!row || row.kind !== 'chat' || row.ephemeral || row.account.machine !== 'local' || !isMainEngineId(row.account.type) ||
@@ -429,8 +414,6 @@ export class Startup extends Recovery {
 
   private deferResume(id: string, index: number, resume: 'staggered' | (() => void | Promise<void>)) {
     if (this.closed || this.busy(id)) return index;
-    const permit = this.guarded(id, () => this.legacyTicket(id));
-    if (!permit) return index;
     const run = async () => {
       if (this.closed || this.p.dual.local.mailbox.blocksOrdinary(id)) {
         this.interruptedCompactions.delete(id);
@@ -439,8 +422,8 @@ export class Startup extends Recovery {
       }
       try {
         // 用户提前放行后路由已撤销，迟到的错峰回调只核销原路由，不替新回合签票。
-        if (resume === 'staggered') this.p.dual.local.mailbox.allowSession(id, resume, permit);
-        else if (permit()) await resume();
+        if (resume === 'staggered') this.p.dual.local.mailbox.allowSession(id, resume);
+        else await resume();
       }
       catch (error) {
         if (this.closed) return;
@@ -468,7 +451,7 @@ export class Startup extends Recovery {
     const candidates = new Set([...Object.keys(st.stops), ...Object.keys(st.autoPinned)]);
     const locate = p.sessions.locateSync.bind(p.sessions);
     for (const id of candidates) this.guarded(id, () => {
-      if (this.closed || sessionEntry(st.deleted, id) || this.busy(id) || !this.allowed(id) || this.host.flow(id).quota || !p.sessionStore.knownEngineId(id) || p.protectedGhost(id)) return;
+      if (this.closed || sessionEntry(st.deleted, id) || this.busy(id) || this.host.flow(id).quota || !p.sessionStore.knownEngineId(id) || p.protectedGhost(id)) return;
       const cwd = st.autoPinned[id]?.cwd ?? st.stops[id]?.cwd;
       if (cwd && !p.dirExists(cwd)) return;
       let accountDir: string | null;

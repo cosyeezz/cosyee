@@ -3295,7 +3295,7 @@ export function createHandler(deps: HttpDeps) {
       if (!valid.ok) return sendJson(res, valid.code, { error: valid.error });
 
       const curAccount = deps.manager.runnerAccount(id) ?? deps.accounts.resolve(id).id;
-      // 同账号（只改绑定 / 配置）或 wait: true（计划卡「换账号执行」要在切完后再批准）：等完成再返回
+      // 同账号（只改绑定 / 配置）或 wait: true：等完成再返回
       if (curAccount === body.account || body.wait === true) {
         const r = await deps.manager.switchSessionAccount(id, body.account, switchOpts);
         if (!r.ok) return sendJson(res, r.code, { error: r.error });
@@ -3419,11 +3419,6 @@ export function createHandler(deps: HttpDeps) {
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
       if (body.targetId !== undefined && typeof body.targetId !== 'string') throw new HttpError(400, 'targetId 不合法');
       return sendJson(res, 200, await deps.manager.fork(id, needCwd(body.cwd), body.targetId));
-    }
-
-    // 旧客户端的计划审批只返回停用提示，不能再派发交接命令。
-    if (method === 'POST' && /^\/api\/sessions\/[^/]+\/plan-handoff$/.test(p)) {
-      throw new HttpError(410, '旧版计划审批已停用，请在管家中重新分析');
     }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/viewed$/.exec(p))) {

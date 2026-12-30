@@ -6,6 +6,7 @@ import { Manager } from '../claude/manager.js';
 import { type RunnerInit } from '../claude/runnerTypes.js';
 import * as evolveSkill from '../evolve/skill.js';
 import { DecisionStore } from '../claude/decisionStore.js';
+import { notesLocation } from '../notes/prompts.js';
 import type { ResourceRequest } from '../engine/contract.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { createDecisionHost } from '../engine/host/decisions.js';
@@ -34,7 +35,7 @@ describe('mainPromptPreview', () => {
   });
 
   /** 同一份会话设置，一边取界面预览，一边取新引擎实际要发的提示词。 */
-  function fixture(engine: AppToolContext['engine'], o: { disabledTools?: string[]; permissionMode?: 'auto' | 'plan'; evolve?: boolean } = {}) {
+  function fixture(engine: AppToolContext['engine'], o: { disabledTools?: string[]; evolve?: boolean } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-preview-'));
     dirs.push(root);
     vi.spyOn(os, 'homedir').mockReturnValue(root);
@@ -56,7 +57,7 @@ describe('mainPromptPreview', () => {
     const subagents = { delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } } };
     const disabledAgents = ['verify'];
     const delegateBackends = { claude: { id: 'claude', available: () => true } };
-    const config = { ...(engine === 'claude' ? {} : { engine }), model: 'sonnet', effort: 'medium', permissionMode: o.permissionMode } as const;
+    const config = { ...(engine === 'claude' ? {} : { engine }), model: 'sonnet', effort: 'medium', permissionMode: 'auto' } as const;
     const decisionStore = new DecisionStore(root);
     const evolve = { enabled: o.evolve ?? false };
     const sessionStore = testSessionStore();
@@ -82,26 +83,30 @@ describe('mainPromptPreview', () => {
     return {
       root, cwd,
       resolve: () => tools.resources.resolve(request),
+      // 预览只含公共段；宿主在末尾单独追加会话私有路径，全文仍须精确匹配。
+      expectedPrompt: (segments: PromptSegment[]) => {
+        const common = joinPromptSegments(segments);
+        expect(common).not.toContain('【本会话纪要】');
+        const file = path.join(cwd, '.cosyee', 'notes', 'test', 'notes.md').replace(/\\/g, '/');
+        return `${common}\n\n${notesLocation(file)}`;
+      },
       preview: () => mainPromptPreview({ appPromptParts: id => manager.appPromptParts(id) }, 'test').segments,
     };
   }
 
-  it.each([false, true])('Claude 停用 EnterPlanMode %s 时，预览与实际提示词、停用清单一致', async disabled => {
-    const { resolve, preview } = fixture('claude', { disabledTools: disabled ? ['EnterPlanMode'] : [] });
+  it('Claude 预览与实际提示词、停用清单一致', async () => {
+    const { resolve, preview, expectedPrompt } = fixture('claude');
     const actual = await resolve();
     expect(actual.resources.tools.disable).toEqual(expect.arrayContaining([...NATIVE_SUBAGENT_TOOLS]));
-    expect(actual.resources.tools.disable!.includes('EnterPlanMode')).toBe(disabled);
     const segments = preview();
     expect(segments.filter(s => s.id === 'main:delegate')).toHaveLength(1);
-    expect(actual.systemPrompt!.includes('计划模式：')).toBe(!disabled);
-    expect(actual.systemPrompt).toBe(joinPromptSegments(segments));
+    expect(actual.systemPrompt).toBe(expectedPrompt(segments));
   });
 
-  it.each(['auto', 'plan', undefined] as const)('agy 权限为 %s 时预览与实际提示词一致', async permissionMode => {
-    const { resolve, preview } = fixture('agy', { permissionMode });
+  it('agy 预览与实际提示词一致', async () => {
+    const { resolve, preview, expectedPrompt } = fixture('agy');
     const { systemPrompt } = await resolve();
-    expect(systemPrompt!.includes('计划模式：')).toBe(permissionMode === 'plan');
-    expect(systemPrompt).toBe(joinPromptSegments(preview()));
+    expect(systemPrompt).toBe(expectedPrompt(preview()));
   });
 
   it.each([true, false])('自我优化开关为 %s 时，各引擎的预览和实际提示词同时带或不带【问题上报】', async evolve => {
@@ -114,7 +119,7 @@ describe('mainPromptPreview', () => {
   });
 
   it.each(['pi', 'codex', 'agy'] as const)('%s 预览与新引擎实际要发的应用段一致', async engine => {
-    const { resolve, preview } = fixture(engine);
+    const { resolve, preview, expectedPrompt } = fixture(engine);
     const scan = vi.spyOn(fs, 'readdirSync');
     const segments = preview();
     expect(scan.mock.calls.map(([dir]) => path.basename(String(dir)))).not.toContain('agents');
@@ -124,25 +129,25 @@ describe('mainPromptPreview', () => {
     expect(last.text).toContain('preview-sample 测试技能');
     expect(last.text).toContain('preview-global 全局技能');
     expect(last.text).not.toMatch(/preview-native|preview-legacy|preview-unset/);
-    expect(segments.find(s => s.id === 'main:work')!.text.includes('计划模式：')).toBe(engine !== 'agy');
+    expect(joinPromptSegments(segments)).not.toMatch(/PlanMode|计划模式|方案卡/);
     expect(segments.some(s => s.id === 'main:report')).toBe(false);
     const guidance = segments.find(s => s.id === 'main:delegate')!.text;
     expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
     expect(guidance).toContain('深度调研必须委派');
     expect(guidance).not.toContain('verify');
     const { systemPrompt } = await resolve();
-    expect(systemPrompt).toBe(joinPromptSegments(preview()));
+    expect(systemPrompt).toBe(expectedPrompt(preview()));
   });
 
   it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只有不会自己读 CLAUDE.md 的 Codex 和 Pi 由宿主附上用户与项目指令，且预览与实际一致', async engine => {
-    const { root, cwd, resolve, preview } = fixture(engine);
+    const { root, cwd, resolve, preview, expectedPrompt } = fixture(engine);
     fs.mkdirSync(path.join(cwd, '.claude'), { recursive: true });
     fs.writeFileSync(path.join(root, 'CLAUDE.md'), '用户指令');
     fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), '项目指令');
     fs.writeFileSync(path.join(cwd, '.claude', 'CLAUDE.md'), '项目补充');
     const { systemPrompt } = await resolve();
     const segments = preview();
-    expect(systemPrompt).toBe(joinPromptSegments(segments));
+    expect(systemPrompt).toBe(expectedPrompt(segments));
     const includesClaudeMd = engine === 'codex' || engine === 'pi';
     for (const marker of ['用户指令', '项目指令', '项目补充']) {
       expect(systemPrompt!.includes(marker)).toBe(includesClaudeMd);
@@ -150,16 +155,15 @@ describe('mainPromptPreview', () => {
   });
 
   it.each(['claude', 'codex'] as const)('%s 停用 confirm_intent 或 record_decision 时，预览与实际提示词同步关闭意图工具段', async engine => {
-    const { resolve, preview } = fixture(engine, { disabledTools: ['mcp__cosyee__confirm_intent'] });
+    const { resolve, preview, expectedPrompt } = fixture(engine, { disabledTools: ['mcp__cosyee__confirm_intent'] });
     const { systemPrompt } = await resolve();
     const segments = preview();
-    expect(systemPrompt).toBe(joinPromptSegments(segments));
+    expect(systemPrompt).toBe(expectedPrompt(segments));
     expect(systemPrompt!.includes('confirm_intent')).toBe(false);
   });
 
   it('segments 与 appPromptParts 逐段一致，并按段附 target', () => {
     const raw: PromptSegment[] = assembleMainPrompt({
-      planMode: true,
       intentTools: true,
       delegate: { enabled: new Set(['research', 'verify', 'implement']), template: FACTORY_TEXTS['prompts/guidance.md']! },
       global: '【用户偏好】\n- 回答简明',

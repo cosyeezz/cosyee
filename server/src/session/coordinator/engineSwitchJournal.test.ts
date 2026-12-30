@@ -77,7 +77,7 @@ it('试开核对强度与 ultracode，缺省等于默认值，忽略权限', () 
   for (const patch of [{ effort: 'low' }, { effort: 'default', ultracode: true }]) {
     expect(() => journal.advance(probing, 'success', 11, { proof: { ...proof, ...patch } })).toThrow(/试开/);
   }
-  const stopping = journal.advance(probing, 'success', 12, { proof: { ...proof, effort: undefined!, ultracode: false, permissionMode: 'plan' } });
+  const stopping = journal.advance(probing, 'success', 12, { proof: { ...proof, effort: undefined!, ultracode: false, permissionMode: 'auto' } });
   expect(journal.advance(stopping, 'success', 13).phase).toBe('ready');
 });
 

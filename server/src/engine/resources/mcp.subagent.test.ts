@@ -111,7 +111,7 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
     const compact = vi.fn();
     const release = register({ engine: 'claude', accountId: 'one', onNativeId: vi.fn(), intent, requestCompaction: compact,
       init: { cwd: root, sessionId, isNew: true, account: { id: 'one', dir: root }, decisions,
-        config: { model: 'fake', effort: 'medium', permissionMode: 'plan' },
+        config: { model: 'fake', effort: 'medium', permissionMode: 'auto' },
         hooks: { onEvent: vi.fn(), onSettings: vi.fn(), onStatus: vi.fn(), onTurnEnd: vi.fn(), onExit: vi.fn(), onDecisions: vi.fn() } } });
     const resolved = await resources.resolve(testResourceRequest({ type: 'claude', accountId: 'one', cwd: root, sessionId, kind: 'chat', ephemeral: false, unattended: false }));
     const cli = new FakeClaude(root);

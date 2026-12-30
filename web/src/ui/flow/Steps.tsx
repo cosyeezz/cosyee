@@ -154,7 +154,7 @@ function AskBody({ step, output, turnActive }: { step: ToolStep; output: string;
   );
 }
 
-/** confirm_intent / ExitPlanMode 流内块：待处理始终展开并流光；已处理时最后一轮展开、非最后一轮默认折叠 */
+/** confirm_intent 流内块：待处理始终展开并流光；已处理时最后一轮展开、非最后一轮默认折叠 */
 const PromptStepBlock = memo(function PromptStepBlock({
   step,
   turnActive,
@@ -169,11 +169,9 @@ const PromptStepBlock = memo(function PromptStepBlock({
   const flowMeta = useFlowMeta();
   const resolved = resolvePromptStep(step, {
     pendingPrompts: flowMeta.pendingPrompts,
-    planHandoffs: flowMeta.planHandoffs,
-    planBrief: flowMeta.planBrief,
     turnActive,
   });
-  const pending = resolved.kind === 'intent' && resolved.status === 'pending';
+  const pending = resolved.status === 'pending';
   const [userFolded, setUserFolded] = useState<boolean | null>(reveal ? false : null);
   useLayoutEffect(() => {
     if (reveal?.id === step.id) setUserFolded(false);
@@ -186,7 +184,6 @@ const PromptStepBlock = memo(function PromptStepBlock({
       status={resolved.status}
       text={resolved.text}
       note={resolved.note}
-      planFilePath={resolved.planFilePath}
       folded={folded}
       onToggle={toggle}
       toolUseId={step.id}

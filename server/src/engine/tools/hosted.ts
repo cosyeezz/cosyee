@@ -37,7 +37,7 @@ export function hostedDefinition(spec: CosyeeToolSpec): ToolDefinition {
 }
 
 /**
- * 按启动时允许的最大集合注册。实时权限、计划模式和调用角色在每次执行时另行检查。
+ * 按启动时允许的最大集合注册。实时权限和调用角色在每次执行时另行检查。
  * 注册结果只给驱动。没有上下文回执时不据此推断模型是否已看到定义。
  */
 export function hostRegistrations(

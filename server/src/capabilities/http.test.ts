@@ -25,7 +25,7 @@ async function fixture() {
   disposal.push(async()=>capabilities.close());
   const session=capabilities.open({
     current:()=>({project,account:'A',environment:'fixture',engine:'pi',session:id}),home,
-    active:()=>true,plan:()=>false,allowed:()=>true,modes:()=>({}),native:()=>[],
+    active:()=>true,allowed:()=>true,modes:()=>({}),native:()=>[],
   });
   session.offer([{name:'vault_search',description:'查找凭据',inputSchema:{type:'object'}}]);
   const manager={capabilities,capabilitySession:()=>session,knownCwd:(q:string)=>q===id?project:null};
@@ -149,7 +149,7 @@ it.each(['{broken','{}','{"endpoints":[],"defaults":{},"status":null}'])(
       expect(()=>isolated.decisions.configure([],{},view.revision)).toThrow();
       const session=isolated.open({
         current:()=>({project,account:'B',environment:'fixture',engine:'pi',session:id}),home,
-        active:()=>true,plan:()=>false,allowed:()=>true,modes:()=>({}),native:()=>[],
+        active:()=>true,allowed:()=>true,modes:()=>({}),native:()=>[],
       });
       session.offer([{name:'record_decision',description:'记录纪要',inputSchema:{}}]);
       expect((await session.search({query:'记录纪要'}))).toMatchObject({method:'bm25',hits:[{name:'record_decision'}]});

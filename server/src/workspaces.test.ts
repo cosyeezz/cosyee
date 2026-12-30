@@ -149,51 +149,26 @@ describe('video 设置校验与持久化', () => {
     expect(store.sessionOriginOf('new-2000')).toEqual({ sessionId: 'handoff', kind: 'handoff' });
   });
 
-  it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'live'])('%s 会话删除标记与待审计划独立往返 JSON', id => {
+  it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'live'])('%s 会话删除标记往返 JSON', id => {
     const state = sanitize({});
     expect(state.deleted[id]).toBeUndefined();
-    expect(state.plans[id]).toBeUndefined();
     state.deleted[id] = { cwd: tmp, title: 'x', deletedAt: 1 };
-    state.plans[id] = [{ promptId: 'p', status: 'pending', at: 1 }];
     const restored = sanitize(JSON.parse(JSON.stringify(state)));
     expect(Object.hasOwn(restored.deleted, id)).toBe(true);
-    expect(Object.hasOwn(restored.plans, id)).toBe(true);
     expect(restored.deleted[id]).toEqual(state.deleted[id]);
-    expect(restored.plans[id]).toEqual(state.plans[id]);
   });
 
-  it('plans 与 planOrigins 校验清洗、单会话 20 条上限与软删除保留', async () => {
+  it('忽略旧计划记录，保留合法交接来源并清理软删除置顶', async () => {
     const file = path.join(tmp, 'state-plans.json');
     const sid = '11111111-1111-4111-8111-111111111111';
     const newId = '22222222-2222-4222-8222-222222222222';
     const delId = '33333333-3333-4333-8333-333333333333';
-    const many = Array.from({ length: 25 }, (_, i) => ({
-      promptId: `p${i + 1}`,
-      toolUseId: `tu_${i + 1}`,
-      status: i % 2 === 0 ? 'approved' : 'dropped',
-      at: 1000 + i,
-    }));
 
     fs.writeFileSync(
       file,
       JSON.stringify({
-        plans: {
-          [sid]: [
-            ...many,
-            { promptId: '', status: 'pending', at: 1 }, // 空 promptId 丢弃
-            { promptId: 'bad_status', status: 'unknown', at: 2 }, // 非法状态丢弃
-            { promptId: 'h1', toolUseId: 'tu_h', status: 'handoff', at: 3000, handoffTo: newId },
-            { promptId: 'h2', status: 'handoff', at: 3001, handoffTo: '../evil' }, // 非法 handoffTo 被剥掉
-          ],
-          '../bad-sid': [{ promptId: 'x', status: 'pending', at: 1 }],
-          [delId]: [{ promptId: 'pd1', toolUseId: 'tu_d', status: 'approved', at: 500 }],
-        },
-        planOrigins: {
-          [newId]: { sessionId: sid, toolUseId: 'tu_h' },
-          [sid]: { sessionId: sid }, // 自环丢弃
-          '../evil': { sessionId: sid }, // 非法 key 丢弃
-          [delId]: { sessionId: sid, toolUseId: 'tu_d' },
-        },
+        plans: { [sid]: [{ promptId: 'h1', status: 'pending', at: 1 }] },
+        planOrigins: { [newId]: { sessionId: sid, toolUseId: 'tu_h' } },
         handoffOrigins: {
           [newId]: { sessionId: sid },
           [sid]: { sessionId: sid },
@@ -210,34 +185,17 @@ describe('video 设置校验与持久化', () => {
     );
 
     const store = openStore(file);
-    // 超过 20 条保留末尾 20 条（many 25 条 + h1 + h2 = 27 条合法，保留最后 20 条）
-    expect(store.state.plans[sid]).toHaveLength(20);
-    expect(store.state.plans[sid][0]?.promptId).toBe('p8');
-    expect(store.state.plans[sid][18]).toEqual({
-      promptId: 'h1',
-      toolUseId: 'tu_h',
-      status: 'handoff',
-      at: 3000,
-      handoffTo: newId,
-    });
-    expect(store.state.plans[sid][19]).toEqual({
-      promptId: 'h2',
-      status: 'handoff',
-      at: 3001,
-    });
-    expect(store.state.plans['../bad-sid']).toBeUndefined();
-
-    // planOrigins 合法保留、自环与非法 key 丢弃
-    expect(store.state.planOrigins).toEqual({
-      [newId]: { sessionId: sid, toolUseId: 'tu_h' },
-      [delId]: { sessionId: sid, toolUseId: 'tu_d' },
-    });
+    expect(store.state).not.toHaveProperty('plans');
+    expect(store.state).not.toHaveProperty('planOrigins');
 
     expect(store.state.handoffOrigins).toEqual({ [newId]: { sessionId: sid } });
 
-    // 软删除清 pinned 但不删 plans / planOrigins
     expect(store.state.pinned[delId]).toBeUndefined();
-    expect(store.state.plans[delId]).toEqual([{ promptId: 'pd1', toolUseId: 'tu_d', status: 'approved', at: 500 }]);
+    store.save();
+    await store.idle();
+    const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
+    expect(disk).not.toHaveProperty('plans');
+    expect(disk).not.toHaveProperty('planOrigins');
   });
 
   it('sessionPeers 与 collab 设置校验清洗、持久化、内容不变不写盘、永久删除时清理', async () => {
@@ -471,7 +429,7 @@ describe('账号级委派并发上限清洗与存储', () => {
     ).toBeNull();
   });
 
-  it('StateStore.inheritStageOrigins：按 planOrigins / handoffOrigins / sendOrigins 链式补登记并落盘', async () => {
+  it('StateStore.inheritStageOrigins：按 handoffOrigins / sendOrigins 链式补登记并落盘', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-stage-origins-'));
     try {
       const file = path.join(dir, 'state-stage-origins.json');
@@ -486,8 +444,7 @@ describe('账号级委派并发上限清洗与存储', () => {
         file,
         JSON.stringify({
           skillOptSessions: { [a]: mark },
-          planOrigins: { [b]: { sessionId: a } },
-          handoffOrigins: { [c]: { sessionId: b } },
+          handoffOrigins: { [c]: { sessionId: b }, [b]: { sessionId: a } },
           sendOrigins: { [d]: { sessionId: c }, [e]: { sessionId: other } },
         }),
       );
@@ -710,7 +667,8 @@ describe('Pi 动态思考强度状态清洗与恢复', () => {
       expect(store.state.engineConfigs?.['codex:acc2']).toMatchObject({ effort: 'persistent' });
       expect(store.state.engineConfigs?.['codex:acc3']).toBeUndefined();
       expect(store.state.engineConfigs?.['agy:acc1']).toBeUndefined();
-      expect(store.state.sessionConfigs[sid]).toMatchObject({ engine: 'pi', effort: 'minimal', permissionMode: 'plan' });
+      expect(store.state.sessionConfigs[sid]).toMatchObject({ engine: 'pi', effort: 'minimal' });
+      expect(store.state.sessionConfigs[sid]).not.toHaveProperty('permissionMode');
       expect(store.state.sessionConfigs[sid2]).toBeUndefined();
       expect(store.state.sessionConfigs['33333333-3333-4333-8333-333333333333']).toMatchObject({ engine: 'codex', effort: 'none' });
       expect(store.state.sessionConfigs['44444444-4444-4444-8444-444444444444']).toBeUndefined();

@@ -1,19 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { DELEGATE_TOOL_NAME } from './delegate/mcp.js';
 import { changeNotice, stateNote, type Announced } from './claude/notices.js';
-import { PLAN_APPROVED_NOTE } from './engine/shared/planReply.js';
 
 const base = (over: Partial<Announced> = {}): Announced => ({
   deny: [],
   disabledAgents: [],
   ...over,
-});
-
-describe('PLAN_APPROVED_NOTE', () => {
-  it('内容准确且不含品牌名', () => {
-    expect(PLAN_APPROVED_NOTE).toBe('The plan was approved. Permission mode is now auto: you can edit files and run commands.');
-    expect(PLAN_APPROVED_NOTE.toLowerCase()).not.toContain('cosyee');
-  });
 });
 
 describe('changeNotice', () => {

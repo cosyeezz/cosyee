@@ -73,7 +73,7 @@ export class Configuration {
       else fields.ultracode = bad('ultracode 不合法');
     }
     if (patch.permissionMode !== undefined) {
-      if (patch.permissionMode === 'auto' || patch.permissionMode === 'plan') valid.permissionMode = patch.permissionMode;
+      if (patch.permissionMode === 'auto') valid.permissionMode = patch.permissionMode;
       else fields.permissionMode = bad('permissionMode 不合法');
     }
     if (Object.keys(valid).length) {

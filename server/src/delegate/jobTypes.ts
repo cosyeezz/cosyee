@@ -75,7 +75,7 @@ export interface DelegateCtx {
   /** 主会话当前的 Claude 账号（Claude 委派新会话沿用） */
   account?: { id: string; dir: string | null };
   agents: AgentScope;
-  /** 计划模式（只读）：只允许运行内置 Explore / Plan */
+  /** 委派授权的只读约束 */
   readOnly?: boolean;
 }
 

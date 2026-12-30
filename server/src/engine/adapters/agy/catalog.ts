@@ -30,9 +30,9 @@ const AGY_NATIVE_META: Record<string, StaticToolMeta> = {
   send_message: { description: 'CLI 原生代理间消息（由 Cosyee 委派接管，已封禁）', source: 'native' },
   swarm: { description: 'CLI 原生多代理协作（由 Cosyee 委派接管，已封禁）', source: 'native' },
   run_workflow: { description: 'CLI 原生工作流编排（由 Cosyee 委派接管，已封禁）', source: 'native' },
-  enter_plan_mode: { description: 'CLI 原生计划模式入口（由 Cosyee 计划模式接管，已封禁）', source: 'native' },
-  exit_plan_mode: { description: 'CLI 原生计划模式退出（由 Cosyee 计划模式接管，已封禁）', source: 'native' },
-  submit_plan: { description: 'CLI 原生计划提交（由 Cosyee 计划模式接管，已封禁）', source: 'native' },
+  enter_plan_mode: { description: 'CLI 原生计划模式入口（已封禁）', source: 'native' },
+  exit_plan_mode: { description: 'CLI 原生计划模式退出（已封禁）', source: 'native' },
+  submit_plan: { description: 'CLI 原生计划提交（已封禁）', source: 'native' },
 };
 
 const AGY_STATIC_VISIBLE: readonly string[] = [
@@ -57,7 +57,6 @@ export const agyCatalog = {
 
 export const agyPrompt = {
   prefix: 'mcp_cosyee_',
-  planByPermission: true,
   agentRestriction: '不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp_cosyee_delegate。',
   delegatePreview: (text: string) => ({
     id: 'sub:backend', title: '后端前置（Antigravity）', text,

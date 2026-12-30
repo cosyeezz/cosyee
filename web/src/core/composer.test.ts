@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest';
-import { appendHandoff } from '@cosyee/shared';
 import {
   expandLabels, guessKind, itemKind, labelChips, needsMentionSpace, parseUserText, serialize, splitMentions, toAttachments, trimSegments, type Segment,
 } from './composer';
@@ -80,11 +79,6 @@ describe('trimSegments', () => {
 });
 
 describe('parseUserText', () => {
-  it('去掉附在末尾的计划交接要求', () => {
-    const r = parseUserText(appendHandoff('规划 @"C:\a.ts"'));
-    expect(r.userText).toBe('规划 file1');
-    expect(r.attachments).toHaveLength(1);
-  });
   it('Windows 路径含空格', () => {
     const r = parseUserText('看 @"C:\\Users\\Some One\\My Docs\\a b.ts" 这个');
     expect(r.userText).toBe('看 file1 这个');

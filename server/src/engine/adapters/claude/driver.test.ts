@@ -3,7 +3,6 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { HANDOFF_BLOCK } from '@cosyee/shared';
 import { Scheduler } from '../../../scheduler/index.js';
 import type { RunnerInit } from '../../../claude/runnerTypes.js';
 import { classifyStop } from '../../../stops.js';
@@ -434,7 +433,7 @@ it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上�
   const calls: { op: string; payload: Json; sessionId?: string }[] = [];
   ctx.host.call = vi.fn(async (op: string, payload: unknown, o?: { sessionId?: string }) => {
     calls.push({ op, payload: payload as Json, sessionId: o?.sessionId });
-    return (payload as { phase: string }).phase === 'before' ? '压缩前清单' : '委派与计划提醒';
+    return (payload as { phase: string }).phase === 'before' ? '压缩前清单' : '委派提醒';
   });
   spec.native = { kind: 'claude', id: spec.sessionId };
   const session = await start();
@@ -455,7 +454,7 @@ it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上�
   await ready('pre1');
   expect(reply('pre1')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
   expect(calls[0]).toEqual({ op: 'compactContext',
-    payload: { phase: 'before', planMode: false }, sessionId: spec.sessionId });
+    payload: { phase: 'before' }, sessionId: spec.sessionId });
 
   hook('prompt1', 'prompt-context', { hook_event_name: 'UserPromptSubmit' });
   expect(reply('prompt1')).toEqual({ hookSpecificOutput: {
@@ -480,13 +479,12 @@ it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上�
   expect(reply('tool2')).toEqual({ hookSpecificOutput: {
     hookEventName: 'PostToolUse', additionalContext: '压缩前清单' } });
 
-  await session.plan!(true);
   hook('post1', 'after-compact', { hook_event_name: 'SessionStart', source: 'compact' });
   await ready('post1');
   expect(calls.at(-1)).toEqual({ op: 'compactContext',
-    payload: { phase: 'after', planMode: true }, sessionId: spec.sessionId });
+    payload: { phase: 'after' }, sessionId: spec.sessionId });
   expect(reply('post1')).toEqual({ hookSpecificOutput: {
-    hookEventName: 'SessionStart', additionalContext: `委派与计划提醒\n\n${HANDOFF_BLOCK}` } });
+    hookEventName: 'SessionStart', additionalContext: '委派提醒' } });
 });
 
 it('压缩钩子宿主失败时放行且不伪装提醒', async () => {
@@ -715,7 +713,7 @@ it('模型或思考强度不支持时拒绝启动并清理进程', async () => {
   expect(cli.requests).toEqual([]);
 });
 
-it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值守仍移除问答与计划', async () => {
+it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值守移除问答，原生计划工具始终禁用', async () => {
   const modelTools = async (tools: DriverStart['resources']['tools'], unattended = false) => {
     const session = await driver.start(testDriverStart('claude', { ...spec, spec: undefined, sessionId: crypto.randomUUID(), unattended,
       resources: { ...spec.resources, tools } }), () => {});
@@ -731,9 +729,10 @@ it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值�
   const only = await modelTools({ only: ['Read'] });
   expect(only).toContain('Read');
   expect(only).not.toContain('Write');
-  expect(await modelTools({})).toEqual(expect.arrayContaining([
-    'AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode',
-  ]));
+  const interactive = await modelTools({});
+  expect(interactive).toContain('AskUserQuestion');
+  expect(interactive).not.toContain('EnterPlanMode');
+  expect(interactive).not.toContain('ExitPlanMode');
   const unattended = await modelTools({}, true);
   for (const name of ['AskUserQuestion', 'EnterPlanMode', 'ExitPlanMode']) {
     expect(unattended).not.toContain(name);

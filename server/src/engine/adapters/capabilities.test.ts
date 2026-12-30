@@ -67,13 +67,13 @@ it('七家工厂输出完整能力并保持顺序，登录按注入条件声明�
     });
     const loginIds = login ? ['login'] : [];
     const expected = {
-      claude: [...base, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'subagents'],
-      agy: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login'],
-      codex: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'plan', 'effort', 'quota', 'login', 'rewind'],
-      pi: [...base, 'compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'plan', 'effort', ...loginIds],
-      codebuddy: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background'],
-      dsh: [...base, 'compact', 'ask', 'plan', 'effort', ...loginIds, 'background'],
-      kirocli: [...base, 'compact', 'ask', 'plan', ...loginIds, 'background'],
+      claude: [...base, 'steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login', 'subagents'],
+      agy: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login'],
+      codex: [...base, 'steer', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login', 'rewind'],
+      pi: [...base, 'compact', 'images', 'steer', 'rewind', 'fork', 'ask', 'effort', ...loginIds],
+      codebuddy: [...base, 'compact', 'ask', 'effort', ...loginIds, 'background'],
+      dsh: [...base, 'compact', 'ask', 'effort', ...loginIds, 'background'],
+      kirocli: [...base, 'compact', 'ask', ...loginIds, 'background'],
     };
     for (const [type, ids] of Object.entries(expected)) {
       const adapter = adapters.find(a => a.type === type)!;

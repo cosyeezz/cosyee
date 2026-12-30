@@ -34,8 +34,6 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
   it('hostBridgeTools 顺序、成员与说明逐字节锁定（进提示缓存）', () => {
     const expectedAll = [
       'Skill',
-      'EnterPlanMode',
-      'ExitPlanMode',
       'AskUserQuestion',
       'mcp__cosyee__delegate',
       'mcp__cosyee__delegate_send',
@@ -61,8 +59,6 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     const expectedDescriptions: Record<string, string> = {
       mcp__cosyee__CapabilitySearch: '按需发现可用的工具和技能',
       Skill: '加载并调用已启用的技能（Skill）指令',
-      EnterPlanMode: '切换到只读计划模式，先拟定方案再执行',
-      ExitPlanMode: '提交计划供用户审批并退出计划模式',
       AskUserQuestion: '向用户展示结构化问答卡片并等待回复',
       mcp__cosyee__delegate: '向子代理委派独立任务（支持前台等待或后台并发）',
       mcp__cosyee__delegate_send: '向运行中的委派子代理追加消息或指令',
@@ -214,8 +210,6 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     // 独立硬编码期望顺序（不从登记表派生），任意交换两项工具顺序必红
     expect(allDefs.map((d) => d.name)).toEqual([
       'Skill',
-      'EnterPlanMode',
-      'ExitPlanMode',
       'AskUserQuestion',
       'CapabilitySearch',
       'delegate',

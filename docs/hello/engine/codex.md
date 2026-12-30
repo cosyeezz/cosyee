@@ -18,7 +18,7 @@ paths:
 - 交接设置按 codex:<账号 ID> 保存。Claude 仍读写原账号键，避免 default 互相覆盖。
 - Manager 通过 CodexAccounts 绑定账号，按账号缓存 model/list，额度读取 `account/rateLimits/read`（迟到或缺少账号代次时不更新当前额度）。换号复用 migrateSession 复制 rollout，恢复失败回滚绑定。工具监控上报 codex。
 - 模型档位：`parseCodexModels` / `CodexPool` 过滤隐藏模型，`efforts` 取 `CODEX_EFFORTS` 与模型支持项交集并带 `defaultEffort`；主会话与委派按当前账号模型列表解析强度，支持值保留，选择默认时用当前模型实际默认值，不支持回退该默认，未知模型保留显式值且不下发 `'default'` 占位（`engine/adapters/codex/driver.ts`、`engine/adapters/codex/pool.ts`）。
-- 桥按裸名注册，Codex 为工具加 `mcp__cosyee__` 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（`engine/adapters/codex/driver.ts`）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空、计划只读和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
+- 桥按裸名注册，Codex 为工具加 `mcp__cosyee__` 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（`engine/adapters/codex/driver.ts`）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
 - 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前取消，置挂起标记保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（`engine/adapters/codex/driver.ts`）。
 - 用量与 Agy 共用 firstThreshold。宿主把手动和工具请求转为 /compact，若带非空重点则先经 thread/inject_items 注入 developer 消息，再发 thread/compact/start（不额外起模型轮次）；空重点跳过注入。注入失败时不触发压缩并按压缩失败收尾。只在对应压缩轮 completed、无错误且未中断时写边界、清用量并排入一次纪要。
@@ -41,4 +41,4 @@ paths:
 ## 实测
 
 - 2026-12-12 真机按 engineOnboarding 的 alignment.md 逐行跑完，33 行中 28 行通过；历史回收、跨账号换号、额度耗尽为部分通过，思考流未出现，AskUserQuestion 因全局工具配置禁用未测。卡片阻塞 132 秒后仍拿到答复；压缩后纪要只注入一次；重启后中断轮收到续跑提示，空闲会话不误发。
-- 卡片回复文案在 `engine/shared/planReply.ts` 的 `formatCardReply`，意图确认与 record_decision 的工具结果在 `engine/host/appTools.ts`，文案与 cc 一致。
+- 提问卡片回复由 `formatCardReply` 格式化，意图确认与 record_decision 的工具结果在 `engine/host/appTools.ts`，文案与 cc 一致。

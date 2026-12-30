@@ -42,7 +42,6 @@ export abstract class Session implements DriverSession, Listener {
     this.model = spec.model ?? '';
     this.effort = spec.effort;
     this.bridge = new Bridge(type, ctx, spec, emit);
-    this.bridge.mode = on => this.plan(on);
     this.frames = new CcShaper({ source: type, model: this.model, sessionId: spec.sessionId, cwd: spec.cwd });
   }
 
@@ -58,13 +57,6 @@ export abstract class Session implements DriverSession, Listener {
   abstract compact(o: DriverCompactOptions): Promise<void>;
   protected abstract cancel(): void;
   protected abstract release(force: boolean): Promise<void>;
-
-  async plan(on: boolean) {
-    this.bridge.readOnly = on;
-    const mode = on ? 'plan' : 'auto';
-    this.frame({ type: 'mode', mode });
-    this.emit({ kind: 'settings', data: { permissionMode: mode } });
-  }
 
   async context() { return this.contextValue; }
   async inventory(): Promise<DriverInventory> {
@@ -86,7 +78,7 @@ export abstract class Session implements DriverSession, Listener {
       try {
         validate(this.type, p.resources, this.sessionSpec.persistence === 'ephemeral');
         this.bridge.update(p.resources);
-        // 放开只读后按会话属性决定是否需要重启生效新工具。
+        // 按会话属性决定是否需要重启生效新工具。
         const restart = Boolean(this.sessionSpec.launch.restartOnNewTools) && this.bridge.hasNewBootTools();
         fields.tools = { effective: 'next-start', enforced: !restart };
         fields.skills = fields.mcp = { effective: 'next-start' };

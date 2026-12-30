@@ -17,7 +17,7 @@ export type DefinitionIdentity = Pick<CapabilityDefinition,'kind'|'name'|'origin
 export type AccessRule = {
   id: string; version: string; mode: CapabilityMode; name: string; kind: CapabilityKind;
   permission: CapabilityAccess; allowed: boolean; route: CapabilityRoute;
-  conflict?: boolean; plan?: boolean;
+  conflict?: boolean;
 };
 export const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export function scopeKey(s: Binding) {
@@ -44,7 +44,6 @@ export function accessTo(item: AccessRule, intent: 'summary'|'search'|'load'|'ex
   if (item.mode==='disabled') return 'disabled';
   if (!item.allowed) return 'policy';
   if (item.conflict) return 'collision';
-  if (item.plan && item.permission==='write') return 'plan';
   if (item.route==='unmanaged') return 'uncontrolled';
   if (item.mode==='manual' && (intent==='summary'||intent==='search'||!grant?.permits(item,scope))) return 'manual';
   return;
@@ -120,7 +119,7 @@ export class CapabilityGrant {
       unique.set(key,unique.has(key)?null:item);
     }
     for(const item of unique.values())if(item && item.allowed && item.mode!=='disabled' && !item.conflict &&
-      item.route!=='unmanaged' && !(item.plan && item.permission==='write')) this.tokens.set(item.id,item.version);
+      item.route!=='unmanaged') this.tokens.set(item.id,item.version);
   }
   permits(rule:AccessRule,s:Binding){
     return !this.closed && this.owner===digest([scopeKey(s),s.session]) && this.tokens.get(rule.id)===rule.version;

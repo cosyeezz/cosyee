@@ -5,17 +5,16 @@ import { fault, notSent, toEngineError, type DriverAccount, type DriverCompactOp
 import { locate, rpcError, Slots, type Cli, type Json, type Rpc } from '../codex/common/rpc.js';
 import { inventory, nativeTools, validate, type Emit } from '../codex/common/resources.js';
 import { Session, type Limits, type Prompt } from '../codex/common/session.js';
-import { agyAgentForSpec, agyMcpServers, agyReadOnlyTools, ensureAgentFile, AGY_MCP_META_TOOLS, type AgyAgent } from './agents.js';
+import { agyAgentForSpec, agyMcpServers, ensureAgentFile, AGY_MCP_META_TOOLS, type AgyAgent } from './agents.js';
 import { replayOldSession, summarizeText, summaryPrompt } from './compact.js';
 import {
   agyFallbackError, agyLogFallback, agyLogFault, agyLogUnknown, agyModelNotReady, agyModelNotReadyPrefix,
   agyUnknownComponentError, blocks, catalog, cleanupAgyLog, fallbackRace, initialize, levels, load, quota,
   responseError, spawnAgy, split, watchAgyFallback,
 } from './protocol.js';
-import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
 import { AgyTasks, taskDir } from './background.js';
-import { externalTool, permit, prepare, register, shapeInput } from './hooks.js';
+import { permit, prepare, register, shapeInput } from './hooks.js';
 import { AgyUsage, turnUsageOf } from './usage.js';
 
 export interface AgyOptions {
@@ -67,7 +66,6 @@ export class AgySession extends Session {
   private drop?: { before: number; used: number; size: number | null };
   private tasks?: AgyTasks;
   private autoMode = 'auto';
-  private readOnlyTools = new Map<string, Promise<Set<string>>>();
 
   constructor(ctx: DriverContext, spec: DriverStart, emit: Emit, private opts: AgyOptions, private cleanup: () => void,
     private onNative?: (oldId: string | undefined, newId: string | undefined) => void) {
@@ -116,28 +114,7 @@ export class AgySession extends Session {
     if (!active() || this.sessionSpec.persistence === 'ephemeral' || this.sessionSpec.launch.textOnly) return false;
     const isTask = this.sessionSpec.launch.nativeToolSet === 'task';
     const allow = this.opts.delegateAllow ?? (isTask ? this.agent?.tools : undefined);
-    const verdict = permit(this.bridge, isTask, name, args, allow);
-    if (verdict !== PLAN_MCP_DENIED) return verdict;
-    const readOnly = await this.declaredReadOnly(externalTool(name, args)!);
-    return active() && (readOnly || !this.bridge.readOnly || verdict);
-  }
-
-  /** 钩子整体限时 4 秒，查不到、归属不明或来不及都不放行；失败不记，下次再查。 */
-  private async declaredReadOnly(target: { server?: string; tool?: string; direct?: string }) {
-    const servers = this.spec.resources.mcp.filter(s => target.direct
-      ? target.direct.startsWith('mcp_' + s.name + '_') : s.name === target.server);
-    if (servers.length !== 1) return false;
-    const s = servers[0]!;
-    const toolName = target.direct ? target.direct.slice(('mcp_' + s.name + '_').length) : target.tool;
-    if (!toolName) return false;
-    let tools = this.readOnlyTools.get(s.name);
-    if (!tools) {
-      this.readOnlyTools.set(s.name, tools = agyReadOnlyTools(this.ctx, s));
-      tools.catch(() => this.readOnlyTools.delete(s.name));
-    }
-    const names = await Promise.race([tools.catch(() => null),
-      new Promise<null>(resolve => { setTimeout(resolve, 3000, null).unref(); })]);
-    return names?.has(toolName) === true;
+    return permit(this.bridge, isTask, name, args, allow);
   }
 
   protected override bind(id: string) {
@@ -321,11 +298,6 @@ export class AgySession extends Session {
     return this.rpc!.call('session/' + method, { sessionId: this.id, ...params }, timeout, onSettle);
   }
 
-  override async plan(on: boolean) {
-    await this.call('set_mode', { modeId: on ? 'plan' : this.autoMode });
-    await super.plan(on);
-  }
-
   private async sync(force = false) {
     const model = this.spec.model || this.model;
     const { base, effort } = split(model);
@@ -335,7 +307,7 @@ export class AgySession extends Session {
     if (level) variants.sort((a, b) => distance(a) - distance(b) || levels.indexOf(split(a).effort!) - levels.indexOf(split(b).effort!));
     const desired = level ? variants[0] ?? model :
       variants.find(id => id === this.defaults) ?? variants.find(id => id === this.current) ?? variants[0] ?? model;
-    if (force) await this.plan(this.bridge.readOnly);
+    if (force) await this.call('set_mode', { modeId: this.autoMode });
     if (!force && this.current === desired && this.effort === (split(desired).effort ?? level)) return;
     if (desired && (force || this.current !== desired)) {
       try { await this.call('set_model', { modelId: desired }); this.current = desired; }
@@ -696,10 +668,7 @@ export class AgySession extends Session {
   update(method: string, p: Json) {
     if (method !== 'session/update' || p.sessionId !== this.id) return;
     const u = p.update;
-    if (u.sessionUpdate === 'current_mode_update') {
-      void super.plan(u.currentModeId === 'plan');
-      return;
-    }
+    if (u.sessionUpdate === 'current_mode_update') return;
     if (u.sessionUpdate === 'usage_update') this.observeUsage(u);
     if (!this.turn && !this.beginSpontaneous(u)) {
       if (u.sessionUpdate === 'usage_update' && this.lastUsageId) {

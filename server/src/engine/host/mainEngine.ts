@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   applyEngineEvent, AUTO_CONTINUE_TEXT, canonicalCosyeeToolName, createEngineSessionState, MAIN_ENGINES, type CompressionProgress, type ConfigureResult,
   type ConfigureSession, type Effort, type EngineError, type EngineEvent, type EngineMessage, type EngineQueueItem,
-  type EngineSessionInfo, type PermissionMode, type PromptReply, type QueueItem,
+  type EngineSessionInfo, type PromptReply, type QueueItem,
   type MainEngineId, type RunStatus, type SessionConfig, type StopInfo,
 } from '@cosyee/shared';
 import { DRAIN_STOP_REASONS, type RunnerInit, type TurnEndInfo } from '../../claude/runnerTypes.js';
@@ -17,7 +17,6 @@ import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, stateNote, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, isNotSent, type EngineSession } from '../contract.js';
 import { SessionCards } from '../consumers/cards.js';
-import { PLAN_APPROVED_NOTE } from '../shared/planReply.js';
 import { Compaction, type CompactionRecord } from '../../session/coordinator/compaction.js';
 import { Session } from '../runtime/session.js';
 import { DeliveryLane } from '../runtime/deliveryLane.js';
@@ -28,6 +27,8 @@ import { createSessionEvolveMonitor, type MainEvolveMonitor } from './evolveMoni
 import { CodexProjection } from './projection.js';
 
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
+
+const OBSOLETE_NOTE = 'The plan was approved. Permission mode is now auto: you can edit files and run commands.';
 
 type Json = Record<string, unknown>;
 function signal() {
@@ -66,8 +67,6 @@ export interface V2MainOptions {
   compactRetryAllowed?(runner: V2MainEngine, record: CompactionRecord): boolean;
   recordAllowed?(): boolean;
   manualCompactError?(): string | undefined;
-  /** 临时权限模式变化（仅同步界面展示，不改写会话保存配置） */
-  onTemporaryMode?(permissionMode: PermissionMode): void;
   /** 只在启动时读一次的内容。运行中改了再改回来，压缩后就不必重建 */
   inputs?(): StartInputs;
   /** 可选覆盖 evolve 运行监控（缺省使用 init.evolve?.monitor） */
@@ -77,7 +76,6 @@ export interface V2MainEngine extends MainEngine {
   readonly turnId?: string;
   readonly configPending?: boolean;
   configureLive(patch: Parameters<ConfigPorts['live']>[1], current: () => boolean): ReturnType<ConfigPorts['live']>;
-  promptPermissionMode?: string;
   intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
@@ -200,16 +198,15 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   const saved = promptStore?.read(sessionId);
   // 历史批准不代表当前授权。只过滤待附送副本，不能在开轮确认时消费原记录。
-  let notes = saved?.notes.filter(note => note !== PLAN_APPROVED_NOTE) ?? [];
+  let notes = saved?.notes.filter(note => note !== OBSOLETE_NOTE) ?? [];
   const replying = new Set<string>();
   const restored = (saved?.prompts ?? []).flatMap(p => {
+    if (p.kind !== 'question') return [];
     const prompt = toPendingPrompt(p, { stale: true });
     return prompt ? [prompt] : [];
   });
   let legacy = restored;
-  // 只读不等于已处理：即使临时卡片被取消，也不能唤醒队列或自动续跑。
-  const planPending = () => legacy.some(p => p.kind === 'plan') || state.requests.some(r => r.kind === 'plan');
-  const compactPaused = () => planPending() || !!options.compactPaused?.();
+  const compactPaused = () => !!options.compactPaused?.();
   const list = () => {
     const activeCards = cards?.list() ?? [];
     if (!legacy.length) return activeCards;
@@ -282,7 +279,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const toolResult = Array.isArray(content) && content.some(part => part?.type === 'tool_result');
     const decide = () => gate.boundary({ turn: !!state.turn, closing, toolResult,
       toolRunning: (gate.reason === 'handoff' || toolResult) && toolRunning(),
-      prompt: gate.reason === 'handoff' ? !!cards?.list().length : !!state.requests.length,
+      prompt: gate.reason === 'handoff' ? !!cards?.list().length : state.requests.some(r => r.kind === 'question'),
       compacting: gate.reason === 'handoff' ? state.compaction?.phase === 'running' : compaction.active });
     let action = decide();
     if (action === 'cancel-cards') { cards?.cancel(); action = decide(); }
@@ -687,7 +684,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         }
       }
       if (typeof meta?.legacyReply === 'string' && legacy.some(p => p.id === meta.legacyReply)) {
-        legacy = legacy.filter(p => p.kind === 'plan' || p.id !== meta.legacyReply);
+        legacy = legacy.filter(p => p.id !== meta.legacyReply);
         syncCards();
       }
       if (msg.source === 'system') return;
@@ -701,7 +698,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     hooks.onEvent(data);
   }
   function syncCards() {
-    const requests = state.requests;
+    const requests = state.requests.filter(r => r.kind === 'question');
     legacy = legacy.filter(p => !requests.some(r => r.requestId === p.id));
     cards?.sync(requests);
     if (!promptStore || closing) return;
@@ -709,7 +706,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     promptStore.write(sessionId, { ...saved, prompts: [
       ...saved.prompts.filter(p => legacy.some(l => l.id === p.id)),
       ...requests.map(r => ({ id: r.requestId, kind: r.kind, toolUseId: r.toolUseId, createdAt: r.at,
-        input: r.kind === 'question' ? { questions: r.questions } : { plan: r.plan, planFilePath: r.planFilePath } })),
+        input: { questions: r.questions } })),
     ] });
   }
   function receive(event: EngineEvent) {
@@ -736,7 +733,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         oldest = 0;
         ran = true;
         swallowed = compaction.active ? swallowed : undefined;
-        if (legacy.length) { legacy = legacy.filter(p => p.kind === 'plan'); syncCards(); }
+        if (legacy.length) { legacy = []; syncCards(); }
         break;
       case 'turn.end': {
         evolveMonitor.onEvent(event);
@@ -786,7 +783,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       default: return;
     }
     if (state.settings !== prior.settings) {
-      const { model, effort, permissionMode, ultracode, ultracodeAvailable } = state.settings;
+      const { model, effort, ultracode, ultracodeAvailable } = state.settings;
       if (event.kind === 'settings') {
         const rev = event.data.revision;
         // 只有带 revision 的正式配置变更事件才能更新 config/applied；refreshSettings 无 revision，不得覆盖别名或用户所选强度。
@@ -805,20 +802,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           (event.data.ultracode !== undefined || event.data.ultracodeAvailable !== undefined))) {
         if (ultracodeAvailable === false) warnUltra('当前模型不支持超强模式');
         else if (ultracode === false) warnUltra('超强模式未生效');
-      }
-      const temporary = session instanceof Session && (
-        event.kind === 'settings' ? session.isTemporaryModeEvent(event.seq) : session.autoPermission
-      );
-      if (permissionMode) {
-        if (temporary) {
-          if (permissionMode !== prior.settings.permissionMode) (options.onTemporaryMode ?? hooks.onTemporaryMode)?.(permissionMode);
-        } else if (permissionMode !== (applied?.permissionMode ?? config.permissionMode)) {
-          config = { ...config, permissionMode };
-          if (applied) applied.permissionMode = permissionMode;
-          hooks.onMode?.(permissionMode);
-        } else if (prior.settings.permissionMode !== undefined && permissionMode !== prior.settings.permissionMode) {
-          (options.onTemporaryMode ?? hooks.onTemporaryMode)?.(permissionMode);
-        }
       }
     }
     if (state.phase !== prior.phase || state.phaseToolUseId !== prior.phaseToolUseId) {
@@ -989,7 +972,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     cancelQuery?.();
     void chain.then(async () => {
       // 已要求停下，或卡片还没人答复：等不到回合自然结束
-      try { await session?.close({ drain: !!gate?.reason && !forced && !state.requests.length }); }
+      try { await session?.close({ drain: !!gate?.reason && !forced && !state.requests.some(r => r.kind === 'question') }); }
       finally {
         if (session instanceof Session && session.renderInput === renderInput) {
           session.renderInput = undefined;
@@ -1025,9 +1008,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     return result;
   }
   async function apply(s: EngineSession, next: SessionConfig, seq = desiredSeq) {
-    if (next.permissionMode !== undefined && next.permissionMode !== 'plan' && next.permissionMode !== 'auto') {
-      throw fault('INVALID_ARGUMENT', '权限模式无效');
-    }
     const info = await s.info();
     const patch: ConfigureSession = {};
     // 首轮已由启动参数设置。记录请求值而不是回读值，避免失败后每轮重试。
@@ -1047,9 +1027,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       retry.effort = next.effort === 'default' ? null : next.effort;
     }
     if (Object.keys(retry).length) configured = await configure(s, retry);
-    const plan = next.permissionMode === 'plan';
-    const currentPlan = (applied?.permissionMode ?? state.settings.permissionMode) === 'plan';
-    if (plan !== currentPlan) await s.invoke('plan', 'set', { on: plan });
     const latest = configured ? await s.info() : info;
     const actualModel = configured?.fields.model && !configured.fields.model.error
       ? (configured.fields.model.actual ?? latest.model) : latest.model;
@@ -1064,7 +1041,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   }
   function guard(allowed: () => boolean) {
     const token = cancelled;
-    return () => !closing && !planPending() && !gate?.holding && !gate?.reason && token === cancelled && allowed();
+    return () => !closing && !gate?.holding && !gate?.reason && token === cancelled && allowed();
   }
   /**
    * 查模型的进程不归会话管，放进会话命令里就会挡住关闭和回滚。先在外面查好，apply 随后直接用驱动的缓存。
@@ -1167,7 +1144,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const delivery = options.sendStop?.();
     return run('发送', async s => {
       if (cancelled !== token) throw fault('CANCELLED', '发送已中断');
-      if (planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
       const compact = /^\/compact(?:\s+(.*))?$/s.exec(text);
       if (compact) {
         const blocked = compactBlocked();
@@ -1191,7 +1167,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (!suspended() && !compaction.active) await apply(s, next, seq);
       if (closing || cancelled !== token) throw fault('CANCELLED', '发送已中断');
       // 有消息暂扣到交接之后时，整理指令不能排在它们后面。
-      if (planPending()) throw fault('CONFLICT', '旧计划已暂停，不能继续发送');
       const result = id === headId ? await local(s).send(input, () => !suspended()) : await s.send(input);
       if (!result) throw fault('CONFLICT', '会话正忙，未发送');
       // 前一条还没结清时只排队不开轮，不会再有状态事件。
@@ -1237,7 +1212,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     get alive() { return !closing && (started || !!opening || pending > 0); },
     get holdingForRestart() { return !!gate?.holding; }, get draining() { return !!gate?.reason; },
     get turnId() { return state.turn?.turnId; },
-    get autoTurn() { return session instanceof Session && session.autoPermission; },
     get awaitingBackground() { return !!state.turn && active().some(t => t.awaited); },
     get resetPending() { return dirty; }, get compactedAt() { return compactedAt; },
     get liveChangedAt() { return liveChangedAt; }, get liveDisabled() { return liveDisabled; },
@@ -1349,8 +1323,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     holdForHandoff(messageId) {
       headId = messageId;
       parked = true;
-      return run('交接', async s => {
-        if (legacy.length) { legacy = legacy.filter(p => p.kind === 'plan'); syncCards(); }
+      return run('交接', async () => {
+        if (legacy.length) { legacy = []; syncCards(); }
       }, true);
     },
     startQuotaCompact: () => run('压缩', async s => {
@@ -1417,10 +1391,9 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     compactChoice: prompt => cards && !closing ? cards.compact(prompt) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     cancelIntent: id => cards?.cancelIntent(id) ?? false,
     reply(id: string, reply: PromptReply) {
-      if (reply.kind === 'approve' || reply.kind === 'revise') return false;
       const old = legacy.find(p => p.id === id);
       if (old && !closing) {
-        if (old.kind !== 'question' || planPending() || replying.has(id)) return false;
+        if (old.kind !== 'question' || replying.has(id)) return false;
         const text = reply.kind === 'skip' ? '跳过问题' : reply.kind === 'answer' && reply.answers && typeof reply.answers === 'object'
             && !Array.isArray(reply.answers) && Object.values(reply.answers).every(v => typeof v === 'string') ? JSON.stringify(reply.answers) : null;
         if (typeof text !== 'string' || !text.trim()) return false;
@@ -1430,7 +1403,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
             if (!cards?.accepts(id, reply) || !(await cards.reply(id, reply)).ok) throw fault('CONFLICT', '卡片已变更');
             return;
           }
-          if (planPending() || gate?.holding || gate?.reason || s.state().requests.length) throw fault('CONFLICT', '暂时无法答复旧卡片');
+          if (gate?.holding || gate?.reason || s.state().requests.some(r => r.kind === 'question')) throw fault('CONFLICT', '暂时无法答复旧卡片');
           const answer: EngineMessage = { messageId: `reply-${id}`, content: [{ type: 'text', text }], meta: { legacyReply: id } };
           if (!compaction.active) await apply(s, config);
           await s.send(answer);
@@ -1446,7 +1419,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     holdPrompt: (id, hold, manual) => cards?.hold(id, hold, manual) ?? false,
     retimePrompt: (id, seconds) => cards?.retime(id, seconds) ?? false,
     addPendingNote(note) {
-      if (note === PLAN_APPROVED_NOTE) return;
+      if (note === OBSOLETE_NOTE) return;
       if (!notes.includes(note)) notes = [...notes, note];
       promptStore?.addNote(sessionId, note);
     },
@@ -1476,15 +1449,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           ? await s.configure(patch) : { revision: 0, fields: {} };
         check();
         const fields = result.fields;
-        if (permissionMode !== undefined) {
-          try {
-            await s.invoke('plan', 'set', { on: permissionMode === 'plan' });
-            fields.permissionMode = { effective: 'now', actual: permissionMode };
-          } catch (e) {
-            fields.permissionMode = { effective: 'now', error: e instanceof EngineFault ? e.error :
-              { code: 'CONFLICT', retryable: false, message: '权限模式设置失败' } };
-          }
-        }
+        if (permissionMode === 'auto') fields.permissionMode = { effective: 'now', actual: permissionMode };
         const next = { ...config };
         if (fields.model && !fields.model.error) next.model = fields.model.actual ??= (await s.info()).model;
         if (fields.effort && !fields.effort.error) next.effort = fields.effort.actual ?? 'default';

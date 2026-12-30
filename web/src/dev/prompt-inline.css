@@ -1,4 +1,4 @@
-/* 意图确认 / 计划审批进会话流预览页布局（dev/prompt-inline.tsx，组件本身走 PromptBlock.css / PromptBar.css） */
+/* 意图确认进会话流预览页布局（dev/prompt-inline.tsx，组件本身走 PromptBlock.css / PromptBar.css） */
 .pi-page {
   display: flex;
   flex-direction: column;

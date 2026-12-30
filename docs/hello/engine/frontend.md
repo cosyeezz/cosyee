@@ -24,7 +24,7 @@ paths:
 
 以下路径相对 web/src/app。
 
-- 新会话底栏：工作空间路径已在顶栏标题下方展示，底栏不再重复显示工作空间名称——桌面并排 DraftEnginePicker + WorkspaceMenu（仅保留文件夹图标与展开箭头）+ DraftAccountPicker；窄屏（NARROW_QUERY）合成 DraftSetupPicker 一个按钮（收起态仅显示引擎名与箭头），点开分工作空间/主代理/账号三段，复用 WorkspaceMenuBody、DraftAccountDialog、ENGINE_ITEMS（仓库根目录 web/src/ui/composer/DraftSetupPicker.tsx）。右侧权限模式按钮 ModeMenu 采用 18px 图标与额度圆环 UsageMeter（18px SVG 内 15px 环）对齐，窄屏下隐藏「自动 / 计划」文字仅保留 28×24 图标按钮（仓库根目录 web/src/ui/menus/ModeMenu.tsx、ModeMenu.css）；额度圆环通过 loadUsage 传入当前引擎与所选账号实时联动（MainApp.tsx）。
+- 新会话底栏：工作空间路径已在顶栏标题下方展示，底栏不再重复显示工作空间名称——桌面并排 DraftEnginePicker + WorkspaceMenu（仅保留文件夹图标与展开箭头）+ DraftAccountPicker；窄屏（NARROW_QUERY）合成 DraftSetupPicker 一个按钮（收起态仅显示引擎名与箭头），点开分工作空间/主代理/账号三段，复用 WorkspaceMenuBody、DraftAccountDialog、ENGINE_ITEMS（仓库根目录 web/src/ui/composer/DraftSetupPicker.tsx）。额度圆环 UsageMeter（18px SVG 内 15px 环）通过 loadUsage 传入当前引擎与所选账号实时联动（MainApp.tsx）。
 - DraftEnginePicker / DraftSetupPicker 共用 changeDraftEngine 与 pickDraftAccount，记住上次选择的主代理类型与各类型独立账号（`lastDraftEngine` / `lastDraftAccounts` 存服务端 `state.json`，经 `/api/bootstrap` 下发、`POST /api/draft-prefs` 保存，Claude 账号仍走 `POST /api/sessions/:id/draft-account` 并与 `lastDraftAccount` 同步）。刷新、重新打开新建会话或切换主代理类型时按 `rememberedDraftEngine` / `rememberedDraftAccountForEngine` + `draftPreselect` 恢复，草稿预选与已有会话的绑定分开处理，已有绑定失效不能改用活动账号（useDraftModelMemory.ts、MainApp.tsx）。已有会话先读摘要 engine，再查会话配置、本地配置，最后回退 claude。
 - `useEngineAccountLists` 读取[共享账号快照](../accounts/account-snapshot.md)，区分停用、登录未知和未登录。发送前检查非 Claude 草稿的账号和模型，发送时携带账号（MainApp.tsx）。模型列表还没加载时，`useSendWhenReady` 记下这次发送，触发加载，模型就绪后自动发出一次。等待中改了文字、切换会话 / 引擎 / 账号、加载失败、模型与界面显示的不同，都取消发送，保留文字并提示。
 - `dispatchSend` 把需恢复的原文交给 `rejectedSends.ts`，按会话和消息 ID 暂存。收到同编号的 `cosyee_user`（含订阅补发）、`send.settled` 或撤回成功即释放；只有 `send.rejected` 才经 `draftWrites.restore` 写回所属草稿。配置等待期间尚未发出的文字留在编辑器，已取出的原文按所属会话追加。通用 error、断线、投递未确认、接收后执行失败都不恢复。`retryNew` 表示会话还没开始，前端把它退回草稿，下次仍按新会话发送并保留所选账号（MainApp.tsx）。服务端由 Manager 的 `rejectSend` 发出，只发给原连接，不带原文；消息仍在队列、已被引擎登记或排空中时不发（server/src/claude/manager.ts）。 退回草稿的会话会因停止提示留在置顶区，摘要带 `draft: true`（sessions.ts `placeholder`）；刷新恢复和点侧栏时 `selectSession` 按草稿打开，不读历史，配置和账号用服务端记下的。
@@ -43,10 +43,10 @@ paths:
 - `engine/queries.ts` 的 `useEngineCatalog` 给两个草稿选择器、交接框和账号 hook 提供可用性与原因。请求须带 `v=2`，不带时服务端返回旧格式；旧服务端不认这个参数，也会返回旧格式，按没有目录处理。目录外的引擎保持可选，当前选中不可用时只说明原因，不改选。
 - `EngineResources` 默认清单只传所选引擎和 `defaultCwd`，不沿用会话或活跃账号；无工作空间不请求。默认只读，不查策略；仅已支持策略写入的宿主传 `defaultPolicyWritable` 保留原保存入口。服务端校验工作空间并解析明确配置的默认账号，清单能读不代表策略能写。
 - 已有会话读取 `EngineSessionView`：`EngineSessionPanel` 显示出口与能力，传入的 `refreshKey` 变化时仅重查可见的 MCP 列表并取消旧请求，旧列表保留到新结果返回。`refreshKey` 由 `engine/useMcpRefreshKey.ts` 生成，只随运行状态、MCP 状态、配置保存或手动刷新变化，打开会话时的自动采集不触发；服务端不设 `toolsManaged=false`，`EngineResources` 正式界面走不到。会话 404 时隐藏并走旧通道。带会话的工具、Skill、MCP 查询返回 `SESSION_CLOSED`（未登记与已结束共用）时显示中性说明和「刷新」，其他错误写明读取的是哪一项（`engine/LoadFailure.tsx`）。
-- 升级提示：移除公开的 `POST /api/engine/sessions/:id/invoke`；计划、回退、分叉、压缩等仍使用各自正式入口。内部引擎能力不变。
-- 模型、强度、权限、ultracode 和单会话工具策略走 `PATCH /api/sessions/:id/config`。目录、发送和恢复共用服务端有效配置，依次取已存配置、历史模型与引擎或账号默认值，网页不从历史字段猜模型。单会话工具可附项目目录，省略时使用会话登记目录。同一会话串行提交，推送和回执共用版本，按字段回退失败项，404 也不转发到 WebSocket。草稿等待模型目录就绪后只提交一次。输入框、通话、浏览器继续、立即发送和计划或意图执行均等待配置确认，失败保留原文。升级提示：已移除 WS config 和引擎会话 PATCH；仅新建首条可带配置，旧页面向已有会话发送会被拒绝，请刷新。
+- 升级提示：移除公开的 `POST /api/engine/sessions/:id/invoke`；回退、分叉、压缩等仍使用各自正式入口。内部引擎能力不变。
+- 模型、强度、ultracode 和单会话工具策略走 `PATCH /api/sessions/:id/config`。目录、发送和恢复共用服务端有效配置，依次取已存配置、历史模型与引擎或账号默认值，网页不从历史字段猜模型。单会话工具可附项目目录，省略时使用会话登记目录。同一会话串行提交，推送和回执共用版本，按字段回退失败项，404 也不转发到 WebSocket。草稿等待模型目录就绪后只提交一次。输入框、通话、浏览器继续、立即发送和意图执行均等待配置确认，失败保留原文。升级提示：已移除 WS config 和引擎会话 PATCH；仅新建首条可带配置，旧页面向已有会话发送会被拒绝，请刷新。
 - `engine/useSessionConfigure.ts` 按会话比较 `revision`。换号等 `session.config` 推送替换已确认值，旧请求失败不回滚推送，迟到的低版本回执不能覆盖它。队列清空后同步会话行与缓存，只更新仍选中该会话的输入框。连续成功的设置按字段合并提示，只保留与推送确认值一致的实际值与生效时机；后项失败优先提示错误。只有输入框提交才认领匿名草稿，连续提交沿用首条认领的会话编号，后续消息不再携带配置。通话首句保留拒发恢复原文，但不接管匿名输入框的在途文件或听写。
-- 计划换号批准从点击起跟踪会话选择和同会话配置队列（含独立提交的工具设置），即使队列已清空也保留本次等待期间的失败，换号后复验；切走再切回或配置失败都不自动批准。输入框等待配置时若正文、引用（含来源与回复）或计划/意图目标改变，保留编辑，需重新发送。
+- 输入框等待配置时若正文、引用（含来源与回复）或意图目标改变，保留编辑，需重新发送。
 - 预览：`?dev=features&view=<panel|capabilities|usage|health>&case=<normal|empty|loading|error|off>`，`view=panel` 可加 `&placement=wsl2`、`&resources=<closed|error>`。
 
 ## 踩坑

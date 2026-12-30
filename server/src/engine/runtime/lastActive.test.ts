@@ -33,10 +33,10 @@ it.each(['close', 'dispose'])('带待答的回合在 %s 时保留待答，冷重
   const f = host(file);
   const engine = await f.registry.get(f.type);
   const s = await engine.open({ sessionId: 's', cwd: f.cwd });
-  f.script([{ kind: 'plan', plan: '待确认' }]);
+  f.script([{ kind: 'question', questions: [] }]);
   await s.send(message);
   const [request] = s.state().requests;
-  expect(request).toMatchObject({ kind: 'plan', plan: '待确认' });
+  expect(request).toMatchObject({ kind: 'question', questions: [] });
   const { turnId } = s.state().turn!;
   now.mockReturnValue(50);
   await engine.open({ sessionId: 'other', cwd: f.cwd });
@@ -190,7 +190,7 @@ async function active(file: string, waiting = true) {
   const f = host(file);
   const s = await (await f.registry.get(f.type)).open({ sessionId: 's', cwd: f.cwd });
   const emit = await captureDriver(s);
-  f.script(waiting ? [{ kind: 'plan', plan: '待确认' }] : [{ kind: 'gate', id: 'hold' }]);
+  f.script(waiting ? [{ kind: 'question', questions: [] }] : [{ kind: 'gate', id: 'hold' }]);
   expect(await s.send(message)).toMatchObject({ state: 'started' });
   return { f, s, emit };
 }
@@ -242,7 +242,7 @@ it.each(['普通', '打断', '无待答关机', '带待答关机', '关机失败
   if (!waiting) f.release('hold');
   if (keep) {
     const resumed = await host(file).registry.session('s');
-    expect(resumed.state().requests).toMatchObject([{ kind: 'plan', plan: '待确认', stale: true }]);
+    expect(resumed.state().requests).toMatchObject([{ kind: 'question', questions: [], stale: true }]);
     expect((await resumed.info()).lastActiveAt).toBe(100);
   }
 });
@@ -341,7 +341,7 @@ it('自主轮只撤真实待答，提交前另一连接、时间镜像与事件�
   const emit = await captureDriver(s);
   await s.warm();
   const [stale] = s.state().requests;
-  expect(stale).toMatchObject({ stale: true, plan: '待确认' });
+  expect(stale).toMatchObject({ stale: true, kind: 'question' });
   emit({ kind: 'turn.start', data: { turnId: 'auto', messageIds: [], startedBy: 'engine', startedAt: 2 } });
   emit({ kind: 'request', data: { kind: 'question', requestId: 'live', questions: [], at: 3 } });
   const reader = host(file).registry.store;
@@ -372,7 +372,7 @@ it('自主轮只撤真实待答，提交前另一连接、时间镜像与事件�
 it('临时会话未写库也可收尾，不进入持久会话的保存校验', async () => {
   const f = host(database());
   const s = await (await f.registry.get(f.type)).open({ sessionId: 'tmp', cwd: f.cwd, ephemeral: true });
-  f.script([{ kind: 'plan', plan: '待确认' }]);
+  f.script([{ kind: 'question', questions: [] }]);
   await s.send(message);
   const queries = traceSql(s.store);
   expect(await s.interrupt()).toBe(true);
