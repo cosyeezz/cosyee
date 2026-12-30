@@ -205,9 +205,9 @@ export function writeCustomModels(dir: string, baseUrl: string, models: readonly
       contextWindow: m.contextWindow ?? 128_000,
       maxTokens: m.maxTokens ?? 16_384,
       reasoning: m.reasoning ?? false,
-      input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
+    if (entry.input === undefined) entry.input = ['text', 'image'];
     if (m.name !== undefined) entry.name = m.name;
     if (m.contextWindow !== undefined) entry.contextWindow = m.contextWindow;
     if (m.maxTokens !== undefined) entry.maxTokens = m.maxTokens;
@@ -755,9 +755,9 @@ export function mergePiCustomModels(o: {
       contextWindow: 128_000,
       maxTokens: 16_384,
       reasoning: false,
-      input: ['text'],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
+    if (entry.input === undefined) entry.input = ['text', 'image'];
     const cat = catalogById.get(id);
     if (cat) {
       const cap = capabilityFromCatalog(cat);
