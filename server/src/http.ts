@@ -37,7 +37,7 @@ import { runSnippet } from './exec.js';
 import { openDownload, openRaw, previewFile, resolveForAction } from './files.js';
 import { gitBranch } from './git.js';
 import { baseClaudeHome, normalizeDir, pathKey } from './paths.js';
-import { isSafeId } from './engine/shared/pathIds.js';
+import { isSafeId, sessionEntry } from './engine/shared/pathIds.js';
 import { readSkillContent } from './skillsDisk.js';
 import { checkSketch, sketchToSvg } from '@cosyee/shared/sketch';
 import { IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOKENS_MIN, sanitizeIdleCompactTokens, type KeepLoginInput, type PromptCountdownSettings } from '@cosyee/shared';
@@ -2120,9 +2120,10 @@ export function createHandler(deps: HttpDeps) {
       let text = `/cosyee:evolve skill:${input.target} stage:${input.stage}`;
       if (input.blind === true) text += ' blind:true';
       if (typeof input.note === 'string' && input.note.trim()) text += `\n${input.note.trim()}`;
-      let delivered: Awaited<ReturnType<typeof deps.manager.deliverSessionMessage>>;
+      let delivered: Awaited<ReturnType<typeof deps.manager.entries.session>>;
       try {
-        delivered = await deps.manager.deliverSessionMessage({
+        delivered = await deps.manager.entries.session({
+          trigger: { by: 'system', reason: 'evolve' },
           toId: sessionId,
           text,
           msgId: randomUUID(),
@@ -2549,8 +2550,8 @@ export function createHandler(deps: HttpDeps) {
       const scheduleEnv = !env && deps.scheduler ? parseScheduleEnvelope(raw) : null;
       const from = env?.from ?? scheduleEnv?.from;
       if (!from) throw new HttpError(400, '邮件格式无效');
-      const allowed = await verifyMailSource(req.socket.remoteAddress, from, deps.collabPeers);
-      if (!allowed) throw new HttpError(403, '来源机器 IP 校验未通过');
+      const verifiedPeer = await verifyMailSource(req.socket.remoteAddress, from, deps.collabPeers);
+      if (!verifiedPeer) throw new HttpError(403, '来源机器 IP 校验未通过');
       if (env?.type.startsWith('vault.')) {
         if (!deps.vault) throw new HttpError(403, '未启用 vault 来源核对');
         const whoisOk = await deps.vault.verifyMailWhois(req.socket.remoteAddress);
@@ -2558,7 +2559,7 @@ export function createHandler(deps: HttpDeps) {
       }
       const out = scheduleEnv
         ? receiveScheduleEnvelope(deps.collabMailbox, scheduleEnv)
-        : deps.collabMailbox.receive(env!);
+        : deps.collabMailbox.receive(env!, verifiedPeer);
       return sendJson(res, 200, out.dup ? { ok: true, dup: true } : { ok: true });
     }
     if (method === 'GET' && p === '/api/collab/peers') {
@@ -3062,7 +3063,7 @@ export function createHandler(deps: HttpDeps) {
           handled.add(id);
         }
       }
-      for (const id of r.deleted) membership(id, deps.store.state.deleted[id]?.cwd ?? cwd);
+      for (const id of r.deleted) membership(id, sessionEntry(deps.store.state.deleted, id)?.cwd ?? cwd);
       if (r.deleted.length) deps.manager.changes.scope('pins');
       return sendJson(res, 200, { deleted: deletedIds.length, skipped: r.skipped.length, deletedIds });
     }
@@ -3088,7 +3089,7 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       if (action === 'unpin') {
         const { pinned, autoPinned } = deps.store.state;
-        deps.manager.changes.session(id, pinned[id]?.cwd ?? autoPinned[id]?.cwd);
+        deps.manager.changes.session(id, sessionEntry(pinned, id)?.cwd ?? sessionEntry(autoPinned, id)?.cwd);
         deps.pins.unpin(id);
       } else if (action === 'restore') {
         deps.trash.restore(id, membership);
@@ -3122,7 +3123,7 @@ export function createHandler(deps: HttpDeps) {
         } else {
           const origins = await deps.trash.loadOrigins([row], findTrashOrigin);
           const deletedIds = deps.trash.softDelete(id, cwd, row.title, origins);
-          for (const sid of deletedIds) membership(sid, deps.store.state.deleted[sid]?.cwd ?? cwd);
+          for (const sid of deletedIds) membership(sid, sessionEntry(deps.store.state.deleted, sid)?.cwd ?? cwd);
           deps.manager.changes.scope('pins');
           return sendJson(res, 200, { ok: true, deletedIds });
         }
@@ -3383,6 +3384,19 @@ export function createHandler(deps: HttpDeps) {
     }
 
     if (method === 'GET' && p === '/api/pricing') return sendJson(res, 200, deps.pricing.table());
+
+    if (method === 'PATCH' && (m = /^\/api\/sessions\/([^/]+)\/config$/.exec(p))) {
+      const sessionId = decodeURIComponent(m[1]!);
+      if (!isSafe(sessionId)) throw new HttpError(400, '会话 id 不合法');
+      const config = await readJson(req);
+      const cwd = q.has('cwd') ? needCwd(q.get('cwd')) : undefined;
+      const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config, cwd }, { by: 'user' });
+      if (result.status === 'failed') throw new HttpError(result.code, result.error);
+      if (result.status !== 'done' || !result.configured) throw new HttpError(409, '配置未确认');
+      const { profile } = result.configured;
+      if (profile) profile.state = await withProbeStale(profile.state);
+      return sendJson(res, 200, result.configured);
+    }
 
     if (method === 'POST' && (m = /^\/api\/sessions\/([^/]+)\/rename$/.exec(p))) {
       const body = await readJson(req);
@@ -3748,6 +3762,14 @@ export function createHandler(deps: HttpDeps) {
       }
       if (body.cwd != null && typeof body.cwd !== 'string') throw new HttpError(400, 'cwd 不合法');
       const cwd = body.cwd?.trim() ? body.cwd : undefined;
+      if (body.apply === 'session') {
+        if (!sessionId) throw new HttpError(400, 'apply 为 session 时必须提供 sessionId');
+        const result = await deps.manager.coordinator.run({ type: 'configure', sessionId, config: { tools: body.patch }, cwd: cwd && needCwd(cwd) }, { by: 'user' });
+        if (result.status === 'failed') throw new HttpError(result.code, result.error);
+        const receipt = result.status === 'done' ? result.configured : undefined;
+        if (!receipt?.profile) throw new HttpError(400, receipt?.fields.tools?.error?.message ?? '工具配置未确认');
+        return sendJson(res, 200, { ok: true, ...receipt.profile, state: await withProbeStale(receipt.profile.state) });
+      }
       const result = await deps.manager.applyToolProfile(body.patch as ToolProfilePatch, body.apply, sessionId, cwd);
       return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
     }

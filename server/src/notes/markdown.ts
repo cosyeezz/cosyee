@@ -7,19 +7,63 @@ export function normalizeText(text: string): string {
   return text.replace(/\r?\n+/g, ' ').trim();
 }
 
-/** 最浅缩进的列表项分条，子项并入父项，独立标题留给下一条。 */
+const heading = /^(?:【[^】]*】$|#)|^[\p{P}\s]+$/u;
+// 独立段必须以空行隔开，段头只管下一帧。整理分界不改变原始尾部的解析规则。
+const factHeader = '<!--cosyee:append:v2-->';
+const frame = /^\+ <!--cosyee:fact:v1:(\d+)--> (.+)$/s;
+const looksLikeTitle = (text: string) => heading.test(text) || /[：:]$/.test(text);
+
+/** 追加没有详情授权。每个编号前的 n 个反斜杠编码为 2n+1 个，保留 Markdown 源文。 */
+export function escapeTickets(text: string): string {
+  return text.replace(/#(?=\d)/g, (_, at: number) => {
+    let start = at;
+    while (start && text[start - 1] === '\\') start--;
+    return '\\'.repeat(at - start + 1) + '#';
+  });
+}
+
+export function appendBullets(separate: boolean, texts: readonly string[]): string {
+  return texts.map((text, i) => {
+    const independent = (i === 0 && separate) || looksLikeTitle(text) || text === '已整理至此';
+    return independent ? `\n${factHeader}\n+ <!--cosyee:fact:v1:${text.length}--> ${text}\n` : `- ${text}\n`;
+  }).join('');
+}
+
 export function parseDecisionsMarkdown(raw: string): string[] {
+  return parseNotes(raw).items;
+}
+
+/** 在原有拆条过程中同时判断末段是否可能吸收下一条，不另扫全文或依赖位置索引。 */
+export function parseNotes(raw: string) {
   const lines = raw.replace(/\r\n?/g, '\n').split('\n');
+  const items: string[] = [];
+  let start = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== factHeader || (i > 0 && lines[i - 1] !== '')) continue;
+    const match = frame.exec(lines[i + 1] ?? '');
+    if (!match || String(match[2]!.length) !== match[1]) continue;
+    if (i > start) parseLegacyLines(lines.slice(start, i), items);
+    if (match[2]!.trim()) items.push(match[2]!);
+    i++;
+    start = i + 1;
+  }
+  const separate = parseLegacyLines(start ? lines.slice(start) : lines, items);
+  return { items, separate };
+}
+
+function parseLegacyLines(lines: string[], out: string[]) {
   const bullet = /^(\s*)-\s+/;
   let minIndent = Infinity;
   for (const line of lines) {
     const match = bullet.exec(line);
     if (match) minIndent = Math.min(minIndent, match[1]!.length);
   }
-  if (minIndent === Infinity) return lines.map((line) => line.trim()).filter(Boolean);
+  if (minIndent === Infinity) {
+    const prior = out.length;
+    for (const line of lines) if (line.trim()) out.push(line.trim());
+    return out.length !== prior;
+  }
 
-  const out: string[] = [];
-  const heading = /^(?:【[^】]*】$|#)|^[\p{P}\s]+$/u;
   // 落盘后再读，行首的 # 会让整条纪要再次被识别为标题。
   const asPrefix = (text: string) => text.replace(/^#+\s*(.*)$/, '【$1】');
   let prefix = '';
@@ -27,7 +71,7 @@ export function parseDecisionsMarkdown(raw: string): string[] {
   let hasChild = false;
   function flush() {
     if (!current) return;
-    if (!hasChild && (heading.test(current) || /[：:]$/.test(current))) {
+    if (!hasChild && looksLikeTitle(current)) {
       prefix += asPrefix(current);
     } else {
       out.push(prefix + current);
@@ -56,7 +100,7 @@ export function parseDecisionsMarkdown(raw: string): string[] {
     }
   }
   flush();
-  return out;
+  return minIndent > 0 || prefix.length > 0;
 }
 
 export function toBullets(texts: readonly string[]): string {

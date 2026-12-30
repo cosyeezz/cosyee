@@ -92,6 +92,7 @@ export interface SessionMsgFailedPayload {
 }
 
 export interface SessionMsgDelivery {
+  trigger?: import('../session/types.js').Trigger;
   notesBundle?: NoteFile[];
   toId: string;
   text: string;
@@ -110,8 +111,8 @@ export interface SessionMsgDelivery {
 }
 
 export interface SessionMsgManager {
-  /** 返回 'ok' = 已写入 stdin / 已开始执行 / 已写入排队；'not_found' = 目标会话不存在且没指定新建目录；'bad_cwd' = 新建目录不可用；临时失败抛错 */
-  deliverSessionMessage(p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'>;
+  /** 返回 'ok' = 信箱已受理或同编号已受理，不代表整轮完成；'not_found' = 目标会话不存在且没指定新建目录；'bad_cwd' = 新建目录不可用；临时失败抛错 */
+  entries: { session(p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> };
   /** 本机是否有这个会话（内存 cwd 或磁盘找得到） */
   sessionExists(id: string): Promise<boolean>;
   /** 本机会话的工作目录（内存或磁盘记录；找不到返回 null） */
@@ -277,7 +278,7 @@ export class SessionMessenger {
     const msgId = asStr(raw.msgId) || mail.id;
     const toSession = asStr(raw.toSession);
     const fromSession = asStr(raw.fromSession);
-    const fromMachine = asStr(raw.fromMachine).trim() || mail.peer;
+    const fromMachine = mail.peer;
     const fromTitle = asStr(raw.fromTitle);
     const text = asStr(raw.text);
     const mode = raw.mode === 'queue' ? 'queue' : 'steer';
@@ -285,8 +286,7 @@ export class SessionMessenger {
     const rawCwd = typeof raw.cwd === 'string' ? raw.cwd.trim() : '';
     // 新建会话时缺 cwd = 对方用协作工作空间；给了就按它建，不可用则永久失败，不悄悄换目录
     const cwd = creating ? rawCwd || this.collabWorkspace() : rawCwd;
-    const selfName = this.peers.selfName().toLowerCase();
-    const isSelf = mail.peer.toLowerCase() === selfName;
+    const isSelf = this.mailbox.isSelfPeer(fromMachine);
     // 交接设置只信本机发来的：跨机消息不能指定本机新会话的账号 / 模型
     const handoff = creating && isSelf ? parseHandoff(raw.handoff) : null;
 
@@ -306,12 +306,13 @@ export class SessionMessenger {
 
     let outcome: 'ok' | 'not_found' | 'bad_cwd';
     try {
-      outcome = await this.manager.deliverSessionMessage({
+      outcome = await this.manager.entries.session({
         toId: toSession,
         text: appendSessionMsgFooter(text, { title: fromTitle, machine: fromMachine, sessionId: fromSession }, handoff ? { handoff: true } : {}),
         msgId,
         mode: mode === 'queue' ? 'later' : 'next',
         source: 'peer',
+        trigger: isSelf ? { by: 'tool', sessionId: fromSession } : { by: 'peer', machine: fromMachine },
         ...(creating ? { createCwd: cwd } : {}),
         ...(creating && !isSelf && Array.isArray(raw.notesBundle) ? { notesBundle: raw.notesBundle } : {}),
         ...(handoff ? { handoff } : {}),
@@ -328,7 +329,7 @@ export class SessionMessenger {
       return 'retry';
     }
     if (outcome === 'ok') {
-      if (creating && !isSelf && fromMachine && fromMachine.toLowerCase() !== selfName) {
+      if (creating && !isSelf) {
         try {
           this.onRemoteSessionCreated?.(toSession, fromMachine);
         } catch { /* 记录来源失败不影响消息投递 */ }
@@ -397,7 +398,7 @@ export class SessionMessenger {
     try {
       // 失败通知受理后、来信标记前断电，重放必须沿用同一编号。
       const key = createHash('sha256').update(`session.msg.failed:${fromSession}:${n.msgId}`).digest('hex');
-      const res = await this.manager.deliverSessionMessage({
+      const res = await this.manager.entries.session({
         toId: fromSession,
         text: buildSessionMsgFailedNotice(n),
         msgId: `${key.slice(0, 8)}-${key.slice(8, 12)}-5${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`,

@@ -19,6 +19,8 @@ function environment(overrides: DriverSpawnOptions['env']) {
   for (const source of [process.env, overrides ?? {}]) {
     for (const [key, value] of Object.entries(source)) {
       if (!key || /[=\0]/.test(key) || value?.includes('\0')) invalid();
+      // CreateProcessW 的最终环境块独立合并继承值和覆盖值；两者都不得携带试用配置。
+      if (/^COSYEE_.*TRIAL/i.test(key)) continue;
       const name = key.toUpperCase();
       if (value === undefined) entries.delete(name);
       else entries.set(name, key + '=' + value);

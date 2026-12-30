@@ -127,11 +127,11 @@ it.each(['准备投递', '直接发送'])('%s先执行：打开引擎前登记�
   } as never);
   const owner = track('准备');
   const prepare = () => main.prepareMainDelivery({} as never, undefined, false, () => true, () => owner.bind(main)).finally(owner.release);
-  const send = () => main.inject('整理', {} as never);
+  const send = () => main.send('整理', {} as never, undefined, 'next', undefined, 'system');
   const jobs = mode === '准备投递' ? [prepare(), send()] : [send(), prepare()];
   await Promise.allSettled(jobs);
   const name = mode === '准备投递' ? '准备' : '发送';
   expect(trace.slice(0, 2)).toEqual([`登记${name}`, '打开']);
-  expect(trace.filter(x => x.startsWith('释放')).sort()).toEqual(['释放准备', '释放发送'].sort());
+  await expect.poll(() => trace.filter(x => x.startsWith('释放')).sort()).toEqual(['释放准备', '释放发送'].sort());
   expect(retry['deliveries'].get(main) ?? []).toEqual([]);
 });

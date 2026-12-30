@@ -16,9 +16,8 @@ import { TERMINAL_TURN_STATES, type CollabDb, type CollabTaskRow, type CollabTur
 import { taskPeerKey, type Mailbox } from './mailbox.js';
 
 export interface PeerSessionManager {
-  startPeerTurn(params: PeerTurnStartParams): Promise<void>;
-  cancelPeerTurn(sessionId: string, msgId: string): Promise<'cancelled_queued' | 'interrupted' | 'noop'>;
-  deliverPeerQueue(sessionId: string): Promise<void>;
+  entries: { peer(params: PeerTurnStartParams): Promise<void> };
+  coordinator: Pick<import('../session/types.js').Coordinator, 'run'>;
   isSessionActiveOrPendingResume(sessionId: string): boolean;
   setPeerTurnListener(fn: PeerTurnListener | null): void;
 }
@@ -168,7 +167,7 @@ export class CollabExecutor {
   /**
    * B 启动扫描：
    * - running 的轮：会话在 inflight 续跑中或正在运行 → 等它结束；否则取最后回复补发（无回复标 error）。
-   * - queued 的轮：主动触发 deliverPeerQueue 补投持久化队列。
+   * - queued 的轮：按原消息编号补受理，再唤醒对应会话。
    */
   async scanOnStartup(): Promise<void> {
     if (this.stopped || this.db.isClosed) return;
@@ -205,7 +204,7 @@ export class CollabExecutor {
       if (this.stopped || this.db.isClosed) return;
       if (!this.manager.isSessionActiveOrPendingResume(sid)) {
         try {
-          await this.manager.deliverPeerQueue(sid);
+          await this.manager.coordinator.run({ type: 'resume', sessionId: sid }, { by: 'system', reason: 'recovery' });
         } catch { /* ignore */ }
       }
     }
@@ -387,7 +386,7 @@ export class CollabExecutor {
   private async acceptTurn(mail: MailInRow, taskId: string, peer: string, params: PeerTurnStartParams): Promise<void | 'retry'> {
     const { sessionId, msgId, cwd, isNew } = params;
     try {
-      await this.manager.startPeerTurn(params);
+      await this.manager.entries.peer(params);
     } catch (e) {
       if (this.stopped || this.db.isClosed) return 'retry';
       if (isObj(e) && asStr(e.code).startsWith('ERR_SQLITE')) throw e;
@@ -432,15 +431,18 @@ export class CollabExecutor {
       return;
     }
 
-    const outcome = await this.manager.cancelPeerTurn(task.session_id, turn.msg_id ?? '');
+    const result = await this.manager.coordinator.run({ type: 'stop', sessionId: task.session_id, messageId: turn.msg_id ?? '' },
+      { by: 'peer', machine: task.peer });
+    if (result.status === 'failed') throw new Error(result.error);
+    const outcome = result.status === 'done' ? result.stopped : undefined;
 
     if (this.stopped || this.db.isClosed) return;
     const fresh = this.db.getTurn(taskId, mail.turn);
     if (!fresh || TERMINAL_TURN_STATES.has(fresh.state)) return;
 
-    if (outcome === 'cancelled_queued') {
+    if (outcome === 'unqueued') {
       this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
-    } else if (outcome === 'noop' && !this.manager.isSessionActiveOrPendingResume(task.session_id)) {
+    } else if (outcome !== 'interrupted' && !this.manager.isSessionActiveOrPendingResume(task.session_id)) {
       this.finishTurn(taskId, mail.turn, task.peer, task.session_id, 'cancelled', '');
     }
     // outcome === 'interrupted'：等待 onPeerTurn(end) 产出 cancelled 结果

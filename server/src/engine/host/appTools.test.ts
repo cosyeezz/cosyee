@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDecisionHost } from './decisions.js';
-import { notesPrompt, PRECOMPACT_PROMPT } from '../../notes/index.js';
+import { notesPrompt, RECORD_NOTE_TOOL } from '../../notes/index.js';
+import { RECORD_DECISION_TOOL } from '../../delegate/mcp.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
@@ -11,6 +12,7 @@ import type { HostServices, ResourceRequest } from '../contract.js';
 import { testDriverStart, testResourceRequest } from '../testing/specFixture.js';
 import { inventory, policy, sdkRequest } from '../adapters/claude/resources.js';
 import { WORK_PROMPT } from '../../systemPrompt/assemble.js';
+import { defaultCosyeeTools } from '../resources/catalog.js';
 import { definitions } from './appResources.js';
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 import { createLocalDualRuntime } from './assemble.js';
@@ -166,6 +168,107 @@ it('checks live restrictions before delivery and propagates failures without ret
   expect(send).toHaveBeenCalledWith('synthetic', {});
 });
 
+it.each(['claude', 'codex'] as const)('%s 普通 deny 为空时，纪要能力偏好同步控制登记、推荐和私有位置', async engine => {
+  const f = fixture(engine);
+  const { init } = f.c;
+  const { cwd, sessionId } = init;
+  const store = init.decisionStore!;
+  const service = new CapabilityService({ state: join(cwd, 'state') });
+  try {
+    f.c.deny = () => [];
+    init.config.permissionMode = 'auto';
+    init.decisions = createDecisionHost({ store });
+    const session = service.open({
+      current: () => ({ engine, account: 'a', session: sessionId, project: cwd, environment: 'local' }),
+      allowed: () => true, active: () => true, native: () => [], home: f.dir, modes: () => ({}),
+      plan: () => false, status: () => f.inspect(sessionId),
+    });
+    init.capabilities = session;
+    const name = 'record_decision';
+    const prepare = vi.spyOn(store.notes, 'prepare');
+    const initial = await f.resources.resolve(f.r);
+    const path = store.filePath(sessionId).replaceAll('\\', '/');
+    expect(initial.resources.cosyeeTools.some(t => t.name === name)).toBe(true);
+    expect(initial.systemPrompt).toContain(path);
+    expect(initial.systemPrompt).toContain('record_decision 直接追加');
+    const { items, revision } = session.view();
+    const id = items.find(item => item.name === name)!.id;
+    expect(f.recordAllowed(f.c)).toBe(true);
+    session.edit({ id, revision, mode: 'disabled' });
+    expect(f.recordAllowed(f.c)).toBe(false);
+    prepare.mockClear();
+    const blocked = await f.resources.resolve(f.r);
+    expect(session.toolMode(name)).toBe('disabled');
+    expect(blocked.resources.cosyeeTools.some(t => t.name === name)).toBe(false);
+    expect(blocked.systemPrompt).not.toMatch(/record_decision|【纪要】|【本会话纪要】/);
+    expect(blocked.systemPrompt).not.toContain(path);
+    expect(prepare).not.toHaveBeenCalled();
+    // SDK 先核登记；Codex 先经过 CapabilitySession 的实时授权。
+    const denied = f.call(name, { text: '不可写入' });
+    if (engine === 'claude') await expect(denied).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    else await expect(denied).rejects.toThrow('工具未获授权');
+    expect(store.list(sessionId)).toEqual([]);
+    session.edit({ id, revision: session.currentRevision(), mode: 'resident' });
+    const restored = await f.resources.resolve(f.r);
+    expect(restored.resources.cosyeeTools.some(t => t.name === name)).toBe(true);
+    expect(f.recordAllowed(f.c)).toBe(true);
+    expect(restored.systemPrompt).toContain(path);
+    expect(restored.systemPrompt).toContain('record_decision 直接追加');
+  } finally { f.off(); service.close(); }
+});
+
+it.each(['store', 'host'])('%s 追加的尾行不被当成标题吞掉，回执、广播和重开后列表一致', async branch => {
+  const { c, r, resources, call, off } = fixture();
+  const store = c.init.decisionStore!;
+  const onChange = vi.fn();
+  if (branch === 'host') c.init.decisions = createDecisionHost({ store, onChange });
+  else c.init.hooks.onDecisions = onChange;
+  try {
+    await resources.resolve(r);
+    const facts = ['用户选择 SQLite', '\\#123 已确认无需迁移', '暂缓发布：'];
+    for (const text of ['- 用户选择 SQLite\n- #123 已确认无需迁移', '- 暂缓发布：']) {
+      expect(await call('record_decision', { text })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+    }
+    const items = new DecisionStore(c.init.cwd).list(c.init.sessionId);
+    expect(items.map(item => item.text)).toEqual(facts);
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange.mock.calls[1]![branch === 'host' ? 1 : 0]).toEqual(facts.map(text => expect.objectContaining({ text })));
+  } finally { off(); }
+});
+
+it.each(['store', 'host'])('%s 与 MCP 共用仅追加声明，拒绝覆盖、子代理和登记后撤权', async branch => {
+  const { c, r, resources, call, callTool } = fixture();
+  const store = c.init.decisionStore!;
+  const onChange = vi.fn();
+  if (branch === 'host') c.init.decisions = createDecisionHost({ store, onChange });
+  else c.init.hooks.onDecisions = onChange;
+  const resolved = await resources.resolve(r);
+  const name = 'record_decision';
+  const tool = resolved.resources.cosyeeTools.find(t => t.name === name)!;
+  expect(tool).toMatchObject(RECORD_NOTE_TOOL);
+  expect(defaultCosyeeTools(r).find(t => t.name === name)).toMatchObject(RECORD_NOTE_TOOL);
+  expect(RECORD_DECISION_TOOL).toEqual({ ...RECORD_NOTE_TOOL, _meta: { 'anthropic/alwaysLoad': true } });
+  expect(tool.inputSchema).toMatchObject({ required: ['text'], additionalProperties: false });
+  expect(Object.keys(tool.inputSchema.properties as object)).toEqual(['text']);
+  expect(tool.description).toContain('不表示已整理');
+  expect(resolved.systemPrompt).not.toContain('直接编辑 notes.md');
+  expect(await call(name, { text: '原决定\n改用新方案，取代原决定' })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+  for (const args of [{ all: '' }, { all: '覆盖', text: '新增' }, { text: '新增', other: true }]) {
+    expect(await call(name, args)).toMatchObject({ isError: true, content: [{ text: '仅支持用 text 追加新记录，不支持替换旧内容。' }] });
+  }
+  const sessionId = c.init.sessionId;
+  expect(await callTool({ name, sessionId, args: { text: '越权' }, subagent: true })).toMatchObject({ isError: true });
+  await expect(call(name, { text: '冒用', sessionId: 'other' })).resolves.toMatchObject({ isError: true });
+  let reads = 0;
+  await expect(callTool({ name, args: { text: '换绑' }, get sessionId() { return ++reads === 1 ? sessionId : 'other'; } }))
+    .rejects.toMatchObject({ code: 'SESSION_CLOSED' });
+  expect(store.list('other')).toEqual([]);
+  c.deny = () => ['mcp__cosyee__record_decision'];
+  await expect(call(name, { text: '已撤权' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(store.list(sessionId).map(item => item.text)).toEqual(['原决定', '改用新方案，取代原决定']);
+  expect(onChange).toHaveBeenCalledOnce();
+});
+
 it('主会话使用实际纪要目录、只追加，首次请求就登记压缩，再次请求更新接力重点', async () => {
   const { c, r, resources, call } = fixture();
   const store = c.init.decisionStore!;
@@ -176,18 +279,22 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   const dir = join(r.cwd, '.cosyee', 'notes', 'synthetic');
   expect(resolved.systemPrompt).toContain(notesPrompt(dir).replace('record_decision', 'mcp__cosyee__record_decision'));
   expect(resolved.systemPrompt).not.toContain('record_decision(all');
+  const path = join(dir, 'notes.md').replaceAll('\\', '/');
+  expect(resolved.systemPrompt.endsWith(path)).toBe(true);
+  expect(resolved.systemPrompt.split(path)).toHaveLength(2);
   const tool = resolved.resources.cosyeeTools.find(t => t.name === 'record_decision')!;
   expect(Object.keys(tool.inputSchema.properties as object)).toEqual(['text']);
   expect(await call('record_decision', { text: '主会话' })).toMatchObject({ content: [{ text: '已记录，继续' }] });
   expect((await call('record_decision', { all: '改写' })).isError).toBe(true);
   expect(onChange).toHaveBeenCalledOnce();
-  expect(await call('request_compaction')).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
+  const accepted = { content: [{ text: '压缩请求已受理，将在安全点压缩。请结束本轮。' }] };
+  expect(await call('request_compaction')).toMatchObject(accepted);
   expect(request.mock.calls).toEqual([['']]);
   await call('request_compaction', { focus: '  下一步  ' });
   expect(request.mock.calls).toEqual([[''], ['下一步']]);
   request.mockReturnValueOnce('请先结束后台命令');
   expect(await call('request_compaction')).toMatchObject({ isError: true, content: [{ text: '请先结束后台命令' }] });
-  expect(await call('request_compaction')).toMatchObject({ content: [{ text: expect.stringContaining(PRECOMPACT_PROMPT) }] });
+  expect(await call('request_compaction')).toMatchObject(accepted);
   expect((await resources.resolve(testResourceRequest({ ...r, ephemeral: true }))).systemPrompt).not.toContain('notes.md');
 });
 

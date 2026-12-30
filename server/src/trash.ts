@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { sessionOriginChain, type DeletedSession } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from './paths.js';
-import { isSessionUuid } from './engine/shared/pathIds.js';
+import { isSessionUuid, sessionEntry, setSessionEntry } from './engine/shared/pathIds.js';
 import type { Pins } from './pins.js';
 import type { LocatedSession } from './session/types.js';
 import type { SessionStore } from './session/store.js';
@@ -34,7 +34,7 @@ export class Trash {
   }
 
   isDeleted(id: string): boolean {
-    return !!this.store.state.deleted[id];
+    return !!sessionEntry(this.store.state.deleted, id);
   }
 
   list(): DeletedSession[] {
@@ -115,7 +115,7 @@ export class Trash {
     const deleted: string[] = [];
     for (const { id, cwd, title } of items) {
       if (this.isDeleted(id)) continue;
-      this.store.state.deleted[id] = { cwd, title, deletedAt: at };
+      setSessionEntry(this.store.state.deleted, id, { cwd, title, deletedAt: at });
       this.pins.clear(id);
       this.stops?.clear(id);
       deleted.push(id);
@@ -141,7 +141,7 @@ export class Trash {
       if (!group.some((sid) => this.purging.has(sid))) for (const sid of group) restored.add(sid);
     }
     for (const id of restored) {
-      restoredRow?.(id, this.store.state.deleted[id]!.cwd);
+      restoredRow?.(id, sessionEntry(this.store.state.deleted, id)!.cwd);
       delete this.store.state.deleted[id];
     }
     if (restored.size) this.store.save();
@@ -150,7 +150,7 @@ export class Trash {
 
   /** 恢复整组，返回所选会话的 cwd。 */
   restore(id: string, restoredRow?: (id: string, cwd: string) => void): string {
-    const e = this.store.state.deleted[id];
+    const e = sessionEntry(this.store.state.deleted, id);
     if (!e) throw new HttpError(404, '该会话不在已删除列表里');
     if (!this.restoreMany([id], restoredRow).length) throw new HttpError(409, '会话正在永久删除');
     return e.cwd;
@@ -196,7 +196,7 @@ export class Trash {
       if (this.preparePurge) guard = await this.preparePurge([...ids]);
       ensureIdle();
       // 全组通知所需的元数据先读完；任一读取失败时还没有删文件。
-      const members = ids.map(sid => ({ sid, cwd: this.store.state.deleted[sid]!.cwd, stage: !!this.store.getSkillOptSession(sid) }));
+      const members = ids.map(sid => ({ sid, cwd: sessionEntry(this.store.state.deleted, sid)!.cwd, stage: !!this.store.getSkillOptSession(sid) }));
       for (const [i, { sid, cwd, stage }] of members.entries()) {
         const target = paths[i];
         if (target) {
@@ -218,7 +218,7 @@ export class Trash {
 
   private async purgePaths(id: string, locate: Locate): Promise<{ file: string; side: string } | null> {
     if (!isSessionUuid(id)) throw new HttpError(400, '会话 id 不合法');
-    const loc = await locate(id, this.store.state.deleted[id]!.cwd);
+    const loc = await locate(id, sessionEntry(this.store.state.deleted, id)!.cwd);
     if (!loc) return null;
     const root = path.resolve(projectsDir());
     const dir = path.resolve(loc.dir);

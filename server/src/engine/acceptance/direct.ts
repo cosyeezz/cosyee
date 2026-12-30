@@ -28,9 +28,9 @@ export function acceptance(parent: Engine, child: Engine) {
         fs.readFileSync(path.join(root, f), 'utf8').split('\n').slice(0, -1).map(line => JSON.parse(line)));
     }
     const seen = (kind: string, tag: string) => rows().filter(r => r.kind === kind && r.tag === 'ACCEPT:' + tag);
-    async function api(url: string, body?: unknown) {
+    async function api(url: string, body?: unknown, method = 'POST') {
       const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? {} : {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       const data = await response.json() as Json;
       expect(response.ok, url + ': ' + JSON.stringify(data)).toBe(true);
       return data;
@@ -88,10 +88,15 @@ export function acceptance(parent: Engine, child: Engine) {
       }
     }, 12000);
     const ws = (data: Json) => socket!.send(JSON.stringify(data));
-    function send(tag: string, isNew = false, sessionId = sid, owner = account, extra = '') {
+    async function send(tag: string, isNew = false, sessionId = sid, owner = account, extra = '') {
+      const patch = { model: parent === 'pi' ? 'openai/gpt-5' : 'gpt-5', effort: 'low', permissionMode: 'auto' };
+      if (!isNew) {
+        const receipt = await api(`sessions/${sessionId}/config`, patch, 'PATCH');
+        for (const key of Object.keys(patch)) expect(receipt.fields[key]?.ok).toBe(true);
+      }
       const from = frames.length;
       ws({ t: 'send', sessionId, cwd, id: randomUUID(), text: 'ACCEPT:' + tag + extra, isNew, account: isNew ? owner : undefined,
-        config: { engine: parent, model: parent === 'pi' ? 'openai/gpt-5' : 'gpt-5', effort: 'low', permissionMode: 'auto' } });
+        ...(isNew && { config: { engine: parent, ...patch } }) });
       return () => frames.slice(from).filter(f => f.sessionId === sessionId || f.t === 'error' && !f.sessionId);
     }
     async function wait(check: () => boolean, label: string) {
@@ -116,7 +121,7 @@ export function acceptance(parent: Engine, child: Engine) {
     }
     async function dispatch(token: string, fresh = false, session = sid, owner = account, selected?: string) {
       const tag = 'dispatch-' + token;
-      const events = send(tag, fresh, session, owner, selected ? ' owner=' + selected : '');
+      const events = await send(tag, fresh, session, owner, selected ? ' owner=' + selected : '');
       await terminal(events, tag, 'answer-' + token);
       expect(seen('request', 'child-' + token)).toMatchObject([{ engine: child }]);
       expect(seen('tool', tag)).toMatchObject([{ engine: parent, error: false, body: expect.stringContaining('answer-' + token) }]);
@@ -130,12 +135,12 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(path.basename(seen('request', 'child-added')[0].home)).toBe(added);
       const removed = await login(child);
       await api('codex-accounts/remove', { id: removed });
-      await terminal(send('dispatch-removed', false, sid, account, ' owner=' + removed), 'dispatch-removed');
+      await terminal(await send('dispatch-removed', false, sid, account, ' owner=' + removed), 'dispatch-removed');
       expect(seen('tool', 'dispatch-removed')).toMatchObject([{ error: true }]);
       expect(seen('request', 'child-removed')).toEqual([]);
     }, 24000);
     it('首发与委派回传', async () => {
-      await terminal(send('hello-one', true), 'hello-one', 'answer-one');
+      await terminal(await send('hello-one', true), 'hello-one', 'answer-one');
       await dispatch('first');
     }, 26000);
     it('重启再派且旧结果不复投', async () => {
@@ -148,7 +153,7 @@ export function acceptance(parent: Engine, child: Engine) {
       expect(rows().filter(r => r.kind === 'request' && r.text.includes('answer-before'))).toEqual([]);
     }, 35000);
     it('取消主轮和委派后续发', async () => {
-      const events = send('busy-stop', true);
+      const events = await send('busy-stop', true);
       await wait(() => seen('request', 'hold-stop').length === 1, '子代理未运行');
       await wait(() => events().some(f => f.jobs?.some((j: Json) => j.state === 'running')), '界面未收到委派');
       const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'running');
@@ -158,15 +163,15 @@ export function acceptance(parent: Engine, child: Engine) {
         seen('cancel', 'hold-stop').length === 1, '委派未取消');
       await terminal(events, 'busy-stop');
       // 前台委派停止会使主轮自然结束，另起挂起轮次，避免对已结束的主轮发中断。
-      const held = send('hold-main');
+      const held = await send('hold-main');
       await wait(() => seen('request', 'hold-main').length === 1 && held().some(f => f.status === 'running'), '主轮未运行');
       ws({ t: 'interrupt', sessionId: sid });
       await terminal(held, 'hold-main');
       expect(seen('cancel', 'hold-main')).toHaveLength(1);
-      await terminal(send('hello-resend'), 'hello-resend', 'answer-resend');
+      await terminal(await send('hello-resend'), 'hello-resend', 'answer-resend');
     }, 27000);
     it('回执前退出不复投', async () => {
-      const events = send('crash-once', true);
+      const events = await send('crash-once', true);
       await wait(() => seen('request', 'crash-once').length > 0 && events().some(f => f.t === 'stop' && f.info?.reason) &&
         events().some(f => f.t === 'status' && f.status === 'exited'), '未报告失败或未知');
       await stop(); await start();
@@ -202,13 +207,13 @@ export function acceptance(parent: Engine, child: Engine) {
         expect(JSON.stringify(frames.filter(f => f.sessionId === session))).not.toContain(job.conversationId);
       }
       // 用正在执行的委派和真实 result_id 做反向检查，不能用无效编号代替越权请求。
-      const started = send('background-live');
+      const started = await send('background-live');
       await terminal(started, 'background-live', 'conversation_id');
       await wait(() => seen('request', 'hold-live').length === 1 && started().some(f =>
         f.jobs?.some((j: Json) => j.description === 'live' && j.tail.includes('partial-owner-only'))), '后台委派未输出');
       const live = started().flatMap(f => f.jobs ?? []).find(j => j.description === 'live');
       const operate = async (tag: string, session: string, target: string, expected: string, error: boolean) => {
-        const events = send(tag, false, session, account, ' target=' + target);
+        const events = await send(tag, false, session, account, ' target=' + target);
         await terminal(events, tag);
         const result = seen('tool', tag);
         expect.soft(result).toMatchObject([{ error, body: expect.stringContaining(expected) }]);

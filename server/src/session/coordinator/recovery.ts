@@ -8,6 +8,7 @@ import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { DotState, InflightPhase } from '../../state.js';
 import type { Sessions } from '../index.js';
 import type { StopStore } from '../../stops.js';
+import { sessionEntry } from '../../engine/shared/pathIds.js';
 import type { StateStore } from '../../workspaces.js';
 import type { SessionStore } from '../store.js';
 import type { StartupRoute } from '../mailbox.js';
@@ -42,7 +43,10 @@ export interface RecoveryPorts {
   queue(id: string): void;
   extras(id: string): string[];
   fallback(id: string): SessionConfig;
+  resolveConfig?(id: string, cwd: string): Promise<SessionConfig>;
   send(id: string, cwd: string, text: string, config: SessionConfig): Promise<unknown>;
+  /** 同步申请单一恢复者。接手方须独立重新核验身份、占用、旧轮和回执；true 仅表示接管，不代表投递。 */
+  admitCompactWork?(id: string, recordId: string, cwd: string, config: SessionConfig): boolean;
   acquire(id: string, cwd: string, config: SessionConfig): V2MainEngine;
   dropWriter(id: string, writer: string): void;
   operations(): void;
@@ -158,7 +162,7 @@ export class Recovery {
     const revision = this.revisions.get(id) ?? {};
     this.revisions.set(id, revision);
     return (expected = owner) => {
-      if (this.closed || this.p.runners.get(id) !== expected || this.p.purging(id) || this.p.store?.state.deleted[id] || this.revisions.get(id) !== revision ||
+      if (this.closed || this.p.runners.get(id) !== expected || this.p.purging(id) || sessionEntry(this.p.store?.state.deleted, id) || this.revisions.get(id) !== revision ||
           (stop ? !stops?.isCurrent(id, stop) : stops?.get(id))) return false;
       const live = store.get(id);
       return sameBinding() && model === sessionStore.configOf(id)?.model &&
@@ -226,7 +230,7 @@ export class Recovery {
   }
 
   releaseRecovery(id: string, route: 'recovery' | 'staggered' = 'recovery', permit?: () => boolean) {
-    if (this.closed || !this.recoveryStarted || this.p.store?.state.deleted[id] || this.p.purging(id)) return;
+    if (this.closed || !this.recoveryStarted || sessionEntry(this.p.store?.state.deleted, id) || this.p.purging(id)) return;
     const check = this.checks.get(id);
     if (check?.waiting && this.isDeliveryIdle(id)) {
       clearTimeout(check.timer);
@@ -301,7 +305,7 @@ export class Recovery {
     const eligible = () => {
       const flow = this.host.flow(id);
       const runner = p.runners.get(id);
-      return current() && permit() && !p.purging(id) && !p.store?.state.deleted[id] && !flow.handoff && !flow.quota &&
+      return current() && permit() && !p.purging(id) && !sessionEntry(p.store?.state.deleted, id) && !flow.handoff && !flow.quota &&
         !this.drains.isDraining(id) && !this.drains.isHolding(id) && (!runner || runner.status === 'idle' || flow.compact);
     };
     const pending = p.directoryReady?.(id);
@@ -323,7 +327,8 @@ export class Recovery {
       if (!eligible() || !valid()) return false;
     }
     if (cwd) p.cwdOf.set(id, cwd);
-    const config = p.sessionStore.configOf(id);
+    const config = p.sessionStore.configOf(id) ?? (cwd && await p.resolveConfig?.(id, cwd));
+    if (!eligible() || !valid()) return false;
     if (!cwd || !p.dirExists(cwd) || !config) {
       if (valid()) this.fallbackInterrupted(id, reason);
       return false;
@@ -339,9 +344,8 @@ export class Recovery {
         if (!eligible() || !valid()) return false;
         const runner = owner = p.acquire(id, cwd, config);
         const separate = reason === 'account' || mailbox.holdReasons(id).some(r => r === 'imported' || r === 'compact' || r === 'restart');
-        await runner.resumeInterrupted(turnId, text, () => valid() && this.canRecover(id, runner), separate);
-        // 成功开轮后原中断号已经退出；队尾按当前对象重新判定。
-        return current() && this.allowed(id) && same(runner) && this.canRecover(id, runner);
+        const accepted = await runner.resumeInterrupted(turnId, text, () => valid() && this.canRecover(id, runner), separate);
+        return accepted && current() && this.allowed(id) && same(runner) && this.canRecover(id, runner);
       }
       if (!valid()) return false;
       await p.send(id, cwd, text, config);
@@ -422,7 +426,7 @@ export class Recovery {
     const check: DeliveryCheck = {
       resume: reason,
       current: () => {
-        if (this.closed || this.checks.get(id) !== check || p.purging(id) || p.store?.state.deleted[id]) return false;
+        if (this.closed || this.checks.get(id) !== check || p.purging(id) || sessionEntry(p.store?.state.deleted, id)) return false;
         const live = p.sessionStore.binding(id);
         return live.engine === binding.engine && (live.accountId === binding.accountId || live.accountId === account) && store.bindingEpoch(id) === epoch;
       },
@@ -486,7 +490,7 @@ export class Recovery {
     let live: boolean, blocked: boolean;
     check.waiting = false;
     try {
-      live = !this.closed && !p.purging(id) && !p.store?.state.deleted[id];
+      live = !this.closed && !p.purging(id) && !sessionEntry(p.store?.state.deleted, id);
       blocked = p.dual.local.mailbox.hasBlockedDelivery(id);
       // 停止后仍有未决就立即交给用户；已经结清的继续等占用结束再放行。
       if (live && (!check.stopped || !blocked || this.host.flow(id).quota) && this.occupied(id, check)) {
@@ -544,7 +548,9 @@ export class Recovery {
       if (!cwd) return false;
       if (!action) return false;
       p.cwdOf.set(id, cwd);
-      const runner = p.acquire(id, cwd, p.sessionStore.configOf(id) ?? p.fallback(id));
+      const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, cwd) ?? p.fallback(id);
+      if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      const runner = p.acquire(id, cwd, config);
       if (!this.canRecover(id, runner)) return false;
       check.settling = true;
       const settled = await runner.settleUnknown(messageId, action).finally(() => { check.settling = false; });

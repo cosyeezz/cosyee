@@ -128,8 +128,8 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
   const reg = createHostTestRegistry(adapters, { machine: 'local', database });
   if (!database) cleanups.push(() => reg.dispose());
   const manager = {
-    deliverScheduledTurn: vi.fn(),
-    cancelScheduledMessage: vi.fn(async () => {}),
+    entries: { scheduled: vi.fn() },
+    coordinator: { run: vi.fn() },
     onTurnEnd: vi.fn(() => () => {}),
   } as unknown as LegacySessionDeps['manager'];
   return { reg, starts, manager, cwd };
@@ -260,7 +260,6 @@ describe('B1：无父会话子进程身份与浏览器权限隔离', () => {
 
     const port = createLegacySessionPort({
       store: reg.store,
-      peek: () => undefined,
       manager,
       backendFor: id => dir.byId(id),
       pollMs: 5,
@@ -442,10 +441,9 @@ rl.on('line', line => {
     // 1) legacySession.run -> 生产 CodeBuddy ACP 驱动 -> 真实子进程读取 process.env
     const port = createLegacySessionPort({
       store: reg.store,
-      peek: () => undefined,
       manager: {
-        deliverScheduledTurn: vi.fn(),
-        cancelScheduledMessage: vi.fn(async () => {}),
+        entries: { scheduled: vi.fn() },
+        coordinator: { run: vi.fn() },
         onTurnEnd: vi.fn(() => () => {}),
       } as unknown as LegacySessionDeps['manager'],
       backendFor: id => backends.byId(id),
@@ -593,7 +591,7 @@ rl.on('line', line => {
     await dir.refresh();
     const backend = dir.byId('codex')!;
     const port = createLegacySessionPort({
-      store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
+      store: reg.store, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
     // 1) 新引擎正常委派（有父会话号和任务号）
@@ -662,7 +660,7 @@ rl.on('line', line => {
     await dir.refresh();
     const backend = dir.byId('codex')!;
     const port = createLegacySessionPort({
-      store: reg.store, peek: () => undefined, manager, backendFor: id => dir.byId(id), pollMs: 5,
+      store: reg.store, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
     // 无父会话号的旧定时接管记录

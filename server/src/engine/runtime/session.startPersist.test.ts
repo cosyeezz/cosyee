@@ -315,6 +315,188 @@ it('临时会话的插话被消费后照常显示且不写任何表', async () =
   } finally { await x.dispose(); }
 });
 
+it.each(['消费前', '事务中', '消费后', '轮末后'])('插话断电重开：%s', async timing => {
+  const x = await open();
+  try {
+    x.f.script([{ kind: 'gate', id: 'hold' }]);
+    x.hooks.prompt = async (live, input) => {
+      live.steer = async () => {}; // 驱动先收下，消费确认由测试单独推进。
+      await live.prompt(input);
+    };
+    const { turnId } = await x.s.send(msg('base'));
+    await x.s.send({ ...msg('more'), mode: 'steer' });
+    expect(x.steers()).toBe(1);
+    if (timing === '事务中') x.db.exec(failCommit);
+    if (timing !== '消费前') {
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'more' } });
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'more' } });
+    }
+    if (timing === '轮末后') {
+      x.f.release('hold');
+      await nextTurn();
+    }
+    // 只复制此刻已提交的库，不让正常关闭触发补存。
+    const file = database();
+    x.db.prepare('VACUUM INTO ?').run(file);
+    const reader = fixture(true, { database: file });
+    try {
+      const store = reader.registry.store;
+      const saved = timing === '消费后' || timing === '轮末后';
+      const turn = store.turnOfMessage('s', 'base')!;
+      expect(turn.consumedSteerIds ?? []).toEqual(saved ? ['more'] : []);
+      expect(turn.endedAt !== undefined).toBe(timing === '轮末后');
+      expect(store.turnOfMessage('s', 'more')?.turnId).toBe(saved ? turnId : undefined);
+      expect(framesOf(x.db, 'more')).toHaveLength(saved ? 1 : 0);
+      expect(() => store.point('s', 'more')).toThrow();
+    } finally { await reader.dispose(); }
+  } finally { await x.dispose(); }
+});
+
+async function heldSteer() {
+  const x = await open();
+  x.f.script([{ kind: 'gate', id: 'hold' }]);
+  x.hooks.prompt = async (live, input) => {
+    live.steer = async () => {};
+    await live.prompt(input);
+  };
+  await x.s.send(msg('a'));
+  await x.s.send({ ...msg('b'), mode: 'steer' });
+  return x;
+}
+
+it.each(['损坏', '抛错', '补存'])('插话投影%s不撤销已消费事实', async mode => {
+  const x = await heldSteer();
+  const box = x.f.registry.mailbox;
+  try {
+    if (mode === '损坏') x.db.exec(`INSERT INTO inputs VALUES('s','alien','{')`);
+    else vi.spyOn(box, 'projection').mockImplementationOnce(() => { throw new Error('projection'); });
+    if (mode === '补存') x.db.exec(failFrames);
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    expect(box.isIsolated('s')).toBe(mode === '损坏');
+    expect(x.s.state().turn?.consumedSteerIds).toEqual(['b']);
+    expect(x.s.state().queue).toEqual([]);
+    expect(x.events.filter(e => e.kind === 'message' && (e.data as { id?: string }).id === 'b')).toHaveLength(1);
+    if (mode === '补存') x.db.exec('DROP TRIGGER fail_frames');
+    else expect(x.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='b'").get()?.item).toBeNull();
+    if (mode === '损坏') x.db.exec("UPDATE inputs SET item=NULL WHERE id='alien'");
+    else {
+      await x.s.send({ ...msg('c'), mode: 'steer' });
+      x.emit({ kind: 'steer.consumed', data: { messageId: 'c' } });
+      expect(x.s.state().turn?.consumedSteerIds).toEqual(['b', 'c']);
+    }
+    x.f.release('hold');
+    await nextTurn();
+    expect(x.s.store.turnOfMessage('s', 'b')?.outcome).toBe('ok');
+    expect(framesOf(x.db, 'b')).toHaveLength(1);
+  } finally { await x.dispose(); }
+});
+
+it('轮末合并补存提交的归属，不用过期内存覆盖，也不重复追加', async () => {
+  const x = await heldSteer();
+  try {
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    const turn = x.s.state().turn!;
+    x.s.store.end('s', { ...turn, consumedSteerIds: ['c', 'b', 'd'] }, { outcome: 'ok' }, Date.now());
+    expect(x.s.store.lastTurn('s')?.consumedSteerIds).toEqual(['b', 'c', 'd']);
+    x.f.release('hold');
+    await nextTurn();
+    expect(x.s.store.lastTurn('s')?.consumedSteerIds).toEqual(['b', 'c', 'd']);
+  } finally { await x.dispose(); }
+});
+
+it('固定种子 729：插话保存、投影失败、补存、轮末与重复确认交错后重开', async () => {
+  let seed = 729;
+  const bit = () => Boolean((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) & 65536);
+  for (let i = 0; i < 320; i++) {
+    const x = await heldSteer();
+    try {
+      const [bad, early, repair, end, dup, projection] = Array.from({ length: 6 }, bit);
+      if (bad) x.db.exec(failFrames);
+      const consume = () => {
+        if (projection) vi.spyOn(x.f.registry.mailbox, 'projection').mockImplementationOnce(() => { throw new Error('projection'); });
+        try { x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } }); }
+        finally { vi.restoreAllMocks(); }
+      };
+      if (early) consume();
+      if (bad) x.db.exec('DROP TRIGGER fail_frames');
+      if (repair) await x.s.start();
+      if (end) { x.f.release('hold'); await nextTurn(); }
+      if (!early || dup) consume();
+      const file = database();
+      x.db.prepare('VACUUM INTO ?').run(file);
+      const reader = fixture(true, { database: file });
+      try {
+        const store = reader.registry.store;
+        const saved = early ? !bad || repair || end : !end;
+        expect(!!store.turnOfMessage('s', 'b'), `#${i}`).toBe(saved);
+        expect(store.turnOfMessage('s', 'a')?.consumedSteerIds, `#${i}`).toEqual(saved ? ['b'] : []);
+      } finally { await reader.dispose(); }
+    } finally { await x.dispose(); }
+  }
+}, 120000);
+
+it.each(['{', '{"messageIds":[1]}'])('轮末回读损坏 %s 隔离并结束运行，不向驱动抛错', async raw => {
+  const x = await heldSteer();
+  const original = x.db.prepare('SELECT data FROM turns').get()!.data;
+  try {
+    x.emit({ kind: 'steer.consumed', data: { messageId: 'b' } });
+    x.db.prepare('UPDATE turns SET data=?').run(raw);
+    expect(() => x.emit({ kind: 'turn.end', data: { outcome: 'ok' } })).not.toThrow();
+    await nextTurn();
+    expect(x.f.registry.mailbox.isIsolated('s')).toBe(true);
+    expect(x.s.state().turn).toBeNull();
+    expect(x.s.state().status).not.toBe('running');
+  } finally {
+    x.db.prepare('UPDATE turns SET data=?').run(original);
+    await x.dispose();
+  }
+});
+
+it('回退后再次冷开只恢复保留轮的用量', async () => {
+  const x = await open();
+  try {
+    for (const id of ['older', 'one', 'two']) {
+      await x.s.send(msg(id));
+      await nextTurn();
+      x.s.store.usage('s', x.s.state().lastTurn!.turnId, {
+        requestId: id, scope: 'main', at: 1, input: 1, output: 2, cacheRead: null, cacheWrite: null,
+      });
+    }
+    await x.s.invoke('rewind', 'apply', { messageId: 'two' });
+    const { lastTurn, usage } = x.s.state();
+    expect(usage.map(u => u.requestId)).toContain('one');
+    const file = database();
+    x.db.prepare('VACUUM INTO ?').run(file);
+    const cold = fixture(true, { database: file });
+    try { expect((await cold.registry.session('s')).state()).toMatchObject({ lastTurn, usage }); }
+    finally { await cold.dispose(); }
+  } finally { await x.dispose(); }
+});
+
+it('冷开逐行跳过未结束尾轮，损坏 JSON 交由会话隔离', async () => {
+  const x = await open();
+  try {
+    await x.s.send(msg('a'));
+    await nextTurn();
+    const insert = x.db.prepare('INSERT INTO turns VALUES(?,?,?,NULL)');
+    x.db.exec('BEGIN');
+    for (let i = 0; i < 5000; i++) insert.run('s', `u${i}`, JSON.stringify({
+      turnId: `u${i}`, messageIds: [], startedBy: 'message', startedAt: i,
+    }));
+    x.db.exec('COMMIT');
+    insert.run('s', 'legacy', '{"turnId":"legacy","messageIds":["missing"]}');
+    const trace = vi.spyOn(x.s.store as unknown as { sql(query: string): unknown }, 'sql');
+    expect(x.s.store.lastTurn('s')?.messageIds).toEqual(['a']);
+    expect(trace.mock.calls.filter(([sql]) => sql.includes('FROM frames'))).toHaveLength(0);
+    trace.mockRestore();
+    insert.run('s', 'bad', '{"messageIds":[],"consumedSteerIds":[null]}');
+    expect(() => x.s.store.lastTurn('s')).toThrow('回合记录损坏');
+    insert.run('s', 'broken', '{');
+    expect(() => x.s.store.lastTurn('s')).toThrow(SyntaxError);
+    expect(x.s.store.lastTurn('clean')).toBeNull();
+  } finally { await x.dispose(); }
+});
+
 const STEER_NOTICE = '插话已发送，但保存失败，稍后将补存。';
 it.each(['回合结束', '下次启动', '关闭', '退出后关闭'] as const)('插话落库失败后 %s 时补存到原回合', async timing => {
   const x = await open();
@@ -358,6 +540,8 @@ it.each(['回合结束', '下次启动', '关闭', '退出后关闭'] as const)(
     }
     expect(shown()).toHaveLength(1);
     expect(framesOf(x.db, 'steer-1')).toEqual([{ t: turnId }]);
+    const row = x.db.prepare('SELECT data FROM turns WHERE id=?').get(turnId)!;
+    expect(JSON.parse(String(row.data)).consumedSteerIds).toEqual(['steer-1']);
     expect((x.db.prepare("SELECT item FROM inputs WHERE s='s' AND id='steer-1'")
       .get() as { item: unknown }).item).toBeNull();
   } finally { await x.dispose(); }

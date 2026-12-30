@@ -186,7 +186,22 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           permissionMode: scenario.permissionMode,
         });
         const resolved = await tools.resources.resolve(request);
-        expect(normalize(resolved.systemPrompt ?? '')).toMatchSnapshot();
+        const prompt = normalize(resolved.systemPrompt ?? '');
+        const [common, location, ...duplicates] = prompt.split('【本会话纪要】');
+        expect(common).not.toContain('snap-session');
+        expect(common).not.toContain('直接编辑 notes.md');
+        expect(duplicates).toEqual([]);
+        if (scenario.name === 'noNotes') {
+          expect(location).toBeUndefined();
+          expect(common).not.toContain('record_decision');
+        } else {
+          expect(common).toContain('record_decision 直接追加');
+          expect(location).toContain('暂停依赖它的操作');
+          expect(location).toContain('用户最新明确要求和决定优先');
+          expect(location).toContain('不要重复委派');
+          expect(location).toContain('<ROOT>/project/.cosyee/notes/snap-session/notes.md');
+        }
+        expect(prompt).toMatchSnapshot();
         // 基线 ba6ef0f9d 生产路径未接入 tools.json 覆盖；此处按新行为断言覆盖后的工具说明进入实际清单。
         if (scenario.customTools) {
           expect(resolved.resources.cosyeeTools.find((t) => t.name === 'delegate_send')?.description).toBe(

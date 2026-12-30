@@ -1,5 +1,6 @@
 import { defaultMainEffort, handoffPrefKey, isUnfinishedDelegate, type HandoffChoice, type HandoffPref, type HandoffProgress, type DelegateNotification, type StopInfo, type SessionConfig, type Decision } from '@cosyee/shared';
 import type { DelegateJobs } from '../../delegate/jobs.js';
+import type { ArchiveProof } from '../../delegate/store.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { EngineId } from '../../engine/types.js';
 import type { TurnEndInfo } from '../../claude/runnerTypes.js';
@@ -148,8 +149,9 @@ export class Handoff {
     }
     active.info = info;
     if (this.p.shuttingDown || (active.recovered && this.p.dual.local.mailbox.blocksOrdinary(id)) || this.p.coordinator.isDraining(id) || this.p.coordinator.isHolding(id)) return;
-    // 交接期间的消息仍在原队列。失败时委派结果也仍处于 pending，沿原有路径补投。
+    // 放行普通队列；失败交接引用的结果保留在来源，不能在失败回调内自动签收。
     this.p.coordinator.recovery.releaseRecovery(id);
+    if (info.state === 'failed' && active.record?.notifications?.length) return;
     void this.p.flushPending(id, { allowSpawn: true });
   }
 
@@ -208,9 +210,52 @@ export class Handoff {
     if (wake) this.p.coordinator.recovery.releaseRecovery(id);
   }
 
+  // 两个库不能共用事务。只在 done 提交后签收；断电后按原通知编号补签，不再登记或投递。
+  private async transferDone(record: HandoffRecord, jobs: DelegateJobs, notices: DelegateNotification[], archive?: ArchiveProof) {
+    const { store, handoffs } = this.p.dual.local;
+    if (record.state !== 'done' || !record.targetS || jobs.controlled || store.hasManagedSession(record.targetS)) return;
+    if (archive) jobs.ackNotification(notices, record.targetS, archive);
+    else jobs.ackNotification(notices, record.targetS);
+    if (record.transferPending) {
+      await jobs.flushPersist(true);
+      const refs = record.notifications ?? [];
+      const check = jobs.checkHandoffArchives(refs);
+      const proof = check && await check;
+      if (!this.p.shuttingDown && !jobs.controlled && !store.hasManagedSession(record.s) && !store.hasManagedSession(record.targetS) &&
+          !jobs.handoffPending() && jobs.handoffSaved(record.targetS, refs, proof)) handoffs.transferred(record);
+    }
+  }
+
+  private async resumeTransfer(record: HandoffRecord, jobs: DelegateJobs) {
+    const { handoffs, store } = this.p.dual.local;
+    const refs = record.notifications ?? [], target = record.targetS;
+    if (!target || !refs.length) return;
+    const retry = jobs.handoffPending();
+    if (retry) await jobs.flushPersist(true);
+    if (this.p.shuttingDown || jobs.handoffPending()) return;
+    const check = jobs.checkHandoffArchives(refs);
+    const proof = check && await check;
+    if ((check || retry) && (this.p.shuttingDown || this.active.has(record.s) || jobs.controlled || jobs.handoffPending() ||
+        store.hasManagedSession(record.s) || store.hasManagedSession(target) || this.p.jobsFor(record.s) !== jobs ||
+        !handoffs.pendingTransfers().some(r => r.id === record.id && r.s === record.s && r.targetS === target &&
+          JSON.stringify(r.notifications) === JSON.stringify(refs)))) return;
+    const pending = jobs.handoffRemaining(target, refs, proof);
+    if (!pending) return;
+    if (!pending.length) handoffs.transferred(record);
+    else await this.transferDone(record, jobs, pending, proof);
+  }
+
   recoverSaved() {
     const { handoffs, store, mailbox } = this.p.dual.local;
     const { recovery } = this.p.coordinator;
+    for (const record of handoffs.pendingTransfers()) {
+      if (!record.targetS || this.active.has(record.s) || store.hasManagedSession(record.s) || store.hasManagedSession(record.targetS)) continue;
+      try {
+        const jobs = this.p.jobsFor(record.s);
+        if (jobs.controlled) continue;
+        void this.resumeTransfer(record, jobs).catch(error => recovery.backgroundFailure(record.s, error));
+      } catch (error) { recovery.isolate(record.s, error); }
+    }
     const actions = handoffs.recover((id, writer) => {
       try { this.dropHandoffTurn(id, writer); }
       catch (error) { recovery.isolate(id, error); return false; }
@@ -373,14 +418,14 @@ export class Handoff {
     return { ...target, engine: target.engine ?? this.p.engineIdOf(id) };
   }
 
-  /** 旧信件和定时任务没有交接记录；有记录的统一由 deliverSaved 核实受理后登记。 */
-  async created(from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
-    if (from && this.active.get(from)?.record?.messageId === msgId) return;
-    await this.registerTarget(from, to, cwd, text);
-    if (from) await this.handoffDelivery(from, msgId, to);
+  /** 有记录的交接由 deliverSaved 核实受理后登记；普通发送不确认交接，也不重设标题。 */
+  async created(kind: 'send' | 'handoff', from: string | undefined, to: string, msgId: string, cwd: string, text: string) {
+    if (kind === 'handoff' && from && this.active.get(from)?.record?.messageId === msgId) return;
+    await this.registerTarget(kind, from, to, cwd, kind === 'handoff' ? text : undefined);
+    if (kind === 'handoff' && from) await this.handoffDelivery(from, msgId, to);
   }
 
-  private async registerTarget(from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
+  private async registerTarget(kind: 'send' | 'handoff', from: string | undefined, to: string, cwd: string, text: string | undefined, record?: HandoffRecord) {
     const { sessionStore } = this.p;
     const target = record?.target;
     if (target) {
@@ -406,7 +451,7 @@ export class Handoff {
       console.warn('[title] handoff capture failed', to);
     }
     if (from && isSafeId(from) && from !== to) {
-      sessionStore.setOrigin('handoff', to, from);
+      sessionStore.setOrigin(kind, to, from);
       this.p.inherit(from, to, cwd);
     }
     try { this.p.created(to, cwd); }
@@ -423,7 +468,10 @@ export class Handoff {
     let record = active.record!;
     const { targetS: toId, messageId: msgId } = record;
     const { mailbox } = this.p.dual.local;
-    if (mailbox.blocksOrdinary(id) || (toId && mailbox.blocksOrdinary(toId))) {
+    // 隔离目标禁止新投递；已有同号受理凭据时仍须登记来源并按损坏路径收尾。受管目标不例外放行。
+    const registerOnly = active.recovered && mailbox.isIsolated(id) && handoffs.accepted(record);
+    if ((mailbox.blocksOrdinary(id) && !registerOnly) || this.p.dual.local.store.hasManagedSession(id) ||
+        (toId && this.p.dual.local.store.hasManagedSession(toId))) {
       this.failHandoff(id, active, HANDOFF_BLOCKED);
       return { ok: false, code: 409, error: HANDOFF_BLOCKED };
     }
@@ -433,6 +481,10 @@ export class Handoff {
       active.toId = toId;
       active.pending = undefined;
       if (!handoffs.accepted(record)) {
+        if (registerOnly || mailbox.isIsolated(toId)) {
+          this.failHandoff(id, active, HANDOFF_BLOCKED);
+          return { ok: false, code: 409, error: HANDOFF_BLOCKED };
+        }
         if (record.state !== 'prepared') {
           const error = '交接已中断，请重新发起';
           this.failHandoff(id, active, error);
@@ -455,11 +507,8 @@ export class Handoff {
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
-      await this.registerTarget(id, toId, active.cwd, record.description, record);
+      await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
       if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
-      const pending = active.jobs.pendingNotifications();
-      active.notifications ??= (record.notifications ?? []).flatMap(ref => pending.filter(({ n }) =>
-        ref.resultId ? n.resultId === ref.resultId : n.conversationId === ref.conversationId && n.toolUseId === ref.toolUseId).map(({ n }) => n));
       await this.confirm(id, active, toId);
       if (active.info.state === 'failed') return { ok: false, code: 409, error: active.info.error ?? '交接确认未能保存，请重启后重试' };
       return { ok: true };
@@ -491,25 +540,36 @@ export class Handoff {
   }
 
   private confirm(id: string, active: ActiveHandoff, newSessionId: string) {
-    const { handoffs, store } = this.p.dual.local, record = active.record;
+    const { handoffs, store, mailbox } = this.p.dual.local, record = active.record;
+    if (store.hasManagedSession(newSessionId)) return this.failHandoff(id, active, HANDOFF_BLOCKED);
     // 委派通知另库存储，落盘期间信箱和失败提示的消费版本都可能变化。
     const transfer = !active.jobs.controlled && (!record || handoffs.accepted(record));
-    if (transfer) active.jobs.ackNotification(active.notifications ?? [], newSessionId);
-    active.finishing = (transfer ? active.jobs.flushPersist() : Promise.resolve()).then(() => {
+    let savingLegacy = transfer && !!active.recovered && !record;
+    active.finishing = (transfer ? active.jobs.flushPersist(true) : Promise.resolve()).then(async () => {
+      savingLegacy = false;
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
       const record = active.record;
       if (record) {
+        const refs = record.notifications ?? [];
+        const check = transfer && refs.length ? active.jobs.checkHandoffArchives(refs) : undefined;
+        const proof = check && await check;
+        if (check && (this.p.shuttingDown || this.active.get(id) !== active)) return;
+        if (check && active.record !== record) throw new Error('交接记录已变更');
+        const remaining = transfer && refs.length ? active.jobs.deliveredNotices(newSessionId, refs, proof) : [];
+        if (!remaining) throw new Error('来源委派通知尚未落盘');
         const saved = handoffs.advance(record, 'done', () => {
+          if (active.jobs.controlled || store.hasManagedSession(id) || store.hasManagedSession(newSessionId)) throw new Error(HANDOFF_BLOCKED);
           if (!handoffs.accepted(record)) return 'missing';
           if (!transfer) throw new Error('交接受理状态已变更');
           try {
             const { item } = store.inputState(newSessionId, record.messageId!);
             handoffs.checkOriginal(newSessionId, item, true);
-            return 'accepted';
           } catch (error) {
             this.p.coordinator.recovery.isolate(newSessionId, error);
             return 'damaged';
           }
+          // 登记或通知落盘期间也可能隔离。即使原件完好，仍保留交接说明。
+          return mailbox.isIsolated(newSessionId) ? 'damaged' : 'accepted';
         });
         if (!saved) throw new Error('交接已取消');
         if (saved.state !== 'done') {
@@ -518,13 +578,49 @@ export class Handoff {
           if (!active.historical) this.notice(saved, false);
           return this.failHandoff(id, active, '交接已中断，请重新发起');
         }
+        active.record = saved;
+        await this.transferDone(saved, active.jobs, remaining, proof);
+      } else if (transfer) {
+        if (active.jobs.controlled || store.hasManagedSession(newSessionId)) throw new Error(HANDOFF_BLOCKED);
+        savingLegacy = !!active.recovered;
+        const notices = active.notifications ?? [];
+        // v8 可能已签收同批中的现代通知，只补签剩余项，最后仍按整批复核。
+        const current = () => {
+          if (this.p.shuttingDown || this.active.get(id) !== active || active.jobs.controlled ||
+              store.hasManagedSession(id) || store.hasManagedSession(newSessionId)) return false;
+          if (!savingLegacy) return true;
+          const intent = store.intents<LegacyIntent>('handoff', id)[0];
+          return intent?.step === 'sending' && intent.data.msgId === active.msgId && intent.data.toId === newSessionId &&
+            JSON.stringify(intent.data.notifications) === JSON.stringify(notices);
+        };
+        const check = notices.length ? active.jobs.checkHandoffArchives(notices) : undefined;
+        const proof = check && await check;
+        if (check && !current()) throw new Error('交接记录已变更');
+        const remaining = (savingLegacy || check) && notices.length ? active.jobs.handoffRemaining(newSessionId, notices, proof) : notices;
+        if (!remaining) throw new Error('来源委派通知尚未落盘');
+        if (remaining.length) {
+          if (proof) active.jobs.ackNotification(remaining, newSessionId, proof);
+          else active.jobs.ackNotification(remaining, newSessionId);
+          await active.jobs.flushPersist(true);
+          if (savingLegacy || check) {
+            const verify = active.jobs.checkHandoffArchives(notices);
+            const verified = verify && await verify;
+            if (((check || verify) && !current()) || !active.jobs.handoffSaved(newSessionId, notices, verified)) {
+              throw new Error('委派授权尚未落盘');
+            }
+          }
+        }
+        savingLegacy = false;
       }
       active.finishing = undefined;
       this.endHandoff(id, active, { state: 'done', newSessionId });
     }).catch(() => {
       if (this.active.get(id) !== active) return;
       active.finishing = undefined;
-      this.failHandoff(id, active, '交接确认未能保存，请重启后重试');
+      const error = '交接确认未能保存，请重启后重试';
+      // 旧信件已经送达。保留意图与收尾占位，避免放行来源补投；同一回执可再次确认。
+      if (savingLegacy) return this.updateHandoff(id, active, { state: 'failed', error });
+      this.failHandoff(id, active, error);
     });
     return active.finishing;
   }
@@ -601,6 +697,12 @@ export class Handoff {
     opts: HandoffOptions = {},
   ): Promise<SwitchAccountResult & { wrapping?: number }> {
     if (handoffBlocked(this.p.dual, id)) return { ok: false, code: 409, error: HANDOFF_BLOCKED };
+    // 重启遗留卡片必须先完成原生历史核验，再让整理轮接管。
+    const { mailbox, store } = this.p.dual.local;
+    if (mailbox.gateClosed && store.get(id)?.requests?.length) {
+      await this.p.coordinator.recovery.openMailbox();
+      if (handoffBlocked(this.p.dual, id)) return { ok: false, code: 409, error: HANDOFF_BLOCKED };
+    }
     const decision = this.p.coordinator.admit(id, 'handoff');
     if (decision.action === 'reject') return { ok: false, error: decision.error, code: 409 };
     if (decision.action === 'join' && !this.active.has(id)) return { ok: true };

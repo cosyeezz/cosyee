@@ -550,7 +550,7 @@ export function ConversationView({
   }, []);
 
   // 每条用户消息一个固定引用的分支回调（UserMessage / TurnItem 按引用比较，每次新建会让所有轮重渲染）。
-  // 有 userId（消息 uuid）的都能分支：插话按它的 queued_command 附件截断，第一轮由上层开空白新会话
+  // 第一轮由上层开空白新会话，插话不是独立的开轮消息。
   const forkRef = useRef(onFork);
   forkRef.current = onFork;
   const firstId = turnOffset === 0 ? allTurns[0]?.id : undefined;
@@ -558,7 +558,7 @@ export function ConversationView({
   const forkCache = useRef(new Map<string, (stay: boolean) => void>());
   const forkOf = useCallback((t: Turn) => {
     const target = t.userId;
-    if (!target) return undefined;
+    if (!target || t.steer) return undefined;
     let cb = forkCache.current.get(target);
     if (!cb) {
       cb = (stay: boolean) => forkRef.current?.(target, stay);
@@ -591,10 +591,13 @@ export function ConversationView({
       if (i === groups.length - 1) {
         m.set(g.turn.id, getCb(undefined));
       } else if (nextTarget) {
-        m.set(g.turn.id, getCb(nextTarget));
+        // 空续轮能把已回复的轮和后来的插话并到同一组，组首回复不能跨过插话。
+        const crossed = g.parts.length > 1 && g.parts[0]!.answer.trim() && g.parts.some(p => p.steer);
+        if (!crossed) m.set(g.turn.id, getCb(nextTarget));
       }
-      const part = g.parts.find((p) => p.userId);
-      if (part?.userId) nextTarget = part.userId;
+      // 按轮截断不能停在插话之前，也不能跳过它借用下一轮的起点。
+      const part = g.parts.find(p => p.steer || p.userId);
+      if (part) nextTarget = part.steer ? undefined : part.userId;
     }
     return m;
   }, [groups, canForkAfter]);

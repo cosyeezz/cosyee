@@ -450,14 +450,18 @@ describe('verifyMailSource & parseMailEnvelope', () => {
     const peers = makePeersStub('win-a', peerMap, {
       onRefresh: () => {
         refreshCount += 1;
-        peerMap.set('mac-c', { name: 'mac-c', agent: 'mac-c', url: 'http://100.80.1.5:7878', online: true });
+        if (refreshCount === 1) {
+          peerMap.set('mac-c', { name: 'mac-c', agent: 'mac-c', url: 'http://100.80.1.5:7878', online: true });
+        } else if (refreshCount === 2) {
+          peerMap.set('mac-d', { name: 'mac-d', agent: 'mac-d', url: 'http://100.80.1.6:7878', online: true });
+        }
         return [...peerMap.values()];
       },
     });
 
     // Cached tailscale match (also with ::ffff: IPv4-mapped prefix)
-    expect(await verifyMailSource('100.64.10.2', 'mac-b', peers)).toBe(true);
-    expect(await verifyMailSource('::ffff:100.64.10.2', 'mac-b', peers)).toBe(true);
+    expect(await verifyMailSource('100.64.10.2', 'mac-b', peers)).toBe('mac-b');
+    expect(await verifyMailSource('::ffff:100.64.10.2', 'mac-b', peers)).toBe('mac-b');
     expect(refreshCount).toBe(0);
 
     // Non-tailscale LAN IP rejected without hitting refresh
@@ -468,8 +472,14 @@ describe('verifyMailSource & parseMailEnvelope', () => {
     expect(await verifyMailSource('100.64.10.99', 'mac-b', peers)).toBe(false);
     expect(refreshCount).toBe(1);
 
-    // Cache miss -> refresh resolves mac-c -> succeeds
-    expect(await verifyMailSource('100.80.1.5', 'mac-c', peers)).toBe(true);
+    // The first refresh already cached mac-c.
+    expect(await verifyMailSource('100.80.1.5', 'mac-c', peers)).toBe('mac-c');
+    expect(refreshCount).toBe(1);
+
+    // A genuine miss resolves mac-d on the second refresh.
+    expect(peerMap.has('mac-d')).toBe(false);
+    expect(await verifyMailSource('100.80.1.6', 'mac-d', peers)).toBe('mac-d');
+    expect(refreshCount).toBe(2);
   });
 
   it('allows loopback addresses for local testing / COSYEE_COLLAB_PEERS override', async () => {
@@ -479,9 +489,9 @@ describe('verifyMailSource & parseMailEnvelope', () => {
     ]);
     const peers = makePeersStub('local-a', peerMap);
 
-    expect(await verifyMailSource('127.0.0.1', 'local-b', peers)).toBe(true);
-    expect(await verifyMailSource('::1', 'local-b', peers)).toBe(true);
-    expect(await verifyMailSource('::ffff:127.0.0.1', 'local-c', peers)).toBe(true);
+    expect(await verifyMailSource('127.0.0.1', 'local-b', peers)).toBe('local-b');
+    expect(await verifyMailSource('::1', 'local-b', peers)).toBe('local-b');
+    expect(await verifyMailSource('::ffff:127.0.0.1', 'local-c', peers)).toBe('local-c');
     expect(await verifyMailSource('127.0.0.1', 'unknown-peer', peers)).toBe(false);
   });
 

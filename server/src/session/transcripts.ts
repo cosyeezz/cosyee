@@ -12,7 +12,7 @@ import {
 } from '@cosyee/shared';
 import { cosyeeHome, projectsDir } from '../paths.js';
 import { encodeCwdCandidates, isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
-import { DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, locateHistoryTurns, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
+import { branchTarget, DetailScan, HistoryFilter, type HistoryPageMeta, type HistoryRange, type ParsedHistory, type Scan, hasTalkInEntry, locateHistoryTurns, mergeScans, newScan, realUserText, pickLastActive, pickTitle, scanLines, sliceHistoryPage } from '../engine/shared/history.js';
 import { LineSplitter, type Json, parseLine, splitLines } from '../engine/shared/jsonLines.js';
 import { TitleStore } from '../claude/titleStore.js';
 import { invalidTitle, titleSeedText } from '../claude/autotitle.js';
@@ -1537,7 +1537,7 @@ export class Transcripts {
 
   /**
    * 分支出一个新会话：
-   * - 传 targetId：把源记录里这条用户消息（含插话）「之前」的行写成一份新的 <新id>.jsonl；
+   * - 传 targetId：把源记录里这条开轮消息「之前」的行写成一份新的 <新id>.jsonl；
    * - 省略 targetId：复制整份记录（用于从最后一条回复之后分支）。
    * 每行的 sessionId 改成新 id（不改就会被 CLI 当作 stale_target）。源会话不受任何改动。
    *
@@ -1612,12 +1612,9 @@ export class Transcripts {
         if (!line) continue;
         if (targetId !== undefined && line.includes(targetId)) {
           const e = parseLine(line);
-          // 普通消息是 uuid 相同的 user 条目；插话（steering）在记录里没有 user 条目，只有 source_uuid 相同的 queued_command 附件
-          if (e && e.type === 'user' && e.uuid === targetId) {
-            found = true;
-            break;
-          }
-          if (e && e.type === 'attachment' && e.attachment?.type === 'queued_command' && e.attachment.source_uuid === targetId) {
+          const target = e && branchTarget(e, targetId);
+          if (typeof target === 'string') throw new HttpError(400, target);
+          if (target) {
             found = true;
             break;
           }

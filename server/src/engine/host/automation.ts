@@ -111,7 +111,7 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
     } catch { return effort; }
   }
 
-  return async (payload: ScheduledPayload, run: AgentRun): Promise<ExecutionResult> => {
+  async function execute(payload: ScheduledPayload, run: AgentRun): Promise<ExecutionResult> {
     const reuse = payload.session === 'reuse' ? payload.sessionId : undefined;
     const pending = options.directoryReady?.(payload.backend, payload.account, reuse);
     if (pending) await raceAbort(pending, run.signal, () => run.signal.reason);
@@ -127,5 +127,53 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
     const effort = await raceAbort(effortFor(input, reuse, run.signal), run.signal, () => run.signal.reason);
     run.signal.throwIfAborted();
     return executeAgent({ ...input, effort }, run, { registry, toolkitCommand: engine.toolkitCommand, defaultEffort: () => undefined });
+  }
+
+  // 同一运行的多个等待者共享一次打开和投递。最后一个取消时才向执行层传递取消。
+  interface Running {
+    controller: AbortController;
+    listeners: Set<AgentRun>;
+    accepted?: [string, string?];
+    result: Promise<ExecutionResult>;
+  }
+  const active = new Map<string, Running>();
+  return async (payload: ScheduledPayload, run: AgentRun): Promise<ExecutionResult> => {
+    run.signal.throwIfAborted();
+    const key = JSON.stringify([run.machine, run.id, payload.sessionId]);
+    let entry = active.get(key);
+    const listener = { ...run };
+    if (!entry) {
+      const controller = new AbortController();
+      const listeners = new Set<AgentRun>();
+      const current: Running = {
+        controller, listeners,
+        result: Promise.resolve().then(() => execute(payload, {
+          ...run, signal: controller.signal,
+          onSession(id, account) {
+            current.accepted = [id, account];
+            for (const waiter of listeners) waiter.onSession(id, account);
+          },
+        })).finally(() => active.delete(key)),
+      };
+      active.set(key, current);
+      entry = current;
+    }
+    const { listeners, controller, result, accepted } = entry;
+    listeners.add(listener);
+    const detach = new AbortController();
+    const abort = () => {
+      listeners.delete(listener);
+      // 最后一位等待者必须等撤回证据及只读还原完成，不能先退出。
+      if (!listeners.size) controller.abort(run.signal.reason);
+      else detach.abort(run.signal.reason);
+    };
+    run.signal.addEventListener('abort', abort, { once: true });
+    try {
+      if (accepted) listener.onSession(...accepted);
+      return await raceAbort(result, detach.signal, () => detach.signal.reason);
+    } finally {
+      run.signal.removeEventListener('abort', abort);
+      listeners.delete(listener);
+    }
   };
 }

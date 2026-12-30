@@ -30,7 +30,7 @@
     },
     {
       "file": "server/src/claude/manager.ts",
-      "count": 88,
+      "count": 83,
       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
     },
     {
@@ -225,66 +225,5 @@
       "reason": "11 处反序列化构造新状态，2 处落盘副本转换，都不是另一个活绑定写入口"
     }
   ],
-  "R6": [
-    {
-      "file": "server/src/engine/runtime/windowsCommand.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsJob.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsNative.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/engine/runtime/windowsProcess.ts",
-      "reason": "Windows 进程托管，去留待定"
-    },
-    {
-      "file": "server/src/session/bindingSegments.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/coordinator/engineSwitchJournal.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/coordinator/idlePrep.ts",
-      "reason": "等块 6A 接入"
-    },
-    {
-      "file": "server/src/session/forkScope.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/forwarding.ts",
-      "reason": "等块 6A 接入"
-    },
-    {
-      "file": "server/src/session/segmentAnchors.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/segmentHistory.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/segmentSources.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/segmentUsage.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/switchDelivery.ts",
-      "reason": "等块 14 接线"
-    },
-    {
-      "file": "server/src/session/switchTarget.ts",
-      "reason": "等块 14 接线"
-    }
-  ]
+  "R6": []
 }

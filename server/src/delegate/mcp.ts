@@ -1,6 +1,7 @@
 // Cosyee 内置委派与控制工具的定义及覆盖辅助函数。
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
 import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
+import { RECORD_NOTE_TOOL } from '../notes/prompts.js';
 import {
   DELEGATE_HOST_TOOL_CANONICAL_NAMES,
   DELEGATE_HOST_TOOL_NAMES,
@@ -59,21 +60,7 @@ export const CONFIRM_INTENT_TOOL = {
 };
 
 export const RECORD_DECISION_TOOL = {
-  name: 'record_decision',
-  description: '只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息。每条单独一行，脱离对话也能看懂，不用嵌套列表，不写只有标题的行。不记文件路径、行号、commit 哈希、函数名等实现细节。长文本先写进文件，这里写结论和文件位置。在写给用户的回复之前调用。整理时用 all 传入完整列表整份替换。',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      text: {
-        type: 'string',
-        description: '要追加的纪要，一行一条，可一次记多条，不嵌套、不单列标题',
-      },
-      all: {
-        type: 'string',
-        description: '整理后的完整列表，一行一条，不嵌套、不单列标题；传入即整份替换，空串清空',
-      },
-    },
-  },
+  ...RECORD_NOTE_TOOL,
   _meta: ALWAYS_LOAD,
 };
 

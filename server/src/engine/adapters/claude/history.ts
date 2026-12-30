@@ -4,7 +4,7 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import type { HistoryPage, HistoryQuery, SessionKind } from '@cosyee/shared';
 import { encodeCwd, encodeCwdCandidates, isSafeId, isSessionUuid } from '../../shared/pathIds.js';
-import { HistoryFilter, newScan, pickTitle, scanLines, sliceHistoryPage, type ParsedHistory } from '../../shared/history.js';
+import { branchTarget, HistoryFilter, newScan, pickTitle, scanLines, sliceHistoryPage, type ParsedHistory } from '../../shared/history.js';
 import { parseLine } from '../../shared/jsonLines.js';
 import { EngineFault, fault, type AdoptedSession, type NativeHistory, type NativeSessionRef } from '../../contract.js';
 import { compactedIn } from '../compacted.js';
@@ -307,8 +307,9 @@ export class ClaudeHistory implements NativeHistory {
       for await (const line of lines(file)) {
         const e = parseLine(line);
         if (!e) continue;
-        if (anchor && ((e.type === 'user' && e.uuid === anchor) ||
-            (e.attachment?.type === 'queued_command' && e.attachment.source_uuid === anchor))) {
+        const target = anchor !== undefined && branchTarget(e, anchor);
+        if (typeof target === 'string') throw fault('INVALID_ARGUMENT', target);
+        if (target) {
           found = true;
           break;
         }

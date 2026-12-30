@@ -161,7 +161,7 @@ it('结束写入失败回滚整轮，重试提交时另一连接才同时看到�
   expect(reader.get('s')).toEqual({ ...original, lastActiveAt: 100 });
   const after = reader.page('s', { since: before.version });
   expect(after.version).not.toBe(before.version);
-  expect(after.turns).toEqual([{ ...turn, outcome: 'ok', endedAt: 100 }]);
+  expect(after.turns).toEqual([{ ...turn, consumedSteerIds: [], outcome: 'ok', endedAt: 100 }]);
   expect(reader.hasInflight('s', 't')).toBe(false);
 });
 
@@ -172,6 +172,7 @@ function traceSql(store: Store) {
 }
 
 const save = expect.stringMatching(/^INSERT INTO sessions .* SET data=excluded.data$/);
+const readTurn = 'SELECT data FROM turns WHERE s=? AND id=?';
 const writeTurn = 'UPDATE turns SET data=? WHERE s=? AND id=?';
 const finish = 'DELETE FROM inflight WHERE s=? AND t=?';
 const bump = 'UPDATE sessions SET version=? WHERE id=?';
@@ -227,8 +228,8 @@ it.each(['普通', '打断', '无待答关机', '带待答关机', '关机失败
     await closingSession;
   }
   expect(queries()).toEqual([
-    ...(keep ? [] : [save]), writeTurn, ...(interrupted ? [] : [finish]), keep ? writeTime : bump,
-    ...(closing ? [] : [expect.stringMatching(/^SELECT item FROM inputs WHERE s=/)]),
+    ...(keep ? [] : [save]), readTurn, writeTurn, ...(interrupted ? [] : [finish]), keep ? writeTime : bump,
+    ...(closing ? [] : [expect.stringMatching(/^SELECT id,item FROM inputs WHERE s=/)]),
   ]);
   expect(reader.get('s')).toEqual({ ...original, lastActiveAt: 100, requests: keep ? original.requests : [] });
   expect(reader.hasInflight('s', turnId)).toBe(interrupted);
@@ -422,7 +423,7 @@ it('普通 send 完整受理只保存一次会话，不重新解析会话 JSON',
     const accepted = await s.send(message);
     expect(accepted).toMatchObject({ state: 'started' });
     expect(s.state().lastTurn).toMatchObject({ outcome: 'ok', endedAt: 100 });
-    expect(queries().slice(-5)).toEqual([save, writeTurn, finish, bump, expect.stringMatching(/^SELECT item FROM inputs WHERE s=/)]);
+    expect(queries().slice(-6)).toEqual([save, readTurn, writeTurn, finish, bump, expect.stringMatching(/^SELECT id,item FROM inputs WHERE s=/)]);
     expect(queries().filter(q => q.startsWith('INSERT INTO sessions'))).toEqual([save]);
     expect(queries().some(q => q.includes('json_set'))).toBe(false);
     expect(parse.mock.calls.some(([json]) => json.includes('"lastActiveAt"'))).toBe(false);

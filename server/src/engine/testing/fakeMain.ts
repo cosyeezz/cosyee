@@ -186,7 +186,7 @@ export class FakeMain implements V2MainEngine {
   kill() { this.calls.push('kill'); }
   whenClosed() { return this.closed; }
 
-  inject(text: string, _config: SessionConfig, id?: string) { this.injected.push({ text, id }); }
+  inject(text: string) { this.injected.push({ text }); }
   pushExternal(event: Record<string, unknown>) { this.emit(event); }
   interrupt() {
     this.calls.push('interrupt');
@@ -222,9 +222,16 @@ export class FakeMain implements V2MainEngine {
     // 程序投递可能晚于整理轮空闲，解扣后再检查已排队的控制指令。
     if (this.pendingManualCompact) queueMicrotask(() => this.wake());
   }
+  readonly compactRetryPending = false;
+  startCompactRecovery(record: Parameters<V2MainEngine['startCompactRecovery']>[0]) {
+    this.calls.push('startCompactRecovery:' + record.id);
+    this.start();
+  }
   async resumeInterrupted(turnId: string, text: string, allowed: () => boolean) {
     this.calls.push('resumeInterrupted:' + turnId);
-    if (allowed()) this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
+    if (!allowed()) return false;
+    this.begin(randomUUID(), text || AUTO_CONTINUE_TEXT);
+    return true;
   }
   async retryHead(text: string, config: SessionConfig, ready: () => boolean) {
     if (this.exited || this.holdingForRestart || this.draining || this.status !== 'idle' || !ready()) return false;
@@ -261,7 +268,10 @@ export class FakeMain implements V2MainEngine {
 
   markInputsChanged() { this.calls.push('markInputsChanged'); }
   canReset() { return this.alive && this.status === 'idle' && !this.mailbox.hasOutstanding(this.sessionId) && !this.prompts.length && !this.detail; }
-  setConfig(config: SessionConfig) { this.config = { ...config }; }
+  configureLive(patch: Parameters<V2MainEngine['configureLive']>[0]) {
+    this.config = { ...this.config, ...patch, effort: patch.effort === null ? 'default' : patch.effort ?? this.config.effort };
+    return undefined;
+  }
   async liveApply(deny: string[], profileId: string) { this.liveDisabled = deny; this.profileId = profileId; }
 
   snapshot() { return { status: this.status, events: [...this.events] }; }

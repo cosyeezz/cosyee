@@ -10,7 +10,7 @@ const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'faile
 type State = typeof states[number];
 type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
-type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; error?: string; dismissed?: boolean; notified?: boolean; reminder?: number };
+type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; transferPending?: boolean; error?: string; dismissed?: boolean; notified?: boolean; reminder?: number };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
 
 /** 仅供旧 operations 未完成意图使用；没有说明可重投。 */
@@ -36,6 +36,8 @@ export interface HandoffRecord extends Data {
 type Expected = Pick<HandoffRecord, 'id' | 'version' | 'state'>;
 type Row = Record<string, unknown>;
 const unfinished = "state NOT IN ('done','failed','cancelled','interrupted')";
+// 仅索引已结单、跨库通知还没落盘的记录。旧记录和损坏正文不参与补签。
+const pendingTransfer = `state='done' AND kind='handoff' AND CASE WHEN json_valid(data) THEN json_extract(data,'$.transferPending')=1 ELSE 0 END`;
 const errors = {
   empty: '整理轮结束，但交接说明为空，请重新发起交接。',
   interrupted: '交接整理已中断，请重新发起交接。',
@@ -118,6 +120,7 @@ export class HandoffStore {
     );
     CREATE UNIQUE INDEX IF NOT EXISTS handoffs_active ON handoffs(s) WHERE ${unfinished};
     CREATE INDEX IF NOT EXISTS handoffs_by_source ON handoffs(s) WHERE kind='handoff';
+    CREATE INDEX IF NOT EXISTS handoffs_transfer ON handoffs(id) WHERE ${pendingTransfer};
     CREATE INDEX IF NOT EXISTS handoffs_interrupted ON handoffs(s) WHERE state='interrupted' AND kind='handoff';`);
   }
 
@@ -211,6 +214,8 @@ export class HandoffStore {
   prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
     if (expected.state !== 'writing') throw new Error('只能在整理中保存交接说明');
     if (!description.trim()) throw new Error('交接说明不能为空');
+    // 待投队列可兼容旧空编号，但不能保存重启后无法解码的交接记录。
+    if (!notices(notifications)) throw new Error('交接通知标识不完整');
     return this.update(expected, 'prepared', { description, target: settings(target), lastTurnId,
       notifications: notifications.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId })) });
   }
@@ -227,6 +232,18 @@ export class HandoffStore {
     return this.update(expected, reason === 'interrupted' ? 'interrupted' : 'failed', { error: errors[reason] });
   }
 
+  pendingTransfers() {
+    return this.db.prepare(`SELECT * FROM handoffs WHERE ${pendingTransfer}`).all().flatMap(row => {
+      try { return [decode(row)]; }
+      catch (error) { if (error instanceof DamagedRecord) return []; throw error; }
+    });
+  }
+
+  transferred(record: HandoffRecord) {
+    this.durable(() => this.db.prepare(`UPDATE handoffs SET data=json_remove(data,'$.transferPending')
+      WHERE id=? AND version=? AND ${pendingTransfer}`).run(record.id, record.version));
+  }
+
   advance(expected: HandoffRecord, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted',
     inspect?: () => 'missing' | 'damaged' | 'accepted') {
     const { state } = expected;
@@ -235,7 +252,8 @@ export class HandoffStore {
       return this.durable(() => {
         const result = inspect();
         if (result === 'missing') return this.withdraw(expected);
-        return this.write(expected, next, { description: result === 'damaged' ? undefined : null, error: null });
+        return this.write(expected, next, { description: result === 'damaged' ? undefined : null, error: null,
+          transferPending: expected.notifications?.length ? true : undefined });
       });
     }
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');

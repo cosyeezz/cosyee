@@ -1,7 +1,29 @@
 import { type DelegateJobState, type DelegateNotification, isUnfinishedDelegate } from '@cosyee/shared';
 import { HANDBACK_HEADER, handbackFooter, MAX_JOBS, RESTART_NOTIFY_TEXT, RESULT_RE, unsentMessages } from './format.js';
 import type { DelegatePersistence } from './persistence.js';
+import type { ArchiveProof } from './store.js';
 import type { PersistedJob, PersistedJobs } from './record.js';
+
+export type NoticeRef = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
+
+// 按原引用顺序保留缺席项，不能把缺席当成已签收。现代结果编号唯一，工具编号可为空。
+export function resolveNotices(refs: readonly NoticeRef[], pending: readonly DelegateNotification[]) {
+  const key = (n: NoticeRef) => n.resultId ? `result:${n.resultId}` : JSON.stringify([n.conversationId, n.toolUseId]);
+  const wanted = new Map<string, number>();
+  const found = refs.map((): DelegateNotification | undefined => undefined);
+  for (const [i, ref] of refs.entries()) {
+    const id = key(ref);
+    if (!ref.conversationId || (!ref.resultId && !ref.toolUseId) || wanted.has(id)) return null;
+    wanted.set(id, i);
+  }
+  for (const n of pending) {
+    const i = wanted.get(key(n));
+    if (i === undefined) continue;
+    if (found[i] || refs[i]!.conversationId !== n.conversationId) return null;
+    found[i] = n;
+  }
+  return found;
+}
 
 interface NotificationJob {
   conversationId: string;
@@ -181,12 +203,18 @@ export class DelegateNotifications {
     return this.pending.some(p => p.n === n);
   }
 
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
-    const list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
-    if (target && list.length) this.persistence.setHandoff(target, list);
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string, proof?: ArchiveProof): void {
+    let list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
+    if (target && list.length) {
+      const matched = resolveNotices(list, this.pending.map(p => p.n));
+      if (!matched || !matched.every((n): n is DelegateNotification => !!n)) return;
+      list = matched;
+      if (proof) this.persistence.setHandoff(target, list, proof);
+      else this.persistence.setHandoff(target, list);
+    }
     let changed = false;
     for (const n of list) {
-      const idx = this.pending.findIndex((p) => p.n === n || (n.resultId && p.n.resultId === n.resultId));
+      const idx = this.pending.findIndex((p) => p.n === n || (!target && n.resultId && p.n.resultId === n.resultId));
       if (idx < 0) continue;
       this.pending.splice(idx, 1);
       changed = true;

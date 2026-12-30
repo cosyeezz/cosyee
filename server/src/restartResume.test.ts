@@ -181,12 +181,13 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
   it('未知引擎在恢复前停止，保留绑定和队列，不取凭据', async () => {
     vi.useFakeTimers();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
-    const dots = new DotState(store);
     const stops = new StopStore(store);
     const file = path.join(dir, 'session-engines.json');
     const binding = { engine: 'retired', accountId: 'old', nativeId: 'native' };
     fs.writeFileSync(file, JSON.stringify({ [SID1]: binding }));
-    dots.markInflight(SID1, dir, 'generating');
+    // 由上一个进程写入；当前 DotState 的 live 标记不能当作重启遗留。
+    new DotState(store).markInflight(SID1, dir, 'generating');
+    const dots = new DotState(store);
     seedLegacyQueue(dots.stateDir, SID1, [{ id: SID2, text: '继续', mode: 'next', state: 'pending', createdAt: Date.now() }]);
     const resolve = vi.fn();
     const engineAccount = vi.fn();
@@ -198,6 +199,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
       store, dots, stops, sessionStore, ...testSessionPorts(dots),
       accounts: { resolve } as never, engineAccount, retryPollMs: 0,
     });
+    await m.coordinator.recovery.startRecovery();
     await vi.advanceTimersByTimeAsync(RESUME_STAGGER_MS);
     expect(stops.get(SID1)).toMatchObject({ state: 'stopped', reason: '会话引擎不可用：retired' });
     await m.coordinator.recovery.resumeSession(SID1, 'deliver-only', 'restart', { cwd: dir });
@@ -362,7 +364,7 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     await m2.shutdown(100);
   });
 
-  it('cwd 不存在或缺少 sessionConfig 时回退为补记服务重启中断 stop 并标未读', async () => {
+  it('cwd 不存在时补记中断并标未读；仅缺少 sessionConfig 时用默认配置续接', async () => {
     vi.useFakeTimers();
     const stateFile = path.join(dir, 'state.json');
     const missingCwd = path.join(dir, 'does-not-exist');
@@ -393,10 +395,13 @@ describe('Manager.recoverInterrupted 主会话自动续接', () => {
     });
 
     await m2.coordinator.recovery.startRecovery();
-    vi.advanceTimersByTime(10_000);
-    expect(sendSpy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    expect(sendSpy.mock.calls[0].slice(0, 2)).toEqual([SID2, dir]);
+    expect(sendSpy.mock.calls[0][3]).toEqual(m2.effectiveConfig(SID2));
+    expect(stops2.get(SID2)).toBeNull();
 
-    for (const sid of [SID1, SID2]) {
+    for (const sid of [SID1]) {
       expect(stops2.get(sid)).toEqual({
         kind: 'interrupted',
         reason: '服务重启，这一轮没有执行完',
@@ -576,14 +581,14 @@ describe('幽灵会话：启动对账与发消息回退 --session-id', () => {
     const client = { send: () => {} };
 
     // SID1 无 jsonl，即使 isNew=false 也按新会话启动
-    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID1, cwd: ws, text: 'hi', isNew: false, config: CFG });
+    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID1, cwd: ws, text: 'hi', isNew: false });
     await vi.waitFor(() => expect(host.runners).toHaveLength(1));
     expect(host.last(SID1).init.isNew).toBe(true);
     expect(host.last(SID1).context.nativeId).toBeUndefined();
 
     // SID2 jsonl 在额外账号目录下，续接原会话
     writeJsonl(altAccountDir, ws, SID2);
-    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000002', sessionId: SID2, cwd: ws, text: 'hi', isNew: false, config: CFG });
+    m.handle(client, { t: 'send', id: '00000000-0000-4000-8000-000000000002', sessionId: SID2, cwd: ws, text: 'hi', isNew: false });
     await vi.waitFor(() => expect(host.runners).toHaveLength(2));
     expect(host.last(SID2).init.isNew).toBe(false);
     expect(host.last(SID2).context.nativeId).toBe(SID2);

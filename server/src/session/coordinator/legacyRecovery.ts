@@ -1,6 +1,7 @@
 import { closeSync, createReadStream, openSync, readSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { sessionEntry } from '../../engine/shared/pathIds.js';
 import { DamagedRecord } from '../../engine/shared/persisted.js';
 import type { RecoveryPorts } from './recovery.js';
 
@@ -123,7 +124,7 @@ export class LegacyRecovery {
       if (!this.register(id, snapshot, decision, evidence)) return result('review');
       return result(decision);
     };
-    const plans = p.store?.state.plans?.[id] ?? [];
+    const plans = sessionEntry(p.store?.state.plans, id) ?? [];
     const requests = row?.requests ?? [];
     const prompts = p.legacyPrompts?.(id) ?? [];
     const terminal = (key: string) => plans.some(r => r.promptId === key && r.status !== 'pending');
@@ -207,7 +208,7 @@ export class LegacyRecovery {
     const before = this.snapshot(id);
     const { row, turn, dot, version } = before;
     const receipt = !turn ? this.receipt(id) : undefined;
-    if ((!turn && !dot && !receipt) || (row?.account.type ?? p.sessionStore.knownEngineId(id) ?? 'claude') !== 'claude' ||
+    if ((!turn && !dot && !receipt) || (row?.account.type ?? p.sessionStore.knownEngineId(id)) !== 'claude' ||
         row?.ephemeral || (row && (row.kind !== 'chat' || row.account.machine !== 'local'))) return;
     const runner = p.runners.get(id);
     const prior = this.scanned.get(id);

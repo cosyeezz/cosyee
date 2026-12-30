@@ -1,5 +1,5 @@
 // 用户消息气泡：正文按 Markdown 渲染；占位名（file1 / img1 / folder1）渲染成内联标签。
-// 气泡左侧悬停浮出两个按钮：复制原文、从这条消息之前分支出新会话（每条有消息 id 的气泡都有，含插话和第一条）。
+// 气泡左侧悬停浮出两个按钮：复制原文、从这条消息之前分支出新会话（插话不提供分支）。
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';

@@ -39,7 +39,7 @@ export abstract class DeliveryLane {
   abstract accept(message: { sessionId: string; messageId: string; text: string; mode: QueueMode;
     config?: SessionConfig; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; auto?: true; external?: boolean
   }): Promise<{ duplicate: boolean }>;
-  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult>;
+  abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
   abstract cancel(id: string, messageId: string): Promise<{ ok: boolean; text?: string }>;
   abstract sendNow(id: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
@@ -52,6 +52,9 @@ export abstract class DeliveryLane {
   abstract releaseSync(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): void;
   abstract resumeQueue(id: string, port: EnginePort): Promise<void>;
   abstract invalidateRecovery(id: string): void;
+  abstract isolate(id: string): void;
+  abstract blocksOrdinary(id: string): boolean;
+  abstract isIsolated(id: string): boolean;
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract clearHoldSync(id: string, reason: 'compact'): void;

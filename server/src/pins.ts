@@ -3,6 +3,7 @@
 // 有状态点期间一直保留；状态点消失（看过了 / 处理完）后空闲满 15 分钟回到工作空间列表，期间查看或新操作会顺延 15 分钟。
 // 数据在 state.json 的 pinned / autoPinned 里；到期靠内部定时器 + onExpire 回调推送给前端，不需要刷新页面。
 import type { PinKind } from '@cosyee/shared';
+import { sessionEntry, setSessionEntry } from './engine/shared/pathIds.js';
 import { scheduler } from './scheduler/index.js';
 import { HttpError, type StateStore } from './workspaces.js';
 
@@ -65,8 +66,8 @@ export class Pins {
       const was = this.active.has(id);
       this.active.add(id);
       if (was) return false;
-      if (st.deleted[id] || st.pinned[id]) return false;
-      const a = st.autoPinned[id];
+      if (sessionEntry(st.deleted, id) || sessionEntry(st.pinned, id)) return false;
+      const a = sessionEntry(st.autoPinned, id);
       if (a) {
         a.since ??= a.at;
         a.at = this.now();
@@ -75,13 +76,13 @@ export class Pins {
         return false;
       }
       if (!cwd) return false;
-      st.autoPinned[id] = { cwd, at: this.now(), since: this.now() };
+      setSessionEntry(st.autoPinned, id, { cwd, at: this.now(), since: this.now() });
       this.store.save();
       this.schedule();
       return true;
     }
     this.active.delete(id);
-    const a = st.autoPinned[id];
+    const a = sessionEntry(st.autoPinned, id);
     if (a) {
       a.since ??= a.at;
       a.at = this.now(); // 从状态消失的时刻开始计 15 分钟
@@ -95,10 +96,10 @@ export class Pins {
   autoPin(id: string, cwd: string): boolean {
     if (this.isPeer(id)) return false;
     const st = this.store.state;
-    if (st.deleted[id] || st.pinned[id]) return false;
-    const prev = st.autoPinned[id];
+    if (sessionEntry(st.deleted, id) || sessionEntry(st.pinned, id)) return false;
+    const prev = sessionEntry(st.autoPinned, id);
     const existed = !!prev && this.kind(id) === 'auto';
-    st.autoPinned[id] = { cwd, at: this.now(), since: existed ? (prev.since ?? prev.at) : this.now() };
+    setSessionEntry(st.autoPinned, id, { cwd, at: this.now(), since: existed ? (prev.since ?? prev.at) : this.now() });
     this.store.save();
     this.schedule();
     return !existed;
@@ -106,7 +107,7 @@ export class Pins {
 
   /** 会话有新活动（查看 / 一轮结束 / 新操作）时顺延自动置顶的到期时间 */
   touch(id: string): void {
-    const a = this.store.state.autoPinned[id];
+    const a = sessionEntry(this.store.state.autoPinned, id);
     if (!a) return;
     a.since ??= a.at;
     a.at = this.now();
@@ -126,17 +127,17 @@ export class Pins {
 
   kind(id: string): PinKind | null {
     const st = this.store.state;
-    if (st.pinned[id]) return 'manual';
+    if (sessionEntry(st.pinned, id)) return 'manual';
     if (this.isPeer(id)) return null;
-    const a = st.autoPinned[id];
+    const a = sessionEntry(st.autoPinned, id);
     if (a && (this.held(id) || this.now() - a.at < this.idleMs)) return 'auto';
     return null;
   }
 
   pin(id: string, cwd: string): void {
     const st = this.store.state;
-    if (st.deleted[id]) throw new HttpError(409, '该会话已删除，请先恢复');
-    st.pinned[id] = { cwd, pinnedAt: this.now() };
+    if (sessionEntry(st.deleted, id)) throw new HttpError(409, '该会话已删除，请先恢复');
+    setSessionEntry(st.pinned, id, { cwd, pinnedAt: this.now() });
     delete st.autoPinned[id];
     this.store.save();
     this.schedule();
@@ -150,7 +151,7 @@ export class Pins {
   /** 清掉某个会话的所有置顶（取消置顶 / 删除 / 永久删除共用） */
   clear(id: string): void {
     const st = this.store.state;
-    if (!st.pinned[id] && !st.autoPinned[id]) return;
+    if (!sessionEntry(st.pinned, id) && !sessionEntry(st.autoPinned, id)) return;
     delete st.pinned[id];
     delete st.autoPinned[id];
     this.store.save();

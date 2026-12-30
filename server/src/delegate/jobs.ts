@@ -23,12 +23,12 @@ import {
 import type { RunFn } from './mcp.js';
 import { AcpProgress } from './progress.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, type PersistedJob, type PersistedJobs } from './record.js';
-import type { DelegateCommit } from './store.js';
+import type { ArchiveProof, DelegateCommit } from './store.js';
 import { evolveConfig } from './texts.js';
 import { formatOutcome } from './format.js';
 import { DelegateFinish } from './finish.js';
 import { DelegateResume } from './resume.js';
-import { DelegateNotifications } from './notifications.js';
+import { DelegateNotifications, type NoticeRef, resolveNotices } from './notifications.js';
 import { DelegatePersistence } from './persistence.js';
 import type { SkillOptions } from './agentResolution.js';
 import {
@@ -66,6 +66,9 @@ export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
+    checkArchives?(refs: readonly NoticeRef[]): Promise<ArchiveProof> | undefined;
+    hasResult?(id: string, conversation: string, proof?: ArchiveProof): boolean;
+    transferred?(target: string, notices: readonly NoticeRef[], proof?: ArchiveProof): boolean;
     upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
   /** 服务重启恢复 running 任务时，按持久化信息构造执行上下文；返回 null 则退回标 error */
@@ -233,7 +236,7 @@ export class DelegateJobs {
       jobs: () => this.table.all, closed,
       live: (job, gen) => this.finish.live(job, gen),
       pause: (job, _gen, bucket) => this.finish.pauseCurrent(job, bucket),
-      resumePaused: () => this.resume.resumePaused(), flushPersist: () => this.persistence.flushPersist(),
+      resumePaused: () => this.resume.resumePaused(), flushPersist: () => this.persistence.flushPersist(false),
     });
     const retryDelaysMs = o.retryDelaysMs ?? TRANSIENT_RETRY_DELAYS_MS;
     const rateLimitMaxWaitMs = o.rateLimitMaxWaitMs ?? RATE_LIMIT_MAX_WAIT_MS;
@@ -407,8 +410,8 @@ export class DelegateJobs {
   }
 
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
-    if (!this.controlled) this.notifications.ackNotification(notification, target);
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string, proof?: ArchiveProof): void {
+    if (!this.controlled) this.notifications.ackNotification(notification, target, proof);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
@@ -416,9 +419,50 @@ export class DelegateJobs {
     return this.notifications.unreadResultIds(sessionId);
   }
 
-  /** 等待所有已调度的持久化落盘完成（测试用） */
-  flushPersist(): Promise<void> {
-    return this.persistence.flushPersist();
+  checkHandoffArchives(refs: readonly NoticeRef[]) {
+    return this.o.persist?.checkArchives?.(refs);
+  }
+
+  /** 仅用于 delivered → done。纯内存宿主只签收原编号仍在队列的通知；缺席不证明已授权。 */
+  deliveredNotices(target: string, refs: readonly NoticeRef[], proof?: ArchiveProof): DelegateNotification[] | null {
+    if (this.o.persist) return this.handoffRemaining(target, refs, proof);
+    const live = resolveNotices(refs, this.pendingNotifications().map(p => p.n));
+    if (!live || refs.some((ref, i) => !ref.resultId && !live[i])) return null;
+    return live.filter((n): n is DelegateNotification => !!n);
+  }
+
+  /** 两份队列按原引用逐项对应。已出队项须有精确授权；仍在队列的项即使已有授权也要签收。 */
+  handoffRemaining(target: string, refs: readonly NoticeRef[], proof?: ArchiveProof): DelegateNotification[] | null {
+    if (!refs.length) return [];
+    if (proof && (this.disposed || this.finish.isClosing || !proof.valid())) return null;
+    const persist = this.o.persist;
+    const live = resolveNotices(refs, this.pendingNotifications().map(p => p.n));
+    if (!live) return null;
+    const pending = persist?.load()?.pendingNotifications;
+    const saved = !persist ? live : pending && resolveNotices(refs, pending);
+    if (!saved) return null;
+    const remaining: DelegateNotification[] = [], completed: NoticeRef[] = [];
+    for (const [i, ref] of refs.entries()) {
+      const notice = live[i];
+      if (!!notice !== !!saved[i]) return null;
+      if (!notice) completed.push(ref);
+      else {
+        if (ref.resultId && persist?.hasResult?.(ref.resultId, ref.conversationId, proof) === false) return null;
+        remaining.push(notice);
+      }
+    }
+    if (completed.length && !persist?.transferred?.(target, completed, proof)) return null;
+    return remaining;
+  }
+
+  handoffSaved(target: string, notices: readonly NoticeRef[], proof?: ArchiveProof): boolean {
+    return notices.length > 0 && this.handoffRemaining(target, notices, proof)?.length === 0;
+  }
+
+  handoffPending(): boolean { return this.persistence.hasPendingHandoff(); }
+
+  flushPersist(strict = false): Promise<void> {
+    return this.persistence.flushPersist(strict);
   }
 
   /** 标记服务正在关闭：先刷掉待防抖的落盘，再停止后续落盘，且任何 gen 收尾都按 silent abort 处理，保持 running 状态 */

@@ -116,14 +116,15 @@ function createTwoNodeHarness(opts?: { bOnline?: boolean; bPort?: number; bInfo?
   const bCancelled: { sessionId: string; msgId: string }[] = [];
   let bListener: PeerTurnListener | null = null;
   const fakeMgrB: PeerSessionManager = {
-    startPeerTurn: async (p) => {
+    entries: { peer: async (p) => {
       bStarted.push(p);
-    },
-    cancelPeerTurn: async (sessionId, msgId) => {
-      bCancelled.push({ sessionId, msgId });
-      return 'cancelled_queued';
-    },
-    deliverPeerQueue: async () => {},
+    } },
+    coordinator: { async run(cmd) {
+      if (cmd.type === 'resume') return { status: 'done' };
+      if (cmd.type !== 'stop' || !cmd.messageId) throw new Error('必须指定轮次消息');
+      bCancelled.push({ sessionId: cmd.sessionId, msgId: cmd.messageId });
+      return { status: 'done', stopped: 'unqueued' };
+    } },
     isSessionActiveOrPendingResume: () => false,
     setPeerTurnListener: (fn) => {
       bListener = fn;

@@ -6,6 +6,7 @@ import {
 import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
 import { adapterPolicy } from '../adapters/declarations.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
+import { RECORD_NOTE_TOOL } from '../../notes/prompts.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
 import { toolAllowed, toolCategory } from './tools.js';
 
@@ -42,7 +43,7 @@ const schemas: Record<string, Record<string, unknown>> = {
   delegate_result: schema({ result_id: string, offset: { type: 'number' } }, ['result_id']),
   delegate_agents: schema({ query: string }),
   request_compaction: schema({ focus: string }, ['focus']),
-  record_decision: schema({ text: string, all: { type: 'string' } }),
+  record_decision: RECORD_NOTE_TOOL.inputSchema,
   confirm_intent: schema({ understanding: string }, ['understanding']),
   tool_result_search: SEARCH_TOOL_SPEC.inputSchema,
   session_send: schema({ session_id: string, machine: string, cwd: string, message: string, mode }, ['message']),
@@ -61,7 +62,7 @@ export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
   const meta = buildToolCatalog({ engine, tools });
   return tools.map(id => {
     const name = id.replace(/^mcp__cosyee__/, '');
-    return { name, category: toolCategory(id), description: meta[id]?.description ?? name, inputSchema: structuredClone(schemas[name]) };
+    return { name, category: toolCategory(id), description: name === RECORD_NOTE_TOOL.name ? RECORD_NOTE_TOOL.description : meta[id]?.description ?? name, inputSchema: structuredClone(schemas[name]) };
   });
 }
 

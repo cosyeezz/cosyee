@@ -1,13 +1,15 @@
 // 会话纪要的存取。每个会话一个目录：notes.md 是纪要，<编号>.md 是详情。
-// 模型会直接编辑这些文件，所以程序只在文件尾部追加，不把解析结果写回；解析只用于显示。
+// 日常只追加；后台整理仅凭已读快照发布，显示用的解析结果不写回。
+import { NotesPublisher, type NotesRequest, type NotesSnapshot, type NotesCandidate, type NotesGuard } from './publish.js';
+export type { NotesRequest, NotesSnapshot, NotesCandidate, NotesGuard, NotesOutcome } from './publish.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Decision } from '@cosyee/shared';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import { isRealDir, isRealFile, lstatOrNull, readTextOrNull, renameWithRetry, tmpSuffix, writeFileSynced, writeTextAtomicSync } from './files.js';
 import { canWriteNotesDir, createNotesDir, fallbackNotesDir, isRemovableNotesDir, NOTES_FILE, projectNotesDir } from './location.js';
-import { parseDecisionsMarkdown, readLegacyJson, toBullets } from './markdown.js';
-import { countNoteChars, nextTidy } from './prompts.js';
+import { appendBullets, escapeTickets, parseDecisionsMarkdown, parseNotes, readLegacyJson, toBullets } from './markdown.js';
+import { countNoteChars, nextTidy, SAVED_UNVERIFIED, SAVE_UNCERTAIN } from './prompts.js';
 import { checkBundle, collectFiles, type NoteFile } from './transfer.js';
 
 export interface NotesStoreOptions {
@@ -32,11 +34,26 @@ export class NotesStore {
   private readonly stateDir: string;
   private readonly cwdOf: (sessionId: string) => string | undefined;
   /** 每条的记录时间只在内存里保留，重启后用文件修改时间代替 */
-  private readonly mem = new Map<string, { raw: string; items: Decision[] }>();
+  private readonly mem = new Map<string, { raw: string; items: Decision[]; separate?: boolean }>();
+
+  private readonly publisher: NotesPublisher;
 
   constructor(stateDir: string, options: NotesStoreOptions = {}) {
     this.stateDir = path.resolve(stateDir);
     this.cwdOf = options.cwdOf ?? (() => undefined);
+    this.publisher = new NotesPublisher(this.stateDir, (id) => this.locate(id)?.dir);
+  }
+
+  snapshot(request: NotesRequest, detailIds: readonly string[], guard: NotesGuard) {
+    return this.publisher.snapshot(request, detailIds, guard);
+  }
+
+  commitCandidate(snapshot: NotesSnapshot, candidate: NotesCandidate, guard: NotesGuard) {
+    return this.publisher.commitCandidate(snapshot, candidate, guard);
+  }
+
+  reconcile(request: NotesRequest, guard: NotesGuard) {
+    return this.publisher.reconcile(request, guard);
   }
 
   /** 旧版纪要位置，main 版本仍在读，只读不写 */
@@ -88,25 +105,33 @@ export class NotesStore {
   append(sessionId: string, text: string, at = Date.now()): AppendNoteResult {
     if (!isSafeId(sessionId)) return { ok: false, error: '非法的 sessionId' };
     if (typeof text !== 'string' || !text.trim()) return { ok: false, error: '内容不能为空' };
-    const parsed = parseDecisionsMarkdown(text);
-    // 只有标题或符号时解析不出条目，按行原样记下
-    const texts = parsed.length ? parsed : text.split(/\r?\n/).map((line) => line.replace(/^\s*-\s+/, '').trim()).filter(Boolean);
+    const texts = text.split(/\r\n?|\n/).map(line => line.trim().replace(/^-\s+/, '')).filter(Boolean).map(escapeTickets);
+    let writing = false;
+    let saved = false;
     try {
       const file = path.join(this.ensure(sessionId).dir, NOTES_FILE);
       // 先取一次条目，让已有条目的时间留在内存里
       this.list(sessionId);
       const before = readTextOrNull(file) ?? '';
-      const chunk = (before && !before.endsWith('\n') ? '\n' : '') + toBullets(texts);
+      const prior = this.mem.get(sessionId);
+      const separate = prior?.raw === before ? prior.separate : undefined;
+      const chunk = (before && !before.endsWith('\n') ? '\n' : '') + appendBullets(separate ?? parseNotes(before).separate, texts);
       const fd = fs.openSync(file, 'a');
       try {
+        writing = true;
         fs.writeFileSync(fd, chunk, 'utf8');
         fs.fsyncSync(fd);
+        saved = true;
       } finally {
         fs.closeSync(fd);
       }
-      const items = this.itemsOf(sessionId, readTextOrNull(file) ?? '', at);
+      const raw = readTextOrNull(file);
+      if (raw === null || !raw.endsWith(chunk)) return { ok: false, error: SAVED_UNVERIFIED };
+      const items = this.itemsOf(sessionId, raw, at);
       return { ok: true, added: texts.map((t) => ({ text: t, at })), items };
     } catch (e) {
+      if (saved) return { ok: false, error: SAVED_UNVERIFIED };
+      if (writing) return { ok: false, error: SAVE_UNCERTAIN };
       return { ok: false, error: `纪要没有写入：${errorText(e)}` };
     }
   }
@@ -132,8 +157,9 @@ export class NotesStore {
     if (!isSafeId(sessionId) || !/^\d{1,9}$/.test(id)) return null;
     const dir = this.openForRead(sessionId);
     if (!dir) return null;
-    const file = path.join(dir, `${id}.md`);
-    return isRealFile(file) ? readTextOrNull(file) : null;
+    try {
+      return this.publisher.reader(sessionId, dir)(id);
+    } catch { return null; /* 凭据不明时不能按猜测的编号回读 */ }
   }
 
   /** 该提醒整理时返回当前字数，并记下这次提醒；否则返回 null。重启后不重复提醒 */
@@ -156,8 +182,9 @@ export class NotesStore {
   exportBundle(sessionId: string): NoteFile[] {
     if (!isSafeId(sessionId)) return [];
     const dir = this.openForRead(sessionId);
-    if (dir) return collectFiles(dir);
+    if (dir) return collectFiles(dir, this.publisher.bundleReader(sessionId, dir));
     const raw = this.legacyRaw(sessionId);
+    if (raw) this.publisher.requireStandalone(raw);
     return raw ? [{ path: NOTES_FILE, data: Buffer.from(raw, 'utf8').toString('base64') }] : [];
   }
 
@@ -166,22 +193,46 @@ export class NotesStore {
    * 路径不合法时抛出，一个文件都不写。
    */
   importBundle(sessionId: string, files: readonly NoteFile[], cwd?: string): boolean {
+    return this.install(sessionId, files, cwd) === 'copied';
+  }
+
+  private install(sessionId: string, files: readonly NoteFile[], cwd?: string, source?: string): 'copied' | 'restored' | 'occupied' | 'absent' {
     this.assertId(sessionId);
     const checked = checkBundle(files);
-    if (!checked.length) return false;
+    if (!checked.length) {
+      if (source && this.publisher.hasCopy(sessionId)) throw new Error('纪要复制未完成：来源已变化');
+      return 'absent';
+    }
+    const ids: string[] = [];
+    for (const { segments, data } of checked) {
+      if (segments.length === 1 && segments[0].toLowerCase() === NOTES_FILE && !source) {
+        this.publisher.requireStandalone(data.toString());
+      }
+      if (!segments.some((s) => /^\d+\.md$/i.test(s))) continue;
+      const id = /^([1-9]\d{0,8})\.md$/.exec(segments[0])?.[1];
+      if (!source || !id || segments.length !== 1) throw new Error('纪要受限：外部详情不能继承本机发布凭据');
+      ids.push(id);
+    }
     const { dir } = this.ensure(sessionId, cwd);
-    if (fs.readdirSync(dir).length) return false;
-    // 先在旁边写全再改名，中途失败不会留下半套
-    const tmp = path.join(path.dirname(dir), `.${sessionId}.${tmpSuffix()}`);
-    try {
+    const stage = (tmp: string) => {
       for (const { segments, data } of checked) {
         const target = path.join(tmp, ...segments);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         writeFileSynced(target, data);
       }
-      fs.rmdirSync(dir);
+    };
+    const install = (tmp: string) => {
+      fs.rmdirSync(dir); // 只移走空占位；并发写入即失败
       renameWithRetry(tmp, dir);
-      return true;
+    };
+    if (source) return this.publisher.localCopy(source, sessionId, dir, cwd, checked, ids, stage, install);
+    if (fs.readdirSync(dir).length) return 'occupied';
+    if (this.publisher.hasCopy(sessionId)) throw new Error('纪要受限：目标已有本机复制意图');
+    const tmp = path.join(path.dirname(dir), `.${sessionId}.${tmpSuffix()}`);
+    try {
+      stage(tmp);
+      install(tmp);
+      return 'copied';
     } catch (e) {
       fs.rmSync(tmp, { recursive: true, force: true });
       throw e;
@@ -191,7 +242,41 @@ export class NotesStore {
   /** 分支、本机交接：复制整个目录，之后两边各记各的 */
   copyTo(sourceId: string, targetId: string, targetCwd?: string): boolean {
     if (sourceId === targetId) return false;
-    return this.importBundle(targetId, this.exportBundle(sourceId), targetCwd);
+    this.assertId(targetId);
+    const target = this.locate(targetId);
+    if (target && fs.readdirSync(target.dir).length) return false;
+    return this.install(targetId, this.localSource(sourceId), targetCwd, sourceId) === 'copied';
+  }
+
+  // 分支不能把读取错误、丢失位置记录或已占用目标当作“没有纪要”。
+  private localSource(id: string) {
+    this.assertId(id);
+    const record = this.readRecord(id);
+    const exists = (file: string) => !!fs.lstatSync(file, { throwIfNoEntry: false });
+    if (exists(this.recordPath(id)) && (!record || !isRealDir(record.dir))) throw new Error('纪要来源目录不可用');
+    const files = this.exportBundle(id);
+    if (files.length) {
+      if (!files.some((f) => f.path === NOTES_FILE)) throw new Error('纪要正文缺失');
+      return files;
+    }
+    // 索引、回退目录及旧版都没找到时，子会话的 cwd 不能证明来源项目为空。
+    const project = projectNotesDir(this.cwdOf(id), id);
+    if (!record && !project) throw new Error('纪要来源位置无法核实');
+    const dirs = [record?.dir, project, fallbackNotesDir(this.stateDir, id)];
+    if (dirs.some((dir) => dir && exists(dir) && (!isRealDir(dir) || fs.readdirSync(dir).length))
+      || exists(this.legacyPath(id, 'md')) || exists(this.legacyPath(id, 'json')) || this.publisher.hasCopy(id)) {
+      throw new Error('纪要来源无法核实');
+    }
+    return files;
+  }
+
+  checkForkSource(id: string) { this.localSource(id); }
+
+  copyForFork(from: string, child: string, cwd: string) {
+    if (from === child) throw new Error('纪要目标不能是来源');
+    const result = this.install(child, this.localSource(from), cwd, from);
+    if (result === 'occupied') throw new Error('分支纪要目标已有其他内容');
+    return result;
   }
 
   /** 会话永久删除时调用；软删除不要调用 */
@@ -214,7 +299,10 @@ export class NotesStore {
     }
     // 目录没删掉时留着位置记录，方便以后找到
     const files = [this.legacyPath(sessionId, 'md'), this.legacyPath(sessionId, 'json'), this.legacyPath(sessionId, 'archive.md')];
-    if (!left) files.push(this.recordPath(sessionId));
+    if (!left) {
+      files.push(this.recordPath(sessionId));
+      this.publisher.forget(sessionId);
+    }
     for (const file of files) {
       try {
         fs.rmSync(file, { force: true });
@@ -317,8 +405,9 @@ export class NotesStore {
     if (cached?.raw !== raw) {
       const known = new Map<string, number[]>();
       for (const item of cached?.items ?? []) known.set(item.text, [...(known.get(item.text) ?? []), item.at]);
-      const items = parseDecisionsMarkdown(raw).map((text) => ({ text, at: known.get(text)?.shift() ?? stamp }));
-      this.mem.set(sessionId, { raw, items });
+      const parsed = parseNotes(raw);
+      const items = parsed.items.map((text) => ({ text, at: known.get(text)?.shift() ?? stamp }));
+      this.mem.set(sessionId, { raw, items, separate: parsed.separate });
     }
     return this.mem.get(sessionId)!.items.map((item) => ({ ...item }));
   }

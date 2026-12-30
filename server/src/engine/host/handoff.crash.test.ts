@@ -1,6 +1,8 @@
 // 交接：有排队、卡片、工具时照旧接受；断电以信箱里有没有交接信为准，只建一个新会话，旧消息不丢，整理回合不续跑。
+import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DelegateNotification, HandoffPref } from '@cosyee/shared';
+import { notesLocation } from '../../notes/prompts.js';
 import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -30,7 +32,7 @@ const start = (h: Host) => h.manager.startHandoff(SID, REQ);
 async function hello() {
   const h = f.boot();
   h.send('你好', M(1), true);
-  await until(() => log().length === 1);
+  await until(() => log().length === 1, '假命令行未收到首条问候');
   await idle(h);
   return h;
 }
@@ -97,7 +99,7 @@ it('说明复用后等待进程替换，来源回合变化必须作废而非投�
   let release!: () => void;
   h.manager['replacingRunner'].set(SID, new Promise<void>(resolve => { release = resolve; }));
   const saved = handoffs.prepare(handoffs.begin(SID, 'retry'), LETTER, { ...REQ.target, engine: 'claude' }, handoffs.lastTurn(SID)!)!;
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   const retry = h.manager.handoffSession(SID, REQ);
   try {
     expect(h.manager.handoffs.active.get(SID)?.record?.id).toBe(saved.id);
@@ -147,6 +149,39 @@ function delivered(withCwd = true) {
   return { h, handoffs, mailbox, record, child, messageId, enqueue };
 }
 
+it.each(['登记返回', '通知落盘', '写完成前'])('%s目标转受管，来源通知不签收、不授权', async point => {
+  const { h, handoffs, child } = delivered();
+  const jobs = h.manager['jobsFor'](SID);
+  jobs['notifications'].enqueue(NOTE, true);
+  const ack = vi.spyOn(jobs, 'ackNotification');
+  const grant = vi.spyOn(jobs['notifications']['persistence'], 'setHandoff');
+  let managed = false;
+  const check = h.store.hasManagedSession.bind(h.store);
+  vi.spyOn(h.store, 'hasManagedSession').mockImplementation(id => (id === child && managed) || check(id));
+  if (point === '登记返回') {
+    const flow = h.manager.handoffs, register = flow['registerTarget'].bind(flow);
+    vi.spyOn(flow as unknown as { registerTarget: typeof register }, 'registerTarget').mockImplementation(async (...args) => {
+      const result = await register(...args); managed = true; return result;
+    });
+  } else if (point === '通知落盘') {
+    const flush = jobs.flushPersist.bind(jobs);
+    vi.spyOn(jobs, 'flushPersist').mockImplementationOnce(async () => { await flush(); managed = true; });
+  } else {
+    const advance = handoffs.advance.bind(handoffs);
+    vi.spyOn(handoffs, 'advance').mockImplementation((...args) => {
+      if (args[1] === 'done') managed = true;
+      return advance(...args);
+    });
+  }
+  h.manager.handoffs.recoverSaved();
+  await until(() => !h.manager.handoffs.active.has(SID));
+  expect(managed).toBe(true);
+  expect(handoffs.unfinished()[0]?.state).toBe('delivered');
+  expect(ack).not.toHaveBeenCalled();
+  expect(grant).not.toHaveBeenCalled();
+  expect(jobs.hasPendingNotification(NOTE)).toBe(true);
+});
+
 it('受控遗留交接恢复在占用 wrap-up、活动表和 flow 前退出，不普通签收', () => {
   const { h } = delivered();
   const jobs = h.manager['jobsFor'](SID);
@@ -160,16 +195,46 @@ it('受控遗留交接恢复在占用 wrap-up、活动表和 flow 前退出，�
   expect(ack).not.toHaveBeenCalled();
 });
 
+it('待投通知的空工具编号不能写成无法恢复的交接记录', () => {
+  const h = f.boot(undefined, { manualMailbox: true });
+  const { handoffs } = h.dual.local;
+  const writing = handoffs.begin(SID, 'request');
+  expect(() => handoffs.prepare(writing, LETTER, { ...REQ.target, engine: 'claude' }, 'turn',
+    [{ ...NOTE, toolUseId: '' }])).toThrow('交接通知标识不完整');
+  expect(handoffs.unfinished()).toContainEqual(writing);
+  expect(handoffs.prepare(writing, LETTER, { ...REQ.target, engine: 'claude' }, 'turn', [NOTE])?.state).toBe('prepared');
+});
+
 it('补确认只转移原结果编号，不误认同一委派的后续结果', async () => {
-  const { h, child } = delivered();
+  const { h, child, mailbox } = delivered();
   const jobs = h.manager['jobsFor'](SID);
   const other = { ...NOTE, resultId: M(6) };
   jobs['notifications'].enqueue(other, true);
   expect(jobs.hasPendingNotification(other)).toBe(true);
   const ack = vi.spyOn(jobs, 'ackNotification');
-  h.manager.handoffs.recoverSaved();
-  await until(() => !h.manager.handoffs.active.has(SID));
-  expect(ack).toHaveBeenCalledWith([], child);
+  const grant = vi.spyOn(jobs['notifications']['persistence'], 'setHandoff');
+  // endHandoff 放行来源普通补投。停在来源受理前，分别观察两个签收阶段。
+  const accept = mailbox.accept.bind(mailbox);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const source = vi.spyOn(mailbox, 'accept').mockImplementation(async (...args) => {
+    if (args[0].sessionId === SID && args[0].messageId === other.resultId) await gate;
+    return accept(...args);
+  });
+  try {
+    h.manager.handoffs.recoverSaved();
+    await until(() => source.mock.calls.length);
+    expect(h.manager.handoffs.active.has(SID)).toBe(false);
+    expect(source.mock.calls.map(([m]) => [m.sessionId, m.messageId])).toEqual([[SID, other.resultId]]);
+    expect(ack.mock.calls).toEqual([[[], child]]);
+    expect(jobs.hasPendingNotification(other)).toBe(true);
+    expect(grant).not.toHaveBeenCalled();
+  } finally { release(); }
+  await until(() => !jobs.hasPendingNotification(other));
+  expect(ack.mock.calls).toEqual([[[], child], [other]]);
+  expect(mailbox.messageState(SID, other.resultId)).not.toBe('absent');
+  expect(grant).not.toHaveBeenCalled();
+  expect(jobs.handoffSaved(child, [NOTE])).toBe(false);
 });
 
 it('缺工作区：记录已被另一方忽略，迟到的失败写入不能再发布旧快照', () => {
@@ -197,7 +262,7 @@ it('缺工作区：已提醒的确认失败恢复快照但不再次标未读', (
 
 it('登记时读不到目标原件，立即隔离目标；后续核对恢复也不重投', async () => {
   const { h, mailbox, child, handoffs } = delivered();
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   vi.spyOn(h.store, 'inputState').mockImplementationOnce(() => { throw new SyntaxError('原件损坏'); });
   h.manager.handoffs.recoverSaved();
   expect(mailbox.isIsolated(child)).toBe(true);
@@ -231,15 +296,19 @@ it('已隔离来源只补登记，接管和收尾都不重算其队列暂扣', a
   expect(sync).not.toHaveBeenCalledWith(SID);
 });
 
-it.each(['受理恢复', '原件撤回', '版本变化'])('补确认期间%s，不能误报交接完成', async point => {
-  const { h, handoffs, child, messageId, record, enqueue } = delivered();
+it.each(['受理恢复', '受理恢复且来源补投成功', '原件撤回', '版本变化'])('补确认期间%s，不能误报交接完成', async point => {
+  const { h, handoffs, mailbox, child, messageId, record, enqueue } = delivered();
+  const delegate = vi.spyOn(h.manager.entries, 'delegate');
+  const accept = vi.spyOn(mailbox, 'accept');
+  if (point === '受理恢复') accept.mockRejectedValueOnce(new Error('来源受理失败'));
   const jobs = h.manager['jobsFor'](SID);
+  const transfer = vi.spyOn(jobs['notifications']['persistence'], 'setHandoff');
   jobs['notifications'].enqueue(NOTE, true);
   const ack = vi.spyOn(jobs, 'ackNotification');
   h.manager.handoffs.recoverSaved();
   const active = h.manager.handoffs.active.get(SID)!;
   // 登记等待落盘期间撤回；第一次核对后恢复原件，事务内再次核对时已重新受理。
-  if (point === '受理恢复') {
+  if (point === '受理恢复' || point === '受理恢复且来源补投成功') {
     h.store.reject(child, messageId);
     const accepted = handoffs.accepted.bind(handoffs);
     vi.spyOn(handoffs, 'accepted').mockImplementationOnce(saved => {
@@ -262,9 +331,27 @@ it.each(['受理恢复', '原件撤回', '版本变化'])('补确认期间%s，�
   if (point === '原件撤回') expect(active.record).toMatchObject({ id: saved.id, version: saved.version, state: 'prepared' });
   else if (point === '版本变化') expect(saved.dismissed).toBe(true);
   else {
+    const blocked = point === '受理恢复';
+    // 结单失败不消费来源通知；后续由来源显式补投，不能给目标授权。
     expect(ack).not.toHaveBeenCalled();
     expect(jobs.hasPendingNotification(NOTE)).toBe(true);
+    await h.manager['flushPending'](SID, { allowSpawn: true });
+    await until(() => delegate.mock.calls.length);
+    expect(await delegate.mock.results[0]!.value).toBe(!blocked);
+    expect(delegate).toHaveBeenCalledOnce();
+    expect(transfer).not.toHaveBeenCalled();
+    expect(accept.mock.calls.map(([m]) => [m.sessionId, m.messageId])).toEqual([[SID, NOTE.resultId]]);
+    if (blocked) {
+      expect(ack).not.toHaveBeenCalled();
+      expect(jobs.hasPendingNotification(NOTE)).toBe(true);
+      expect(mailbox.messageState(SID, NOTE.resultId!)).toBe('absent');
+    } else {
+      expect(ack.mock.calls).toEqual([[NOTE]]);
+      expect(jobs.hasPendingNotification(NOTE)).toBe(false);
+      expect(mailbox.messageState(SID, NOTE.resultId!)).not.toBe('absent');
+    }
     expect(handoffs.accepted(saved)).toBe(true);
+    expect(h.store.inputState(child, messageId).item?.content).toEqual([{ type: 'text', text: LETTER }]);
   }
 });
 
@@ -329,19 +416,26 @@ it('有待答复卡片：撤掉卡片后整理', async () => {
 it('正在压缩：等压完再整理，压缩期间排队的消息也留到交接后', async () => {
   const h = await hello();
   h.send('/compact', M(2));
-  await until(() => log().includes('/compact'));
+  await until(() => log().includes('/compact'), '假命令行未收到压缩命令');
   h.send('排队甲', M(3));
   expect(await start(h)).toMatchObject({ ok: true });
   await new Promise(r => setTimeout(r, 300));
   expect(f.interrupts()).toBe(0);
-  expect(log()).toEqual(['你好', '压缩前补记', '/compact']);
+  expect(log()).toEqual(['你好', '/compact']);
   f.release();
   await wrapping(h);
-  expect(log()).toEqual(['你好', '压缩前补记', '/compact', '整理']);
+  expect(log()).toEqual(['你好', '/compact', '整理']);
+  expect(h.store.inputState(SID, M(3)).item?.content).toEqual([{ type: 'text', text: '排队甲' }]);
   h.recover();
   const sessionId = await finishLetter();
-  await until(() => log().includes('排队甲'));
+  await until(() => f.inputs().some(t => t.uuid === M(3)), '交接后未收到排队甲的原消息编号');
   await finished(h, sessionId!);
+  const file = path.join(h.cwd, '.cosyee', 'notes', SID, 'notes.md');
+  const hint = notesLocation(file);
+  expect(hint).toMatch(/^【本会话纪要】仅在接手时先读完核心纪要，包括未整理的追加，长文件分段读完。/);
+  expect(f.inputs().filter(t => t.uuid === M(3) || t.user?.includes('排队甲'))).toMatchObject([
+    { uuid: M(3), user: `${hint}\n\n排队甲` },
+  ]);
 });
 
 it('重启后卡片还没答：可以直接交接', async () => {
@@ -470,7 +564,8 @@ it.each([
   await h.close();
   f.clear();
   const next = f.boot(home);
-  const sessionId = next.dual.local.handoffs.unfinished()[0]!.targetS;
+  const saved = next.dual.local.handoffs;
+  const sessionId = (saved.unfinished()[0] ?? saved.pendingTransfers()[0])!.targetS;
   const jobs = next.manager['jobsFor'](SID);
   jobs['notifications'].enqueue(NOTE, true);
   const ack = vi.spyOn(jobs, 'ackNotification');
@@ -525,12 +620,12 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   if (point !== 'edited' && point !== 'writeFail') f.clear();
   for (let i = 0; i < 2; i++) {
     const next = f.boot(snapshot, { manualMailbox: true });
-    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(next.manager.entries, 'session');
     const first = vi.fn(), created = vi.fn();
     Object.assign(next.manager, { autoTitle: { first, stop() {} }, onSessionCreated: created });
     await next.mainMailbox.start();
     await until(() => !intent(next) && !shown(next));
-    if (!i && point !== 'done') {
+    if (!i && point !== 'done' && point !== 'ackTail') {
       expect(first).toHaveBeenCalledWith(child, next.cwd, expect.stringContaining(LETTER));
       expect(created).toHaveBeenCalledWith(child, next.cwd);
     } else {
@@ -579,7 +674,7 @@ it('旧交接忽略其他编号的失败，新建目标后按原编号收尾', a
   await h.manager.handoffs.handoffDelivery(SID, M(4), toId, '其他信件失败');
   expect(h.manager.handoffs.active.get(SID)).toBe(active);
   expect(h.store.intents('handoff', SID)).toHaveLength(1);
-  await h.manager.deliverSessionMessage({ toId, msgId, text: LETTER, mode: 'next', source: 'peer',
+  await h.manager.entries.session({ toId, msgId, text: LETTER, mode: 'next', source: 'peer',
     createCwd: h.cwd, handoffFrom: SID, handoff: REQ.target });
   expect(active.info).toMatchObject({ state: 'done', newSessionId: toId });
   expect(h.store.intents('handoff', SID)).toEqual([]);
@@ -623,8 +718,8 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   const h = await hello();
   await start(h);
   await wrapping(h);
-  const send = h.manager.deliverSessionMessage.bind(h.manager);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async input => {
+  const send = h.manager.entries.session.bind(h.manager.entries);
+  vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async input => {
     await send(input);
     throw new Error('受理后异常');
   });
@@ -635,7 +730,7 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const delivery = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const delivery = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await finished(next, saved.targetS!);
   expect(delivery).not.toHaveBeenCalled();
@@ -653,7 +748,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
   if (point === 'diskLow' || point === 'readFail') {
     store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN OLD.state!='writing' BEGIN SELECT RAISE(ABORT,'disk'); END");
     if (point === 'readFail') vi.spyOn(store, 'accepted').mockImplementation(() => { throw Error('read'); });
-    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(h.manager.entries, 'session');
     f.release();
     await until(() => !shown(h));
     expect(active.info.state).toBe('failed');
@@ -661,7 +756,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
     expect(intent(h)).toBe('prepared');
     snapshot = f.crash();
   } else {
-    const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+    const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager.entries, 'session', { before: true });
     f.release();
     snapshot = await copy;
   }
@@ -670,7 +765,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
   for (let boot = 0; boot < 3; boot++) {
     const next = f.boot(snapshot, { manualMailbox: true });
     const saved = next.dual.local.handoffs.unfinished()[0]!;
-    const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(next.manager.entries, 'session');
     const unread = vi.spyOn(next.dots, 'markUnread');
     expect.soft(next.dual.local.handoffs.occupied().has(SID)).toBe(false);
     await next.mainMailbox.start();
@@ -709,14 +804,14 @@ it('投递尝试已提交、信箱还没收时断电：等用户重试原编号'
   const h = await hello();
   await start(h);
   await wrapping(h);
-  const copy = f.crashAt(h.manager, 'deliverSessionMessage', { before: true });
+  const copy = f.crashAt(h.manager.entries, 'session', { before: true });
   f.release();
   const snapshot = await copy;
   await h.close();
   f.clear();
   const next = f.boot(snapshot);
   const saved = next.dual.local.handoffs.unfinished()[0]!;
-  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(send).not.toHaveBeenCalled();
@@ -730,7 +825,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   await wrapping(h);
   const active = h.manager.handoffs.active.get(SID)!;
   const db = h.dual.local.handoffs['db'];
-  const delivery = vi.spyOn(h.manager, 'deliverSessionMessage').mockImplementationOnce(async () => {
+  const delivery = vi.spyOn(h.manager.entries, 'session').mockImplementationOnce(async () => {
     db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
     throw new Error('未受理');
   });
@@ -748,7 +843,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const send = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   expect(send).not.toHaveBeenCalled();
@@ -762,7 +857,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   const h = await hello();
   await start(h);
   await wrapping(h);
-  vi.spyOn(h.manager, 'deliverSessionMessage').mockRejectedValueOnce(new Error('未能新建'));
+  vi.spyOn(h.manager.entries, 'session').mockRejectedValueOnce(new Error('未能新建'));
   f.release();
   await until(() => !shown(h) && intent(h) === 'prepared');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
@@ -771,7 +866,7 @@ it('投递失败已告知后重启不自动投递，新回合后重新整理', a
   await h.close();
   f.clear();
   const next = f.boot(copy);
-  const deliver = vi.spyOn(next.manager, 'deliverSessionMessage');
+  const deliver = vi.spyOn(next.manager.entries, 'session');
   next.recover();
   await next.manager.coordinator.recovery.startRecovery();
   await until(() => !!next.dual.local.handoffs.unfinished()[0]?.notified);

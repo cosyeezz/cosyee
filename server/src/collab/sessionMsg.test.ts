@@ -40,7 +40,7 @@ function makeManager(
     state,
     sessionExists: async (id: string) => known.has(id),
     cwdOfSession: async (id: string) => cwdOf[id] ?? null,
-    deliverSessionMessage: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
+    entries: { session: async (p: SessionMsgDelivery): Promise<'ok' | 'not_found' | 'bad_cwd'> => {
       if (state.failNext > 0) {
         state.failNext -= 1;
         throw new Error('stdin 写入失败');
@@ -54,7 +54,7 @@ function makeManager(
         onSessionCreated?.(p.toId, createCwd);
       }
       return 'ok' as const;
-    },
+    } },
   };
 }
 
@@ -281,7 +281,7 @@ describe('session_send 新建会话', () => {
     const { mailbox, db, manager } = setup({ existing: [FROM] });
     const id = 'abcdefab-0000-4000-8000-000000000009';
     const newId = '99999999-0000-4000-8000-000000000010';
-    manager.deliverSessionMessage = async (p: SessionMsgDelivery) => {
+    manager.entries.session = async (p: SessionMsgDelivery) => {
       if (p.createCwd && p.createCwd === '/nope') return 'bad_cwd' as const;
       manager.delivered.push(p);
       return 'ok' as const;
@@ -359,13 +359,15 @@ describe('交接：session_send 消费待交接记录', () => {
     db.close();
   });
 
-  it('普通本机新建带 sendFrom，不带 handoffFrom', async () => {
-    const { messenger, mailbox, db, manager } = setup();
+  it('本机名撞远端别名时普通本机新建仍带 sendFrom，不带 handoffFrom', async () => {
+    const { messenger, mailbox, db, manager } = setup({ peers: new Map([['win-a', peer('mac-b')]]) });
     const res = await messenger.send(FROM, { message: '普通' });
     if (!res.ok) throw new Error('unreachable');
     await mailbox.drainDispatch();
     expect(manager.delivered[0].handoffFrom).toBeUndefined();
     expect(manager.delivered[0].sendFrom).toBe(FROM);
+    expect(manager.delivered[0].trigger).toEqual({ by: 'tool', sessionId: FROM });
+    expect(parseSessionMsgFooter(manager.delivered[0].text)?.machine).toBe('win-a');
     mailbox.stop();
     db.close();
   });
@@ -384,19 +386,42 @@ describe('交接：session_send 消费待交接记录', () => {
     db.close();
   });
 
-  it.each([HANDOFF, PI_HANDOFF])('跨机来源的 payload 里带 handoff 会被忽略（不能指定本机新会话的账号 / 模型 / $effort）', async target => {
-    const { mailbox, db, manager } = setup({ self: 'mac-b', peers: new Map([['win-a', peer('win-a')]]) });
+  it('远端规范名与本机同名时不投递，不能借用本机交接权限', async () => {
+    const { mailbox, db, manager } = setup({ self: 'mac-b', peers: new Map([['alias', peer('MAC-B')]]) });
+    try {
+      mailbox.receive({ id: TO, from: 'alias', type: 'session.msg', taskId: TO, turn: 1, createdAt: 1,
+        payload: { msgId: TO, fromSession: FROM, toSession: TO, create: true, handoff: HANDOFF, text: '你好' } });
+      await mailbox.drainDispatch();
+      expect(db.getMailIn(TO)).toMatchObject({ processed_at: expect.any(Number), error: expect.any(String) });
+      expect(manager.delivered).toHaveLength(0);
+      expect(db.hasLocalTurn(TO)).toBe(false);
+    } finally { mailbox.stop(); db.close(); }
+  });
+
+  it.each([HANDOFF, PI_HANDOFF])('远端别名撞本机名，只认规范来源，忽略正文机器名与交接设置 $effort', async target => {
+    const onRemoteSessionCreated = vi.fn();
+    const { mailbox, db, manager } = setup({ self: 'mac-b', peers: new Map([['mac-b', peer('win-a')]]),
+      existing: [], onRemoteSessionCreated });
+    const insert = vi.spyOn(db, 'insertLocalTurn');
     const id = 'ffffffff-0000-4000-8000-0000000000a1';
     mailbox.receive({
       id,
-      from: 'win-a',
+      from: 'mac-b',
       type: 'session.msg',
       taskId: id,
       turn: 1,
-      payload: { msgId: id, fromSession: FROM, fromMachine: 'win-a', fromTitle: '远端', toSession: TO, create: true, cwd: '/work/x', handoff: target, text: '你好', mode: 'steer' },
+      payload: { msgId: id, fromSession: FROM, fromMachine: 'mac-b', fromTitle: '远端', toSession: TO, create: true,
+        cwd: '/work/x', handoff: target, notesBundle: [{ path: 'note.md', data: 'b2xk' }], text: '你好', mode: 'steer' },
       createdAt: 1,
     });
     await mailbox.drainDispatch();
+    expect(db.getMailIn(id)?.peer).toBe('win-a');
+    expect(JSON.parse(insert.mock.calls[0][0].origin).machine).toBe('win-a');
+    expect(parseSessionMsgFooter(manager.delivered[0].text)?.machine).toBe('win-a');
+    expect(onRemoteSessionCreated).toHaveBeenCalledWith(TO, 'win-a');
+    expect(manager.delivered[0]).toMatchObject({
+      trigger: { by: 'peer', machine: 'win-a' }, notesBundle: [{ path: 'note.md', data: 'b2xk' }],
+    });
     expect(manager.delivered[0].handoff).toBeUndefined();
     expect(manager.delivered[0].handoffFrom).toBeUndefined();
     expect(manager.delivered[0].sendFrom).toBeUndefined();

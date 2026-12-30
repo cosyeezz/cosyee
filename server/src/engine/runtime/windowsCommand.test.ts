@@ -23,13 +23,21 @@ describe('Windows 命令准备', () => {
 
   it('合并覆盖与删除忽略大小写，保留空值，按名称排序并以双零结尾', () => {
     files.add('c:\\程序 目录\\env.exe');
-    const spec = windowsCommand('env.exe', [], { cwd, env: {
-      ...env, W2_Key: 'old', w2_KEY: '新值=1', W2_EMPTY: '', W2_DROP: 'x', w2_drop: undefined,
-    } }, system);
-    const block = spec.environment.toString('utf16le');
-    expect(block.endsWith('\0\0')).toBe(true);
-    const selected = block.split('\0').filter(s => /^W2_(key|empty|drop)=/i.test(s));
-    expect(selected).toEqual(['W2_EMPTY=', 'w2_KEY=新值=1']);
+    vi.stubEnv('cOsYeE_parent_TRIAL_flag', 'inherited');
+    vi.stubEnv('COSYEE_TRıAL_X', 'inherited-unicode');
+    try {
+      const spec = windowsCommand('env.exe', [], { cwd, env: {
+        ...env, 'COſYEE_TRIAL': 'override-unicode', CosYee_Hub_Trial: 'secret', W2_Key: 'old', w2_KEY: '新值=1', W2_EMPTY: '', W2_DROP: 'x', w2_drop: undefined,
+      } }, system);
+      const block = spec.environment.toString('utf16le');
+      expect(block).not.toMatch(/COSYEE_parent_TRIAL_flag=/i);
+      expect(block).not.toMatch(/COSYEE_HUB_TRIAL=/i);
+      expect(block).toContain('COSYEE_TRıAL_X=inherited-unicode\0');
+      expect(block).toContain('COſYEE_TRIAL=override-unicode\0');
+      expect(block.endsWith('\0\0')).toBe(true);
+      const selected = block.split('\0').filter(s => /^W2_(key|empty|drop)=/i.test(s));
+      expect(selected).toEqual(['W2_EMPTY=', 'w2_KEY=新值=1']);
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it('拒绝不安全的批处理值、歧义路径和 NUL', () => {

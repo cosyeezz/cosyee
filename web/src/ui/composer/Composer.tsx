@@ -80,7 +80,7 @@ export interface ComposerProps {
    */
   onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
-  beforeSend?: () => boolean;
+  beforeSend?: () => boolean | Promise<boolean>;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -154,6 +154,7 @@ export interface ComposerProps {
   placeholder?: string;
   /** 计划 / 意图待确认：这里输入的内容作为修改/纠正意见发出（由外部 onSend 处理） */
   planReview?: boolean;
+  reviewTarget?: string;
   /** 输入框从空变有字、或从有字变空时通知（意图确认卡 / 计划卡据此暂停倒计时） */
   onEmptyChange?: (empty: boolean) => void;
   /** 可选：读取当前会话最近对话上下文（用于提升流式语音识别准确率） */
@@ -201,7 +202,7 @@ function QueueText({ text }: { text: string }) {
 }
 
 export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Composer(props, handleRef) {
-  const { onSend, onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
+  const { onInterrupt, running, supportsMixed, slashCommands, skills, config, onConfigChange, lock } = props;
   const ownerRef = useRef<DraftOwner>(null!);
   const [, refresh] = useReducer(n => n + 1, 0);
   const actionDisabled = !!lock || !!ownerRef.current?.inactive;
@@ -404,9 +405,32 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   }, [disabled, clearDraft, showHint, writes]);
 
   // 空闲时直接发送；执行中按 mode 发给 CLI（next=插话 / later=排队），排队由后端与 CLI 维护，前端只显示快照
-  const send = useCallback((mode: QueueMode = 'next') => {
+  const sendAttempt = useRef(0);
+  const send = useCallback(async (mode: QueueMode = 'next') => {
     if (ownerRef.current.inactive || sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
-    if (latest.current.beforeSend && !latest.current.beforeSend()) return;
+    const attempt = ++sendAttempt.current;
+    let ready = latest.current.beforeSend?.() ?? true;
+    if (typeof ready !== 'boolean') {
+      const { sessionKey: key, reviewTarget, planReview } = latest.current;
+      const editor = editorRef.current;
+      const content = editor?.innerHTML;
+      const quotes = JSON.stringify(availableQuotes.current);
+      while (typeof ready !== 'boolean') {
+        const pending: Promise<boolean> = ready;
+        if (!await pending || attempt !== sendAttempt.current || !editor || editorRef.current !== editor) return;
+        const current = latest.current;
+        if (current.sessionKey !== key || current.disabled || current.lock || ownerRef.current.inactive) return;
+        if (editor.innerHTML !== content || quotes !== JSON.stringify(availableQuotes.current)
+          || current.reviewTarget !== reviewTarget || current.planReview !== planReview) {
+          showHint('输入已修改，请重新发送');
+          return;
+        }
+        ready = current.beforeSend?.() ?? true;
+        if (ready === pending) break;
+      }
+    }
+    if (!ready || latest.current.disabled || latest.current.lock) return;
+    const { onSend } = latest.current;
     const m = take();
     if (!m) return;
     const adoptedId = ownerRef.current.id;
@@ -415,7 +439,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     } else if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
-  }, [take, onSend, sessionKey]);
+  }, [take, showHint, sessionKey]);
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 

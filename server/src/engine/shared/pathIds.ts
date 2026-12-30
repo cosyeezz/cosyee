@@ -26,6 +26,16 @@ export function isSafeId(s: unknown): s is string {
   return typeof s === 'string' && /^[A-Za-z0-9_-]{1,80}$/.test(s);
 }
 
+/** 合法会话编号也可能是 constructor 等原型属性名，只认持久表自身的记录。 */
+export function sessionEntry<T>(table: Readonly<Record<string, T>> | undefined, id: string): T | undefined {
+  return table && Object.hasOwn(table, id) ? table[id] : undefined;
+}
+
+/** 兼容旧的普通对象表；__proto__ 必须写成可枚举的数据属性。 */
+export function setSessionEntry<T>(table: Record<string, T>, id: string, value: T): void {
+  Object.defineProperty(table, id, { value, enumerable: true, configurable: true, writable: true });
+}
+
 /** 会话 UUID（Claude Code 的会话记录文件名）。永久删除前用它做严格校验。 */
 export function isSessionUuid(s: unknown): s is string {
   return typeof s === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);

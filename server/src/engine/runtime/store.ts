@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { turnHasMessage } from '@cosyee/shared';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
 import type {
   AccountRef, MainEngineId, EngineQueueItem, EngineRequest, EngineSessionInfo, EngineTurn, EngineTurnEnd,
@@ -10,7 +11,7 @@ import type {
 import { fault, type NativeSessionRef, type SessionParent } from '../contract.js';
 import { userFrame } from './common.js';
 import { DamagedRecord } from '../shared/persisted.js';
-import { compactionData, content, inputItem, intentData, sessionData, turnMessages } from './persisted.js';
+import { compactionData, content, inputItem, intentData, sessionData, turnData } from './persisted.js';
 import { DeliveryReceipts, deliveryRows } from './deliveryReceipts.js';
 
 export interface Opening {
@@ -248,6 +249,10 @@ export class Store {
     return this.runTransaction(work, 'BEGIN IMMEDIATE');
   }
 
+  readSnapshot<T>(read: () => T): T {
+    return this.depth ? read() : this.runTransaction(read, 'BEGIN DEFERRED');
+  }
+
   private setSynchronous(mode: 'FULL' | 'NORMAL') {
     // PRAGMA 可在 prepare 时生效或取值，设置和读回都不能复用上一次的语句。
     if (this.depth || this.db.isTransaction) throw new Error('不能在事务内切换投递同步级别');
@@ -420,6 +425,21 @@ export class Store {
       AND CASE WHEN json_valid(item) THEN json_extract(item,'$.meta.external')=1 OR json_extract(item,'$.source')='peer'
         OR (json_extract(item,'$.source')='system' AND json_extract(item,'$.meta.auto')=1) ELSE 0 END LIMIT 1`).get(s);
   }
+  /** 只在启动扫描；不把压缩记录当作普通队列输入。分页释放读游标后才交给恢复方。 */
+  *compactWorkSessions() {
+    let after = '';
+    for (;;) {
+      const rows = this.sql(`SELECT s FROM compactions WHERE s > ? AND CASE WHEN json_valid(data) THEN
+        json_extract(data,'$.stage')='inject' AND json_extract(data,'$.origin') IN ('manual','request','threshold')
+        AND (json_type(data,'$.work') IS NULL OR json_type(data,'$.work')='object')
+        AND json_type(data,'$.terminalClaimed') IS NULL END
+        ORDER BY s LIMIT 128`).all(after);
+      for (const row of rows) yield String(row.s);
+      if (rows.length < 128) return;
+      after = String(rows[rows.length - 1].s);
+    }
+  }
+
   pendingSessions() {
     return this.sql('SELECT s FROM inputs WHERE item IS NOT NULL UNION SELECT s FROM openings').all().map(row => String(row.s));
   }
@@ -529,7 +549,7 @@ export class Store {
       }
       return { entries, byId };
     };
-    return this.depth ? read() : this.runTransaction(read, 'BEGIN DEFERRED');
+    return this.readSnapshot(read);
   }
   orphanStops() {
     return this.sql('SELECT session_id FROM stops WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=session_id)')
@@ -711,6 +731,11 @@ export class Store {
       catch (error) { if (error instanceof DamagedRecord) return []; throw error; }
     });
   }
+  // 冷开在同一快照内先查两个稀疏索引。即便原件为空，预留也须进入信箱完整校验。
+  hasMailboxRows(s: string) {
+    return !!this.sql('SELECT 1 FROM inputs WHERE s=? AND item IS NOT NULL LIMIT 1').get(s)
+      || this.receipts.hasPending(s);
+  }
   pending(s: string, forDelivery?: boolean, limit?: number): EngineQueueItem[] {
     const query = forDelivery
       ? `SELECT id,item FROM inputs WHERE s=? AND item IS NOT NULL AND ${this.unconfirmed} ORDER BY inputs.rowid`
@@ -745,7 +770,7 @@ export class Store {
   start(s: string, turn: EngineTurn, anchor?: string, adopted = false) {
     this.transaction(() => {
       this.sql('DELETE FROM openings WHERE s=?').run(s);
-      this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify(turn), anchor ?? null);
+      this.sql('INSERT INTO turns VALUES(?,?,?,?)').run(s, turn.turnId, JSON.stringify({ consumedSteerIds: [], ...turn }), anchor ?? null);
       this.sql('INSERT OR REPLACE INTO inflight(s,t) VALUES(?,?)').run(s, turn.turnId);
       // 暂停以会话为键；仅真实开轮事务提交才换代。回执补建不是新任务。
       if (!adopted && turn.startedBy === 'message') this.sql('DELETE FROM legacy_recovery WHERE s=?').run(s);
@@ -755,8 +780,12 @@ export class Store {
   end(s: string, turn: EngineTurn, result: EngineTurnEnd, endedAt: number,
       hostInterrupted = false, activitySaved = false, expected?: RecordData) {
     this.transaction(() => {
+      // 插话补存可能先于内存快照提交，轮末不能撤销已经写入的归属。
+      const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, turn.turnId);
+      const saved = row && this.readTurn(s, row.data).consumedSteerIds;
+      const consumedSteerIds = [...new Set([...(saved ?? []), ...(turn.consumedSteerIds ?? [])])];
       const ended = this.sql('UPDATE turns SET data=? WHERE s=? AND id=?')
-        .run(JSON.stringify({ ...turn, ...result, endedAt }), s, turn.turnId);
+        .run(JSON.stringify({ ...turn, ...result, endedAt, consumedSteerIds }), s, turn.turnId);
       if (!ended.changes) throw fault('INTERNAL', '回合结束结果未写入');
       if (!hostInterrupted && !this.finishInflight(s, turn.turnId) && this.hasInflight(s, turn.turnId)) {
         throw fault('INTERNAL', '回合执行标记未清除');
@@ -776,9 +805,41 @@ export class Store {
     return !this.sql('SELECT 1 FROM turns WHERE s=? AND id NOT IN (SELECT t FROM inflight WHERE s=?) LIMIT 1').get(s, s)
       && (this.hasAnyInflight(s) || this.receipts.hasPending(s));
   }
+  private readTurn(s: string, raw: unknown): Turn {
+    return this.resolveTurn(s, turnData(raw));
+  }
+  private resolveTurn(s: string, turn: Turn): Turn {
+    if (turn.consumedSteerIds) return turn;
+    // 旧库混存开轮和插话，只信同轮、同编号的用户帧，不猜缺失的模式。
+    const messageIds: string[] = [], consumedSteerIds: string[] = [];
+    for (const id of turn.messageIds) {
+      const row = this.sql(`SELECT data FROM frames WHERE s=? AND t=? AND n=(SELECT n FROM locations WHERE s=? AND id=?)`)
+        .get(s, turn.turnId, s, id);
+      const frame = row && JSON.parse(String(row.data));
+      if (frame?.type !== 'user' || frame.uuid !== id) continue;
+      if (frame.mode === 'next') consumedSteerIds.push(id);
+      else if (frame.mode === 'start' || frame.mode === 'later') messageIds.push(id);
+    }
+    return { ...turn, messageIds, consumedSteerIds };
+  }
+  lastTurn(s: string) {
+    // 只在库内跳过能证明编号数组为空的未结束轮。坏 JSON 和其余结构仍交给 turnData 判错。
+    const rows = this.sql(`SELECT data FROM turns WHERE s=? AND CASE WHEN json_valid(data) THEN
+      json_type(data,'$.endedAt') IS NOT NULL OR json_type(data,'$.messageIds') IS NOT 'array'
+      OR json_array_length(data,'$.messageIds')<>0 OR (json_type(data,'$.consumedSteerIds') IS NOT NULL AND
+        (json_type(data,'$.consumedSteerIds')<>'array' OR json_array_length(data,'$.consumedSteerIds')<>0))
+      ELSE 1 END ORDER BY rowid DESC`);
+    for (const row of rows.iterate(s)) {
+      const turn = turnData(row.data) as Turn;
+      if (turn.outcome && turn.endedAt != null) {
+        return { ...this.resolveTurn(s, turn), outcome: turn.outcome, endedAt: turn.endedAt };
+      }
+    }
+    return null;
+  }
   turnInput(s: string, id: string): { id: string; text: string }[] {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
-    const ids = row ? turnMessages(row.data) : [];
+    const ids = row ? this.readTurn(s, row.data).messageIds : [];
     return ids.map(id => {
       const frame = this.detail(s, id);
       if (frame === null) return { id, text: '' };
@@ -794,8 +855,8 @@ export class Store {
   turnOfMessage(s: string, messageId: string): Turn | undefined {
     const row = this.sql(`SELECT data FROM turns WHERE s=? AND id=
       (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
-    const turn = row ? JSON.parse(String(row.data)) as Turn : undefined;
-    return turn?.messageIds.includes(messageId) ? turn : undefined;
+    const turn = row ? this.readTurn(s, row.data) : undefined;
+    return turnHasMessage(turn, messageId) ? turn : undefined;
   }
   *legacyPlanSessions() {
     // 保留损坏记录交由逐会话 get() 处理，避免整库 json_each 在一条坏记录处中断。
@@ -834,8 +895,7 @@ export class Store {
   recoveryTurn(s: string, id: string) {
     const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, id);
     if (!row) return;
-    const messageIds = turnMessages(row.data);
-    const { startedAt } = JSON.parse(String(row.data));
+    const { messageIds, startedAt } = this.readTurn(s, row.data);
     if (!Number.isFinite(startedAt)) throw new DamagedRecord('中断回合时间损坏');
     return { startedAt: startedAt as number, messageIds };
   }
@@ -846,8 +906,10 @@ export class Store {
   usageVersion(s: string) {
     return this.sql('SELECT version FROM sessions WHERE id=?').get(s)?.version as string | undefined;
   }
-  *usages(s: string): Generator<EngineUsage> {
-    for (const row of this.sql('SELECT data FROM usages WHERE s=?').iterate(s)) yield JSON.parse(String(row.data));
+  *usages(s: string, turnId?: string): Generator<EngineUsage> {
+    const rows = turnId === undefined ? this.sql('SELECT data FROM usages WHERE s=?').iterate(s)
+      : this.sql('SELECT data FROM usages WHERE s=? AND t=?').iterate(s, turnId);
+    for (const row of rows) yield JSON.parse(String(row.data));
   }
   usage(s: string, t: string, data: EngineUsage) {
     this.transaction(() => {
@@ -860,8 +922,21 @@ export class Store {
 
   user(record: RecordData, t: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next') {
     const { text, id, ...extra } = userFrame(item, mode);
-    this.frame(record, t, { ...extra, type: 'user', uuid: id, content: item.content,
+    const save = () => this.frame(record, t, { ...extra, type: 'user', uuid: id, content: item.content,
       message: { role: 'user', content: text } }, item.at);
+    if (mode !== 'next') return save();
+    this.transaction(() => {
+      const s = record.sessionId;
+      const row = this.sql('SELECT data FROM turns WHERE s=? AND id=?').get(s, t);
+      if (!row) throw fault('INTERNAL', '插话所属回合不存在');
+      const turn = this.readTurn(s, row.data);
+      // 轮末可能先于补存写入归属，仍须补齐用户帧。
+      if (!turnHasMessage(turn, id)) {
+        const consumedSteerIds = [...(turn.consumedSteerIds ?? []), id];
+        this.sql('UPDATE turns SET data=? WHERE s=? AND id=?').run(JSON.stringify({ ...turn, consumedSteerIds }), s, t);
+      }
+      save();
+    });
   }
 
   frame(record: RecordData, t: string, input: unknown, ts: number) {
@@ -937,7 +1012,7 @@ export class Store {
     }
     return { version, entries: frames.map((row) => JSON.parse(String(row.data))),
       turns: turns.map((row) => {
-        const turn = JSON.parse(String(row.data)) as Turn;
+        const turn = this.readTurn(s, row.data);
         const usage = usageByTurn.get(String(row.id));
         return usage ? { ...turn, usage } : turn;
       }), hasMore: start > 1,
@@ -948,7 +1023,7 @@ export class Store {
     if (messageId === undefined) return { dropTurns: 0, row: Number.MAX_SAFE_INTEGER };
     const hit = this.sql(`SELECT rowid,anchor,data FROM turns WHERE s=? AND id=
       (SELECT t FROM frames WHERE s=? AND n=(SELECT n FROM locations WHERE s=? AND id=?))`).get(s, s, s, messageId);
-    if (!hit || !(JSON.parse(String(hit.data)) as Turn).messageIds.includes(messageId)) {
+    if (!hit || !this.readTurn(s, hit.data).messageIds.includes(messageId)) {
       throw fault('INVALID_ARGUMENT', '找不到该回合的起始消息');
     }
     const row = Number(hit.rowid);

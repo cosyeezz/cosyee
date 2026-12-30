@@ -59,7 +59,8 @@ export interface LocalDualContext {
   nativeId?: string;
   onNativeId(id: string): void;
   /** 引擎自己压缩后，钩子来取要带回的内容 */
-  compactContext?(): string | null;
+  compactContext?(recordAllowed?: boolean): string | null;
+  bindRecordAllowed?(check: () => boolean): void;
   /** 正在排空时返回拒绝新工具的理由 */
   toolGate?(): string | null;
   /** 每批工具执行完后要附带的提醒 */

@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import { Session } from '../../engine/runtime/session.js';
 import { DrainController } from './drain.js';
 import { crashFixture, SID, until } from '../../engine/host/crashFixture.js';
 
@@ -10,13 +11,97 @@ afterEach(async () => {
   await f.dispose();
 });
 
-async function working(text = 'HOLD') {
-  f = crashFixture();
+async function working(text = 'HOLD', controls?: 'normal') {
+  f = crashFixture('claude', controls);
   const h = f.boot();
   h.send(text, undefined, true);
   await until(() => f.received().length && h.manager['runners'].get(SID)?.turnId);
   return { h, c: h.manager.coordinator, r: h.manager['runners'].get(SID)!, box: h.dual.local.mailbox };
 }
+
+it('跨机旧轮取消不能打断新轮；定时取消按当前轮成员中断', async () => {
+  f = crashFixture('claude', 'normal');
+  const h = f.boot();
+  const first = h.send('第一轮', undefined, true);
+  await until(() => f.received().length && h.dual.local.registry.peekLocal(SID)?.state().lastTurn?.messageIds.includes(first));
+  const second = h.send('HOLD');
+  await until(() => h.dual.local.registry.peekLocal(SID)?.state().turn?.messageIds.includes(second));
+  const c = h.manager.coordinator;
+  expect(await c.run({ type: 'stop', sessionId: SID, messageId: first }, { by: 'peer', machine: 'remote' }))
+    .toEqual({ status: 'done', stopped: 'ended' });
+  expect(h.dual.local.registry.peekLocal(SID)?.state().turn?.messageIds).toContain(second);
+  expect(await c.run({ type: 'stop', sessionId: SID, messageId: second }, { by: 'schedule', jobId: second }))
+    .toEqual({ status: 'done', stopped: 'interrupted' });
+});
+
+it('重试透传指定会话的失败，恢复只释放该会话的恢复暂扣', async () => {
+  f = crashFixture();
+  const c = f.boot().manager.coordinator;
+  const retry = vi.spyOn(c.retry, 'now').mockResolvedValue({ ok: false, error: '停止记录已变更' });
+  const release = vi.spyOn(c.recovery, 'releaseRecovery').mockImplementation(() => {});
+  expect(await c.run({ type: 'retry', sessionId: SID, action: 'now' }, { by: 'user' }))
+    .toEqual({ status: 'failed', code: 409, error: '停止记录已变更' });
+  expect(retry).toHaveBeenCalledWith(SID);
+  expect(release).not.toHaveBeenCalled();
+  expect(await c.run({ type: 'resume', sessionId: SID }, { by: 'user' })).toEqual({ status: 'done' });
+  expect(release).toHaveBeenCalledWith(SID);
+  expect(retry).toHaveBeenCalledTimes(1);
+});
+
+it('协调器配置冷会话不启动、不移除停止记录', async () => {
+  f = crashFixture();
+  const h = f.boot();
+  const stop = { kind: 'rate_limit' as const, reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting' as const, at: Date.now() };
+  h.stops.set(SID, stop);
+  const configure = (model: string) => h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { model } }, { by: 'user' });
+  expect(await configure('opus')).toMatchObject({ status: 'done', configured: { fields: { model: { effective: 'next-start' } } } });
+  expect(h.manager['runners'].has(SID)).toBe(false);
+  expect(h.stop).toMatchObject(stop);
+  expect(f.received()).toEqual([]);
+});
+
+it('未绑定草稿只改配置不抢占首次发送的引擎绑定', async () => {
+  f = crashFixture();
+  const h = f.boot();
+  expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
+  const bind = vi.spyOn(h.sessionStore, 'bind');
+  const result = await h.manager.coordinator.run({ type: 'configure', sessionId: SID, config: { permissionMode: 'plan' } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { permissionMode: { ok: true, actual: 'plan' } } } });
+  expect(bind).not.toHaveBeenCalled();
+  expect(h.sessionStore.hasEngineBinding(SID)).toBe(false);
+});
+
+it('协调器运行时配置不另开轮', async () => {
+  const { h, c } = await working('HOLD', 'normal');
+  const result = await c.run({ type: 'configure', sessionId: SID, config: { model: 'opus' } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { model: { ok: true, actual: 'opus' } } } });
+  expect(h.sessionStore.configOf(SID)?.model).toBe('opus');
+  expect(f.received()).toEqual(['HOLD']);
+});
+
+it.each(['关闭', '换号', '删除'])('配置中途%s：不保存迟到回执，释放 pendingConfig', async reason => {
+  const h = await accounts();
+  const c = h.manager.coordinator;
+  const r = h.manager['runners'].get(SID)!;
+  const before = h.sessionStore.configOf(SID);
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const apply = vi.spyOn(Session.prototype, 'configure').mockImplementationOnce(async () => {
+    await wait;
+    return { revision: 100, fields: { effort: { effective: 'now', actual: 'high' } } };
+  });
+  const task = c.run({ type: 'configure', sessionId: SID, config: { effort: 'high' } }, { by: 'user' });
+  try {
+    await until(() => apply.mock.calls.length);
+    expect(r.configPending).toBe(true);
+    if (reason === '关闭') r.shutdown();
+    if (reason === '换号') h.bindAccount(SID, 'accb');
+    if (reason === '删除') h.manager['purging'].add(SID);
+  } finally { release(); }
+  expect(await task).toMatchObject({ status: 'failed', code: 409 });
+  expect(h.sessionStore.configOf(SID)).toEqual(before);
+  expect(r.configPending).toBe(false);
+});
 
 it('错轮回调不能结算；取消全局不放开换号，最后一次取消只投递一次', async () => {
   const { h, c, r, box } = await working();
@@ -275,7 +360,12 @@ it('借号压缩选中原账号时向请求客户端返回拒绝原因', async (
   const h = await accounts();
   h.stops.set(SID, { kind: 'rate_limit', reason: '额度不足', cwd: h.cwd, attempts: 0, state: 'waiting', at: Date.now() });
   const send = vi.fn();
-  await h.manager['retryCompact']({ send }, SID, { account: 'acca', model: 'sonnet' });
+  const run = vi.spyOn(h.manager.coordinator, 'run');
+  h.manager.handle({ send }, { t: 'retry.compact', sessionId: SID, compact: { account: 'acca', model: 'sonnet' } });
+  expect(run).toHaveBeenNthCalledWith(1, expect.objectContaining({ type: 'retry', action: 'compact', sessionId: SID }), { by: 'user' });
+  // handle 已先注册回包回调；等待同一个业务 Promise，不依赖回包是否发生。
+  const result = await run.mock.results[0]!.value;
+  expect(result).toMatchObject({ status: 'failed', error: '请选择其它账号进行压缩' });
   expect(send.mock.calls).toEqual([[{ t: 'error', message: '请选择其它账号进行压缩' }]]);
   expect(h.stop).toMatchObject({ state: 'waiting', error: '请选择其它账号进行压缩' });
   expect(f.received()).toEqual(['你好']);

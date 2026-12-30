@@ -230,11 +230,12 @@ it('未决扫描不依赖零号：普通与系统头、越界、空位置和缺�
 it('启动跳过已删除会话的残缺未决组，只隔离未删除会话', async () => {
   const h = boot(), { mailbox, handoffs } = h.dual.local;
   h.state.state.deleted[source] = { cwd: h.cwd, title: '已删除', deletedAt: 1 };
-  for (const id of [source, SID]) {
+  const live = [SID, 'constructor', 'toString', 'valueOf', '__proto__'];
+  for (const id of [source, ...live]) {
     handoffs['db'].prepare("INSERT INTO delivery_receipts(s,id,attempt,position,total,state) VALUES(?,'m','a',0,2,'reserved')").run(id);
   }
   await expect(h.mainMailbox.start()).resolves.toBeUndefined();
-  expect(mailbox.isIsolated(SID)).toBe(true);
+  for (const id of live) expect(mailbox.isIsolated(id), id).toBe(true);
   expect(mailbox.isIsolated(source)).toBe(false);
   expect(h.state.state.unread[source]).toBeUndefined();
   expect(h.store.receipts.stateOf(source, 'm')?.state).toBe('reserved');
@@ -322,13 +323,14 @@ it('旧发送迁移 SQLite 故障拒绝启动，同宿主排障重试只投一�
 it.each(['登记返回', '通知落盘', '写完成前'])('%s重新核实原件与回执', async point => {
   const h = boot(), { handoffs, mailbox } = h.dual.local, flow = h.manager.handoffs;
   const db = handoffs['db'];
-  const cases = ['消失', '变空', '剩回执'].map(change => {
+  const cases = ['消失', '变空', '剩回执', '仅隔离'].map(change => {
     const id = randomUUID();
     h.manager['cwdOf'].set(id, h.cwd);
     const saved = handoffs.prepare(handoffs.begin(id, 'r'), 'note', target, 't')!;
     db.prepare('INSERT INTO inputs VALUES(?,?,?)').run(saved.targetS, saved.messageId, JSON.stringify({ ...item, messageId: saved.messageId }));
     const jobs = h.manager['jobsFor'](id);
     const inject = () => {
+      if (change === '仅隔离') return mailbox.isolate(saved.targetS!);
       if (change === '变空') db.prepare("UPDATE inputs SET item=json_set(item,'$.content',json('[]')) WHERE s=?").run(saved.targetS);
       else db.prepare('DELETE FROM inputs WHERE s=?').run(saved.targetS);
       if (change === '剩回执') accepted(h, saved);
@@ -343,7 +345,7 @@ it.each(['登记返回', '通知落盘', '写完成前'])('%s重新核实原件�
     const register = flow['registerTarget'].bind(flow);
     vi.spyOn(flow as unknown as { registerTarget: typeof register }, 'registerTarget').mockImplementation(async (...params) => {
       const result = await register(...params);
-      cases.find(c => c.id === params[0])!.inject();
+      if (params[0] === 'handoff') cases.find(c => c.id === params[1])!.inject();
       return result;
     });
   } else if (point === '写完成前') {
@@ -358,9 +360,9 @@ it.each(['登记返回', '通知落盘', '写完成前'])('%s重新核实原件�
   for (const { id, saved, change, ack } of cases) {
     expect.soft(db.prepare("SELECT state,json_extract(data,'$.description') note FROM handoffs WHERE s=?").get(id), change)
       .toEqual({ state: change === '消失' ? 'prepared' : 'done', note: change === '剩回执' ? null : 'note' });
-    expect.soft(mailbox.isIsolated(saved.targetS!), change).toBe(change === '变空');
+    expect.soft(mailbox.isIsolated(saved.targetS!), change).toBe(change === '变空' || change === '仅隔离');
     expect.soft(flow.progress(id)?.state, change).toBe(change === '消失' ? 'failed' : undefined);
-    expect.soft(ack).toHaveBeenCalledTimes(point === '登记返回' && change === '消失' ? 0 : 1);
+    expect.soft(ack).toHaveBeenCalledTimes(change === '消失' ? 0 : 1);
   }
 });
 
@@ -369,7 +371,7 @@ it('接管后受理证据消失，不重投也不确认', async () => {
   h.manager['cwdOf'].set(source, h.cwd);
   const saved = handoffs.prepare(handoffs.begin(source, 'r'), 'note', target, 't')!;
   accepted(h, saved);
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   const take = h.manager.coordinator.takeFlow.bind(h.manager.coordinator);
   vi.spyOn(h.manager.coordinator, 'takeFlow').mockImplementationOnce((...params) => {
     handoffs['db'].prepare('DELETE FROM delivery_receipts WHERE s=?').run(saved.targetS);
@@ -391,7 +393,7 @@ it('delivered 无受理证据不占用、不确认，跨宿主只提示一次并
   for (let i = 0; i < 3; i++) {
     const { handoffs } = h.dual.local;
     h.manager['cwdOf'].set(source, h.cwd);
-    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(h.manager.entries, 'session');
     const unread = vi.spyOn(h.dots, 'markUnread');
     expect.soft(handoffs.occupied().has(source)).toBe(false);
     await h.mainMailbox.start();
@@ -445,7 +447,7 @@ it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s
     if (point === '登记' && id === saved.targetS) db.prepare('SELECT * FROM missing_table');
     return get(id, key);
   });
-  const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+  const send = vi.spyOn(h.manager.entries, 'session');
   if (point === '创建通知') vi.spyOn(h.manager.handoffs['p'], 'created').mockImplementationOnce(() => { throw Error('通知失败'); });
   if (point === '确认') db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN NEW.state='done' BEGIN SELECT RAISE(ABORT,'disk'); END");
   await h.mainMailbox.start();
@@ -670,7 +672,7 @@ it.each(['知道了', '普通消息'])('历史补确认落盘期间用%s消费�
     else {
       h.bindAccount(source, 'a');
       h.sessionStore.setConfig(source, CONFIG);
-      await h.manager['submitInternal'](source, h.cwd, '新的普通消息', CONFIG);
+      await h.manager['sendInternal'](source, h.cwd, '新的普通消息', CONFIG);
     }
     expect(flow.progress(source)).toBeNull();
     expect(s.begin(source, stopped.requestId).state).toBe('cancelled');
@@ -818,7 +820,7 @@ it.each(['原地补确认', '断电重启', '确认成功', '错误变化', '普
       if (mode === '普通消息') {
         h.bindAccount(source, 'a');
         h.sessionStore.setConfig(source, CONFIG);
-        await h.manager['submitInternal'](source, h.cwd, '新的普通消息', CONFIG);
+        await h.manager['sendInternal'](source, h.cwd, '新的普通消息', CONFIG);
       } else flow.clearLostHandoff(source);
       expect(flow.progress(source)).toBeNull();
       expect(await subscribe()).toEqual(['clear']);

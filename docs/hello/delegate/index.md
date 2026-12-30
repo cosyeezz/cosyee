@@ -2,5 +2,5 @@
 - 进程池/看门狗/后端/委派协议与模型解析/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
 - agy 模型重载/模型发现/守卫/hook → agy.md
 - 自动压缩/阈值/交接续接/失败 → compact.md
-- 运行更新/工具终态/追加/steer/queue 气泡/通知投递/未读/交接收尾与汇总 → send-display.md
+- 运行更新/工具终态/追加/steer/queue 气泡/通知投递/未读/交接收尾与汇总、旧信箱补确认与冷恢复缺源、旧归档可读性、无编号混批签收与拒写保序、来源快照与受管分支授权 → send-display.md
 - 工具与子代理写入/额度/远端重连/启动/路线/MCP/活动摘要/账号计费、指定与占用/并发/重试/续接预检/换号/回退/Codex 强度 → routes.md

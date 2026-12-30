@@ -33,6 +33,8 @@ export type DeferredReason = { cause?: unknown } & (
   | { error: string; holdReason?: HoldReason }
   | { error?: string; holdReason: HoldReason });
 
+type EnginePrepared = NonNullable<Awaited<ReturnType<EnginePort['prepare']>>>;
+
 export type DeliveryPrepared =
   | { status: 'ready'; reservation: DeliveryReservation }
   /** 会话正忙（非错误）：不记录错误、不触发 onDeliveryDeferred，等回合结束由上层调用 pump */
@@ -407,10 +409,16 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     return !this.isIsolated(id) && (!this.store.hasManagedSession(id) || this.matchesLetter(item, this.ownerChecks.get(id)));
   }
   private pumpReady(id: string) {
-    if (this.canPump(id)) return true;
-    if (this.closed || this.disposed || !this.ownerChecks.has(id) || this.hasBlockedDelivery(id)) return false;
-    const head = this.store.pending(id, true, 1)[0];
-    return !!head && this.authorizedItem(id, head);
+    // 归属复核也会读库，显式 pump 和后台唤醒都可能晚于关库。
+    try {
+      if (this.canPump(id)) return true;
+      if (this.closed || this.disposed || !this.ownerChecks.has(id) || this.hasBlockedDelivery(id)) return false;
+      const head = this.store.pending(id, true, 1)[0];
+      return !!head && this.authorizedItem(id, head);
+    } catch (e) {
+      this.logger.warn(`[mailbox] 投递资格读取失败 (${id}):`, errorText(e));
+      return false;
+    }
   }
   isolate(id: string) {
     if (this.isolated.has(id)) return;
@@ -493,7 +501,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   }
 
   /** 只在持有句柄串行权的引擎命令中调用。主会话 accept 不等待首投，也不撤销受理。 */
-  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean, retry?: string): Promise<SendResult> {
+  async submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult> {
     if (this.blocksOrdinary(id)) throw fault('CONFLICT', '会话不能普通投递');
     const key = item.messageId;
     let duplicate = false;
@@ -506,7 +514,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const reasons = [...(this.sessionHolds.get(id) ?? [])].filter(r => !itemOnly(r));
       held = reasons.length > 0 || this.store.hasHeldThrough(id);
       // 仅本轮有效的本机整理插话可以越过自己的压缩暂停，不能越过其他原因。
-      if (onlyTurn && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
+      if (onlyTurn === 'compact' && item.source === 'system' && held && this.holdReasons(id).every(r => r === 'compact')) held = false;
       if (onlyTurn && held) throw fault('CONFLICT', '消息暂扣中');
       // 限本轮的插话只能和预留一起提交，不能留下可供下一轮拾取的普通输入。
       if (!onlyTurn) this.store.enqueue(id, reasons.length ? withHoldReasons(item, reasons) : item);
@@ -553,8 +561,17 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     await this.attemptEngine(id, head, port, {});
   }
 
+  // 两种预留完成后，只有这里允许交给引擎。以后在调用 deliver 前同步检查会话删除状态。
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean }): Promise<SendResult>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { item: EngineQueueItem; urgent?: boolean }): Promise<DeliveryOutcome>;
+  private dispatch(sessionId: string, claim: DeliveryClaim, target: { prepared: EnginePrepared; direct: boolean } | { item: EngineQueueItem; urgent?: boolean }) {
+    return 'prepared' in target
+      ? target.prepared.deliver(claim, target.direct)
+      : this.delivery.deliver(sessionId, target.item, claim, target.urgent ? { urgent: true } : undefined);
+  }
+
   private async attemptEngine(id: string, item: EngineQueueItem, port: EnginePort, options: {
-    first?: boolean; onlyTurn?: boolean; retry?: string; urgent?: boolean;
+    first?: boolean; onlyTurn?: boolean | 'compact'; retry?: string; urgent?: boolean;
   }): Promise<SendResult | undefined> {
     const { first, onlyTurn, retry, urgent } = options;
     const permit = this.legacyGuard?.(id);
@@ -562,7 +579,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     const available = () => this.engines.get(id) === port && !this.disposed && !this.systemHeads.has(id) && !this.urgentCount.has(id)
       && (this.canPump(id) || (!urgent && !first && !onlyTurn && !retry && this.pumpReady(id) && this.authorizedItem(id, item)))
       && !this.liveEnvNeedsWait(id) && (!this.sessionHolds.get(id)?.size
-        || (onlyTurn && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
+        || (onlyTurn === 'compact' && item.source === 'system' && this.sessionHolds.get(id)?.size === 1 && this.sessionHolds.get(id)?.has('compact')));
     if (this.preparing.has(id) || !available()) return;
     const token = Symbol();
     this.preparing.set(id, token);
@@ -578,7 +595,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       const recheck = () => {
         if (onlyTurn) {
           if (this.store.seen(id, item.messageId) || this.store.receipts.stateOf(id, item.messageId)
-              || (this.store.hasHeldThrough(id) && (item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
+              || (this.store.hasHeldThrough(id) && (onlyTurn !== 'compact' || item.source !== 'system' || this.holdReasons(id).some(r => r !== 'compact')))) return false;
           this.store.enqueue(id, item);
           return true;
         }
@@ -606,7 +623,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       if (!claim) throw fault('CONFLICT', '消息已变更或正在投递');
       reserving = false;
       this.preparing.delete(id);
-      return await prepared.deliver(claim, !!first && !urgent);
+      return await this.dispatch(id, claim, { prepared, direct: !!first && !urgent });
     } catch (error) {
       if (this.engines.get(id) !== port) throw error;
       if (first && !onlyTurn && !reserving && !this.store.receipts.stateOf(id, item.messageId)) this.rejectFirst(id, item);
@@ -671,8 +688,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       });
       if (!valid) return false;
       this.routes.delete(id);
-      if (holds.length) this.onQueueChange?.(id);
-      this.wakeHead(id);
+      try { if (holds.length) this.onQueueChange?.(id); }
+      catch (error) { console.warn('[mailbox] 重启放行后通知失败', error); }
+      try { this.wakeHead(id); }
+      catch (error) { console.warn('[mailbox] 重启放行后唤醒失败', error); }
       return true;
     };
   }
@@ -1109,16 +1128,15 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
 
   /** 立即发送指定排队消息；与自动投递共用 准备→同步重查→预留→投递 路径，且不得越过未决或暂扣项。 */
   async sendNow(sessionId: string, messageId: string): Promise<Result> {
-    if (!this.canPump(sessionId)) return { ok: false, code: 409, error: '正在恢复，请稍后' };
     if (!isNonEmptyString(sessionId) || !isNonEmptyString(messageId)) {
       return { ok: false, code: 400, error: '会话或消息编号无效' };
     }
     if (this.disposed) {
       return { ok: false, code: 409, error: '正在关闭' };
     }
-    if (this.systemHeads.has(sessionId)) return { ok: false, code: 409, error: '正在投递' };
-
     try {
+      if (!this.canPump(sessionId)) return { ok: false, code: 409, error: '正在恢复，请稍后' };
+      if (this.systemHeads.has(sessionId)) return { ok: false, code: 409, error: '正在投递' };
       if (this.store.receipts.hasPending(sessionId)) {
         return { ok: false, code: 409, error: '上一条消息投递结果未确认，暂时不能立即发送' };
       }
@@ -1325,8 +1343,9 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
   releaseSync(sessionId: string, reason: HoldReason): void {
     if (this.disposed) return;
     this.clearHoldSync(sessionId, reason);
-    // 落库后只安排异步投递，不等待耗时的引擎启动或投递完成
-    this.wakeHead(sessionId);
+    // SQLite 已提交，唤醒失败不能伪装成解扣回滚。
+    try { this.wakeHead(sessionId); }
+    catch (error) { console.warn('[mailbox] 解扣后唤醒失败', error); }
   }
 
   /** 实时环境已就绪而 env 记录还在（就绪通知里没清成功）时补清；调用前必须已确认环境就绪。 */
@@ -1357,7 +1376,10 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     });
     this.removeSessionHold(sessionId, reason);
 
-    if (changed) this.onQueueChange?.(sessionId);
+    if (changed) {
+      try { this.onQueueChange?.(sessionId); }
+      catch (error) { console.warn('[mailbox] 解扣后通知失败', error); }
+    }
   }
 
   /** 运行层持有串行权和外层写事务，按捕获的 attempt 处置。补记后失配必须回滚整个事务。 */
@@ -1764,7 +1786,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     // 队列通知可重入。驱动尚未调用，只撤销自己的预留，原消息留队。
     let authorized = false;
     try {
-      authorized = !permit || permit();
+      authorized = (!permit || permit()) && this.authorizedItem(sessionId, item);
     } finally {
       if (!authorized) {
         this.activeDeliveries.delete(claim.attempt);
@@ -1778,7 +1800,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     if (!authorized) return 'blocked';
     let outcome: DeliveryOutcome;
     try {
-      outcome = await this.delivery.deliver(sessionId, item, claim, urgent ? { urgent: true } : undefined);
+      outcome = await this.dispatch(sessionId, claim, { item, urgent });
     } catch (e) {
       const msg = errorText(e);
       outcome = { status: 'unknown', error: msg };

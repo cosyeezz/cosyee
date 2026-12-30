@@ -717,6 +717,8 @@ describe('DelegateJobs', () => {
       const repoWithHello = path.join(root, 'hello-ws');
       const subDir = path.join(repoWithHello, 'packages', 'sub');
       fs.mkdirSync(repoEmpty, { recursive: true });
+      // TEMP 也可能在工作树内，空项目不能继承上级仓库的知识库。
+      expect(spawnSync('git', ['init'], { cwd: repoEmpty, windowsHide: true }).status).toBe(0);
       fs.mkdirSync(subDir, { recursive: true });
       spawnSync('git', ['init'], { cwd: repoWithHello, windowsHide: true });
 

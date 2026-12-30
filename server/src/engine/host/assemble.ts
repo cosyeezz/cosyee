@@ -279,7 +279,10 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     },
     placement: () => registry.placement,
     // 到线整理由压缩流程发起，压缩前不再拦截。
-    compactContext: async ({ sessionId, phase }) => phase === 'after' ? owners.get(sessionId)?.context.compactContext?.() ?? null : null,
+    compactContext: async ({ sessionId, phase }) => {
+      const c = phase === 'after' && owners.get(sessionId)?.context;
+      return c ? c.compactContext?.(tools.recordAllowed(c)) ?? null : null;
+    },
     toolGate: sessionId => owners.get(sessionId)?.context.toolGate?.() ?? null,
     toolBatch: (sessionId, calls) => owners.get(sessionId)?.context.toolBatch?.(calls) ?? null,
     async rewriteCommand(sessionId, input) {
@@ -574,6 +577,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       Object.assign(c, { hub: execution.hub, hubRoleTools: undefined });
       const unregister = tools.register(c, execution);
       try {
+        c.bindRecordAllowed?.(() => tools.recordAllowed(c));
         const session = before ? registry.localSession(id) : registry.add(local, {
           sessionId: id, cwd, kind: 'chat', account, model: config.model ?? adopted?.model ?? '', effort: effort ?? undefined,
         }, adopted && { native: adopted.native, title: adopted.title, createdAt: adopted.createdAt ?? Date.now() });

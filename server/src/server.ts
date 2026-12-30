@@ -142,7 +142,7 @@ import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
 import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
-import { isSafeId } from './engine/shared/pathIds.js';
+import { isSafeId, sessionEntry, setSessionEntry } from './engine/shared/pathIds.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
 import { CollabDb } from './collab/db.js';
@@ -199,7 +199,6 @@ import { createLegacySessionPort } from './engine/host/legacySession.js';
 import { createLegacyAgent } from './scheduler/legacySession.js';
 import { scheduleNotice } from './engine/host/scheduleNotice.js';
 import { createGlobalNotifier } from './engine/host/notifier.js';
-import type { AgentDeps } from './scheduler/executors/agent.js';
 import { NetworkService } from './tailnet/watch.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
@@ -340,6 +339,10 @@ export interface StartOptions {
 
 const HEARTBEAT_MS = 30_000;
 
+export function trustedUserInput(req: http.IncomingMessage): boolean {
+  return fromLocal(req) && !!req.headers.origin && req.headers['x-cosyee-agent-token'] === undefined;
+}
+
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   // 在打开账号库或启动任何服务前固定同一对宿主，懒加载和恢复不再重读 opts.hub。
   const hubHost = opts.hub;
@@ -459,6 +462,7 @@ async function assembleServer(
   });
   const delegateRecord = new DelegateRecorder(path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'delegates'), undefined, {
     forkSrcOf: id => sessionStore.forkOf(id)?.src ?? null,
+    managed: id => dual.local.store.hasManagedSession(id),
   });
   // Pins 的到期回调需要 manager，manager 又需要 pins：用闭包延后取
   // 有状态点（橙 / 绿 / 蓝）的会话自动置顶一直保留，状态消失后空闲 15 分钟才回到工作空间；跨机会话跳过自动置顶
@@ -658,7 +662,7 @@ async function assembleServer(
     isDeleted: (id) => trash.isDeleted(id),
     isDraft: (id) => manager.isDraft(id),
     pinKind: (id) => pins.kind(id),
-    configOf: (id) => sessionStore.configOf(id),
+    configOf: (id, lastModel) => manager.effectiveConfig(id, lastModel),
     forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
     repliesOf: (id) => replies.get(id),
     peerOf: (id) => sessionStore.peer(id),
@@ -681,7 +685,7 @@ async function assembleServer(
     }),
     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
     planOf: (id) => {
-      const list = store.state.plans[id];
+      const list = sessionEntry(store.state.plans, id);
       const origin = sessionStore.originOf(id);
       const planOrigin = sessionStore.planOriginOf(id);
       if ((!list || list.length === 0) && !origin) return null;
@@ -1450,7 +1454,7 @@ async function assembleServer(
     },
     plans: {
       upsert: (sessionId, rec) => {
-        const existing = store.state.plans[sessionId] ?? [];
+        const existing = sessionEntry(store.state.plans, sessionId) ?? [];
         const next = existing.slice();
         const idx = next.findIndex((r) => r.promptId === rec.promptId);
         const clean = {
@@ -1471,7 +1475,7 @@ async function assembleServer(
           if (next.length > MAX_PLANS_PER_SESSION) next.splice(0, next.length - MAX_PLANS_PER_SESSION);
         }
         delete store.state.plans[sessionId]; // 重新插入，保持最近使用在末尾
-        store.state.plans[sessionId] = next;
+        setSessionEntry(store.state.plans, sessionId, next);
         const keys = Object.keys(store.state.plans);
         let excess = keys.length - MAX_PLAN_SESSIONS;
         for (const k of keys) {
@@ -1481,9 +1485,9 @@ async function assembleServer(
         }
         store.save();
       },
-      get: (sessionId, promptId) => store.state.plans[sessionId]?.find((r) => r.promptId === promptId),
+      get: (sessionId, promptId) => sessionEntry(store.state.plans, sessionId)?.find((r) => r.promptId === promptId),
       forget: (sessionId) => {
-        if (store.state.plans[sessionId]) {
+        if (sessionEntry(store.state.plans, sessionId)) {
           delete store.state.plans[sessionId];
           store.save();
         }
@@ -2050,7 +2054,8 @@ async function assembleServer(
   }), async text => {
     const sessionId = randomUUID();
     const cwd = defaultCollabWorkspace();
-    const result = await manager.deliverSessionMessage({
+    const result = await manager.entries.session({
+      trigger: { by: 'system', reason: 'tab-search' },
       toId: sessionId, text, msgId: randomUUID(), mode: 'next', source: 'system', createCwd: cwd,
     });
     if (result !== 'ok') throw new Error('无法创建搜索会话');
@@ -2059,27 +2064,22 @@ async function assembleServer(
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
-  const legacyAgent = {
-    manager, backendFor: (id) => delegateBackends[id],
-    defaultClaudeAccount: () => accounts?.activeId() ?? DEFAULT_ID,
-    toolkitCommand: shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/')),
-  } satisfies AgentDeps;
+  const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
   const scheduleService = new ScheduleService({
-    db: scheduleDb, engine: scheduler, vault, workspaces, ...legacyAgent,
+    db: scheduleDb, engine: scheduler, vault, workspaces,
     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
-    notice: scheduleNotice(() => dual.local, manager),
+    notice: scheduleNotice(() => dual.local, manager.coordinator),
     runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
-      engine: { registry: dual.local.registry, toolkitCommand: legacyAgent.toolkitCommand },
+      engine: { registry: dual.local.registry, toolkitCommand: scheduleCommand },
       supports: isDelegateBackendId,
       owns: id => dual.local.store.get(id)?.kind === 'automation',
       legacy: createLegacyAgent(createLegacySessionPort({
         store: dual.local.store, manager,
-        peek: id => dual.local.registry.peekLocal(id),
         backendFor: id => delegateBackends[id],
-      }), { toolkitCommand: legacyAgent.toolkitCommand }),
+      }), { toolkitCommand: scheduleCommand }),
       defaultModel: (backend, account) => backend === 'claude'
-        ? manager.defaultConfigForAccount(randomUUID(), account ?? legacyAgent.defaultClaudeAccount()).model : undefined,
+        ? manager.defaultConfigForAccount(randomUUID(), account ?? accounts?.activeId() ?? DEFAULT_ID).model : undefined,
       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
       directoryReady: (backend, account, reuse) => {
         const bound = reuse ? dual.local.store.get(reuse)?.account.accountId ?? sessionStore.binding(reuse).accountId : undefined;
@@ -2628,7 +2628,6 @@ async function assembleServer(
     features: featureApi(store, settings),
     engineApi: {
       get registry() { return dual.local.registry; },
-      updated: (info, result) => manager.syncEngineConfigured(info, result),
       ownsChat(id, machine) {
         const row = dual.local.store.get(id);
         return machine === dual.local.registry.machine && row?.account.machine === machine && row.kind === 'chat' && !row.ephemeral;
@@ -2866,10 +2865,10 @@ async function assembleServer(
         });
         return;
       }
-      const trustedUserInput = fromLocal(req) && !!origin && !req.headers['x-cosyee-agent-token'];
+      const trusted = trustedUserInput(req);
       wss.handleUpgrade(req, socket, head, (ws) => {
         if (req.headers['x-cosyee-agent-token'] !== undefined) agentSockets.add(ws);
-        onConnection(ws, trustedUserInput);
+        onConnection(ws, trusted);
       });
     } catch {
       reject(400, 'Bad Request');

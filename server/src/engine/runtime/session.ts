@@ -24,6 +24,7 @@ import { StartAttempt } from './startAttempt.js';
 import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
+import { DamagedRecord } from '../shared/persisted.js';
 
 export { COMPACT_TIMEOUT_MS } from './compactionWatchdog.js';
 
@@ -193,17 +194,26 @@ export class Session implements EngineSession {
     this.sessionId = record.sessionId;
     this.machine = engine.machine;
     this.spec = engine.specFor(record);
-    const initial = this.persistent ? this.registry.mailbox.projection(this.sessionId) : undefined;
-    if (initial) {
-      this.unknown = initial.unknown;
-      this.unsent = initial.unsent;
+    // 队列、回退意图、保留轮和用量必须来自同一份数据库快照。
+    const initial = this.persistent ? this.store.readSnapshot(() => {
+      const projection = this.store.hasMailboxRows(this.sessionId) ? this.registry.mailbox.projection(this.sessionId) : undefined;
+      const lastTurn = this.store.lastTurn(this.sessionId);
+      const usage = lastTurn ? [...this.store.usages(this.sessionId, lastTurn.turnId)] : [];
+      this.unsettledRewind = this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
+      return { projection, lastTurn, usage };
+    }) : undefined;
+    if (initial?.projection) {
+      this.unknown = initial.projection.unknown;
+      this.unsent = initial.projection.unsent;
     }
     this.stream = new SessionEvents(this.sessionId, {
       egress: this.registry.placement.egress(record.account),
       settings: { model: record.model, effort: record.effort, revision: record.revision },
       ...(record.lastContext && { context: record.lastContext }),
       requests: (record.requests ?? []).map((r) => ({ ...r, stale: true })),
-      queue: initial?.queue ?? [],
+      queue: initial?.projection?.queue ?? [],
+      lastTurn: initial?.lastTurn ?? null,
+      usage: initial?.usage ?? [],
     }, this.registry.options);
     for (const item of this.current.queue) this.loadedQueue.add(item);
     this.indexHeld(this.selectQueue(this.current.queue));
@@ -216,7 +226,6 @@ export class Session implements EngineSession {
       }
       return event;
     };
-    this.unsettledRewind = !record.ephemeral && this.store.intents('rewind', this.sessionId)[0]?.step === 'started';
     this.compaction = new CompactionWatchdog({
       publish: (data) => this.stream.publish('compaction', data),
       currentTurnId: () => this.current.turn?.turnId,
@@ -690,6 +699,7 @@ export class Session implements EngineSession {
   }
 
   // 原条目是回执和撤回的身份。正文只在调用驱动时生成，不能回写原条目。
+  consumeCompact?: (id: string, messageId: string) => void;
   renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; committed: () => void } | undefined;
   private readonly rendered = new WeakMap<EngineQueueItem, { body: EngineQueueItem; committed: () => void }>();
 
@@ -700,10 +710,7 @@ export class Session implements EngineSession {
     this.store.user(record, turnId, body, mode);
     // 开轮后、宿主收到事件前崩溃也不能再次带回同一份内容。
     const inject = body.meta?.compactInject;
-    if (typeof inject === 'string') {
-      const current = this.compactionRecord as { id?: string; stage?: string } | undefined;
-      if (current?.stage === 'inject' && current.id === inject) this.saveCompaction(null);
-    }
+    if (typeof inject === 'string') this.consumeCompact?.(inject, body.messageId);
   }
 
   private publishConsumption(item: EngineQueueItem, claim?: DeliveryClaim) {
@@ -912,7 +919,7 @@ export class Session implements EngineSession {
     }).catch(() => this.registry.options.log?.('warn', '未能中断保存失败的回合'));
   }
 
-  private finishSteers() {
+  private finishSteers(project = true) {
     this.steerOwner = undefined;
     this.attemptedSteers.clear();
     if (!this.steering.size) return;
@@ -924,7 +931,7 @@ export class Session implements EngineSession {
       refresh = true;
     }
     this.steering.clear();
-    if (refresh) this.refreshQueue();
+    if (refresh && project) this.refreshQueue();
   }
 
   private end(data: EngineEventMap['turn.end'], ts = Date.now(), exitHostClosing?: boolean) {
@@ -963,6 +970,15 @@ export class Session implements EngineSession {
           verify = false;
         });
       } catch (error) {
+        if (error instanceof SyntaxError || error instanceof DamagedRecord) {
+          // 坏记录不能补存，也不能在隔离后再读投影或唤醒下一轮。
+          this.registry.mailbox.isolate(this.sessionId);
+          this.finishSteers(false);
+          this.closeRequests('cancelled', false);
+          this.stream.publish('turn.end', { outcome: 'error', error: fault('INTERNAL', '回合记录损坏').error }, ts);
+          if (exitHostClosing === undefined) this.changed();
+          return;
+        }
         // 外层已回滚，暂扣标记必须独立提交。普通存储故障仍按原退出路径补存。
         if (verify) this.writeBound(() => {}, false, this.record, this.record, !current);
         if (exitHostClosing !== undefined) return;
@@ -1278,7 +1294,13 @@ export class Session implements EngineSession {
             }
           }
           this.publishPersisted(() => {
-            this.publishConsumption(item, claim);
+            try { this.publishConsumption(item, claim); }
+            catch (error) {
+              // 投影不是消费凭证；另一条输入损坏也不能撤销本次投递。
+              this.queue(this.current.queue.filter(q => q.messageId !== item.messageId), true);
+              if (error instanceof SyntaxError || error instanceof DamagedRecord) this.registry.mailbox.isolate(this.sessionId);
+              else this.registry.options.log?.('warn', '插话消费后读取信箱失败');
+            }
             this.delivered(item, 'next');
             if (unsaved) {
               this.stream.publish('notice', { level: 'warn', code: 'INTERNAL',
@@ -2080,11 +2102,11 @@ export class Session implements EngineSession {
   }
 
   /** 只在当前回合内有意义的插话，没发出就拒收，不留到下一轮 */
-  sendSteer(input: EngineMessage) {
+  sendSteer(input: EngineMessage, owner?: 'compact') {
     const turn = this.current.turn;
     return this.serial(async () => {
       if (!turn || turn !== this.current.turn || !this.steerable) throw fault('CONFLICT', '回合已结束');
-      return this.submit({ ...input, mode: 'steer' }, undefined, undefined, turn);
+      return this.submit({ ...input, mode: 'steer' }, undefined, undefined, turn, owner);
     });
   }
 
@@ -2137,7 +2159,7 @@ export class Session implements EngineSession {
         content: [{ type: 'text', text }] };
       const origin: DeliveryOrigin = { kind: 'interrupted', turnId };
       try {
-        await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
+        return await this.registry.mailbox.deliverSystemHead<DriverSession, SendResult>(this.sessionId, item, {
           binding: JSON.stringify([accountKey(this.record.account), this.record.cwd]), origin, separateTail,
           ready: live => {
             const allowed = ready(live);
@@ -2160,7 +2182,7 @@ export class Session implements EngineSession {
       || (this.persistent ? this.store.seen(this.sessionId, id) : this.temporaryIds.has(id));
   }
 
-  private async submit(input: EngineMessage, replyTo?: string, token?: string, onlyTurn?: EngineEventMap['turn.start']): Promise<SendResult> {
+  private async submit(input: EngineMessage, replyTo?: string, token?: string, onlyTurn?: EngineEventMap['turn.start'], owner?: 'compact'): Promise<SendResult> {
     const steerOnly = !!onlyTurn;
     const id = input.messageId;
     if (!id || !input.content?.length || (input.mode && !['queue', 'steer', 'now'].includes(input.mode))) {
@@ -2174,7 +2196,7 @@ export class Session implements EngineSession {
     if (input.content.some((part) => part.type === 'image')) supported(this.engine.has('images'));
     if (this.failedStart) await this.start();
     const item = structuredClone({ ...input, mode: input.mode ?? 'queue', at: Date.now() });
-    if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(replyTo, onlyTurn), steerOnly, token);
+    if (this.persistent) return this.registry.mailbox.submit(this.sessionId, item, this.enginePort(replyTo, onlyTurn), owner ?? steerOnly, token);
     const live = await this.start();
     this.checkDelivery();
     this.temporaryIds.add(id);

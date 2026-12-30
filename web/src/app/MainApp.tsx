@@ -14,7 +14,7 @@ import { hasLiveConsumer, selectedAccount, useEngineAccountLists, useEngineData 
 import { accountStore, useAppAccountSnapshot } from '../core/accounts';
 import { entryTitle } from '../ui/sidebar/accountParts';
 import { sharedSkillSelection } from '../ui/capabilities/sharedSkillSelection';
-import { api, ApiError, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
+import { api, ApiError, executionGate, isRemoteHost, setAuthRejectedHandler, type EngineId, isTransientDisconnectError, socket } from '../core/api';
 import { getHistory } from '../core/historyCache';
 import { SystemPromptCapsule } from '../ui/flow/systemPrompt/SystemPrompt';
 import { hasActivitySummary, keepActivitySummaryFor, setActiveActivitySession, setActivitySummary, useActivitySummary } from '../core/activitySummary';
@@ -1486,10 +1486,13 @@ export function MainApp() {
 
   const [reconnectEpoch, setReconnectEpoch] = useState(0);
   const fleetHub = useHub(mode === 'hub' && !authLost, reconnectEpoch, accountIdentity);
-  const sendConfig = (sessionId: string, c: SessionConfig) => socket.send({ t: 'config', sessionId, config: c });
   const engineConfigure = useSessionConfigure({
     isCurrent: (id) => selRef.current?.id === id,
-    fallback: sendConfig,
+    publish: (id, actual) => {
+      configs.current.set(id, { ...actual });
+      if (selRef.current?.id === id) setConfig({ ...actual });
+      patchSummary(id, { config: { ...actual } });
+    },
     restore: (id, setting) => {
       const known = configs.current.get(id);
       if (known) configs.current.set(id, { ...known, ...setting });
@@ -1527,11 +1530,7 @@ export function MainApp() {
         patchSummary(m.sessionId, { account: m.to, accountMissing: false, accountSwitching: null });
       }
     } else if (m.t === 'session.config') {
-      // 服务端因换账号把模型 / 强度对齐到了新账号：以它为准更新本页缓存与输入框，并同步会话行里记下的配置
-      engineConfigure.receive(m.sessionId, m.config);
-      configs.current.set(m.sessionId, { ...m.config });
-      if (m.sessionId === selRef.current?.id) setConfig({ ...m.config });
-      patchSummary(m.sessionId, { config: { ...m.config } });
+      engineConfigure.push(m.sessionId, m.config, m.revision ?? 0);
     } else if (m.t === 'agy.changed' || m.t === 'codex.changed' || m.t === 'codebuddy.changed' || m.t === 'dsh.changed' || m.t === 'pi.changed' || m.t === 'kirocli.changed') {
       // 旧族级通知只作委派模型失效信号。账号由 accounts.delta 维护，委派路由由 subagents.changed 对齐。
       delegateEpoch.current += 1;
@@ -1542,7 +1541,7 @@ export function MainApp() {
     } else if (m.t === 'drain.state') {
       setDrainState(normalizeDrainState(m.state));
     } else if (m.t === 'error') flash(m.message);
-  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary, engineConfigure.receive]);
+  }), [cwd, pins, receive, loadSessions, loadPins, loadStageSessions, loadDeleted, loadWorkspaces, refreshSidebar, flash, patchSummary, engineConfigure.push]);
 
   // 断线重连（后端重启、电脑休眠唤醒等）：断线期间错过的列表变化与子代理可用性全部重读；
   // 服务端只在 active 时给新连接补发 drain.state，重连后先重置为 idle
@@ -1949,16 +1948,29 @@ export function MainApp() {
   const [, bumpRejected] = useState(0);
   /** 退回草稿的会话当时用的引擎和账号；配置在 configs 里。再次发送或用户改选后移除 */
   const returnedDrafts = useRef(new Map<string, { engine: EngineId; account?: string }>());
+  const beforeExecution = useCallback((sessionId: string, unsent?: string) => {
+    const stayed = watchSelection(sessionId);
+    return executionGate(sessionId, () => stayed() ? sessionId : null, ok => {
+      if (unsent) draftWrites.restore(sessionId, unsent, 'append');
+      if (!ok && stayed()) flash('配置未成功，消息尚未发送，请核对配置后重试', 'danger');
+    });
+  }, [flash, watchSelection, draftWrites]);
   /** 向指定会话发一条消息（sendText 与 startInNewSession 共用，避免 setSel 后闭包仍持有旧会话） */
-  const dispatchSend = useCallback((
+  const dispatchSend = useCallback(function dispatch(
     target: { id: string; cwd: string; isNew: boolean; config: SessionConfig; hidden?: boolean; account?: string },
     text: string,
     mode?: QueueMode,
     replyTo?: ReplySource[],
     /** 输入框原文：给了才会在服务端明确拒发时恢复 */
     original?: string,
-  ): string | undefined => {
+    immediate = false,
+  ): string | undefined {
     if (authLostRef.current) return undefined;
+    const waiting = !target.isNew && beforeExecution(target.id, original ?? text);
+    if (waiting) {
+      void waiting.then(ok => { if (ok) dispatch({ ...target, config: configs.current.get(target.id) ?? target.config }, text, mode, replyTo, original, immediate); });
+      return;
+    }
     const cfg = target.config;
     // 新会话底栏选了账号：首条消息带上，服务端把新会话固定到该账号
     const pick = draftAcctRef.current;
@@ -1985,7 +1997,7 @@ export function MainApp() {
       cwd: target.cwd,
       isNew: target.isNew,
       text,
-      config: cfg,
+      ...(target.isNew ? { config: cfg } : {}),
       id: msgId,
       ...(mode ? { mode } : {}),
       ...(hasReplyTo ? { replyTo } : {}),
@@ -1996,16 +2008,21 @@ export function MainApp() {
         if (v.id === target.id) v.replies = { ...v.replies, [msgId]: replyTo };
       });
     }
+    if (immediate) socket.send({ t: 'queue.sendNow', sessionId: target.id, id: msgId });
     return msgId;
-  }, [patch]);
+  }, [patch, beforeExecution, selRef, stageViewRef, draftAcctRef, setDraftAcct]);
 
   // 回调属于渲染它的输入框。选择已切走时只能读该会话的记录，不能借用新页面的配置。
   const ownerConfig = useCallback(() => selRef.current?.id === sel?.id ? configRef.current
     : (sel && configs.current.get(sel.id)) ?? config, [sel, config, selRef, configRef]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
-  const sendText = useCallback((text: string, mode?: QueueMode, replyTo?: ReplySource[], original?: string, adoptedId?: string): string | undefined => {
+  const sendText = useCallback((text: string, mode?: QueueMode, source?:
+    | { kind: 'composer'; original: string; replyTo?: ReplySource[]; adoptedId?: string }
+    | { kind: 'call'; immediate: boolean }): string | undefined => {
     if (!selCwd) return undefined;
+    const composer = source?.kind === 'composer' ? source : undefined;
+    const adoptedId = composer?.adoptedId;
     const cfg = (adoptedId && configs.current.get(adoptedId)) || ownerConfig();
     let id = adoptedId ?? sel?.id;
     let isNew = false;
@@ -2013,14 +2030,15 @@ export function MainApp() {
       id = uuid();
       isNew = true;
       if (!selRef.current) {
-        if (original !== undefined) draftWrites.adopt(id);
+        if (composer) draftWrites.adopt(id);
         cancelStage();
         setSel({ id, cwd: selCwd, fresh: true });
       }
     } else if (sel?.fresh && !sentIds.current.has(id)) {
       isNew = true;
     }
-    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...cfg, engine: cfg.engine ?? engine } }, text, mode, replyTo, original);
+    return dispatchSend({ id, cwd: selCwd, isNew, config: { ...cfg, engine: cfg.engine ?? engine } }, text, mode,
+      composer?.replyTo, source?.kind === 'call' ? text : composer?.original, source?.kind === 'call' && source.immediate);
   }, [selCwd, sel, ownerConfig, engine, dispatchSend, cancelStage, selRef, setSel, draftWrites]);
 
   /**
@@ -2101,12 +2119,14 @@ export function MainApp() {
       if (correction) promptRepliesRef.current!.send(sel.id, intentId, { kind: 'intentCorrect', text: correction });
       return undefined;
     }
-    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, replyTo, text, adoptedId);
+    return sendText(carrySketchEdits(current?.id, rewriteEvolve(text)), mode, { kind: 'composer', original: text, replyTo, adoptedId });
   }, [sendText, intentId, sel, current?.id]);
 
-  const onQueueSendNow = useCallback((id: string) => {
-    if (sel) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
-  }, [sel]);
+  const onQueueSendNow = useCallback(async (id: string) => {
+    if (!sel) return;
+    const pending = beforeExecution(sel.id);
+    if (!pending || await pending) socket.send({ t: 'queue.sendNow', sessionId: sel.id, id });
+  }, [sel, beforeExecution]);
   const onQueueCancel = useCallback((id: string) => {
     if (sel) socket.send({ t: 'queue.cancel', sessionId: sel.id, id });
   }, [sel]);
@@ -2235,8 +2255,7 @@ export function MainApp() {
         const cur = callLive.current;
         if (!cur.canSend) return false;
         // 执行中开口 = 打断它：先排进去，再立即发送（中断当前这一轮，马上执行这句话），不等这一轮做完
-        const id = cur.sendText(text, cur.running ? 'next' : undefined);
-        if (cur.running && id) cur.onQueueSendNow(id);
+        cur.sendText(text, cur.running ? 'next' : undefined, { kind: 'call', immediate: cur.running });
         return true;
       },
       interrupt: () => callLive.current.onInterrupt(),
@@ -2291,32 +2310,20 @@ export function MainApp() {
           }
         : b));
     };
-    // 新引擎的会话只改模型 / 强度时走配置接口，不再经 socket 重复下发；引擎接受后才记为默认
-    const changed = engineView && activeSessionId ? settingChanges(prev, c) : [];
-    if (activeSessionId && changed.length) {
-      engineConfigure.configure(activeSessionId, prev, c, changed, () => remember(c));
-      return;
+    if (activeSessionId) {
+      void engineConfigure.configure(activeSessionId, prev, c, settingChanges(prev, c), remember);
+    } else remember(c);
+  }, [sel, watchSelection, ownerConfig, setConfig, engine, accountCatalog, activeSessionId, engineConfigure.configure]);
+
+  const onPromptReply = useCallback(async (id: string, reply: PromptReply) => {
+    if (!sel) return;
+    if (reply.kind === 'intentCorrect' || reply.kind === 'intentConfirm') {
+      const pending = beforeExecution(sel.id, reply.kind === 'intentCorrect' ? reply.text : undefined);
+      if (pending && !await pending) return;
     }
-    // 还有未完成的提交：排在其后，用届时确认的模型与强度下发
-    if (activeSessionId && engineConfigure.defer(activeSessionId, prev, c, (setting) => {
-      // 以这次的配置为准，不取最新值：后面排队的改动由它们自己下发
-      const queued = { ...c, ...setting };
-      sendConfig(activeSessionId, queued);
-      remember(queued);
-    })) return;
-    remember(c);
-    // 服务端收到非 Claude 的 config 就会绑定引擎，草稿等首条消息再提交。
-    if (!bindDraft && draftId) return;
-    if (!sel) return;
-    // 进程在就立即下发（下一轮生效）；不在则服务端只记下，随下一次 send 带上。无论哪种都要发，服务端据此持久化这个会话的配置
-    sendConfig(sel.id, c);
-  }, [sel, watchSelection, ownerConfig, setConfig, engine, accountCatalog, bindDraft, draftId, activeSessionId, engineView, engineConfigure.configure, engineConfigure.defer]);
-
-  const onPromptReply = useCallback((id: string, reply: PromptReply) => {
-    if (!sel) return;
+    if (reply.kind === 'approve' || reply.kind === 'revise') return;
     promptRepliesRef.current!.send(sel.id, id, reply);
-  }, [sel]);
-
+  }, [sel, beforeExecution]);
   const onRename = useCallback((title: string) => {
     if (!sel) return;
     if (!current) { flash('会话还没有记录，发送第一条消息后才能改名'); return; }
@@ -2678,14 +2685,12 @@ export function MainApp() {
     if (raw === undefined) return;
     const effort = fitCodexEffort(config.effort, raw);
     if (effort === config.effort) return;
-    if (engineView) {
-      // 配置接口失败会退回原值：同一组合只自动修正一次，避免反复提交
-      const key = [sel.id, config.model, config.effort].join('\n');
-      if (fittedRef.current === key) return;
-      fittedRef.current = key;
-    }
+    // 配置接口失败会退回原值：同一组合只自动修正一次，避免反复提交
+    const key = [sel.id, config.model, config.effort].join('\n');
+    if (fittedRef.current === key) return;
+    fittedRef.current = key;
     onConfigChange({ ...config, effort });
-  }, [engine, draftId, sel, config, modelList, onConfigChange, engineView]);
+  }, [engine, draftId, sel, config, modelList, onConfigChange]);
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoadingTick, setClaudeLoadingTick] = useState(0);
   const claudeRequests = useMemo(() => new Map<string, {
@@ -3032,8 +3037,8 @@ export function MainApp() {
       acctUi.openDialog(current, null);
       return false;
     }
-    return true;
-  }, [activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
+    return activeSessionId ? beforeExecution(activeSessionId) ?? true : true;
+  }, [beforeExecution, activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
     quotes.length, rememberedModel, sendWhenReady, intentId, selCwd, ownerConfig]);
   const toolDraft = useToolDraft(
     {
@@ -3933,6 +3938,7 @@ export function MainApp() {
           draftWrites={draftWrites}
           onSend={onSend}
           planReview={!!intentId}
+          reviewTarget={intentId ? `intent:${intentId}` : undefined}
           onEmptyChange={setComposerEmpty}
           placeholder={intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
           queue={view?.queue}

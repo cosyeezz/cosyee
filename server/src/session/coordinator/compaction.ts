@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { CompressionProgress, EngineCompaction, EngineErrorCode, MainEngineId } from '@cosyee/shared';
 
 /** 未完成的一次压缩。每会话最多一条，先落盘再动作，重启后据此接着做。 */
@@ -18,6 +19,10 @@ export interface CompactionRecord {
   callAt?: number;
   /** 轮换原生会话的引擎用它区分本次摘要与上次尚未消费的摘要。 */
   previousNativeId?: string;
+  /** 仅存于内部压缩记录：终态已认领，引用仍等载体消费。 */
+  terminalClaimed?: true;
+  /** 仅普通 inject；与原记录同笔写入。无续接时不建 delivery，队尾仍由原信箱持有。 */
+  work?: { released: boolean; delivery?: CompactDelivery };
   /** 进入带回时的绑定；轮换后的编号不能从命令前快照推断。 */
   completedBinding?: { engine: MainEngineId; accountId: string; nativeId?: string };
   /** 发命令时的引用，仅供核对，带回内容始终读现状。 */
@@ -30,6 +35,37 @@ export interface CompactionRecord {
   after?: number;
 }
 
+/** 只存业务身份，不存回调、许可或队列副本。首次调用前必须先提交消息编号。 */
+export type CompactDelivery = ({ kind: 'auto' } | { kind: 'interrupted'; turnId: string }) & {
+  messageId: string;
+  state: 'unaccepted' | 'accepted' | 'unknown';
+};
+
+type CompactStep = { kind: 'prepare' | 'release' | 'notify' }
+  | { kind: 'verify' | 'reconcile'; messageId: string; turnId?: string };
+
+/** 仅判定下一步，不是执行许可。每次重读并核对原记录、绑定代次、旧在途及占用。
+ * verify 也须先查原输入和回执，确定未受理后重新获准；未知只能对账。
+ * 旧轮先走专用恢复头，不能先把普通队尾放走。released 指全部必要解扣已确认。
+ */
+export function nextCompactWork(record: CompactionRecord): CompactStep | undefined {
+  if (record.stage !== 'inject' || record.origin === 'native' || record.origin === 'quota' || record.terminalClaimed) return;
+  const { work } = record;
+  if (!work) return { kind: 'prepare' };
+  const d = work.delivery;
+  if (d && d.state !== 'accepted') {
+    if (d.kind === 'auto' && !work.released && d.state === 'unaccepted') return { kind: 'release' };
+    return { kind: d.state === 'unaccepted' ? 'verify' : 'reconcile', messageId: d.messageId,
+      ...(d.kind === 'interrupted' ? { turnId: d.turnId } : {}) };
+  }
+  return { kind: work.released ? 'notify' : 'release' };
+}
+
+/** SQLite 的 JSON 不保留内存快照里的可选 undefined 字段。 */
+export function sameCompactRecord(saved: unknown, record: CompactionRecord): boolean {
+  return isDeepStrictEqual(saved, record) || isDeepStrictEqual(saved, JSON.parse(JSON.stringify(record)));
+}
+
 export interface CompactionIO {
   read(): CompactionRecord | undefined;
   snapshot(): NonNullable<CompactionRecord['snapshot']>;
@@ -40,27 +76,35 @@ export interface CompactionIO {
   /** 排空、等待重启或关闭：不推进阶段，保留记录 */
   suspended(): boolean;
   /** 到线、模型请求的压缩是否允许（交接、排空期间不允许） */
-  allowed(): boolean;
+  allowed(origin?: CompactionRecord['origin']): boolean;
   /** 把已在排队的消息一并暂存 */
   holdQueued(): void;
   /** 解除上次留下的暂存，不主动开回合 */
   unhold(): void;
-  /** 发整理提示。steer 为真时插进当前回合 */
-  tidy(messageId: string, steer: boolean): Promise<void>;
   compact(focus: string | undefined): Promise<void>;
   interrupt(): Promise<void>;
   /** 引擎自己的历史里，since 之后是否已有压缩完成的证据 */
   completed(since: number): Promise<boolean>;
   rotation?: { current(): string | undefined; completed(previous?: string): boolean };
   /** 把要带回的内容放进第一条暂存消息并放行；没有暂存且 resume 为真时发续接。返回是否会有后续回合 */
-  deliver(record: CompactionRecord): Promise<boolean>;
+  /** 仅解扣前失败可拒绝；成功后续接异常不得重放解扣。 */
+  deliver(record: CompactionRecord, retry?: boolean): Promise<boolean | undefined>;
+  deliveryEpoch?(): number;
+  /** 按对象固定原实例和绑定代次，终态副本继承同一许可。 */
+  pinRecord?(record: CompactionRecord, prior?: CompactionRecord): void;
+  compareWrite?(record: CompactionRecord, next: CompactionRecord | null): boolean | 'consumed';
+  ownsDelivery?(record: CompactionRecord): boolean;
+  admitDelivery?(record: CompactionRecord): boolean;
+  sameOwner?(prior: CompactionRecord, next: CompactionRecord): boolean;
+  retryAllowed?(record: CompactionRecord, epoch?: number): boolean;
+  retryPaused?(record: CompactionRecord): void;
   /** 回合中途由引擎自己压缩后，把内容插进当前回合 */
   steerContext(record: CompactionRecord): Promise<void>;
   /** 原样放行暂存消息，返回是否有消息被放行 */
   release(): Promise<boolean>;
   publish(progress: CompressionProgress): void;
   /** 流程结束且没有后续回合 */
-  settled(ok: boolean): void;
+  settled(ok: boolean, origin?: CompactionRecord['origin']): void;
   now(): number;
 }
 
@@ -72,8 +116,6 @@ export interface CompactionTurnEnd {
 }
 
 export const COMPACT_ATTEMPTS = 3;
-/** 整理回合的上限，超过就跳过整理 */
-export const TIDY_TIMEOUT_MS = 10 * 60_000;
 /** 比运行时看门狗（10 分钟）稍长，只兜它没有收尾的情况 */
 export const COMPACT_LIMIT_MS = 11 * 60_000;
 const STOP_WAIT_MS = 30_000;
@@ -93,24 +135,37 @@ const hopeless = (code?: EngineErrorCode) =>
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)) || '未知错误';
 
 /**
- * 主会话的压缩流程，五种来源共用：整理（check）→ 压缩（compact）→ 带回纪要（inject）。
+ * 主会话的压缩流程，五种来源共用：等待安全点（waiting）→ 压缩（compact）→ 带回引用（inject）。
  * 只由引擎事件和计时器推进，不解析引擎输出；发送、暂存和投递交给 io。
  */
 export class Compaction {
   private record?: CompactionRecord;
   private timer?: ReturnType<typeof setTimeout>;
-  /** 整理提示已被模型读到 */
-  private tidied = false;
   /** 正在收尾的那次尝试，避免失败事件和回合结束各处理一遍 */
   private settling = 0;
   /** 已压完，等当前回合结束再带回内容 */
   private finishing = false;
+  /** 异步放行和续接尚在执行时，解扣通知可能同步重入。 */
+  private delivering?: CompactionRecord;
+  private retry?: { record: CompactionRecord; epoch?: number; attempts: number; waiting: boolean };
   private armed = true;
   private used = 0;
   private closed = false;
   private failure?: string;
   /** 磁盘仍有已结束的记录，本实例不能恢复它。 */
-  private pendingClear = false;
+  private pendingClear?: CompactionRecord;
+  /** 仅沿本次 save 链传递成功落盘的原件，不在写失败后重新读库认领。 */
+  private readonly persisted = new WeakMap<CompactionRecord, CompactionRecord>();
+
+  matchesPersisted(saved: unknown, record: CompactionRecord): boolean {
+    const prior = this.persisted.get(record);
+    return sameCompactRecord(saved, record) || (!!prior && prior !== record && sameCompactRecord(saved, prior));
+  }
+
+  persistedAs(record: CompactionRecord, next: CompactionRecord | null): void {
+    if (next) this.persisted.set(record, next);
+    else this.persisted.delete(record);
+  }
 
   constructor(private readonly io: CompactionIO) {}
 
@@ -122,26 +177,24 @@ export class Compaction {
   }
 
   start(origin: 'manual' | 'threshold' | 'quota', focus?: string): void {
-    if (this.closed) return;
+    if (this.closed || this.retry || this.delivering || !this.io.allowed(origin)) return;
     if (this.active) {
       if (focus) this.save({ userFocus: [this.record!.userFocus, focus].filter(Boolean).join(' ') });
       return;
     }
-    if (!this.open(origin, { userFocus: focus || undefined })) return;
-    if (origin === 'quota') this.advance(() => this.compact());
-    else this.advance(() => this.tidy());
+    const running = origin !== 'quota' && this.io.running();
+    if (!this.open(origin, { userFocus: focus || undefined, resume: running })) return;
+    if (!running) this.advance(() => this.compact());
   }
 
-  /** 模型调用 request_compaction。工具已在原回合里返回整理提示，不再另发 */
-  request(focus: string): void {
-    if (this.closed) return;
+  /** 模型调用 request_compaction。本轮结束后再压缩 */
+  request(focus: string): boolean {
+    if (this.closed || this.retry || this.delivering || !this.io.allowed('request')) return false;
     if (this.active) {
       if (focus) this.save({ focus });
-      return;
+      return true;
     }
-    if (!this.io.allowed()) return;
-    if (!this.open('request', { stage: 'check', resume: true, focus: focus || undefined })) return;
-    this.tidied = true;
+    return !!this.open('request', { resume: true, focus: focus || undefined });
   }
 
   usage(used: number, window: number, compactAt?: number | null): void {
@@ -149,13 +202,15 @@ export class Compaction {
     if (this.active || window <= 0) return;
     if (used < compactLine(window, compactAt)) { this.armed = true; return; }
     // 压完仍在线上时不反复压，等用量降下来再说。
-    if (!this.armed || !this.io.allowed()) return;
+    if (!this.armed) return;
     this.start('threshold');
   }
 
   /** 引擎的压缩事件。流程外的都算引擎自己压缩 */
   compaction(data: EngineCompaction, at: number, handled = false): void {
-    if (this.closed) return;
+    // 迟到的原生事件也会发布终态，不能让它撤掉尚未解扣的宿主许可。
+    if (this.closed || this.retry || this.delivering || (this.injecting && !this.injecting.terminalClaimed &&
+        this.injecting.origin !== 'native' && this.injecting.origin !== 'quota')) return;
     const record = this.active ? this.record! : undefined;
     if (record?.stage === 'compact') {
       if (record.callAt && at < record.callAt) return;
@@ -166,7 +221,7 @@ export class Compaction {
       }
       return;
     }
-    // 整理途中引擎先压了：不再压第二次。
+    // 等待安全点时引擎先压了：不再压第二次。
     if (record) {
       if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined);
       return;
@@ -195,7 +250,7 @@ export class Compaction {
     const { record } = this;
     if (!record || this.closed) return false;
     if (this.io.suspended()) {
-      if (info.compacted && record.stage === 'compact') this.save({ stage: 'inject' });
+      if (info.compacted && record.stage !== 'inject') this.save({ stage: 'inject' });
       return false;
     }
     if (record.stage === 'inject') {
@@ -209,36 +264,54 @@ export class Compaction {
       else this.advance(() => this.settle());
       return true;
     }
-    // 用户的回合自己出错：放弃压缩，错误照常报出去。整理回合出错则跳过整理。
-    const own = this.tidied && !record.resume;
-    if (hopeless(info.code) || (!info.ok && !own)) {
+    if (hopeless(info.code) || !info.ok) {
       this.abandon('回合出错，未压缩');
-      return own;
+      return false;
     }
-    if (record.stage === 'waiting') this.advance(() => this.tidy());
-    else if (this.tidied) this.advance(() => this.compact());
-    // 提示还没被读到：原回合已自然结束，提示会另开一轮。
+    this.advance(() => this.compact());
     return true;
   }
 
-  /** 整理提示被读到。sameTurn 为假表示它自己开了一轮，压缩后不续接 */
-  tidyRead(messageId: string, sameTurn: boolean): void {
-    const { record } = this;
-    if (record?.stage !== 'check' || messageId !== this.tidyId(record)) return;
-    this.tidied = true;
-    if (sameTurn) this.save({ resume: true });
-    // 只给自己开的整理回合计时；插进用户回合的不能打断正在跑的工具。
-    else this.wait(TIDY_TIMEOUT_MS, () => this.io.interrupt());
+  /** 带内容的那条消息已送达 */
+  delivered(id: string, expected = this.record): void {
+    if (expected && expected === this.record && expected.id === id && expected.stage === 'inject') this.clear();
   }
 
-  /** 带内容的那条消息已送达 */
-  delivered(id: string): void {
-    if (this.record?.id === id && this.record.stage === 'inject') this.clear();
+  private compareWrite(record: CompactionRecord, next: CompactionRecord | null): boolean | 'consumed' {
+    if (this.io.compareWrite) return this.io.compareWrite(record, next);
+    if (this.io.ownsDelivery?.(record) === false || !this.matchesPersisted(this.io.read(), record)) return false;
+    this.io.write(next);
+    this.persistedAs(record, next);
+    return true;
   }
+
+  get retryPending() { return !!this.retry; }
 
   /** 用户中断。暂存消息由调用方在中断之后放行 */
   cancel(): boolean {
-    if (!this.active) return false;
+    const pending = this.retry?.record ?? this.delivering;
+    if (pending?.terminalClaimed) return false;
+    if (!this.active && !pending) return false;
+    if (pending) {
+      clearTimeout(this.timer);
+      const record = pending;
+      this.delivering = undefined;
+      this.retry = undefined;
+      let owned = false;
+      try {
+        if (this.record === record && record.stage === 'inject') {
+          owned = this.compareWrite(record, null) === true;
+        }
+      }
+      catch (error) { console.warn('取消时核对压缩记录失败', message(error)); }
+      // 不经过 clear：既不能二次删除，也不能留下无条件清库重试。
+      if (this.record === record) this.record = undefined;
+      this.pendingClear = undefined;
+      if (!owned) this.io.retryPaused?.(record);
+      this.notify({ origin: record.origin, startedAt: record.startedAt, before: record.before, phase: 'failed',
+        error: owned ? '已取消' : '压缩许可已失效', ...(record.attempt > 1 ? { attempt: record.attempt } : {}) });
+      return owned;
+    }
     this.finish('已取消');
     return true;
   }
@@ -253,14 +326,17 @@ export class Compaction {
   recover(): void {
     if (this.closed || this.io.suspended()) return;
     if (!this.record && this.pendingClear) {
-      this.clear();
-      this.io.unhold();
+      if (this.clear(this.pendingClear)) this.io.unhold();
       return;
     }
     const fresh = !this.record;
     const record = this.record ??= this.io.read();
     if (!record) { this.io.unhold(); return; }
-    // 重新加载后不再等整理提示，直接压缩。
+    if (fresh) {
+      this.io.pinRecord?.(record);
+      this.persisted.set(record, record);
+    }
+    // 历史 check 和 waiting 一样，只等安全点。
     if (fresh && (record.stage === 'inject' || record.snapshot)) {
       try {
         const injecting = record.stage === 'inject';
@@ -278,8 +354,15 @@ export class Compaction {
         return;
       }
     }
-    if (fresh) this.tidied = true;
     if (fresh && record.origin === 'quota') { this.advance(() => this.recoverQuota()); return; }
+    if (record.stage === 'inject') {
+      // 自压缩在创建带回记录前已上报。已收尾的记录只保留引用，不再主动续接。
+      if (record.origin === 'native' || record.terminalClaimed) {
+        if (fresh) this.io.unhold();
+        return;
+      }
+      if (this.delivering === record || this.retry?.waiting) return;
+    }
     if (this.io.running()) { if (this.active) this.report(); return; }
     this.settling = 0;
     this.finishing = false;
@@ -304,18 +387,19 @@ export class Compaction {
   }
 
   dispose(): void {
+    this.retry = undefined;
     this.closed = true;
     clearTimeout(this.timer);
   }
 
-  tidyId(record: CompactionRecord) { return `compact-tidy-${record.id}`; }
-
   private open(origin: CompactionRecord['origin'], patch: Partial<CompactionRecord>, publish = true): CompactionRecord | undefined {
+    clearTimeout(this.timer);
+    this.pendingClear = undefined;
     this.record = { id: randomUUID(), origin, stage: 'waiting', attempt: 0, resume: false,
       startedAt: this.io.now(), before: this.used || undefined, ...patch };
-    this.tidied = false;
     this.settling = 0;
     this.finishing = false;
+    this.retry = undefined;
     this.failure = undefined;
     this.armed = false;
     if (!this.save({}, this.active)) return;
@@ -324,37 +408,50 @@ export class Compaction {
     return this.record;
   }
 
-  /** 只有发起流程、整理和发压缩命令前必须写成功；已压完不能因写失败重压。 */
+  /** 只有发起流程和发压缩命令前必须写成功；已压完不能因写失败重压。 */
   private save(patch: Partial<CompactionRecord>, required = false): boolean {
     const next = { ...this.record!, ...patch };
     if (next.stage === 'inject' && !next.completedBinding) {
       try { next.completedBinding = this.io.binding(); }
       catch (error) { console.warn('读取压缩完成绑定失败', message(error)); }
     }
+    const prior = this.persisted.get(this.record!);
     try {
+      this.io.pinRecord?.(next);
       this.io.write(next);
+      this.persisted.set(next, next);
     } catch (error) {
       console.warn('保存压缩阶段失败', next.stage, message(error));
       if (required) { this.abandon(message(error)); return false; }
+      if (prior && this.io.sameOwner?.(prior, next) !== false) this.persisted.set(next, prior);
     }
     this.record = next;
     return true;
   }
 
-  private clear(): void {
+  private clear(record = this.record): boolean {
+    if (!record) return false;
     clearTimeout(this.timer);
-    this.record = undefined;
-    // 内存已经解除占用，清库失败也不能阻断失败通知、放行和等待者收尾。
-    try { this.io.write(null); this.pendingClear = false; }
-    catch (error) {
-      this.pendingClear = true;
+    this.retry = undefined;
+    this.pendingClear = undefined;
+    try {
+      if (!this.compareWrite(record, null)) {
+        if (record.stage === 'inject') this.detach(record);
+        else this.record = undefined;
+        return false;
+      }
+    } catch (error) {
+      // 重试必须沿用原件与原绑定，不能退化为按会话号删除。
+      this.pendingClear = record;
       console.warn('清理压缩记录失败', message(error));
     }
+    this.record = undefined;
+    return true;
   }
 
   private report(): void {
     const { origin, stage, attempt, startedAt, before, after } = this.record!;
-    this.notify({ origin, phase: stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
+    this.notify({ origin, phase: stage === 'check' ? 'waiting' : stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
   }
 
   private wait(ms: number, work: () => Promise<void>): void {
@@ -369,25 +466,9 @@ export class Compaction {
     const id = this.record?.id;
     void work().catch(error => {
       if (this.closed || this.record?.id !== id) return;
-      if (this.record?.stage === 'inject') this.done(false);
+      if (this.record?.stage === 'inject') console.warn('压缩带回待恢复', id, message(error));
       else this.abandon(message(error));
     });
-  }
-
-  private async tidy(): Promise<void> {
-    const record = this.record!;
-    const running = this.io.running();
-    if (running && !this.io.steerable()) return;
-    if (!this.save({ stage: 'check' }, true)) return;
-    this.report();
-    try {
-      await this.io.tidy(this.tidyId(record), running);
-    } catch {
-      // 整理只是锦上添花，发不出去就直接压缩；回合还在跑则等它结束。
-      if (this.closed || this.record?.id !== record.id || this.record.stage !== 'check') return;
-      this.tidied = true;
-      if (!this.io.running()) await this.compact();
-    }
   }
 
   private async compact(): Promise<void> {
@@ -443,21 +524,121 @@ export class Compaction {
     this.save({ stage: 'inject', ...(after !== undefined ? { after } : {}) });
     this.finishing = true;
     this.report();
-    if (!this.io.running()) this.advance(() => this.inject());
+    if (this.finishing && !this.io.running()) this.advance(() => this.inject());
   }
 
   private async inject(): Promise<void> {
     const record = this.record!;
+    if (this.delivering === record || record.terminalClaimed) return;
     this.finishing = false;
     if (record.origin === 'quota') { this.done(false); return; }
-    const more = await this.io.deliver(record);
-    if (!this.closed) this.done(more, record);
+    const epoch = this.io.deliveryEpoch?.();
+    this.delivering = record;
+    try {
+      let more: boolean | undefined;
+      try {
+        // 准入事务抛错与解扣回滚共用有限退避；明确失配才脱离原尝试。
+        if (this.retry) {
+          const owned = this.io.admitDelivery?.(record) ??
+            (this.matchesPersisted(this.io.read(), record) && this.io.ownsDelivery?.(record) !== false);
+          const prior = record.completedBinding;
+          if (this.retry.record !== record || this.retry.epoch !== epoch || !owned || !prior) {
+            this.detach(record);
+            return;
+          }
+          const binding = this.io.binding();
+          if (prior.engine !== binding.engine || prior.accountId !== binding.accountId || prior.nativeId !== binding.nativeId) {
+            this.detach(record);
+            return;
+          }
+          if (this.retry.waiting || this.io.running() || !(this.io.retryAllowed?.(record, epoch) ?? this.io.allowed())) {
+            this.io.retryPaused?.(record);
+            return;
+          }
+        }
+        more = await (this.retry ? this.io.deliver(record, true) : this.io.deliver(record));
+      } catch (error) {
+        if (this.closed || this.record !== record || epoch !== this.io.deliveryEpoch?.()) return;
+        const retry: NonNullable<Compaction['retry']> = this.retry ??= { record, epoch, attempts: 0, waiting: false };
+        console.warn('压缩解扣失败，保留待办', record.id, message(error));
+        const delay = [250, 1000, 4000][retry.attempts];
+        if (delay !== undefined) {
+          retry.attempts++;
+          retry.waiting = true;
+          clearTimeout(this.timer);
+          this.timer = setTimeout(() => {
+            if (this.retry !== retry || this.record !== record || this.closed) return;
+            retry.waiting = false;
+            this.recover();
+          }, delay);
+          this.timer.unref?.();
+        } else this.io.retryPaused?.(record);
+        return;
+      }
+      if (!this.closed && this.delivering === record && epoch === this.io.deliveryEpoch?.() && (!this.record || this.record === record)) {
+        this.retry = undefined;
+        if (more !== undefined) this.done(more, record);
+        else this.detach(record);
+      }
+    } finally {
+      if (this.delivering === record) this.delivering = undefined;
+    }
+  }
+
+  /** 只结束本地占用；下一次恢复必须重新读库，不能沿用旧对象。 */
+  private detach(record: CompactionRecord): void {
+    if (this.record === record) this.record = undefined;
+    if (this.delivering === record) this.delivering = undefined;
+    if (this.retry?.record === record) this.retry = undefined;
+    this.io.retryPaused?.(record);
+    this.notify({ origin: record.origin, startedAt: record.startedAt, phase: 'failed', error: '压缩已完成，续接待核对' });
+    this.settled(false, record.origin);
+  }
+
+  private retryTerminal(next: CompactionRecord, attempt: CompactionRecord, index: number): void {
+    const delay = [250, 1000, 4000][index];
+    if (delay === undefined) return;
+    this.timer = setTimeout(() => {
+      if (this.closed || this.record !== next) return;
+      try {
+        const result = this.compareWrite(next, next);
+        if (!result) {
+          // 已发布完成，不重复结算；只撤销原尝试的许可及带回引用。
+          this.record = undefined;
+          this.io.retryPaused?.(attempt);
+        }
+        else if (result === 'consumed') this.record = undefined;
+      } catch (error) {
+        console.warn('重试压缩收尾标记失败', message(error));
+        this.retryTerminal(next, attempt, index + 1);
+      }
+    }, delay);
+    this.timer.unref?.();
   }
 
   private done(more: boolean, record = this.record!): void {
+    if (record.terminalClaimed) return;
     const { origin, startedAt, before, after } = record;
+    if (origin !== 'quota' && this.record === record) {
+      const next: CompactionRecord = { ...record, terminalClaimed: true };
+      try {
+        const result = this.compareWrite(record, next);
+        if (!result) { this.detach(record); return; }
+        this.io.pinRecord?.(next, record);
+        this.record = result === 'consumed' ? undefined : next;
+        if (this.record) this.persisted.set(next, next);
+      } catch (error) {
+        // 带回已完成，不能因写故障重放解扣。只重试标记，消费也可按原件提前清库。
+        console.warn('保存压缩收尾标记失败', message(error));
+        this.io.pinRecord?.(next, record);
+        const prior = this.persisted.get(record);
+        if (prior) this.persisted.set(next, prior);
+        this.record = next;
+        this.retryTerminal(next, record, 0);
+      }
+    }
     this.notify({ origin, phase: 'done', startedAt, before, after });
-    if (!more) this.settled(true);
+    if (!more) this.settled(true, origin);
   }
 
   /** 通知只供界面显示，失败不能挡住压缩、带回、放行和结束等待。 */
@@ -466,8 +647,8 @@ export class Compaction {
     catch (error) { console.warn('通知压缩进度失败', message(error)); }
   }
 
-  private settled(ok: boolean): void {
-    try { this.io.settled(ok); }
+  private settled(ok: boolean, origin?: CompactionRecord['origin']): void {
+    try { this.io.settled(ok, origin); }
     catch (error) { console.warn('结束压缩等待失败', message(error)); }
   }
 

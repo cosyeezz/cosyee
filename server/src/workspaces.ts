@@ -10,7 +10,7 @@ import { readApiConfig } from './accounts/api-config.js';
 import type { AccountDatabase, AccountFields } from './accounts/database.js';
 import { installFields, openAccountState, stateForDisk, subscribeAccounts, type AccountStateOptions } from './accounts/account-state.js';
 import { cosyeeHome, defaultCollabWorkspace, normalizeDir, pathKey } from './paths.js';
-import { isSafeId } from './engine/shared/pathIds.js';
+import { isSafeId, sessionEntry } from './engine/shared/pathIds.js';
 import { sanitizeReplies } from './replies.js';
 import { ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
@@ -868,7 +868,7 @@ function applySubagentPresetsV2(cfg: SubagentConfig): void {
 function emptyState(): PersistedState {
   const subagents = structuredClone(DEFAULT_SUBAGENTS);
   const profiles = ToolProfiles.migrate({ subagents, disabledTools: [], disabledAgents: [] });
-  return { workspaces: [], current: null, unread: {}, defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: {}, autoPinned: {}, deleted: {}, skillOverrides: {}, evolveEnabled: true, sessionConfigs: {}, forks: {}, replies: {}, disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, accounts: { list: [], active: null, sessions: {} }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: {}, inflight: {}, video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, auxiliary: copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: {}, planOrigins: {}, handoffOrigins: {}, sendOrigins: {}, sessionPeers: {}, sessionCreatedBy: {}, skillOptSessions: {}, collab: {} };
+  return { workspaces: [], current: null, unread: Object.create(null), defaults: null, accountConfigs: {}, handoffPrefs: {}, pinned: Object.create(null), autoPinned: Object.create(null), deleted: Object.create(null), skillOverrides: {}, evolveEnabled: true, sessionConfigs: Object.create(null), forks: Object.create(null), replies: Object.create(null), disabledTools: [], knownTools: [], knownDeferredTools: [], disabledAgents: [], subagentPresets: 2, compactWindow: null, subagents, ...profiles, sessionProfiles: Object.assign(Object.create(null), profiles.sessionProfiles), accounts: { list: [], active: null, sessions: Object.create(null) }, delegateDefaultAccounts: {}, disabledAccounts: {}, agyAccounts: { list: [], active: null }, codexAccounts: { list: [], active: null }, codebuddyAccounts: { list: [], active: null }, dshAccounts: { list: [], active: null }, piAccounts: { list: [], active: null }, stops: Object.create(null), inflight: Object.create(null), video: { ...DEFAULT_VIDEO_SETTINGS }, speech: { ...DEFAULT_SPEECH_SETTINGS, hotwords: [] }, auxiliary: copyAuxiliaryModelsConfig(DEFAULT_AUXILIARY_MODELS_CONFIG), mail: copyMailSettings(DEFAULT_MAIL_SETTINGS), vault: copyVaultSettings(DEFAULT_VAULT_SETTINGS), delegateTuning: { extraDenied: {}, allowed: {} }, delegateProbe: {}, plans: Object.create(null), planOrigins: Object.create(null), handoffOrigins: Object.create(null), sendOrigins: Object.create(null), sessionPeers: Object.create(null), sessionCreatedBy: Object.create(null), skillOptSessions: Object.create(null), collab: {} };
 }
 
 function entries(v: unknown): [string, Record<string, unknown>][] {
@@ -968,7 +968,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
       if (unknownEngine) {
         if (!ALL_EFFORT_VALUES.includes(c.effort as string)) continue;
         if (c.model.trim()) {
-          (s.unknownSessionConfigs ??= {})[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
+          (s.unknownSessionConfigs ??= Object.create(null))[sid] = { engine: c.engine as string, model: c.model, effort: c.effort as Effort, ...(c.ultracode === true ? { ultracode: true } : {}), ...(c.permissionMode === 'plan' ? { permissionMode: 'plan' } : {}) };
         }
         continue;
       }
@@ -1148,7 +1148,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
         disabledAgents,
       };
     }
-    const sessionProfiles: Record<string, string> = {};
+    const sessionProfiles: Record<string, string> = Object.create(null);
     if (isPlainObj(o.sessionProfiles)) {
       for (const [sid, pid] of Object.entries(o.sessionProfiles)) {
         if (isSafeId(sid) && typeof pid === 'string') sessionProfiles[sid] = pid;
@@ -1177,7 +1177,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   s.toolProfiles = migratedProfiles.toolProfiles;
   s.currentProfile = migratedProfiles.currentProfile;
   s.legacyProfile = migratedProfiles.legacyProfile;
-  s.sessionProfiles = migratedProfiles.sessionProfiles;
+  s.sessionProfiles = Object.assign(Object.create(null), migratedProfiles.sessionProfiles);
   const presetsVer = typeof o.subagentPresets === 'number' && Number.isFinite(o.subagentPresets) ? o.subagentPresets : 0;
   if (presetsVer < 1) {
     for (const prof of Object.values(s.toolProfiles)) {
@@ -1209,7 +1209,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
   s.delegateProbe = sanitizeDelegateProbe(o.delegateProbe);
   s.collab = sanitizeCollabSettings(o.collab);
   if (isPlainObj(o.sessionPeers)) {
-    const peers: Record<string, PeerOrigin> = {};
+    const peers: Record<string, PeerOrigin> = Object.create(null);
     for (const [sid, val] of Object.entries(o.sessionPeers)) {
       if (!isSafeId(sid)) continue;
       const clean = sanitizePeerOrigin(val);
@@ -1218,7 +1218,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
     s.sessionPeers = peers;
   }
   if (isPlainObj(o.sessionCreatedBy)) {
-    const createdBy: Record<string, string> = {};
+    const createdBy: Record<string, string> = Object.create(null);
     for (const [sid, val] of Object.entries(o.sessionCreatedBy)) {
       if (!isSafeId(sid) || typeof val !== 'string') continue;
       const m = val.trim();
@@ -1227,7 +1227,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
     s.sessionCreatedBy = createdBy;
   }
   if (isPlainObj(o.skillOptSessions)) {
-    const opts: Record<string, { target: string; stage: SkillStageKey }> = {};
+    const opts: Record<string, { target: string; stage: SkillStageKey }> = Object.create(null);
     for (const [sid, val] of Object.entries(o.skillOptSessions)) {
       if (!isSafeId(sid) || !isPlainObj(val)) continue;
       const target = typeof val.target === 'string' ? val.target.trim() : '';
@@ -1573,7 +1573,7 @@ export class StateStore {
   /** 记录 Skill 优化阶段隐藏会话标记（不进左侧会话列表与置顶） */
   setSkillOptSession(id: string, info: { target: string; stage: SkillStageKey }): boolean {
     if (!isSafeId(id) || !info.target.trim() || !(SKILL_STAGES as readonly string[]).includes(info.stage)) return false;
-    const map = (this.data.skillOptSessions ??= {});
+    const map = (this.data.skillOptSessions ??= Object.create(null));
     const cur = map[id];
     if (cur && cur.target === info.target && cur.stage === info.stage) return false;
     map[id] = { target: info.target.trim(), stage: info.stage };
@@ -1619,7 +1619,7 @@ export class StateStore {
     const { accounts: { sessions }, deleted } = this.data;
     let count = 0;
     for (const sid in sessions) {
-      if (Object.hasOwn(sessions, sid) && sessions[sid] === accountId && !deleted[sid]) count++;
+      if (Object.hasOwn(sessions, sid) && sessions[sid] === accountId && !sessionEntry(deleted, sid)) count++;
     }
     return count;
   }

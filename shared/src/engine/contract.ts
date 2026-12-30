@@ -497,6 +497,8 @@ export interface EngineTurn {
   turnId: string;
   /** 触发本回合的消息；引擎自己续的回合为空 */
   messageIds: string[];
+  /** 已确认消费的插话，属于本轮但不能作为回退或分叉起点。 */
+  consumedSteerIds?: string[];
   startedBy: 'message' | 'engine';
   startedAt: number;
 }

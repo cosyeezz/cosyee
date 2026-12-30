@@ -12,7 +12,7 @@ import {
 } from './format.js';
 import { pendingFollowUps, type Gen, type QItem } from './jobTypes.js';
 import type { DelegateIdRecord, DelegateIndexEntry, PersistedJob, PersistedJobs } from './record.js';
-import type { DelegateCommit } from './store.js';
+import type { ArchiveProof, DelegateCommit } from './store.js';
 
 export interface PersistableJob {
   conversationId: string;
@@ -43,6 +43,7 @@ export interface PersistenceStorage {
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
+    checkArchives?(refs: ArchiveProof['refs']): Promise<ArchiveProof> | undefined;
     upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
 }
@@ -115,7 +116,13 @@ export class DelegatePersistence {
   private readonly savedResults = new Set<string>();
   /** 等下一次快照一起写的结果和交接授权 */
   private commit: { results: NonNullable<DelegateCommit['results']>; handoff?: DelegateCommit['handoff'] } = { results: [] };
+  // 只记交接出队前各邻项前方有几条受保护通知，不持有已确认的邻项。
+  private heldBefore?: WeakMap<Readonly<DelegateNotification>, number>;
+  private archiveWriting = false;
+  private archiveDirty = false;
+  private rejectedProof?: ArchiveProof;
   private saveFailed = false;
+  private saveFailures = 0;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPersistP: Promise<void> = Promise.resolve();
   private lastIndexJson: string | null = null;
@@ -183,14 +190,41 @@ export class DelegatePersistence {
     this.persistTimer.unref?.();
   }
 
-  /** 等待所有已调度的持久化落盘完成 */
-  flushPersist(): Promise<void> {
-    if (this.persistTimer) {
-      clearTimeout(this.persistTimer);
-      this.persistTimer = null;
-      this.writePersist();
+  /** 普通刷新只等本轮收尾；严格屏障还要补写上次失败回滚的快照，单次调用不循环重试。 */
+  async flushPersist(strict = false): Promise<void> {
+    const failures = this.saveFailures;
+    const pending = this.commit.handoff;
+    if (strict && pending?.proof) {
+      // 拒写后先重读旧文件，再从当前内存生成快照，不能在 save 内等待。
+      const renewed = await this.o.storage.persist?.checkArchives?.(pending.proof.refs);
+      if (this.closed || this.disposed || this.commit.handoff !== pending || !renewed?.valid()) {
+        throw new Error('旧委派授权核验已失效');
+      }
+      pending.proof = renewed;
+      this.rejectedProof = undefined;
     }
-    return this.lastPersistP;
+    const dirty = () => this.saveFailed || this.commit.results.length > 0 || !!this.commit.handoff;
+    let retry = strict && this.o.storage.persist && dirty();
+    let barrier: Promise<void>;
+    do {
+      if (this.persistTimer) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = null;
+        retry = false;
+        this.writePersist();
+      }
+      barrier = this.lastPersistP;
+      await barrier;
+      if (retry && barrier === this.lastPersistP && !this.persistTimer && failures === this.saveFailures &&
+          dirty() && !this.closed && !this.disposed) {
+        retry = false;
+        this.writePersist();
+      }
+    } while (barrier !== this.lastPersistP || this.persistTimer);
+    // 后台保存捕获异常以保留重试材料；显式屏障不能把捕获当成提交成功。
+    if (strict && this.o.storage.persist && (failures !== this.saveFailures || dirty())) {
+      throw new Error('委派快照尚未落盘');
+    }
   }
 
   /** 先刷掉待防抖的落盘，再停止后续落盘 */
@@ -213,12 +247,24 @@ export class DelegatePersistence {
     this.disposed = true;
   }
 
-  setHandoff(target: string, notices: readonly DelegateNotification[]): void {
-    this.commit.handoff = { target, notices: [...notices] };
+  setHandoff(target: string, notices: readonly DelegateNotification[], proof?: ArchiveProof): void {
+    if (this.archiveWriting || this.commit.handoff?.proof || (proof && (this.closed || this.disposed || !proof.valid()))) {
+      throw new Error('旧委派授权核验已失效');
+    }
+    if (proof) {
+      const held = new Set(notices);
+      this.heldBefore = new WeakMap();
+      let count = 0;
+      for (const { n } of this.o.getPending()) {
+        if (held.has(n)) count++;
+        else this.heldBefore.set(n, count);
+      }
+    }
+    this.commit.handoff = { target, notices: [...notices], ...(proof && { proof }) };
   }
 
   hasPendingHandoff(): boolean {
-    return !!this.commit.handoff;
+    return this.archiveWriting || !!this.commit.handoff;
   }
 
   /** 结果先进内存，由调用方随后的快照一起落盘 */
@@ -295,8 +341,21 @@ export class DelegatePersistence {
   private writePersist(): void {
     const { persist } = this.o.storage;
     if (!persist) return;
-    const commit = this.commit;
-    this.commit = { results: [] };
+    // save 的拒绝在微任务里才回滚；期间不能用无授权的第二份快照单独提交出队。
+    if (this.archiveWriting) { this.archiveDirty = true; return; }
+    const pending = this.commit.handoff;
+    // 失效的交接只留给严格刷新重新核验；普通保存不得连带提交授权或出队。
+    const held = pending?.proof && (pending.proof === this.rejectedProof || !pending.proof.current()) ? pending : undefined;
+    const commit: typeof this.commit & Pick<DelegateCommit, 'preservePending'> = held
+      ? { results: this.commit.results, preservePending: {
+          refs: held.notices,
+          // 快照会截断正文并复制对象，必须在复制前取位置。后追加的通知排在全部保护项之后。
+          before: this.o.getPending().map(({ n }) => this.heldBefore!.get(n) ?? held.notices.length),
+        } }
+      : this.commit;
+    const proof = commit.handoff?.proof;
+    this.archiveWriting = !!proof || !!held;
+    this.commit = held ? { results: [], handoff: held } : { results: [] };
     for (const r of commit.results) this.savedResults.add(r.id);
     while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
     const save = (async () => persist.save(this.snapshotPersisted(), commit))().then(() => { this.saveFailed = false; }, (e) => {
@@ -306,10 +365,19 @@ export class DelegatePersistence {
         results: [...commit.results, ...this.commit.results].slice(-MAX_JOBS),
         handoff: this.commit.handoff ?? commit.handoff,
       };
+      if (proof) this.rejectedProof = proof;
       if (!this.saveFailed) this.warn('[delegate] 任务落盘失败，下次变更时重试:', e);
+      this.saveFailures++;
       this.saveFailed = true;
     });
-    const tasks: Promise<void>[] = [save];
+    const tasks: Promise<void>[] = [this.archiveWriting ? save.then(() => {
+      this.archiveWriting = false;
+      if (!this.commit.handoff) this.heldBefore = undefined;
+      const dirty = this.archiveDirty;
+      this.archiveDirty = false;
+      // closed 只拦新请求；关闸前已接收的变更仍由 flushPersist 等到补写完成。
+      if (dirty && !this.disposed) this.writePersist();
+    }) : save];
     if (persist.upsertIndex) {
       const entries = this.indexSnapshot();
       if (entries.length > 0) {
@@ -324,6 +392,6 @@ export class DelegatePersistence {
         }
       }
     }
-    this.lastPersistP = tasks.length === 1 ? tasks[0]! : Promise.all(tasks).then(() => undefined);
+    this.lastPersistP = Promise.all([this.lastPersistP, ...tasks]).then(() => undefined);
   }
 }

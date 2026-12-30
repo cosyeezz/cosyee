@@ -34,20 +34,14 @@ describe('Engine HTTP', () => {
     expect(http.mock.calls[2][1]).toMatchObject({ method: 'GET', signal });
   });
 
-  it('保存默认策略、修改会话、调用能力各用独立动词和请求体', async () => {
+  it('保存默认策略使用 PUT 和策略请求体', async () => {
     const http = vi.fn().mockImplementation(async () => Response.json({}));
     vi.stubGlobal('fetch', http);
     const policy = { tools: { disableCategories: ['edit'] } };
-    const patch = { effort: null };
-    const invoke = { cap: 'fork', op: 'create', payload: { messageId: 'm' } };
     const q = { machine: 'there' };
     await engineApi.setPolicy('type', policy, q);
-    await engineApi.configure(id, patch, q);
-    await engineApi.invoke(id, invoke, q);
     expect(http.mock.calls.map(([url, init]) => [url, init.method, JSON.parse(init.body)])).toEqual([
       ['/api/engines/type/policy?machine=there', 'PUT', policy],
-      ['/api/engine/sessions/s%2F2%3F?machine=there', 'PATCH', patch],
-      ['/api/engine/sessions/s%2F2%3F/invoke?machine=there', 'POST', invoke],
     ]);
   });
 

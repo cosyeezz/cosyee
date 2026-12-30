@@ -3,8 +3,8 @@ import type { Manager } from '../../claude/manager.js';
 import type { BackendResult } from '../../delegate/backend.js';
 import type { LegacySessionPort, LegacyTurnRequest, LegacyTurnResult } from '../../scheduler/legacySession.js';
 import { delegateEfforts } from '../../workspaces.js';
-import { assistantText, cancelMessage } from '../consumers/turn.js';
-import type { EngineSession } from '../contract.js';
+import { assistantText } from '../consumers/turn.js';
+import type { Coordinator } from '../../session/types.js';
 import type { Store } from '../runtime/store.js';
 import type { GenericDelegateBackend } from './delegateBackend.js';
 
@@ -15,9 +15,7 @@ type Probe =
 
 export interface LegacySessionDeps {
   store: Store;
-  /** 只看已存在的会话句柄，不为取消而拉起会话 */
-  peek(sessionId: string): EngineSession | undefined;
-  manager: Pick<Manager, 'deliverScheduledTurn' | 'cancelScheduledMessage' | 'onTurnEnd'>;
+  manager: Pick<Manager, 'onTurnEnd'> & { entries: Pick<Manager['entries'], 'scheduled'>; coordinator: Pick<Coordinator, 'run'> };
   backendFor(id: DelegateBackendId): Pick<GenericDelegateBackend, 'run' | 'isBusy'> | null | undefined;
   now?(): number;
   pollMs?: number;
@@ -110,9 +108,9 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     if (first.kind === 'absent') {
       if (marked(s, r.runId)) return { state: 'unknown', reason: '上次运行的消息记录已不在会话里' };
       store.intent(s, MARK, 'sent', { at: now() }, r.runId);
-      let sent: Awaited<ReturnType<Manager['deliverScheduledTurn']>>;
+      let sent: Awaited<ReturnType<Manager['entries']['scheduled']>>;
       try {
-        sent = await manager.deliverScheduledTurn({ sessionId: s, runId: r.runId, text: r.prompt, accountId: r.accountId, signal: r.signal });
+        sent = await manager.entries.scheduled({ sessionId: s, runId: r.runId, text: r.prompt, accountId: r.accountId, signal: r.signal });
       } catch (error) {
         // 报错时可能已经落库，标记留着。
         if (probe(s, r.runId).kind === 'absent') store.finishIntent(s, MARK, r.runId);
@@ -129,14 +127,9 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
     let cancelling: Promise<boolean> | undefined;
     async function withdraw() {
       const { id } = resolveId(s, r.runId);
-      const session = deps.peek(s);
-      // 会话撤回失败也要清理宿主暂扣的消息。
-      try {
-        if (session) await cancelMessage(session, id);
-      } finally {
-        await manager.cancelScheduledMessage(s, id);
-      }
-      return true;
+      const result = await manager.coordinator.run({ type: 'stop', sessionId: s, messageId: id },
+        { by: 'schedule', jobId: r.runId });
+      return result.status === 'done' && (result.stopped === 'unqueued' || result.stopped === 'interrupted');
     }
     const cancel = () => {
       // abort 回调不能向事件循环抛错；等待方复用同一次撤回并核对终态。

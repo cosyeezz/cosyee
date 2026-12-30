@@ -25,6 +25,7 @@ import * as agents from './useSubagents';
 import { EvolvePanel, type EvolvePanelProps } from '../ui/evolve/EvolvePanel';
 import { Composer, type ComposerHandle } from '../ui/composer/Composer';
 import { serialize } from '../core/composer';
+import { PromptBar } from '../ui/prompt/PromptBar';
 import { readSegments } from '../ui/composer/editorDom';
 import { getSelectionOffsets, scanEditor, setSelectionOffsets } from '../ui/composer/mdEditorDom';
 import { readSessionDraft, writeSessionDraft } from '../ui/composer/draft';
@@ -32,6 +33,11 @@ import * as flow from '../ui/flow/ConversationView';
 import * as meter from '../ui/usage/UsageMeter';
 import { clearActivitySummary, peekActivitySummary } from '../core/activitySummary';
 import { MainApp, useDelegateModels, useSessionActivitySync, useSessionCostsAndUsage } from './MainApp';
+
+vi.mock('../ui/prompt/PromptBar', async importOriginal => {
+  const actual = await importOriginal<typeof import('../ui/prompt/PromptBar')>();
+  return { ...actual, PromptBar: vi.fn(actual.PromptBar) };
+});
 
 vi.mock('../ui/evolve/EvolvePanel', () => ({ EvolvePanel: vi.fn(({ focusTarget, initialTab }: EvolvePanelProps) => (
   <div role="dialog" data-target={focusTarget} data-tab={initialTab} />
@@ -94,6 +100,7 @@ afterEach(() => {
   host.remove();
   vi.useRealTimers();
   vi.mocked(AppShell).mockClear();
+  vi.mocked(PromptBar).mockClear();
   vi.restoreAllMocks();
 });
 
@@ -129,7 +136,7 @@ describe('主会话轮末额度', () => {
     const baseRevision = accountStore.getSnapshot()!.revision;
     return emit({ t: 'accounts.delta', delta: { baseRevision, revision: baseRevision + 1, upserts: [withMockQuota(row)], removals: [] } });
   };
-  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, pendingWorkspaces = false, last?: LastSession) {
+  async function mount(rows: AccountRow[], overrides: Partial<SessionSummary> | null = {}, lastDraftEngine = 'claude', pendingSessions = false, pendingWorkspaces = false, last?: LastSession, entries: unknown[] = []) {
     vi.setSystemTime(now);
     localStorage.clear();
     if (last) saveLastSession(last);
@@ -146,7 +153,11 @@ describe('主会话轮末额度', () => {
         codebuddy: { ...state, localImport: { available: false, nickname: null, added: false } } },
     };
     vi.spyOn(api, 'accountSnapshot').mockResolvedValue(snapshot);
-    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/config') && init?.method === 'PATCH') {
+        const fields = Object.fromEntries(Object.keys(JSON.parse(String(init.body))).map(k => [k, { ok: true, effective: 'now' }]));
+        return Response.json({ revision: 1, fields });
+      }
       if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', lastDraftEngine, defaults: { model: 'sonnet', effort: 'medium' } });
       if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
       if (pendingSessions && url.startsWith('/api/sessions?')) return new Promise<Response>(() => {});
@@ -154,7 +165,7 @@ describe('主会话轮末额度', () => {
         { ...session, ...overrides }, { ...session, id: 's2', lastActiveAt: at - 1 },
       ] : []);
       if (url === '/api/pins' || url === '/api/deleted') return Response.json([]);
-      if (url.includes('/history?')) return Response.json({ entries: [] });
+      if (url.includes('/history?')) return Response.json({ entries });
       if (url.includes('/activity?')) return Response.json(sampleActivity('mock'));
       if (url.includes('/subagent-costs?')) return Response.json({ items: [] });
       if (url === '/api/proxy/status') return Response.json({ readiness: { state: 'off', since: 0 } });
@@ -179,6 +190,17 @@ describe('主会话轮末额度', () => {
     const connections = WebSocket;
     vi.unstubAllGlobals();
     expect(connections).not.toHaveBeenCalled();
+  });
+
+  it('回退候选只保留开轮消息，不显示转录插话', async () => {
+    const composer = vi.spyOn(Composer as typeof Composer & { render: typeof Composer }, 'render');
+    const conversation = vi.spyOn(flow, 'ConversationView');
+    await mount([claude()], { engine: 'claude' }, 'claude', false, false, undefined, [
+      { type: 'user', uuid: 'base', message: { role: 'user', content: '开轮' } },
+      { type: 'attachment', uuid: 'q', parentUuid: 'base', attachment: { type: 'queued_command', commandMode: 'prompt', source_uuid: 'more', prompt: '插话' } },
+    ]);
+    expect(conversation.mock.calls.at(-1)![0].turns.some(t => t.steer && t.userId === 'more')).toBe(true);
+    expect(composer.mock.calls.at(-1)![0].rewindTargets).toEqual([{ id: 'base', text: '开轮' }]);
   });
 
   it.each([
@@ -835,7 +857,12 @@ describe('主会话轮末额度', () => {
       original.appendText('第二条');
       original.submit();
     });
-    expect(sends().map(m => m.config.model)).toEqual(['new', 'new']);
+    const [first] = sends();
+    expect(first.config?.model).toBe('new');
+    expect(sends().map(m => [m.sessionId, m.isNew, m.config])).toEqual([
+      [first.sessionId, true, first.config], [first.sessionId, false, undefined],
+    ]);
+    expect(props().config.model).toBe('new');
   });
 
   it.each(['两次', '三次', '切走', '拒发'])('匿名首发连续提交：%s', async mode => {
@@ -860,7 +887,7 @@ describe('主会话轮末额度', () => {
     const [first, second] = sends();
     const { sessionId, config } = first;
     expect(sends().map(m => [m.sessionId, m.text, m.isNew, m.config, m.account])).toEqual(
-      (mode === '三次' ? ['原稿', '新稿', '第三条'] : ['原稿', '新稿']).map((text, i) => [sessionId, text, i === 0, config, first.account]));
+      (mode === '三次' ? ['原稿', '新稿', '第三条'] : ['原稿', '新稿']).map((text, i) => [sessionId, text, i === 0, i === 0 ? config : undefined, first.account]));
     expect(editor().sessionKey).toBe(mode === '切走' ? 's2' : sessionId);
     if (mode === '拒发') {
       await emit({ t: 'send.rejected', sessionId, id: first.id!, retryNew: true });
@@ -1022,8 +1049,8 @@ describe('主会话轮末额度', () => {
       info: { account: { machine: 'local', type: 'codex', accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
     } as Awaited<ReturnType<typeof engineApi.session>>);
     let accept!: () => void;
-    vi.spyOn(engineApi, 'configure').mockImplementation(() => new Promise(resolve => {
-      accept = () => resolve({ fields: { model: { effective: 'now' } } } as Awaited<ReturnType<typeof engineApi.configure>>);
+    vi.spyOn(api, 'configureSession').mockImplementation(() => new Promise(resolve => {
+      accept = () => resolve({ revision: 1, fields: { model: { ok: true, effective: 'now' } } });
     }));
     await mount([codex], { engine: 'codex', config: { engine: 'codex', model: 'mock', effort: 'medium' } }, 'codex');
     await tick(4000);
@@ -1041,7 +1068,7 @@ describe('主会话轮末额度', () => {
       info: { account: { machine: 'local', type: engine, accountId: 'default' } }, capabilities: [{ id: 'fork', version: 1 }],
     } as Awaited<ReturnType<typeof engineApi.session>>);
     let reject!: (e: Error) => void;
-    const request = vi.spyOn(engineApi, 'configure').mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
+    const request = vi.spyOn(api, 'configureSession').mockImplementation(() => new Promise((_, fail) => { reject = fail; }));
     await mount([row], { engine, config: { engine, model: 'mock', effort: 'medium' } }, engine);
     await tick(4000);
     await act(async () => props().onConfigChange({ ...props().config, model: 'new' }));
@@ -1098,7 +1125,8 @@ describe('主会话轮末额度', () => {
   it.each(['切换后提交', '先改模型', '旧菜单'])('输入框操作归属：%s', async path => {
     const { props, editor } = await editing();
     const old = props();
-    act(() => {
+    const request = vi.spyOn(api, 'configureSession');
+    await act(async () => {
       if (path !== '先改模型') side().onSelectSession('s2');
       if (path !== '切换后提交') old.onConfigChange({ ...old.config, model: 'opus' });
       if (path !== '旧菜单') editor().submit();
@@ -1111,13 +1139,13 @@ describe('主会话轮末额度', () => {
       await tick(2000);
     }
     if (path === '旧菜单') {
-      expect(socket.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'config', sessionId: 's1', config: expect.objectContaining({ model: 'opus' }) }));
+      expect(request.mock.calls).toEqual([['s1', { model: 'opus' }]]);
       expect(editorText()).toBe('原稿');
       act(() => editor().submit());
     }
-    expect(sends()).toMatchObject([
-      { sessionId: 's1', text: '原稿', config: { model: path === '切换后提交' ? 'sonnet' : 'opus' } },
-    ]);
+    expect(props().config.model).toBe(path === '切换后提交' ? 'sonnet' : 'opus');
+    expect(sends()).toMatchObject([{ sessionId: 's1', text: '原稿', isNew: false }]);
+    expect(sends()[0]).not.toHaveProperty('config');
     expect(editorText()).toBe('');
   });
 
@@ -1181,7 +1209,9 @@ describe('主会话轮末额度', () => {
       old.onConfigChange({ ...old.config, model: 'opus' });
     });
     expect(socket.send).toHaveBeenCalledWith(expect.objectContaining({ t: 'rewind', sessionId: 's1', config: expect.objectContaining({ model: 'sonnet' }) }));
-    expect(sends()).toMatchObject([{ sessionId: 's1', config: { model: 'sonnet' } }]);
+    expect(old.config.model).toBe('sonnet');
+    expect(sends()).toMatchObject([{ sessionId: 's1', isNew: false }]);
+    expect(sends()[0]).not.toHaveProperty('config');
     expect(spoken).not.toHaveBeenCalled();
     expect(defaults).not.toHaveBeenCalled();
   });
@@ -1253,6 +1283,49 @@ describe('主会话轮末额度', () => {
     expect(readSessionDraft('child')).toEqual({ text: mode === '切回' ? 'second' : text, quotes });
     expect(side().currentSessionId).toBe('s1');
     expect(host.textContent).toContain('已分支出新会话，见侧栏');
+  });
+
+  function holdSetting() {
+    let finish!: (ok: boolean) => void;
+    vi.mocked(fetch).mockReturnValueOnce(new Promise<Response>(resolve => {
+      finish = ok => resolve(Response.json({ revision: 1, fields: { ultracode: { ok, effective: 'now' } } }));
+    }));
+    return finish;
+  }
+
+  it.each(['成功', '配置失败', '切走', '切回'])('意图确认等待配置并复验选择：%s', async mode => {
+    await editing();
+    await emit({ t: 'prompts', sessionId: 's1', items: [
+      { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at },
+    ] });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    const finish = holdSetting();
+    const saving = api.configureSession('s1', { ultracode: true });
+    const pending = vi.mocked(PromptBar).mock.calls.at(-1)![0].onReply('p', { kind: 'intentConfirm' });
+    const replies = () => vi.mocked(socket.send).mock.calls.map(([m]) => m).filter(m => m.t === 'prompt.reply');
+    expect(replies()).toHaveLength(0);
+    if (mode === '切走' || mode === '切回') await select('s2');
+    if (mode === '切回') await select('s1');
+    await act(async () => { finish(mode !== '配置失败'); await saving; await pending; });
+    expect(replies()).toEqual(mode === '成功'
+      ? [expect.objectContaining({ sessionId: 's1', id: 'p', reply: { kind: 'intentConfirm' } })] : []);
+  });
+
+  it.each(['意图换编号', '意图转旧计划', '意图结束', '新增意图'])('配置等待期间%s，保留反馈且不投递', async mode => {
+    const { editor } = await editing();
+    const plan = { kind: 'plan', id: 'p', plan: '步骤', at } as const;
+    const intent = { kind: 'intent', id: 'p', understanding: '意图', seconds: 0, deadline: null, held: false, at } as const;
+    if (mode !== '新增意图') await emit({ t: 'prompts', sessionId: 's1', items: [intent] });
+    const finish = holdSetting();
+    const saving = api.configureSession('s1', { ultracode: true });
+    await Promise.resolve();
+    act(() => editor().submit());
+    expect(editorText()).toBe('原稿');
+    await emit({ t: 'prompts', sessionId: 's1', items: mode === '意图结束' ? [] : [mode === '意图转旧计划' ? plan : { ...intent, id: 'new' }] });
+    await act(async () => { finish(true); await saving; });
+    expect(editorText()).toBe('原稿');
+    expect(sends()).toHaveLength(0);
+    expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t === 'prompt.reply')).toBe(false);
   });
 
   it.each([false, true])('旧计划只读：不改输入路由，不换号、不交接、不计时，stale=%s', async stale => {
@@ -1536,7 +1609,7 @@ describe('主会话轮末额度', () => {
     const before = props().config;
     const stage = await pendingStage('full', 'a', '/stage');
     await act(async () => stage.finish());
-    act(() => props().onConfigChange({ ...props().config, model: 'opus' }));
+    await act(async () => props().onConfigChange({ ...props().config, model: 'opus' }));
     expect(props().config.model).toBe('opus');
     const pushed = { ...before, model: 'haiku' };
     if (update === '服务端配置') await emit({ t: 'session.config', sessionId: 's1', config: pushed });

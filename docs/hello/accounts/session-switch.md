@@ -9,7 +9,8 @@ paths:
   - server/src/engine/validate.ts
   - server/src/stops.ts
   - shared/src/protocol.ts
-  - server/src/scheduler/executors/agent.ts
+  - server/src/session/coordinator/hostRun.ts
+  - server/src/engine/host/legacySession.ts
   - server/src/translate/engine.ts
   - server/src/codebuddy/gateway.ts
   - web/src/app/useSessionAccount.tsx
@@ -40,7 +41,7 @@ paths:
 - Claude 会话绑定留在 `state.accounts.sessions[sid]`，同样由 `SessionStore.bind/unbind` 写入和解除绑定，`Accounts.boundAccount` 读取。`Accounts.resolve(sid)` **仅未绑定时**跟随生效 `active`。已绑定账号移除、隐藏、停用、失证或目录不符时保留原 id，解析失败报 409，须明确换号，不借默认账号发消息。仅在 Claude 本机历史分支（`Manager.fork`）中，来源会话无绑定、无 runner 且 `Accounts.resolveForFork` 找不到可用默认账号时，才可只复制历史，不绑账号、不启动进程。显式绑定失效仍报 409，拒绝复制。摘要用 `accountMissing` 提示原绑定不可用。草稿、重试、恢复和热进程下一次投递也要核实目标。
 - 计划任务的 `payload.account` 是执行约束。Claude 投递前须核对会话原绑定、请求账号、运行器和代次，不符就拒绝。其它后端续接优先用记录的 `backendAccount`，委派默认只管新选择，不能把失效的续接改派。翻译待命进程失效后丢弃，预热后、发请求前再核代次。已发出的工作要等实际结束才释放[占用](account-snapshot.md)。
 - `Accounts.setDefaultAccount(id)`（原 switchTo）更新库中 `active` 和活动配置目录，通知刷新，不停进程、不打断会话、不整页刷新。已是新会话默认账号时不重复写，停用 / 未登录 / 目录没了抛 400 / 410。
-- 新会话首条消息（`Manager.send` 的 isNew → `noteNewSessionStart`）：先 `alignedForSend` 解析账号并对齐模型，再把实际账号设为新会话默认账号，并经 `onNewSessionStart`（server.ts）调 `StateStore.rememberModelChoice(config, account)`（写 `accountConfigs[account]` 与 `defaults` 的 model / effort）和 `setLastDraftAccount(account)`；与 `/api/defaults`、`/api/sessions/:id/draft-account` 共用同两个方法。记录失败只 warn，不影响发送。草稿选号仍走 `setDraftAccount`，先 `validateTarget`，校验不过回 error 不发消息。
+- Claude 新会话首条消息（`Manager.send` → `noteNewSessionStart`）：只有可信界面发送、确为新建且首次非重复受理成功，才把实际账号设为新会话默认账号。WS 须来自本机、有合法 Origin 且不含 `x-cosyee-agent-token` 头（空值也不可信），消息不能带 `peer`。记录默认账号时还会经 `onNewSessionStart`（server.ts）调 `StateStore.rememberModelChoice(config, account)`（写 `accountConfigs[account]` 与 `defaults` 的 model / effort）和 `setLastDraftAccount(account)`；与 `/api/defaults`、`/api/sessions/:id/draft-account` 共用同两个方法。记录失败只 warn，不影响发送。草稿选号仍走 `setDraftAccount`，先 `validateTarget`，校验不过回 error 不发消息。
 - 旧数据迁移：`workspaces.ts sanitize`（幂等）把旧 `pins` 并入 `sessions`：`kind==='pin'` 覆盖 `sessions[sid]`，`kind==='once'` 只在没有绑定时写入，账号不存在的忽略；之后丢弃 `pins` 与 `mode`。
 - 接口 `POST /api/sessions/:id/account {account, model?, effort?, run?, wait?, force?}`（http.ts）：
   - `account` 必填，`run` 须布尔，`model` / `effort` 须字符串。非 Claude 显式传 `model` 时，`http.ts` 先调 `claude/manager.ts` 的 `Manager.validateEngineModels` 按会话引擎和目标账号加载模型表，缺表或不含所选模型就返回 400。只给 `effort` 时沿用会话当前模型校验。传了模型或强度还须通过 `validateEngineConfig`：Pi 校验安全字符集与模型声明的可用档位，排除 unsupportedEfforts，不补四档；Agy 保留四档，Codex 保留 CODEX_EFFORTS 与 default。Claude 沿用 `validateConfig`。新切换请求返回 202 前由 `Manager.validateAccountSwitch` 同步校验。Claude 目标账号走 `validateTarget`（停用 / 未登录 400、目录没了 410），给了 `model` 还须通过 `modelAvailableOnAccount` → `modelAvailable`，否则 400「该账号不支持模型 X」。`run:true` 只在会话有 stop 记录（非 `retrying`）且没在执行时允许，否则 400。会话不存在 404。

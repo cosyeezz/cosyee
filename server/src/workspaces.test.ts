@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DEFAULT_DELEGATE_MAX_RUNS, DEFAULT_SUBAGENTS, DEFAULT_VIDEO_SETTINGS, DELEGATE_MAX_RUNS_LIMIT } from '@cosyee/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { StateStore, parseSubagents, sanitizeAccountMaxRuns, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeSubagents, sanitizeVideoSettings } from './workspaces.js';
+import { StateStore, sanitize, parseSubagents, sanitizeAccountMaxRuns, sanitizeCollabSettings, sanitizePeerOrigin, sanitizeSubagents, sanitizeVideoSettings } from './workspaces.js';
 import { DotState } from './state.js';
 import { defaultCollabWorkspace } from './paths.js';
 import { Pins } from './pins.js';
@@ -147,6 +147,19 @@ describe('video 设置校验与持久化', () => {
     expect(store.sessionOriginOf('new-0')).toBeUndefined();
     expect(store.sessionOriginOf('new-1')).toEqual({ sessionId: 'source', kind: 'send' });
     expect(store.sessionOriginOf('new-2000')).toEqual({ sessionId: 'handoff', kind: 'handoff' });
+  });
+
+  it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'live'])('%s 会话删除标记与待审计划独立往返 JSON', id => {
+    const state = sanitize({});
+    expect(state.deleted[id]).toBeUndefined();
+    expect(state.plans[id]).toBeUndefined();
+    state.deleted[id] = { cwd: tmp, title: 'x', deletedAt: 1 };
+    state.plans[id] = [{ promptId: 'p', status: 'pending', at: 1 }];
+    const restored = sanitize(JSON.parse(JSON.stringify(state)));
+    expect(Object.hasOwn(restored.deleted, id)).toBe(true);
+    expect(Object.hasOwn(restored.plans, id)).toBe(true);
+    expect(restored.deleted[id]).toEqual(state.deleted[id]);
+    expect(restored.plans[id]).toEqual(state.plans[id]);
   });
 
   it('plans 与 planOrigins 校验清洗、单会话 20 条上限与软删除保留', async () => {

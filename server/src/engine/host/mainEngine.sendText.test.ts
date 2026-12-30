@@ -28,7 +28,10 @@ it.each([
   expect(runner(h).queueItems().map(q => q.text)).toEqual(['插话']);
   f.release();
   await until(() => f.received().length === 2 && runner(h).status === 'idle');
-  runner(h).inject('通知', h.sessionStore.configOf(SID)!);
+  await runner(h).inject('空闲进度不补发');
+  await h.manager.coordinator.run({ type: 'send', sessionId: SID, message: {
+    text: '通知', messageId: 'notice-1', source: 'system', external: true, mode: 'later',
+  } }, { by: 'system', reason: 'notification' });
   await until(() => f.received().length === 3 && runner(h).status === 'idle');
   expect(f.received()).toEqual(sent);
 }, 30_000);
@@ -81,7 +84,9 @@ it('系统通知不携带也不消耗普通提醒，旧批准回调不能重新�
   await until(() => f.received().length === 1 && runner(h).status === 'idle');
   runner(h).addPendingNote('普通提醒');
   runner(h).addPendingNote(PLAN_APPROVED_NOTE);
-  runner(h).inject('系统通知', h.sessionStore.configOf(SID)!);
+  await h.manager.coordinator.run({ type: 'send', sessionId: SID, message: {
+    text: '系统通知', messageId: 'notice-note', source: 'system', external: true, mode: 'later',
+  } }, { by: 'system', reason: 'notification' });
   await until(() => f.received().length === 2 && runner(h).status === 'idle');
   expect(f.received()[1]).toBe('系统通知');
   expect(h.promptStore.read(SID).notes).toEqual(['普通提醒']);

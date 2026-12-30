@@ -25,6 +25,7 @@ paths:
 
 ## 踩坑
 
+- 开启快速取消的委派正常结束时同时关闭 RPC 输入与工具扩展管道，避免扩展连接保活导致回退强杀；最多等 150ms 确认退出；未退出仍由进程管理器停止。取消中的 abort、挂起超时和账号释放边界不变。
 - Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发；用户主动取消不排在 prompt 后面。自发轮从非手动压缩（没写原因也算）开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 - 溢出压缩成功后压缩状态一直停在进行中，换号和交接排空等不到停止，10 分钟后被误判超时并中断 → Pi 只发一次 `compaction_end`，同时带 `result` 和 `willRetry: true`，后者指接着续跑原回合 → 驱动仅在没有 `result` 时才把 `willRetry` 当作压缩未结束（engine/adapters/pi/driver.ts）。
 - 自动压缩忽略定制指令 → 只改 `event.customInstructions` 不生效 → `session_before_compact` 在没有显式指令时调用 SDK，返回完整 compaction（engine/adapters/pi/extension.ts）。

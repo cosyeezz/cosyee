@@ -44,7 +44,7 @@ it.each(['prepared', 'delivering', 'delivered', '空数组', '空文字', '来�
     else if (i) h.manager['cwdOf'].set(source, `${h.cwd}/missing`);
     const { mailbox, handoffs } = h.dual.local;
     const unread = vi.spyOn(h.dots, 'markUnread');
-    const send = vi.spyOn(h.manager, 'deliverSessionMessage');
+    const send = vi.spyOn(h.manager.entries, 'session');
     await expect(h.mainMailbox.start()).resolves.toBeUndefined();
     await expect(h.mainMailbox.start()).resolves.toBeUndefined();
     h.manager.handoffs.recoverSaved();

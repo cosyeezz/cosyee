@@ -78,6 +78,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllEnvs();
+  if (path.dirname(fs.realpathSync.native(root)) !== fs.realpathSync.native(os.tmpdir()) || !path.basename(root).startsWith('cosyee-engine-')) throw new Error('临时目录不合法');
   fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -141,7 +142,7 @@ it('列表按已知类型读取时保留未知引擎的历史和账号', async (
   expect(await sessions.list(root)).toMatchObject([{ id, engine: undefined, account: 'old' }]);
 });
 
-it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送和内部执行，指定类型 %s', async engine => {
+it('未知绑定拒绝 WS 发送和内部执行', async () => {
   const old = { engine: 'retired', accountId: 'old', nativeId: 'native' };
   fs.writeFileSync(path.join(root, 'session-engines.json'), JSON.stringify({ [id]: old }));
   const resolve = vi.fn();
@@ -153,8 +154,7 @@ it.each([undefined, 'claude', 'agy', 'retired'])('未知绑定拒绝 WS 发送�
   } as never);
   const build = vi.spyOn(m as any, 'buildRunner');
   const send = vi.fn();
-  const cfg = { model: 'sonnet', effort: 'medium', engine };
-  m.handle({ send } as never, { t: 'send', sessionId: id, cwd: root, text: 'test', config: cfg } as never);
+  m.handle({ send } as never, { t: 'send', sessionId: id, cwd: root, text: 'test' } as never);
   expect(send).toHaveBeenCalledWith({ t: 'error', message: '会话引擎不可用：retired' });
   await expect(m['sendInternal'](id, root, '继续', config)).rejects.toThrow('引擎不可用');
   expect(() => m['createEngine'](id, root, false, config, false)).toThrow('引擎不可用');
@@ -610,7 +610,7 @@ it('等待启动恢复时不投递消息，启动后按实际绑定反向迁移 
     engineAccount: (_, account = 'a') => ({ id: account, dir: path.join(root, account) }),
   });
   const create = vi.spyOn(m as any, 'createEngine');
-  m.handle({ send: vi.fn() }, { t: 'send', sessionId: id, id, cwd: root, config: originalConfig, text: '追加', isNew: false });
+  m.handle({ send: vi.fn() }, { t: 'send', sessionId: id, id, cwd: root, text: '追加', isNew: false });
   expect(stops.get(id)).toEqual(info);
   expect(m['dual'].local.mailbox.entries(id)).toMatchObject([{ text: '追加', state: 'held' }]);
   expect(await m.switchSessionAccount(id, 'b')).toMatchObject({ ok: false, code: 409 });
@@ -858,6 +858,27 @@ it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/cla
   // 5. 拒绝停用锁定或宿主永久封禁工具
   await expect(manager.applyToolProfile({ tools: { read_file: false } }, 'live')).rejects.toThrow('锁定');
   await expect(manager.applyToolProfile({ tools: { invoke_subagent: false } }, 'live')).rejects.toThrow('封禁');
+});
+
+it('仅本会话的混合草稿更新默认，但不影响其他已开会话', async () => {
+  const open = (sid: string) => {
+    engines.set(sid, { engine: 'pi', accountId: 'a' });
+    manager['runners'].set(sid, manager['createEngine'](sid, root, false, { ...config, model: 'provider/model' }, false));
+    const runner = host.last(sid);
+    runner.start();
+    vi.spyOn(runner, 'liveApply');
+    return runner;
+  };
+  const one = open('11111111-1111-4111-8111-111111111111'), two = open('33333333-3333-4333-8333-333333333333');
+  const previous = manager['profileOf'](two.sessionId);
+  const tools = { tools: { ls: false }, agents: { research: false }, subagents: { ...previous.subagents, hiddenAgents: ['Explore'] } };
+  const result = await manager.coordinator.run({ type: 'configure', sessionId: one.sessionId, config: { tools } }, { by: 'user' });
+  expect(result).toMatchObject({ status: 'done', configured: { fields: { tools: { ok: true } } } });
+  expect(one.liveDisabled).toContain('ls');
+  expect(manager['profileOf'](one.sessionId).disabledAgents).toContain('research');
+  expect(manager['profiles'].current().profile).toEqual(manager['profileOf'](one.sessionId));
+  expect(two.liveApply).not.toHaveBeenCalled();
+  expect(manager['profileOf'](two.sessionId)).toEqual(previous);
 });
 
 it('同引擎两个会话：session 只改目标会话，live 改全部，已恢复的会话不再停用', async () => {

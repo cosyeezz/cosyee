@@ -1,9 +1,11 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { patchConfig } from './configHttpFixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionConfig } from '@cosyee/shared';
 import { settingsFixture, SID, until, type EngineName, type SettingsHost } from './settingsFixture.js';
 
-// 会话级 PATCH 直接调引擎会话的 configure，不经 Manager 的命令队列。
+// 会话级 PATCH 只允许经协调器提交工具策略。
 // 需要重启进程的字段若放行，重启中途会被主会话当成退出而关闭，所以在入口整体拒绝。
 const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
@@ -36,6 +38,20 @@ async function running(engine: EngineName) {
 }
 
 describe('会话级 PATCH 的资源入口', () => {
+  it('冷会话工具配置传入项目目录，省略时使用登记目录', async () => {
+    const t = await running('claude');
+    await t.reboot();
+    const { manager, cwd } = t.host();
+    manager['cwdOf'].delete(SID);
+    const apply = vi.spyOn(manager, 'applyToolProfile');
+    const project = path.dirname(cwd);
+    for (const dir of [project, undefined]) {
+      const res = await patchConfig(manager, SID, { tools: { tools: {} } }, dir ? `?cwd=${encodeURIComponent(dir)}` : '');
+      expect(res.status).toBe(200);
+      expect(apply.mock.calls.at(-1)?.[3]).toBe(dir ?? cwd);
+    }
+  }, 30_000);
+
   const rejected: Array<[string, Record<string, unknown>]> = [
     ['skills on', { resources: { skills: { 'demo-skill': 'on' } } }],
     ['skills user-invocable-only', { resources: { skills: { 'demo-skill': 'user-invocable-only' } } }],
@@ -54,9 +70,9 @@ describe('会话级 PATCH 的资源入口', () => {
     // 误关闭发生在返回之后的异步处理里，等够再看。
     await new Promise(done => setTimeout(done, 300));
     const after = t.saved();
-    expect({ status: res.status, code: res.body.error?.code, alive: runner.alive, same: t.host().manager['runners'].get(SID) === runner,
+    expect({ status: res.status, message: res.body.error?.message, alive: runner.alive, same: t.host().manager['runners'].get(SID) === runner,
       starts: t.starts(), resources: after.resources, systemPrompt: after.systemPrompt, model: after.model })
-      .toEqual({ status: 422, code: 'UNSUPPORTED', alive: true, same: true,
+      .toEqual({ status: 422, message: 'systemPrompt' in body ? '会话运行中不支持修改系统提示词' : '请通过应用修改技能或 MCP 配置', alive: true, same: true,
         starts, resources: before.resources, systemPrompt: before.systemPrompt, model: before.model });
 
     await t.say('拒绝后继续');
@@ -70,7 +86,7 @@ describe('会话级 PATCH 的资源入口', () => {
   it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只改 resources.tools.disable 照常成功，会话能继续', async engine => {
     const t = await running(engine);
     const runner = t.host().manager['runners'].get(SID)!;
-    const res = await t.host().patchSession({ resources: { tools: { disable: [TOOL] } } });
+    const res = await t.host().patchSession({ tools: { tools: { [TOOL]: false } } });
     await new Promise(done => setTimeout(done, 300));
     expect({ status: res.status, error: res.body.fields?.tools?.error, alive: runner.alive, same: t.host().manager['runners'].get(SID) === runner })
       .toEqual({ status: 200, error: undefined, alive: true, same: true });
@@ -86,7 +102,7 @@ describe('会话级 PATCH 的资源入口', () => {
     const runner = t.host().manager['runners'].get(SID)!;
     const starts = t.starts();
     const toggle = async (disable: string[]) => {
-      const res = await t.host().patchSession({ resources: { tools: { disable } } });
+      const res = await t.host().patchSession({ tools: { tools: { [TOOL]: !disable.includes(TOOL) } } });
       await new Promise(done => setTimeout(done, 300));
       return { status: res.status, error: res.body.fields?.tools?.error, alive: runner.alive,
         same: t.host().manager['runners'].get(SID) === runner, starts: t.starts(),

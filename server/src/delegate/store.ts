@@ -1,4 +1,5 @@
 import { mkdirSync } from 'node:fs';
+import { isSafeId } from '../engine/shared/pathIds.js';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
@@ -187,16 +188,29 @@ export function parseJobsText(text: string): PersistedJobs | null {
   }
 }
 
+// 仅在一次核验的同步收尾阶段使用，不随快照持久化。
+export interface ArchiveProof {
+  refs: readonly import('./notifications.js').NoticeRef[];
+  current(): boolean;
+  valid(): boolean;
+  covers(owner: string, id: string, conversation: string): boolean;
+}
+
 export interface DelegateCommit {
   results?: readonly { id: string; conversationId: string; text: string }[];
-  handoff?: { target: string; notices: PersistedJobs['pendingNotifications'] };
+  handoff?: { target: string; notices: PersistedJobs['pendingNotifications']; proof?: ArchiveProof };
+  /** 普通保存仅保护尚未签收的待投项，不携带交接权限。 */
+  preservePending?: {
+    refs: readonly import('./notifications.js').NoticeRef[];
+    before: readonly number[]; // 与本次待投快照逐项对齐的前置保护项数
+  };
 }
 
 export class DelegateStore {
   private readonly db: DatabaseSync;
   private readonly statements = new Map<string, StatementSync>();
 
-  constructor(dir: string, private readonly now: () => number) {
+  constructor(dir: string, private readonly now: () => number, private readonly managed?: (id: string) => boolean) {
     mkdirSync(dir, { recursive: true });
     const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
     this.db = new DatabaseSync(path.join(dir, 'delegates-v2.sqlite'));
@@ -275,17 +289,52 @@ export class DelegateStore {
   // NULL 是有旧归属证据的引用；查无此行时不能回退到全局文件。
   lookup(kind: 'results' | 'conversations', owner: string, id: string): string | null | undefined {
     const column = kind === 'results' ? 'body' : 'data';
-    const row = this.sql(`SELECT ${column} AS value FROM ${kind} WHERE owner=? AND id=?
-      UNION ALL SELECT ${column} FROM ${kind} JOIN grants ON owner=source AND ${kind}.id=grants.id
-      WHERE target=? AND kind=? AND grants.id=? LIMIT 1`).get(owner, id, owner, kind, id);
+    const own = this.sql(`SELECT ${column} AS value FROM ${kind} WHERE owner=? AND id=?`).get(owner, id);
+    if (own) return own.value as string | null;
+    const row = this.sql(`SELECT ${column} AS value FROM ${kind} JOIN grants ON owner=source AND ${kind}.id=grants.id
+      WHERE target=? AND kind=? AND grants.id=? LIMIT 1`).get(owner, kind, id);
+    if (row && this.blockedTarget(owner)) return undefined;
     return row?.value as string | null | undefined;
   }
 
+  blockedTarget(id: string) {
+    return this.managed?.(id) || !!this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(id);
+  }
+
+  resultSource(owner: string, id: string, conversation: string) {
+    if (!isSafeId(id)) return undefined;
+    const row = this.sql('SELECT body IS NOT NULL AS stored FROM results WHERE owner=? AND id=? AND conversation=?')
+      .get(owner, id, conversation);
+    return !row ? undefined : row.stored ? 'sqlite' : 'archive';
+  }
+
+  snapshotStamp(owner: string) {
+    return this.sql('SELECT stamp FROM sessions WHERE owner=?').get(owner)?.stamp;
+  }
+
+  hasResult(owner: string, id: string, conversation: string, proof?: ArchiveProof) {
+    const source = this.resultSource(owner, id, conversation);
+    return source === 'sqlite' || (source === 'archive' && proof?.covers(owner, id, conversation) === true);
+  }
+
+  transferred(owner: string, target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[], proof?: ArchiveProof) {
+    if (!this.loaded(owner) || this.blockedTarget(target) || !notices.length) return false;
+    const grant = this.sql('SELECT 1 FROM grants WHERE source=? AND target=? AND id=? AND kind=?');
+    return notices.every(n => grant.get(owner, target, n.conversationId, 'conversations') &&
+      (n.resultId ? grant.get(owner, target, n.resultId, 'results') && this.hasResult(owner, n.resultId, n.conversationId, proof)
+        : grant.get(owner, target, JSON.stringify([n.conversationId, n.toolUseId]), 'legacy-notice')));
+  }
+
   save(owner: string, data: PersistedJobs, commit: DelegateCommit = {}, legacy = false): void {
+    const proof = commit.handoff?.proof;
     if (this.deleted(owner) || (legacy && this.loaded(owner))) return;
     const now = this.now();
-    this.sql('INSERT OR REPLACE INTO sessions VALUES(?,?)').run(owner, now);
-    if (data.controlled) this.sql('INSERT OR IGNORE INTO controlled_owners VALUES(?)').run(owner);
+    // 同一毫秒内的两次保存也必须使等待中的旧归档核验失效。
+    this.sql('INSERT INTO sessions VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET stamp=max(stamp+1,excluded.stamp)').run(owner, now);
+    if (data.controlled) {
+      this.sql('INSERT OR IGNORE INTO controlled_owners VALUES(?)').run(owner);
+      this.sql('DELETE FROM grants WHERE target=?').run(owner);
+    }
     for (const r of commit.results ?? []) this.saveResult(owner, r.id, r.conversationId, r.text);
     const jobs = this.sql(`INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET
       pos=excluded.pos,data=excluded.data WHERE pos<>excluded.pos OR data<>excluded.data`);
@@ -309,13 +358,20 @@ export class DelegateStore {
     }
     this.sql('DELETE FROM notices WHERE owner=? AND id NOT IN (SELECT value FROM json_each(?))').run(owner, JSON.stringify(ids));
     const handoff = commit.handoff;
-    if (handoff && !this.deleted(handoff.target) && !this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(owner)) {
+    if (handoff && !this.deleted(handoff.target) && !this.blockedTarget(handoff.target) && !this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(owner)) {
       const grant = this.sql('INSERT OR REPLACE INTO grants VALUES(?,?,?,?)');
       for (const n of handoff.notices) {
-        if (n.resultId) grant.run(handoff.target, owner, n.resultId, 'results');
+        if (n.resultId) {
+          // 同批新结果已写入；拒写后重试也必须重新检查，不能将消失的占位行当成普通正文。
+          if (!this.hasResult(owner, n.resultId, n.conversationId, proof)) throw new Error('旧委派结果不可读或归属已变更');
+          grant.run(handoff.target, owner, n.resultId, 'results');
+        } else {
+          // 会话授权可能来自另一条通知。旧通知另存精确签收凭证，不授予结果读取权限。
+          grant.run(handoff.target, owner, JSON.stringify([n.conversationId, n.toolUseId]), 'legacy-notice');
+        }
         grant.run(handoff.target, owner, n.conversationId, 'conversations');
       }
-    }
+    } else if (proof) throw new Error('旧委派授权已阻断');
   }
 
   read(owner: string): PersistedJobs | null {

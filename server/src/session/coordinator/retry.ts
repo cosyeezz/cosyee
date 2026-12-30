@@ -302,7 +302,8 @@ export class Retry {
       }
       cwdOf.set(id, cwd);
       if (!this.idle(id, restored)) return busy;
-      const config = sessionStore.configOf(id) ?? this.p.fallback(id);
+      const config = sessionStore.configOf(id) ?? await this.p.resolveConfig?.(id, cwd) ?? this.p.fallback(id);
+      if (!this.idle(id, restored)) return busy;
       const aligned = this.actions.align(id, config);
       if (!bound() || paused() || !permit() || !stops.isCurrent(id, expected)) return changed;
       const owner = runner = this.p.acquire(id, cwd, aligned);
