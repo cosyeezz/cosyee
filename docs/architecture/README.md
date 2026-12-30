@@ -17,7 +17,7 @@
 | 第四至第七阶段怎么做、谁做、怎么验收 | [实施方案](stage4-7-plan.md) |
 | Usage 独立离线开发 | [可复制启动提示词](usage-development-prompt.md) |
 | 健康中心、异常提醒、AI 诊断 | [可观测性](observability.md) |
-| 原生与隔离两种网络模式、账号出口、回退保证 | [网络模式与隔离出口](network-isolation.md)（2026-12-23 定） |
+| 账号管理、多虚拟机、拓扑、目录映射、休眠与强制操作 | [多虚拟机与账号管理](network-isolation.md#多虚拟机与账号管理)（2026-12-30 整改目标） · [账号位置与出口规则](network-isolation.md#账号位置与出口规则) · [回退保证](network-isolation.md#回退保证) |
 | v2 目标架构总图 | [可编辑 SVG](cosyee-engine-target-v2.svg) · [高清 PNG](cosyee-engine-target-v2.png) |
 | v2 上下文更新与主子协作 | [可编辑 SVG](cosyee-engine-target-v2-flow.svg) · [高清 PNG](cosyee-engine-target-v2-flow.png) |
 | [旧后台整理（已取代）](context-fork.md) · [主会话提示词](notes-prompts.md#主会话) | [可编辑 SVG](cosyee-engine-target-v2-fork.svg) · [高清 PNG](cosyee-engine-target-v2-fork.png) |
