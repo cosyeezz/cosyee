@@ -27,14 +27,15 @@ if (!fs.existsSync(path.join(webDist, 'index.html'))) {
   console.error('缺少 web/dist：先运行 npm run build -w web');
   process.exit(1);
 }
-// 包跨平台通用，在哪个系统上打包都要带上；缺了它，Windows 上的会话启动不了
-if (!fs.existsSync(securePipe)) {
+// 客户端用独立暂存目录打本机包；默认打通用包，发版显式覆盖本机选项。
+const localOnly = process.env.COSYEE_BUNDLE_UNIVERSAL !== '1' && (!!outOverride || process.env.COSYEE_BUNDLE_LOCAL === '1');
+const includeWindows = process.platform === 'win32' || !localOnly;
+if (includeWindows && !fs.existsSync(securePipe)) {
   console.error('缺少 secure-pipe.node：先在 Windows 上运行 node server/scripts/build-acp-pipe.mjs');
   process.exit(1);
 }
 
 const { tsImport } = await import('tsx/esm/api');
-const { packageWindowsNative } = await tsImport('./windowsNative.ts', import.meta.url);
 const { buildHost } = await tsImport(pathToFileURL(path.join(repo, 'engine-host', 'build.ts')).href, import.meta.url);
 const version = process.env.COSYEE_VERSION || JSON.parse(fs.readFileSync(path.join(serverRoot, 'package.json'), 'utf8')).version || '0.0.0';
 
@@ -60,9 +61,12 @@ await build({
   define: { __COSYEE_VERSION__: JSON.stringify(version) },
   logLevel: 'info',
 });
-await packageWindowsNative(out);
+if (includeWindows) {
+  const { packageWindowsNative } = await tsImport('./windowsNative.ts', import.meta.url);
+  await packageWindowsNative(out);
+  fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
+}
 await buildHost(path.join(out, 'engine-host'));
-fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(out, 'cosyee-2fa-decrypt.mjs'));

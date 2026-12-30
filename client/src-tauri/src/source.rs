@@ -389,6 +389,46 @@ pub struct SourceInfo {
     pub origin_mismatch: bool,
 }
 
+impl SourceInfo {
+    pub fn built_for(&self, branch: &str) -> bool {
+        self.built && self.branch.as_deref() == Some(branch)
+    }
+}
+
+fn verify_git(dir: &Path, branch: &str, target: &str) -> Result<(), String> {
+    if git_query(dir, &["symbolic-ref", "-q", "HEAD"]) != Some(format!("refs/heads/{branch}"))
+        || git_query(dir, &["rev-parse", "--verify", "HEAD"]).as_deref() != Some(target)
+    {
+        return Err(format!("源码分支或提交已变化，期望 {branch} @ {target}，请重新编译"));
+    }
+    if is_dirty(dir)? {
+        return Err(DIRTY.into());
+    }
+    Ok(())
+}
+
+pub fn downloaded_target(cfg: &SourceConfig) -> Result<Option<String>, String> {
+    let dir = Path::new(&cfg.path);
+    let commit = if dir.join(".git").exists() {
+        git_query(dir, &["rev-parse", "--verify", &format!("refs/remotes/origin/{}^{{commit}}", cfg.branch)])
+    } else {
+        archive_meta(dir).and_then(|m| m.commit)
+    };
+    commit.map(Some).ok_or_else(|| "无法验证下载的分支提交".into())
+}
+
+pub fn verify_target(cfg: &SourceConfig, target: Option<&str>) -> Result<(), String> {
+    let dir = Path::new(&cfg.path);
+    if dir.join(".git").exists() {
+        return verify_git(dir, &cfg.branch, target.ok_or("缺少目标提交")?);
+    }
+    match (archive_meta(dir), target) {
+        (Some(meta), Some(sha)) if meta.branch == cfg.branch && meta.commit.as_deref() == Some(sha) => Ok(()),
+        (None, None) => Ok(()), // 手工目录只允许手动编译
+        _ => Err("无法核实源码包分支与提交，请重新编译".into()),
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 struct ArchiveMeta {
     repo: String,
@@ -434,6 +474,50 @@ pub struct BuildRecord {
     pub commit: Option<String>,
     /// 编译出的 server.mjs 的修改时间（毫秒），用来认出「现在这个文件是不是那次编译的」
     pub mtime: Option<u64>,
+    active: Option<BuildProof>,
+    staged: Option<BuildProof>,
+}
+
+/// 保存在客户端目录，不从待运行包里读取来源。跨 /build-staged 和 /restart-staged 保留。
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BuildProof {
+    branch: Option<String>,
+    commit: Option<String>,
+    digest: String,
+}
+
+fn entry_digest(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法打开编译入口：{e}"))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("无法校验编译入口：{e}"))?;
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+impl BuildProof {
+    pub fn verify(&self, cfg: &SourceConfig, entry: &Path) -> Result<(), String> {
+        // 手工目录允许产出 .next，但空来源（含旧记录）绝不是切换或启动凭据。
+        let target = self.commit.as_deref()
+            .filter(|sha| matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("无法验证指定分支的提交，手工源码只允许编译，不可切换或启动")?;
+        if self.branch.as_ref() != Some(&cfg.branch) || entry_digest(entry)? != self.digest {
+            return Err("构建分支或入口已变化，请重新编译".into());
+        }
+        verify_target(cfg, Some(target))
+    }
+}
+
+pub fn staged_proof(cfg: &SourceConfig) -> Result<BuildProof, String> {
+    let dir = Path::new(&cfg.path);
+    let proof = build_record(&config::cosyee_home(), dir).and_then(|r| r.staged).ok_or("缺少暂存构建记录，请重新编译")?;
+    proof.verify(cfg, &staged_entry(dir))?;
+    Ok(proof)
+}
+
+pub fn verify_active(cfg: &SourceConfig) -> Result<(), String> {
+    let dir = Path::new(&cfg.path);
+    let proof = build_record(&config::cosyee_home(), dir).and_then(|r| r.active)
+        .ok_or("缺少已验证的分支构建，请重新编译")?;
+    proof.verify(cfg, &server_entry(dir))
 }
 
 fn record_key(src: &Path) -> String {
@@ -469,34 +553,25 @@ fn mtime_ms(path: &Path) -> Option<u64> {
     Some(t.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-/// 编译结果在且不旧于当前提交。现在的文件就是记录里那次编译的产物时按提交号判断
-/// （拉到一个提交时间早于编译时间的版本也能认出过期），否则（手工编译的）比较时间。
-fn is_built(entry_mtime: Option<u64>, head: Option<&str>, head_time: Option<u64>, record: Option<&BuildRecord>) -> bool {
+/// 切到较旧的提交时文件时间不能证明构建归属，必须同时匹配记录和完整提交号。
+fn is_built(entry_mtime: Option<u64>, head: Option<&str>, record: Option<&BuildRecord>) -> bool {
     let Some(mtime) = entry_mtime else { return false };
-    if let (Some(r), Some(head)) = (record, head) {
-        if r.mtime == Some(mtime) {
-            if let Some(built) = r.commit.as_deref() {
-                return built == head;
-            }
-        }
-    }
-    head_time.is_none_or(|t| mtime / 1000 >= t)
+    let Some(head) = head else { return true };
+    record.is_some_and(|r| r.mtime == Some(mtime) && r.commit.as_deref() == Some(head))
 }
 
 struct Head {
     full: String,
     short: String,
-    time: u64,
     subject: String,
 }
 
 fn git_head(dir: &Path) -> Option<Head> {
-    let out = git_query(dir, &["log", "-1", "--format=%H%x00%h%x00%ct%x00%s"])?;
-    let mut it = out.splitn(4, '\0');
+    let out = git_query(dir, &["log", "-1", "--format=%H%x00%h%x00%s"])?;
+    let mut it = out.splitn(3, '\0');
     Some(Head {
         full: it.next()?.to_string(),
         short: it.next()?.to_string(),
-        time: it.next()?.parse().ok()?,
         subject: it.next().unwrap_or("").to_string(),
     })
 }
@@ -512,7 +587,6 @@ pub fn inspect_at(home: &Path, path: &str, repo: &str) -> SourceInfo {
     info.is_repo = is_cosyee_repo(dir);
     info.is_git = dir.join(".git").exists();
     let mut head_full = None;
-    let mut head_time = None;
     if info.is_git {
         info.origin = git_query(dir, &["remote", "get-url", "origin"]).filter(|s| !s.is_empty());
         info.branch = git_query(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).filter(|s| !s.is_empty());
@@ -520,7 +594,6 @@ pub fn inspect_at(home: &Path, path: &str, repo: &str) -> SourceInfo {
             info.commit = Some(h.short);
             info.subject = Some(h.subject);
             head_full = Some(h.full);
-            head_time = Some(h.time);
         }
         info.dirty = is_dirty(dir).unwrap_or(false);
         info.origin_mismatch = info.origin.as_deref().map(normalize_repo) != Some(normalize_repo(repo));
@@ -529,13 +602,12 @@ pub fn inspect_at(home: &Path, path: &str, repo: &str) -> SourceInfo {
         info.commit = meta.commit.as_deref().map(short);
         head_full = meta.commit;
     }
-    info.built = info.is_repo
-        && is_built(
-            mtime_ms(&server_entry(dir)),
-            head_full.as_deref(),
-            head_time,
-            build_record(home, dir).as_ref(),
-        );
+    let record = build_record(home, dir);
+    info.built = info.is_repo && !info.dirty
+        && (!info.is_git || head_full.is_some())
+        && (info.branch.is_none() || record.as_ref().and_then(|r| r.active.as_ref())
+            .is_some_and(|p| p.branch == info.branch && p.commit == head_full && p.commit.is_some()))
+        && is_built(mtime_ms(&server_entry(dir)), head_full.as_deref(), record.as_ref());
     info
 }
 
@@ -686,19 +758,32 @@ pub struct Remote {
     pub subject: Option<String>,
 }
 
-fn fetch(dir: &Path, branch: &str) -> Result<(), String> {
+// /check 和启动可以并发。只写任务私有引用，不读写 FETCH_HEAD 或远端跟踪分支。
+fn fetch(dir: &Path, branch: &str) -> Result<String, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let reference = format!("refs/cosyee/fetch/{}-{now}-{id}", std::process::id());
     let mut c = git_net(Some(dir));
-    c.args(["fetch", "origin", branch]);
-    let out = capture(c, FETCH_TIMEOUT).map_err(|e| format!("获取远端更新失败：{e}"))?;
-    if out.success {
-        Ok(())
-    } else {
-        Err(format!("获取远端更新失败：{}", out.error_text()))
-    }
+    c.args(["fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", "--refmap=", "origin"])
+        .arg(format!("refs/heads/{branch}:{reference}"));
+    let result = capture(c, FETCH_TIMEOUT).and_then(|out| {
+        if !out.success {
+            return Err(out.error_text());
+        }
+        git_query(dir, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")])
+            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(|| "无法确定远端分支提交".to_string())
+    });
+    let removed = git_query(dir, &["update-ref", "-d", &reference]);
+    let sha = result.map_err(|e| format!("获取远端更新失败：{e}"))?;
+    removed.ok_or("无法清理临时 Git 引用")?;
+    Ok(sha)
 }
 
-fn behind_count(dir: &Path) -> Result<u64, String> {
-    git_query(dir, &["rev-list", "--count", "HEAD..FETCH_HEAD"])
+fn behind_count(dir: &Path, target: &str) -> Result<u64, String> {
+    git_query(dir, &["rev-list", "--count", &format!("HEAD..{target}")])
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| "无法比较本地和远端版本".into())
 }
@@ -714,16 +799,16 @@ pub fn check(cfg: &SourceConfig) -> Result<Remote, String> {
             return Err("需要先安装 git 才能检查这个目录的更新".into());
         }
         let current = git_head(dir).map(|h| h.short);
-        fetch(dir, &cfg.branch)?;
-        let behind = behind_count(dir)?;
+        let target = fetch(dir, &cfg.branch)?;
+        let behind = behind_count(dir, &target)?;
         let other_branch =
             git_query(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).as_deref() != Some(cfg.branch.as_str());
         return Ok(Remote {
-            latest: git_query(dir, &["rev-parse", "--short", "FETCH_HEAD"]),
+            latest: git_query(dir, &["rev-parse", "--short", &target]),
             current,
             update_available: behind > 0 || other_branch,
             behind: Some(behind),
-            subject: git_query(dir, &["log", "-1", "--format=%s", "FETCH_HEAD"]),
+            subject: git_query(dir, &["log", "-1", "--format=%s", &target]),
         });
     }
     // 压缩包源码：问 GitHub 这个分支最新的提交
@@ -747,53 +832,56 @@ pub fn check(cfg: &SourceConfig) -> Result<Remote, String> {
 }
 
 /// 把已下载的源码更新到分支最新
-pub fn update(cfg: &SourceConfig, log: Log) -> Result<(), String> {
+pub fn update(cfg: &SourceConfig, log: Log) -> Result<Option<String>, String> {
     validate_branch(&cfg.branch)?;
     let dir = Path::new(&cfg.path);
     if dir.join(".git").exists() {
-        update_git(dir, &cfg.branch, log)
+        update_git(dir, &cfg.branch, log).map(Some)
     } else if archive_meta(dir).is_some() {
-        update_archive(cfg, dir, log)
+        update_archive(cfg, dir, log)?;
+        downloaded_target(cfg)
     } else {
-        log("这个目录不是 git 仓库，也不是客户端下载的源码包，跳过拉取，直接编译现有源码".into());
-        Ok(())
+        log("手工源码目录：无法验证指定分支，仅编译本地文件".into());
+        Ok(None)
     }
 }
 
 const DIRTY: &str = "源码目录有未提交的改动，无法更新：先提交或撤销改动后再试";
 
-fn update_git(dir: &Path, branch: &str, log: Log) -> Result<(), String> {
+fn update_git(dir: &Path, branch: &str, log: Log) -> Result<String, String> {
     if git_version().is_none() {
         return Err("需要先安装 git 才能更新这个目录".into());
     }
     log(format!("> git fetch origin {branch}"));
-    fetch(dir, branch)?;
-    if git_query(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).as_deref() != Some(branch) {
-        if is_dirty(dir)? {
-            return Err(DIRTY.into());
+    let target = fetch(dir, branch)?;
+    if is_dirty(dir)? {
+        return Err(DIRTY.into());
+    }
+    let local = git_query(dir, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]);
+    if let Some(tip) = &local {
+        if tip != &target && git_query(dir, &["merge-base", "--is-ancestor", tip, &target]).is_none() {
+            return Err(format!("本地分支 {branch} 领先或与远端分叉，无法快进，请手动处理"));
         }
+    }
+    if git_query(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).as_deref() != Some(branch) {
         let mut c = git_base(Some(dir));
-        if git_query(dir, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_some() {
-            c.args(["checkout", branch]);
+        if local.is_some() {
+            c.args(["checkout", "--no-overwrite-ignore", branch, "--"]);
         } else {
-            // fetch 之后 FETCH_HEAD 就是这个分支的最新提交（不依赖仓库的 refspec 配置）
-            c.args(["checkout", "-b", branch, "FETCH_HEAD"]);
+            c.args(["checkout", "--no-overwrite-ignore", "-b", branch, &target]);
         }
         log(format!("> git checkout {branch}"));
         run_logged(c, "切换分支", QUERY_TIMEOUT * 6, log)?;
     }
-    if behind_count(dir)? == 0 {
-        log("源码已是最新".into());
-        return Ok(());
+    if let Some(tip) = local.as_deref().filter(|tip| *tip != target) {
+        verify_git(dir, branch, tip)?;
+        log(format!("> git merge --ff-only {target}"));
+        let mut c = git_base(Some(dir));
+        c.args(["merge", "--ff-only", "--no-overwrite-ignore", &target]);
+        run_logged(c, "快进到目标提交", TRANSFER_TIMEOUT, log)?;
     }
-    if is_dirty(dir)? {
-        return Err(DIRTY.into());
-    }
-    log(format!("> git pull --ff-only origin {branch}"));
-    let mut c = git_net(Some(dir));
-    c.args(["pull", "--ff-only", "origin", branch]);
-    run_logged(c, "拉取更新（git pull --ff-only）", TRANSFER_TIMEOUT, log)
-        .map_err(|e| format!("{e}（本地分支和远端分叉时需要手动处理）"))
+    verify_git(dir, branch, &target)?;
+    Ok(target)
 }
 
 /// 压缩包源码整个换新；旧目录改名为 `<目录>.bak` 留一份（里面可能有手改过的文件）
@@ -903,7 +991,11 @@ pub(crate) fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// 在独立暂存目录（cosyee-server.next）里跑 `npm run pack:server`，不碰正在运行的 dist。
-pub fn pack_staged(dir: &Path, log: Log) -> Result<(), String> {
+pub fn pack_staged(cfg: &SourceConfig, target: Option<String>, log: Log) -> Result<(), String> {
+    let dir = Path::new(&cfg.path);
+    verify_target(cfg, target.as_deref())?;
+    let home = config::cosyee_home();
+    save_record(&home, dir, |r| r.staged = None)?;
     let next = staged_dir(dir);
     if next.exists() {
         std::fs::remove_dir_all(&next).map_err(|e| format!("无法清理旧的暂存目录 {}：{e}", next.display()))?;
@@ -920,7 +1012,13 @@ pub fn pack_staged(dir: &Path, log: Log) -> Result<(), String> {
         let _ = std::fs::remove_dir_all(&next);
         return Err("编译结束了，但没有生成 server.mjs".into());
     }
-    Ok(())
+    let proof = BuildProof {
+        branch: target.as_ref().map(|_| cfg.branch.clone()),
+        commit: target,
+        digest: entry_digest(&staged_entry(dir))?,
+    };
+    verify_target(cfg, proof.commit.as_deref())?;
+    save_record(&home, dir, |r| r.staged = Some(proof))
 }
 
 fn is_transient_fs_err(e: &std::io::Error) -> bool {
@@ -995,7 +1093,14 @@ pub fn rollback_staged(dir: &Path) -> Result<bool, String> {
     }
 }
 
-fn commit_staged_at(home: &Path, dir: &Path) -> Result<(), String> {
+fn commit_staged_at(home: &Path, dir: &Path, proof: BuildProof) -> Result<(), String> {
+    let mtime = mtime_ms(&server_entry(dir)).ok_or("无法读取编译入口时间")?;
+    save_record(home, dir, |r| {
+        r.commit = proof.commit.clone();
+        r.mtime = Some(mtime);
+        r.active = Some(proof);
+        r.staged = None;
+    })?;
     let prev = prev_dir(dir);
     if prev.exists() {
         let _ = std::fs::remove_dir_all(&prev);
@@ -1004,21 +1109,14 @@ fn commit_staged_at(home: &Path, dir: &Path) -> Result<(), String> {
     if failed.exists() {
         let _ = std::fs::remove_dir_all(&failed);
     }
-    let commit = if dir.join(".git").exists() {
-        git_head(dir).map(|h| h.full)
-    } else {
-        archive_meta(dir).and_then(|m| m.commit)
-    };
-    let mtime = mtime_ms(&server_entry(dir));
-    save_record(home, dir, |r| {
-        r.commit = commit;
-        r.mtime = mtime;
-    })
+    Ok(())
 }
 
-/// 删 prev，记录编译产物对应的 commit 和 mtime。
-pub fn commit_staged(dir: &Path) -> Result<(), String> {
-    commit_staged_at(&config::cosyee_home(), dir)
+/// 使用编译前锁定的提交，不把交接时碰巧在 HEAD 上的提交写进记录。
+pub fn commit_staged(cfg: &SourceConfig, proof: BuildProof) -> Result<(), String> {
+    let dir = Path::new(&cfg.path);
+    proof.verify(cfg, &server_entry(dir))?;
+    commit_staged_at(&config::cosyee_home(), dir, proof)
 }
 
 /// git remote set-url origin（没有 origin 就添加）
@@ -1192,16 +1290,18 @@ mod tests {
     }
 
     #[test]
-    fn built_uses_record_for_our_build_and_time_otherwise() {
-        let rec = BuildRecord { lock_hash: None, commit: Some("aaa".into()), mtime: Some(5_000_000) };
-        assert!(!is_built(None, Some("aaa"), Some(1), Some(&rec)));
-        // 文件是记录里那次编译的：只看提交号，提交时间再早也算过期
-        assert!(is_built(Some(5_000_000), Some("aaa"), Some(9_999_999), Some(&rec)));
-        assert!(!is_built(Some(5_000_000), Some("bbb"), Some(1), Some(&rec)));
-        // 之后手工又编译过：按时间
-        assert!(is_built(Some(8_000_000), Some("bbb"), Some(7_000), Some(&rec)));
-        assert!(!is_built(Some(6_000_000), Some("bbb"), Some(7_000), Some(&rec)));
-        assert!(is_built(Some(1), None, None, None));
+    fn built_requires_matching_branch_commit_and_entry() {
+        let info = SourceInfo { branch: Some("main".into()), built: true, ..Default::default() };
+        assert!(info.built_for("main"));
+        assert!(!info.built_for("test"));
+        assert!(!SourceInfo { branch: None, ..info }.built_for("main"));
+        let rec = BuildRecord { commit: Some("aaa".into()), mtime: Some(5_000_000), ..Default::default() };
+        assert!(!is_built(None, Some("aaa"), Some(&rec)));
+        assert!(is_built(rec.mtime, Some("aaa"), Some(&rec)));
+        assert!(!is_built(rec.mtime, Some("bbb"), Some(&rec)));
+        assert!(!is_built(Some(8_000_000), Some("aaa"), Some(&rec)));
+        assert!(!is_built(rec.mtime, Some("aaa"), None));
+        assert!(is_built(Some(1), None, None));
     }
 
     #[test]
@@ -1254,7 +1354,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(prev_dir(&src).join("server.mjs")).unwrap(), "v1");
         assert!(!staged_dir(&src).exists());
 
-        commit_staged_at(&home, &src).unwrap();
+        let proof = BuildProof { branch: None, commit: None, digest: entry_digest(&server_entry(&src)).unwrap() };
+        commit_staged_at(&home, &src, proof).unwrap();
         assert!(!prev_dir(&src).exists());
         let rec = build_record(&home, &src).unwrap();
         assert_eq!(rec.mtime, mtime_ms(&server_entry(&src)));

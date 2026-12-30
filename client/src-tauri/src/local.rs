@@ -389,7 +389,7 @@ pub async fn local_install() -> Result<String, String> {
         begin_job(install_kind(&cfg));
         finish_job(match cfg.mode {
             Mode::Package => install_inner(prepare_package()),
-            Mode::Source => fetch_source(&cfg).and_then(|()| compile(&cfg)).map(|()| {
+            Mode::Source => compile(&cfg).map(|()| {
                 source_label(source::inspect(&cfg.source.path, &cfg.source.repo).commit.as_deref())
             }),
         })
@@ -537,6 +537,9 @@ fn start_inner(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
     if running() {
         return Ok(());
     }
+    if cfg.mode == Mode::Source {
+        source::verify_active(&cfg.source)?;
+    }
     start_entry(&configured_entry(cfg)?, tailnet)
 }
 
@@ -657,38 +660,54 @@ fn stop_inner() -> Result<(), String> {
 
 // ───────────── 源码模式的编排，以及管理接口用的启动 / 停止 / 安装 ─────────────
 
-/// 源码模式启动前：没下载报错，返回是否需要先编译
+/// 未下载或没有目标分支的可用构建时，启动任务先拉取并编译。
 fn needs_build(cfg: &HostConfig) -> Result<bool, String> {
     let info = source::inspect(&cfg.source.path, &cfg.source.repo);
-    if !info.is_repo {
-        return Err("还没下载源码，先点安装".into());
+    if !info.exists || info.empty {
+        return Ok(true);
     }
-    Ok(!info.built)
+    if !info.is_repo {
+        return Err("目录不为空且不是 Cosyee 源码：换一个目录".into());
+    }
+    if !info.is_git && info.branch.is_none() {
+        return Err("手工源码目录无法验证指定分支，请使用编译或选择 Git 源码目录".into());
+    }
+    Ok(!info.built_for(&cfg.source.branch))
 }
 
-/// 装依赖 → 暂存打包 → 切换并提交（服务未运行时使用）
+/// 手工编译只写暂存目录，不替换当前版本；启动路径仍须通过来源校验。
 fn compile(cfg: &HostConfig) -> Result<(), String> {
+    match build_staged(cfg)? {
+        BuildKind::Manual => Ok(()),
+        BuildKind::Branch => switch_compiled(cfg),
+    }
+}
+
+fn switch_compiled(cfg: &HostConfig) -> Result<(), String> {
     let dir = Path::new(&cfg.source.path);
-    set_step("正在安装依赖");
-    source::install_deps(dir, &log_line)?;
-    set_step("正在编译");
-    source::pack_staged(dir, &log_line)?;
+    let proof = source::staged_proof(&cfg.source)?;
     source::swap_staged(dir)?;
-    source::commit_staged(dir)
+    if let Err(e) = source::commit_staged(&cfg.source, proof) {
+        source::rollback_staged(dir).map_err(|r| format!("{e}；回退失败：{r}"))?;
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn compile_and_start(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
-    compile(cfg)?;
+    build_staged(cfg)?;
+    switch_compiled(cfg)?;
     set_step("正在启动服务");
     start_inner(cfg, tailnet)
 }
 
 /// 目录不存在或是空的就下载，已经是 Cosyee 源码就拉取最新
-fn fetch_source(cfg: &HostConfig) -> Result<(), String> {
+fn fetch_source(cfg: &HostConfig) -> Result<Option<String>, String> {
     let info = source::inspect(&cfg.source.path, &cfg.source.repo);
-    if !info.exists || info.empty {
+    let target = if !info.exists || info.empty {
         set_step("正在下载源码");
         source::download(&cfg.source, &log_line)?;
+        source::downloaded_target(&cfg.source)?
     } else if !info.is_repo {
         return Err("目录不为空且不是 Cosyee 源码：换一个目录".into());
     } else {
@@ -699,12 +718,13 @@ fn fetch_source(cfg: &HostConfig) -> Result<(), String> {
                 info.origin.as_deref().unwrap_or("（没有）")
             ));
         }
-        source::update(&cfg.source, &log_line)?;
-    }
+        source::update(&cfg.source, &log_line)?
+    };
     if !source::is_cosyee_repo(Path::new(&cfg.source.path)) {
         return Err("下载的内容不是 Cosyee 源码，检查仓库地址和分支".into());
     }
-    Ok(())
+    source::verify_target(&cfg.source, target.as_deref())?;
+    Ok(target)
 }
 
 fn install_kind(cfg: &HostConfig) -> &'static str {
@@ -814,21 +834,34 @@ fn install_package(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
     }
 }
 
+enum BuildKind {
+    Manual,
+    Branch,
+}
+
 /// 拉取源码 → 装依赖 → 暂存编译（不碰正在运行的 dist，也不停服务）
-fn build_staged(cfg: &HostConfig) -> Result<(), String> {
-    fetch_source(cfg)?;
+fn build_staged(cfg: &HostConfig) -> Result<BuildKind, String> {
+    let target = fetch_source(cfg)?;
     let dir = Path::new(&cfg.source.path);
     set_step("正在安装依赖");
     source::install_deps(dir, &log_line)?;
     set_step("正在编译");
-    source::pack_staged(dir, &log_line)
+    let manual = target.is_none();
+    source::pack_staged(&cfg.source, target, &log_line)?;
+    if manual {
+        log(format!("手工源码已编译到 {}，无法验证指定分支，不切换或重启服务", source::staged_dir(dir).display()));
+        Ok(BuildKind::Manual)
+    } else {
+        Ok(BuildKind::Branch)
+    }
 }
 
 /// 切换暂存的新版本并按需启动；切换或启动失败时自动回退/按原版本（或安装包入口）重新启动。
-fn activate_staged_with(
+fn activate_verified(
     dir: &Path,
     should_start: bool,
     fallback_entry: Option<PathBuf>,
+    verify: impl FnOnce(&Path) -> Result<(), String>,
     mut start_fn: impl FnMut(&Path) -> Result<(), String>,
     commit_fn: impl FnOnce(&Path) -> Result<(), String>,
     log_fn: &dyn Fn(String),
@@ -861,7 +894,7 @@ fn activate_staged_with(
         return commit_fn(dir);
     }
     let new_entry = source::server_entry(dir);
-    match start_fn(&new_entry) {
+    match verify(&new_entry).and_then(|()| start_fn(&new_entry)) {
         Ok(()) => commit_fn(dir),
         Err(start_err) => {
             log_fn(format!("新版本启动失败：{start_err}"));
@@ -896,6 +929,7 @@ fn restart_staged(cfg: &HostConfig, tailnet: bool, start_if_stopped: bool) -> Re
     if !source::has_staged(dir) {
         return Err("没有已编译的新版本可供切换（先执行编译）".into());
     }
+    let proof = source::staged_proof(&cfg.source)?;
     let was_running = running();
     if was_running {
         set_step("正在停止服务");
@@ -904,12 +938,14 @@ fn restart_staged(cfg: &HostConfig, tailnet: bool, start_if_stopped: bool) -> Re
     let should_start = was_running || start_if_stopped;
     set_step(if should_start { "正在切换并启动服务" } else { "正在切换版本" });
     let fallback = configured_entry(&HostConfig { mode: Mode::Package, ..cfg.clone() }).ok();
-    activate_staged_with(
+    let check = proof.clone();
+    activate_verified(
         dir,
         should_start,
         fallback,
+        |entry| check.verify(&cfg.source, entry),
         |entry| start_entry(entry, tailnet),
-        source::commit_staged,
+        |_| source::commit_staged(&cfg.source, proof),
         &log_line,
     )
 }
@@ -917,8 +953,10 @@ fn restart_staged(cfg: &HostConfig, tailnet: bool, start_if_stopped: bool) -> Re
 /// 下载 / 拉取 → 装依赖 → 暂存编译（服务照常运行）→ 停服务 → 切换 → 原来在跑就启动（失败自动回退上一版）。
 /// 原来没在跑：只 swap + commit，不启动。
 fn install_source(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
-    build_staged(cfg)?;
-    restart_staged(cfg, tailnet, false)
+    match build_staged(cfg)? {
+        BuildKind::Manual => Ok(()),
+        BuildKind::Branch => restart_staged(cfg, tailnet, false),
+    }
 }
 
 #[derive(Debug)]
@@ -983,7 +1021,7 @@ pub(crate) fn request_build_staged() -> Result<(), OpError> {
     if cfg.mode != Mode::Source {
         return Err(OpError::Conflict("当前不是源码模式".into()));
     }
-    spawn_job("build-staged", guard, move || build_staged(&cfg));
+    spawn_job("build-staged", guard, move || build_staged(&cfg).map(|_| ()));
     Ok(())
 }
 
@@ -2035,6 +2073,17 @@ pub fn spawn_auto_update() {
 mod tests {
     use super::*;
 
+    fn activate_staged_with(
+        dir: &Path,
+        should_start: bool,
+        fallback: Option<PathBuf>,
+        start: impl FnMut(&Path) -> Result<(), String>,
+        commit: impl FnOnce(&Path) -> Result<(), String>,
+        log: &dyn Fn(String),
+    ) -> Result<(), String> {
+        activate_verified(dir, should_start, fallback, |_| Ok(()), start, commit, log)
+    }
+
     #[test]
     fn parse_standard_http11_json() {
         let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
@@ -2239,8 +2288,8 @@ mod tests {
             result.unwrap_or_else(|e| panic!("{name}失败：{e}"));
         };
         assert_eq!(install_kind(&cfg), "clone");
-        assert!(needs_build(&cfg).is_err(), "没下载时不能启动");
-        timed("下载", &fetch_source);
+        assert_eq!(needs_build(&cfg), Ok(true), "没下载时启动先下载并编译");
+        timed("下载", &|cfg| fetch_source(cfg).map(|_| ()));
         let info = source::inspect(&cfg.source.path, &cfg.source.repo);
         println!("{info:?}");
         assert!(info.is_repo && info.is_git && !info.built && !info.dirty && !info.origin_mismatch);
@@ -2250,7 +2299,7 @@ mod tests {
         assert!(configured_entry(&cfg).unwrap().is_file());
         println!("检查更新: {:?}", check_update(&cfg));
         assert_eq!(install_kind(&cfg), "update");
-        timed("再次拉取", &fetch_source);
+        timed("再次拉取", &|cfg| fetch_source(cfg).map(|_| ()));
         timed("再次编译", &compile);
         assert!(log_since(0).0.iter().any(|l| l.contains("跳过 npm install")));
         let after = source::inspect(&cfg.source.path, &cfg.source.repo);

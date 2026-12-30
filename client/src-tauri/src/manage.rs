@@ -180,6 +180,13 @@ fn cached_source_info(src: &SourceConfig) -> source::SourceInfo {
     info
 }
 
+fn inspect_target(path: &str) -> source::SourceInfo {
+    let src = config::load().source;
+    let mut info = source::inspect(path, &src.repo);
+    info.built = info.built_for(&src.branch);
+    info
+}
+
 pub fn status(daemon: bool) -> Status {
     let cfg = config::load();
     // 先读任务状态再查其它：看到任务结束时，后面查到的一定是结束后的状态
@@ -197,7 +204,12 @@ pub fn status(daemon: bool) -> Status {
             git.join().ok().flatten(),
         )
     });
-    let source_info = (cfg.mode == Mode::Source).then(|| cached_source_info(&cfg.source));
+    let source_info = (cfg.mode == Mode::Source).then(|| {
+        // 缓存按目录和仓库复用，目标分支每次按当前配置判断。
+        let mut info = cached_source_info(&cfg.source);
+        info.built = info.built_for(&cfg.source.branch);
+        info
+    });
     let installed = match cfg.mode {
         Mode::Package => root.as_deref().and_then(local::installed_version),
         Mode::Source => source_info
@@ -574,7 +586,7 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
         }
         Route::FsList { path } => to_value(fsbrowse::list(&path)?),
         Route::FsMkdir => Ok(json!({ "path": fsbrowse::mkdir(&required_str(body, "path")?)? })),
-        Route::Inspect => to_value(source::inspect(&absolute_path(body)?, &config::load().source.repo)),
+        Route::Inspect => to_value(inspect_target(&absolute_path(body)?)),
         Route::SetOrigin => {
             let path = absolute_path(body)?;
             let repo = required_str(body, "repo")?;
@@ -582,7 +594,7 @@ fn handle(route: Route, body: &Value, ctx: Ctx) -> Result<Value, ApiErr> {
             let _guard = local::take_busy().map_err(ApiErr::busy)?;
             source::set_origin(&path, &repo).map_err(ApiErr::conflict)?;
             invalidate_source_info();
-            to_value(source::inspect(&path, &config::load().source.repo))
+            to_value(inspect_target(&path))
         }
         Route::GhStatus => to_value(gh::status()),
         Route::GhLogin => to_value(gh::login_start().map_err(gh_error)?),
