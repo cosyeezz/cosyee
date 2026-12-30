@@ -62,6 +62,9 @@ export class AgySession extends Session {
   private hostCompact?: { progressBytes: number; rotating?: boolean };
   private watcher?: () => void;
   private lastUsageUsed: number | null = null;
+  private priorUsageUsed?: number;
+  private usageWindow?: number;
+  private compactSamples = new Set<number>();
   /** 占用突然减半，但可能只是摘要请求自身的小用量，等下一次请求再定 */
   private drop?: { before: number; used: number; size: number | null };
   private tasks?: AgyTasks;
@@ -120,8 +123,7 @@ export class AgySession extends Session {
   protected override bind(id: string) {
     if (!id || (this.spec.native && id !== this.spec.native.id)) throw fault('SESSION_NOT_FOUND', '原生会话标识不匹配');
     const old = this.native?.id;
-    this.lastUsageUsed = null;
-    this.drop = undefined;
+    this.resetObservation();
     this.native = this.nativeRef(id, this.pendingSummary);
     this.onNative?.(old, id);
     this.emit({ kind: 'native', data: this.native });
@@ -324,6 +326,7 @@ export class AgySession extends Session {
     const modelChanged = nextModel !== this.model;
     this.model = nextModel;
     if (modelChanged) {
+      this.resetObservation();
       this.lastWindow = null;
       this.compactAt = undefined;
       if (!force) {
@@ -399,6 +402,7 @@ export class AgySession extends Session {
     clearTimeout(this.idle);
     clearTimeout(this.spontaneousIdle);
     this.spontaneous = false;
+    this.compactSamples.clear();
     this.begin(t);
     this.start();
     this.ids = t?.messages.map(m => m.messageId) ?? [];
@@ -671,13 +675,14 @@ export class AgySession extends Session {
     if (method !== 'session/update' || p.sessionId !== this.id) return;
     const u = p.update;
     if (u.sessionUpdate === 'current_mode_update') return;
-    if (u.sessionUpdate === 'usage_update') this.observeUsage(u);
+    // 回放仍交给账本，不能刷新上下文或重新触发压缩。
+    const replay = u.sessionUpdate === 'usage_update' && this.observeUsage(u);
     if (!this.turn && !this.beginSpontaneous(u)) {
       if (u.sessionUpdate === 'usage_update' && this.lastUsageId) {
         const state = this.usageStates.get(this.lastUsageId);
         if (state) {
           this.points(u, state);
-          if (!this.drop) {
+          if (!replay && !this.drop) {
             const win = this.resolveWindow(u.size || state.meter.measuredWindow());
             this.contextUpdate(u.used || this.contextValue?.usedTokens || null, win.tokens, win.source);
           }
@@ -708,7 +713,7 @@ export class AgySession extends Session {
         this.sideEffect = true;
         if (text) this.frame({ type: 'thinkingDelta', text });
         break;
-      case 'usage_update': if (!this.drop) {
+      case 'usage_update': if (!replay && !this.drop) {
         const win = this.resolveWindow(u.size || this.meter.measuredWindow());
         this.contextUpdate(u.used || this.contextValue?.usedTokens || null, win.tokens, win.source);
       } break;
@@ -752,30 +757,53 @@ export class AgySession extends Session {
     }
   }
 
+  private resetObservation() {
+    this.lastUsageUsed = null;
+    this.priorUsageUsed = this.usageWindow = undefined;
+    this.drop = undefined;
+    this.compactSamples.clear();
+  }
+
   /**
    * agy 自带自动压缩没有独立通知；同一原生会话内 used 回落到上次一半及以下即视为压缩完成。
    * 新版会为摘要请求单独报一帧用量，可能也很小：带累计用量的帧先记下，由下一次请求的占用确认，
-   * 占用恢复就说明那只是一次小请求，不报压缩。
+   * 占用恢复就说明那只是一次小请求，不报压缩。返回 true 表示该帧只进账本。
    */
-  private observeUsage(u: Json) {
+  private observeUsage(u: Json): boolean {
     const used = u.used;
-    if (typeof used !== 'number' || !Number.isFinite(used) || used <= 0) return;
-    const size = u.size || this.drop?.size || null;
+    if ((u.size != null || this.compactSamples.size) && (!Number.isSafeInteger(u.size) || u.size <= 0)) return true;
+    if (u.size && this.usageWindow && u.size !== this.usageWindow) this.resetObservation();
+    if (u.size) this.usageWindow = u.size;
+    if (used === 0 || used == null) return this.compactSamples.size > 0;
+    if (!Number.isSafeInteger(used) || used < 0 || this.compactSamples.has(used)) return true;
+    const size = this.usageWindow ?? null;
     if (this.drop) {
-      const { before } = this.drop;
+      const { before, used: summary } = this.drop;
       this.drop = undefined;
       this.lastUsageUsed = used;
-      if (used * 2 <= before) this.compacted(before, used);
-      return;
+      if (used * 2 <= before) this.compacted(before, used, summary);
+      else this.priorUsageUsed = before;
+      return false;
     }
     const previous = this.lastUsageUsed;
     this.lastUsageUsed = used;
-    if (previous === null || used * 2 > previous) return;
+    if (previous === null || used * 2 > previous) {
+      this.priorUsageUsed = previous ?? undefined;
+      return false;
+    }
     if (turnUsageOf(u)) this.drop = { before: previous, used, size };
     else this.compacted(previous, used);
+    return false;
   }
 
-  private compacted(beforeTokens: number, afterTokens: number) {
+  private compacted(beforeTokens: number, afterTokens: number, summary?: number) {
+    // 原生压缩无开始帧，只记相邻的高位基线、峰值和待确认摘要，不封锁其他新请求。
+    const prior = this.priorUsageUsed;
+    this.priorUsageUsed = undefined;
+    if (prior && prior >= afterTokens * 2) this.compactSamples.add(prior);
+    this.compactSamples.add(beforeTokens);
+    if (summary && summary !== afterTokens) this.compactSamples.add(summary);
+    if (this.compactSamples.size > 24) this.compactSamples = new Set([...this.compactSamples].slice(-24));
     this.emit({ kind: 'compaction', data: { phase: 'done', trigger: 'auto', beforeTokens, afterTokens } });
   }
 
@@ -805,6 +833,7 @@ export class AgySession extends Session {
       ((kind === 'tool_call' || kind === 'tool_call_update') && typeof u.toolCallId === 'string');
     if (!substantive) return false;
     clearTimeout(this.idle);
+    this.compactSamples.clear();
     this.begin(undefined, true);
     this.start();
     this.ids = [];

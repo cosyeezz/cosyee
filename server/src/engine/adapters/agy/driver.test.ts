@@ -683,6 +683,26 @@ it('占用突然减半先等下一次请求：恢复则不报压缩，保持或�
   await s.close();
 });
 
+it('同轮原生压缩后忽略基线、峰值和摘要回放，新请求仍能再次压缩', async () => {
+  const f = await fixture('agy');
+  const s = await f.start();
+  const sample = (used: number, size = 1000) => ({ update: 'usage_update', used, size });
+  await s.prompt(play('one', [sample(800), sample(850), cumulative(50, 45, 5), cumulative(200, 240, 10),
+    { update: 'tool_call', toolCallId: 'r', name: 'read_file', status: 'completed' },
+    sample(850), sample(800), sample(50), sample(0), sample(810), sample(210), sample(810), sample(800)]));
+  expect(await f.wait('turn.end')).toMatchObject({ outcome: 'ok' });
+  const contexts = () => f.events.filter(e => e.kind === 'context').map(e => e.data.usedTokens);
+  expect(contexts()).toEqual([800, 850, 200, 810, 210]);
+  const done = () => f.events.filter(e => e.kind === 'compaction').map(e => e.data.beforeTokens);
+  expect(done()).toEqual([850, 810]);
+  expect(await sent(f)).toHaveLength(1);
+  await s.prompt(play('two', [sample(810), sample(100, 2000)]));
+  await f.wait('turn.end', 2);
+  expect(contexts().slice(-2)).toEqual([810, 100]);
+  expect(done()).toEqual([850, 810]);
+  await s.close();
+});
+
 it('命令行没有开放 auto 模式时改用 default', async () => {
   const f = await fixture('agy');
   const s = await f.start();

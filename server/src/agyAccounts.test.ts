@@ -1168,7 +1168,7 @@ describe('agy-status 解析', () => {
       expect(requests).toBe(2);
       const entry = h.accounts.list().list.find((x) => x.id === 'csrf0001');
       expect(entry?.email).toBe('csrf@example.com');
-      expect(entry?.quota?.groups[0]?.buckets[0]?.percent).toBe(40);
+      expect(h.accounts['observedQuota']('csrf0001')?.groups[0]?.buckets[0]?.percent).toBe(40);
       h.accounts.dispose();
     } finally {
       await new Promise<void>((resolve) => srv.close(() => resolve()));
