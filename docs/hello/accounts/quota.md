@@ -29,6 +29,7 @@ paths:
   - server/src/accounts/shared-probe.ts
   - server/src/accounts/index.ts
   - server/src/accounts/account-service.ts
+  - server/src/accounts/agy-status.ts
   - server/src/accounts/agy.ts
   - server/src/accounts/codex.ts
   - server/src/accounts/dsh.ts
@@ -50,7 +51,7 @@ paths:
 - 网页额度圆环只读[共享快照](account-snapshot.md)。`MainApp` 按引擎的 `family` 和账号 ID 取未停用、已登录的行，以行上的认证字段排除非订阅账号。`MAIN_ENGINES` 的 `ui.meter` 区分轮末通知采集（Claude 订阅、Codex ChatGPT）、只展示快照（Agy）与不展示。`snapshotUsageForMeter` 只接收 `ok` 和 `resetPending`，排除百分比无效或已到重置点的窗口。没有有效窗口就不显示，不拿 Kiro 或 CodeBuddy 余额当订阅额度。
 - `Composer` 把 `usageTarget` 传给 `UsageMeter`。会话从运行转为空闲时，只有授权仍有效、当前会话与视图一致且目标未变，才为 Claude 订阅或 Codex ChatGPT 发 `POST /api/accounts/turn-end`。只收本机界面会话的 `{ session }`，拒绝代理令牌和远端请求。服务端按当前绑定复核引擎、账号和登录状态，返回 202，不回额度。切草稿、切会话不查询。Claude `rate_limit_event` 只更新当代账号的 5h / weekly，保留 shares 和模型窗口，不推进完整采集时钟。
 - Agy 管理器不存额度副本。列表和重置窗口从账号库读，核对原址身份；检测复查走 `AccountCollector.immediate`，必须有新的完整成功样本。停用诊断的回读只随本次结果返回，不成为重新启用后的当前额度。
-- Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。
+- Agy 主会话的 `usage` 表示上下文用量，主会话 PID 不能证明仍是同一身份和代次。网页轮末不为 Agy 另起额度 CLI。新引擎 Agy 适配器在进程就绪（`onProcReady`）或一轮结束（`turn.end`）时调用 `agyAccounts.refreshFromLiveProc`从存活进程读取语言服务（LSP）补采额度，并按账号身份和代次校验。主会话和其他文本任务不保证轮末即时刷新，另靠常规采集或按项刷新。Agy CLI 1.6.5+ 内置 Language Server HTTP 接口（`GetUserStatus` / `RetrieveUserQuotaSummary`）强制校验 `x-codeium-csrf-token` 请求头，`agy-status.ts` 与 `engine/adapters/agy/protocol.ts` 先从 `log/acp-server-*-<pid>.log` 取 `httpPort`，再读取 `<accountDir>/daemon/cli_<httpPort>.json` 校验 `pid` 与 `httpPort` 一致后携带 `csrfToken` 请求，不兼容无 `daemon` 文件的旧版。
 - Agy 主会话命中额度时，从回复原文的 `Resets in …` 解析重置时长，换算为 Unix 秒写入停止信息和 `rateLimit` 事件的 `resetsAt`。原文未写时长且未达自动重试上限时，按 `RATE_LIMIT_FALLBACK_MS` 兜底等 5 分钟。
 - Pi 无额度查询接口。快照 `quota.status` 是 `unavailable`，统一额度无窗口；兼容列表不提供原始 `quota` 字段，会话 usage 为 null，不表示已耗尽。RPC 错误或回复开头的 429 等文本仍可触发 rate_limit 停止（`server/src/engine/adapters/pi/`、`server/src/accounts/pi.ts`）。
 
@@ -88,6 +89,7 @@ paths:
 ## 踩坑
 
 - 管理行可保留上次有效值，不等于看板、建议和后台采集可以继续用该账号。停用规则见[停用](disable.md)。
+- Antigravity CLI 升级到 1.6.5 后管理账号面板额度显示「查询失败」→ 内置 Language Server HTTP 接口新增 CSRF 校验，未带 `x-codeium-csrf-token` 返回 HTTP 401 `missing CSRF token`，且 `daemon/cli_<httpPort>.json` 在旧进程退出后可能残留 → 在 `agy-status.ts` 与 `engine/adapters/agy/protocol.ts` 读取 `daemon/cli_<httpPort>.json` 并校验 `pid` 与 `httpPort` 后附带 `x-codeium-csrf-token`。
 
 ## 关键变更
 

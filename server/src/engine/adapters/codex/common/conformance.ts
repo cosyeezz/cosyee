@@ -28,6 +28,7 @@ export async function scriptedCli(type: Family, cwd: string) {
   const codex = type === 'codex';
   const home = path.join(cwd, 'account');
   await mkdir(path.join(home, 'log'), { recursive: true });
+  if (!codex) await mkdir(path.join(home, 'daemon'), { recursive: true });
   await writeFile(path.join(home, codex ? 'auth.json' : 'antigravity-oauth-token'), '{}');
   await writeFile(path.join(cwd, 'SKILL.md'), 'demo instructions');
   const accounts = {
@@ -178,7 +179,12 @@ export async function scriptedCli(type: Family, cwd: string) {
       const thread = p.threadId ?? p.sessionId;
       switch (method) {
         case 'initialize':
-          if (!codex) await writeFile(path.join(home, 'log', 'acp-server-test-' + pid + '.log'), 'listening on random port at 55555 for HTTP');
+          if (!codex) {
+            await writeFile(path.join(home, 'log', 'acp-server-test-' + pid + '.log'), 'listening on random port at 55555 for HTTP');
+            await writeFile(path.join(home, 'daemon', 'cli_55555.json'), JSON.stringify({
+              pid, httpsPort: 55554, httpPort: 55555, lsVersion: '1.6.5', csrfToken: 'csrf-test-' + pid, subclientType: 1,
+            }));
+          }
           return reply({ userAgent: 'codex/0.177.1' });
         case 'initialized': return;
         case 'config/read': return reply({ config: { mcp_servers: inherited ?
@@ -287,6 +293,7 @@ export async function scripted(type: Family) {
         return Response.json({ id, result: method === 'tools/list' ? { tools: serverTools } : {} });
       }
       if (!String(input).startsWith('http://127.0.0.1:55555/')) throw Error();
+      if (!new Headers(init?.headers).get('x-codeium-csrf-token')?.startsWith('csrf-test-')) throw Error('missing csrf token');
       return Response.json({ response: { groups: [{ buckets: [{ window: 'weekly', remainingFraction: 0.8 }] }] } });
     },
   });

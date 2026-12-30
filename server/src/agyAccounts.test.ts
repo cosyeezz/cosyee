@@ -4,13 +4,14 @@
 import type { ChildProcess } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AgyAccounts, extractIdentityHash, findAgyLoginUrl, hashEmail, readTokenEmail } from './accounts/agy.js';
 import { agyAccountArgs, agyAccountEnv, agyGeminiDir, agyLoginEnv } from './accounts/agy-env.js';
-import { type AgyStatus, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
+import { type AgyStatus, fetchAgyStatus, findLsCsrfToken, findLsPort, parseQuota, quotaGroupName } from './accounts/agy-status.js';
 import type { AgyQuota } from '@cosyee/shared';
 import { accountUseCount, acquireAccountUse, createAccountPurge } from './accounts/account-purge.js';
 import * as accountFiles from './accounts/fs.js';
@@ -1088,6 +1089,90 @@ describe('agy-status 解析', () => {
     expect(findLsPort(dir, 333)).toBeNull();
     expect(findLsPort(dir, undefined)).toBeNull();
     expect(findLsPort(path.join(dir, 'missing'), 111)).toBeNull();
+  });
+
+  it('findLsCsrfToken：校验 daemon/cli_<httpPort>.json 的 pid 与 httpPort，忽略残留旧文件', () => {
+    const dir = fs.mkdtempSync(path.join(tmp, 'daemon-'));
+    fs.writeFileSync(path.join(dir, 'cli_53868.json'), JSON.stringify({
+      pid: 111, httpsPort: 53867, httpPort: 53868, lsVersion: '1.6.5', csrfToken: 'csrf-ok', subclientType: 1,
+    }));
+    fs.writeFileSync(path.join(dir, 'cli_53869.json'), JSON.stringify({
+      pid: 111, httpsPort: 53867, httpPort: 99999, csrfToken: 'csrf-bad-port',
+    }));
+    fs.writeFileSync(path.join(dir, 'cli_53870.json'), JSON.stringify({
+      pid: 111, httpPort: 53870, csrfToken: '   ',
+    }));
+    fs.writeFileSync(path.join(dir, 'cli_53871.json'), '{broken');
+    expect(findLsCsrfToken(dir, 53868, 111)).toBe('csrf-ok');
+    expect(findLsCsrfToken(dir, 53868, 222)).toBeNull();
+    expect(findLsCsrfToken(dir, 53869, 111)).toBeNull();
+    expect(findLsCsrfToken(dir, 53870, 111)).toBeNull();
+    expect(findLsCsrfToken(dir, 53871, 111)).toBeNull();
+    expect(findLsCsrfToken(dir, 53999, 111)).toBeNull();
+    expect(findLsCsrfToken(dir, 53868, undefined)).toBeNull();
+  });
+
+  it('fetchAgyStatus 与真实 readStatus 链路携带 x-codeium-csrf-token，缺少有效 daemon 文件时不发请求', async () => {
+    let requests = 0;
+    const srv = http.createServer((req, res) => {
+      requests++;
+      if (req.headers['x-codeium-csrf-token'] !== 'csrf-live-77') {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 'unauthenticated', message: 'unauthenticated: missing CSRF token' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      if (req.url?.endsWith('/GetUserStatus')) {
+        res.end(JSON.stringify({ userStatus: { email: 'csrf@example.com' } }));
+      } else {
+        res.end(JSON.stringify({ response: { groups: [
+          { displayName: 'Gemini Models', buckets: [{ window: '5h', remainingFraction: 0.6, resetTime: '2026-12-30T00:00:00Z' }] },
+        ] } }));
+      }
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    try {
+      const port = (srv.address() as { port: number }).port;
+      expect(await fetchAgyStatus(port, '', 2000, 100)).toEqual({ email: null, quota: null });
+      expect(requests).toBe(0);
+
+      const direct = await fetchAgyStatus(port, 'csrf-live-77', 2000, 100);
+      expect(direct.email).toBe('csrf@example.com');
+      expect(direct.quota?.groups[0]?.buckets[0]?.percent).toBe(40);
+      expect(requests).toBe(2);
+
+      const h = makeHarness({ livePids: () => [77] });
+      const dir = addStored(h, 'csrf0001', 1, { token: tokenJson('csrf@example.com') });
+      fs.mkdirSync(path.join(dir, 'log'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'daemon'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'log', 'acp-server-20261229_010101-77.log'),
+        `Language server listening on random port at ${port} for HTTP\n`);
+
+      // 无 daemon 文件时不发起未鉴权请求
+      requests = 0;
+      await h.accounts.refreshFromLiveProc('csrf0001', 77);
+      expect(requests).toBe(0);
+
+      // 残留旧进程 pid 不匹配时不发起请求
+      fs.writeFileSync(path.join(dir, 'daemon', `cli_${port}.json`), JSON.stringify({
+        pid: 88, httpPort: port, csrfToken: 'csrf-live-77',
+      }));
+      await h.accounts.refreshFromLiveProc('csrf0001', 77);
+      expect(requests).toBe(0);
+
+      // pid 与 httpPort 匹配后携带 x-codeium-csrf-token 成功读取额度与邮箱
+      fs.writeFileSync(path.join(dir, 'daemon', `cli_${port}.json`), JSON.stringify({
+        pid: 77, httpsPort: port - 1, httpPort: port, lsVersion: '1.6.5', csrfToken: 'csrf-live-77', subclientType: 1,
+      }));
+      await h.accounts.refreshFromLiveProc('csrf0001', 77);
+      expect(requests).toBe(2);
+      const entry = h.accounts.list().list.find((x) => x.id === 'csrf0001');
+      expect(entry?.email).toBe('csrf@example.com');
+      expect(entry?.quota?.groups[0]?.buckets[0]?.percent).toBe(40);
+      h.accounts.dispose();
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
   });
 
   it('parseQuota：剩余比例换成已用百分比，5 小时在前，省略的 remainingFraction 视为用完', () => {

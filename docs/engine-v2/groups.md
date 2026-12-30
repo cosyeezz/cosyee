@@ -17,7 +17,7 @@
 
 ## A 运行时 — `server/src/engine/runtime/`、`server/src/engine/transport/`
 
-- 实现第一层 `EngineRegistry`/`Engine`/`EngineSession`：把 `EngineAdapter`+`EngineDriver` 包成会话；运行时职责（排队落盘、messageId 幂等、epoch/seq、快照、补发缓冲按条数和字节双上限、`cosyee_user` 帧交付后发一次、待答提问、`turn.end` 唯一与失联合成、非 Claude 转录 `history:'runtime'`、默认账号选择返回实际账号、指定账号不可用报错不换号、`unattended` 去掉提问计划工具、`EngineSessionInfo.paths` 路径转换）。
+- 实现第一层 `EngineRegistry`/`Engine`/`EngineSession`：把 `EngineAdapter`+`EngineDriver` 包成会话；运行时职责（排队落盘、messageId 幂等、epoch/seq、快照、补发缓冲按条数和字节双上限、`cosyee_user` 帧交付后发一次、待答提问、`turn.end` 唯一与失联合成、非 Claude 转录 `history:'runtime'`、默认账号选择返回实际账号、指定账号不可用报错不换号、`unattended` 去掉交互提问工具、`EngineSessionInfo.paths` 路径转换）。
 - `Placement`（读 `EgressBindings` 决定 host/vm；vm 时经 `SandboxHost` 取驱动；绑定了没节点或故障抛 `EGRESS_BLOCKED`，绝不回落宿主机）、`AccountGate`、`HostServices`（`callTool` 经注入的执行器调用 Cosyee 工具，接线时由第 2 步接到现有实现）、`EngineSessionLookup`。
 - `transport/`：`Link` 实现（双向调用、事件、带流控字节流、断线重连补发不丢不重）；WebSocket 与「`wsl.exe --exec` 标准输入输出」两种承载；远程机器注册中心代理（其他机器的会话用同一接口）。
 - **第一个里程碑（尽早交付并在汇报里单独写明）**：`server/src/engine/runtime/testing.ts` 导出 `createHostTestRegistry(adapters, o?)`，只用宿主机放置、模拟 `ResourceResolver` 和直连绑定，让适配器组能跑 `runEngineConformance`。用一个第二层模拟适配器（放本组目录）通过全部套件。

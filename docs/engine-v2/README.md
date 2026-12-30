@@ -1,8 +1,12 @@
 # 通用 Engine 架构：实施总控
 
-[v2 目标架构图、协作时序与逐项对照清单](target/target-v2-checklist.md)
+[v2 目标架构图、协作时序与逐项对照清单](target/target-v2-checklist.md) · [管家双主代理协作方案](../architecture/fleet.md) · [任务架构图](../architecture/cosyee-fleet-tasks.svg)
+
+入口、任务分流、角色授权和契约审核以管家专题为目标依据。能力盘点、历史接线及测试记录只说明既有行为，不是继续保留旧交互的要求。
 
 所有子代理开工前先读本文件，再读 [plan.md](plan.md) 中与自己任务有关的章节。调研结论在 `research/`。
+
+新增或修改能力涉及模型行为时使用内置技能 `cosyee:prompt-engineering`。第一阶段只做设计、编写、审查和迁移分析，自动写入须先满足[能力开发契约](../architecture/prompt-engineering.md#能力开发契约)。先按[能力提示词编写标准](../architecture/prompt-authoring-standard.md)确定内容归属，使用其中的填写模板和评审清单；注册与注入遵循[提示词工程契约](../architecture/prompt-engineering.md#注册与注入契约)。
 
 ## 工作环境（硬性约束）
 

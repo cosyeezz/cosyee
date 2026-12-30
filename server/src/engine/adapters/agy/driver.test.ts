@@ -10,7 +10,7 @@ if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', (
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
 import { createAgyAdapter } from '../../host/codexFamily.js';
 import { AgyUsage } from './usage.js';
-import { responseError } from './protocol.js';
+import { quota, responseError } from './protocol.js';
 
 async function agentOf(f: Awaited<ReturnType<typeof fixture>>) {
   const first = (await f.wire())[0];
@@ -79,26 +79,46 @@ it('并发 prompt 插话合并收尾，保留多份 usage，提问选项还原�
   await expect(s.fork!({ dropTurns: 1 })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
-it('额度查询从在线同账号日志取端口，每次读取新值且不写入登录文件', async () => {
+it('额度查询从在线同账号日志与 daemon 文件取端口和 CSRF token，每次读取新值且不写入登录文件', async () => {
   const f = await fixture('agy');
   const { home } = f.spec.account;
   const log = path.join(home, 'log');
+  const daemon = path.join(home, 'daemon');
   await mkdir(log);
-  await f.start();
+  await mkdir(daemon);
+  const s = await f.start();
   const pid = [...f.processes][0];
   await writeFile(path.join(log, 'acp-server-now-' + pid + '.log'), 'Language server listening on random port at 12345 for HTTP');
-  const fetch = vi.fn(async () => Response.json({ response: { groups: [{ displayName: 'g', buckets: [
-    { window: 'weekly', remainingFraction: 0.3 }, { window: 'session', status: 'rejected' },
-  ] }] } }));
+  await writeFile(path.join(daemon, 'cli_12345.json'), JSON.stringify({
+    pid, httpsPort: 12344, httpPort: 12345, lsVersion: '1.6.5', csrfToken: 'csrf-12345', subclientType: 1,
+  }));
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    expect(new Headers(init?.headers).get('x-codeium-csrf-token')).toBe('csrf-12345');
+    return Response.json({ response: { groups: [{ displayName: 'g', buckets: [
+      { window: 'weekly', remainingFraction: 0.3 }, { window: 'session', status: 'rejected' },
+    ] }] } });
+  });
   Object.assign(f.ctx, { fetch });
   const read = () => f.driver.quota!(f.spec.account);
   expect(await read()).toMatchObject([{ usedPercent: 70 }, { usedPercent: null, rejected: true }]);
-  fetch.mockResolvedValueOnce(Response.json({ response: { groups: [{ displayName: 'g', buckets: [
-    { window: 'weekly', remainingFraction: 0.2 },
-  ] }] } }));
+  fetch.mockImplementationOnce(async (_url: unknown, init?: RequestInit) => {
+    expect(new Headers(init?.headers).get('x-codeium-csrf-token')).toBe('csrf-12345');
+    return Response.json({ response: { groups: [{ displayName: 'g', buckets: [
+      { window: 'weekly', remainingFraction: 0.2 },
+    ] }] } });
+  });
   expect((await read())?.map(w => w.usedPercent)).toEqual([80]);
   expect(fetch).toHaveBeenCalledTimes(2);
-  expect(await readdir(home)).toEqual(['log']);
+
+  // pid 或 httpPort 不匹配时不发起未鉴权请求
+  const rpc = (s as unknown as { rpc: Parameters<typeof quota>[2] }).rpc;
+  await writeFile(path.join(daemon, 'cli_12345.json'), JSON.stringify({
+    pid: Number(pid) + 999, httpPort: 12345, csrfToken: 'csrf-stale',
+  }));
+  expect(await quota(f.ctx, f.spec.account, rpc)).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(2);
+
+  expect((await readdir(home)).sort()).toEqual(['daemon', 'log']);
   expect(f.processes.size).toBe(1);
 });
 

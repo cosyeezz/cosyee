@@ -51,6 +51,7 @@ describe('cosyee:evolve 插件', () => {
       'cosyee:hello',
       'cosyee:mail',
       'cosyee:offices',
+      'cosyee:prompt-engineering',
       'cosyee:ship',
       'cosyee:sketch',
       'cosyee:social',
