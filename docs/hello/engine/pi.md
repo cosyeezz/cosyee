@@ -9,6 +9,8 @@ paths:
 ---
 
 ## 概要
+- `levels.ts` 的 `piModelsRevision` 逐层校验请求头，非法结构或非字符串值用独立标签和原始字节计算指纹，避免被后项覆盖。Pi 1.12.0 先精确展开已有鉴权头和配置头，按需在原键位写入 Authorization，再转小写比较、后项覆盖。指纹保留提供方、模型和三类覆盖项的原值（含空串、空白）和精确键名；独立键组忽略顺序，同一小写键组保留相对键序。忽略空头表；`__proto__` 虽在求值结果中不产生自有属性，仍可能覆盖动态值，保留在指纹中。请求头及 `authHeader: true` 下注入 Bearer 的 `apiKey`（含模型层）共用 `$VAR`、`${VAR}` 扫描，只取进程环境自有属性。Pi 1.12.0 `resolveHeadersOrThrow` 对未设置、空串均报缺失；指纹区分未设置、空串、空白、非空值，只保存摘要。`syncModelConfig` 成功后仅确认请求前的指纹，重载不改变已启动子进程继承的环境。`$$`、`$!` 转义，非法 `${...}`（含 `${VAR:-default}`）到首个 `}` 均为字面量，未闭合则继续扫描后续 `$`。`!` 开头的命令只计原文和进程环境摘要，不执行，不回写配置。无效 JSON 仍按原始字节计算。
+- `session_before_compact` 只放行凭证和指令均匹配的宿主手动压缩，独立压缩不继承上一回合的中断。授权一次有效，中断、取消或关闭立即撤权，摘要返回前复核，不保证中止已发出的模型请求。`piReminder` 按实际工具结果去重计数，每 20 次产生待发提醒；错误或拉取超时顺延至下一成功结果。扩展收到正文后、追加前按里程碑确认交付权（SQLite 条件更新），ACK 只清理，同一会话重建也不重发。交付权已提交但响应丢失或追加前崩溃可能漏发，不保证恰好一次。
 - Pi 主会话由 `server/src/engine/adapters/pi/`（`driver.ts`、`extension.ts`、`probe.ts`、`tools.ts`、`cancelClose.ts`）通过 RPC 和扩展桥驱动；委派走统一的 `GenericDelegateBackend`（`server/src/engine/host/delegateBackend.ts`）。委派和 Codex 主会话共用委派上下文，按本轮账号目录、角色和已登记的后端选择子代理。缺少账号来源时拒绝派发。cancel 只通知对应调用，不占用原请求的回复编号。四种组合的宿主测试见 `server/src/engine/host/codexPi.test.ts`，子后端为测试替身。
 - 主会话 `--no-extensions` 会一起关闭内置搜索。宿主在 `engine/adapters/pi/driver.ts` 中通过 `-e` 加载同一包的 `dist/extensions/tool-search/index.js` 和内嵌扩展 `engine/adapters/pi/extension.ts`，并经 `engine/adapters/acp/resources.ts` 的 `ToolBridge` 私有管道向扩展提供 `tools/list`。`tool_search` 可用时非核心项按 `deferred` 登记，否则降级为 `direct`；扩展在 `session_start` 与 `tool_search` 后向宿主回报活动集。回执只代表驱动报告的状态。详见 [工具](tooling.md) 和 [统一目录](capabilities.md)。
 
@@ -28,7 +30,7 @@ paths:
 - 开启快速取消的委派正常结束时同时关闭 RPC 输入与工具扩展管道，避免扩展连接保活导致回退强杀；最多等 150ms 确认退出；未退出仍由进程管理器停止。取消中的 abort、挂起超时和账号释放边界不变。
 - Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发；用户主动取消不排在 prompt 后面。自发轮从非手动压缩（没写原因也算）开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 - 溢出压缩成功后压缩状态一直停在进行中，换号和交接排空等不到停止，10 分钟后被误判超时并中断 → Pi 只发一次 `compaction_end`，同时带 `result` 和 `willRetry: true`，后者指接着续跑原回合 → 驱动仅在没有 `result` 时才把 `willRetry` 当作压缩未结束（engine/adapters/pi/driver.ts）。
-- 自动压缩忽略定制指令 → 只改 `event.customInstructions` 不生效 → `session_before_compact` 在没有显式指令时调用 SDK，返回完整 compaction（engine/adapters/pi/extension.ts）。
+- 未授权的自动或手动压缩直接取消；扩展在核验后剥离请求凭证，只将实际焦点用于摘要（engine/adapters/pi/extension.ts）。
 
 ## 关键变更
 

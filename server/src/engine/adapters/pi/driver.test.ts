@@ -166,7 +166,7 @@ it('原版 fake-pi 扩展保留锁定的写工具，渲染思考/正文/工具�
   expect(JSON.stringify(frames)).toContain('thinking_delta');
   expect(JSON.stringify(frames)).toContain('file_path');
   await s.compact!({ focus: '重点' });
-  expect((await trace()).find(c => c.type === 'compact').customInstructions).toBe('重点');
+  expect((await trace()).find(c => c.type === 'compact').customInstructions).toMatch(/^[\da-f-]{36}:重点$/);
   expect(await s.context!()).toBeNull();
   const fork = await s.fork!({ dropTurns: 0 });
   expect(fork.id).toMatch(/\.clone$/);

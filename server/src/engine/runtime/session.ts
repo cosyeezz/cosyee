@@ -13,6 +13,7 @@ import {
 } from '../contract.js';
 import { hubAttempt, restrictHub, type HubRunner } from './hubAttempt.js';
 import { mainCalls, retireCalls, type BoundStart } from '../shared/mainCalls.js';
+import { bindPiReminder } from '../shared/piReminder.js';
 import type { SessionSpec } from '../spec.js';
 import { formatCardReply } from '../shared/planReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
@@ -1602,6 +1603,13 @@ export class Session implements EngineSession {
           ? { ...baseParent, sessionId: this.launchSourceOverride }
           : baseParent;
         const startSpec = this.refreshSpec({ cwd, parent: effectiveParent });
+        if (r.kind === 'chat' && this.persistent && !r.parent && !effectiveParent
+            && startSpec.origin.accounting === 'main' && !startSpec.origin.task && !startSpec.origin.parent) {
+          bindPiReminder(startSpec, this.store, this.sessionId, turn => this.generation === generation
+            && !!this.live && !this.invalid && !this.stopping && this.registry.isCurrent(this)
+            && this.owns(r.account) && this.current.turn?.turnId === turn && this.record.kind === 'chat'
+            && !this.record.parent && this.persistent);
+        }
         const launch: BoundStart = {
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           parent: effectiveParent, resources, systemPrompt, native: r.native,

@@ -1,3 +1,4 @@
+import { piPipe } from '../../shared/piReminder.js';
 import { randomUUID } from 'node:crypto';
 import { readFile, stat, writeFile } from 'node:fs/promises';
 import type { Socket } from 'node:net';
@@ -85,6 +86,7 @@ export class ToolBridge {
   planning = false;
   seen?: (tools: string[], active: string[]) => void;
   /** 返回文字表示拒绝，并把原因告诉模型 */
+  claimPiCompact?: (instructions: unknown, finish: boolean) => boolean;
   gate?: (name: string, input: Json, readOnly?: boolean) => boolean | string;
   /** 工具结果交给模型前换成截短版；null 表示用原结果 */
   shape?: (output: Json, signal: AbortSignal) => Promise<string | null>;
@@ -212,11 +214,28 @@ export class ToolBridge {
     const { method, params, id } = m;
     const reply = (result: unknown) => ({ jsonrpc: '2.0', id, result });
     switch (method) {
+      case 'finishPiCompact':
+      case 'claimPiCompact': return reply(!this.closed && !signal.aborted && this.claimPiCompact?.(params?.customInstructions, method === 'finishPiCompact') === true);
       case 'ready': this.seen?.(params.tools, params.activeTools ?? params.tools); return reply({});
       case 'activeTools': this.seen?.(params.names, params.names); return reply({});
       case 'toolResult': return reply(await this.shape?.(params, AbortSignal.any([signal, this.turn.signal])) ?? null);
+      case 'commitNotesReminder':
+      case 'ackNotesReminder':
+      case 'notesReminder': {
+        const hook = piPipe(this);
+        if (!hook || !this.turnId || params?.turnId !== this.turnId || signal.aborted || this.turn.signal.aborted) return reply(null);
+        try {
+          if (method === 'commitNotesReminder') return reply(hook.commit(this.turnId, params.milestone));
+          if (method === 'ackNotesReminder') return reply(hook.ack(this.turnId, params.milestone));
+          return reply(hook.result(this.turnId, params.toolCallId, params.isError) ?? null);
+        }
+        catch { return reply(null); }
+      }
       case 'gate': {
         const verdict = this.gate?.(params.toolName, params.input, params.readOnly === true);
+        if (verdict === true && params.reminderV17 === true && piPipe(this) && this.turnId) {
+          return reply({ reminderTurn: this.turnId });
+        }
         return reply(verdict === true ? null : verdict || '工具已禁用');
       }
     }
@@ -277,7 +296,7 @@ export class ToolBridge {
     return { ok: true };
   }
 
-  cancel() { this.turn.abort(); this.turn = new AbortController(); }
+  cancel() { this.claimPiCompact = undefined; this.turn.abort(); this.turn = new AbortController(); }
 
   private async disconnect() {
     if (this.disconnected) return;

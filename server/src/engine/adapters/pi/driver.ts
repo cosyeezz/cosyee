@@ -22,7 +22,8 @@ import {
 import { identityEnv } from '../codex/common/resources.js';
 import { PLAN_MCP_DENIED } from '../../resources/planMcp.js';
 import { shorten } from '../../shared/toolOutput.js';
-import { extension } from './extension.js';
+import { connectPiReminder } from '../../shared/piReminder.js';
+import { runtimeExtension } from './extension.js';
 import { native, piToolShape } from './tools.js';
 
 const rawModels = new WeakMap<object, Json[]>();
@@ -96,6 +97,7 @@ export class PiSession extends Session {
   constructor(ctx: DriverContext, cli: Cli, spec: DriverStart, emit: Emit, dir: string) {
     super(ctx, cli, spec, emit, dir, 'pi');
     this.sessionSpec = spec.spec;
+    connectPiReminder(spec.spec, this.bridge);
   }
 
   protected override finish(rawReason: string, error?: EngineError) {
@@ -141,7 +143,7 @@ export class PiSession extends Session {
     const reloadMarker = path.join(this.dir, 'reload-marker.json');
     const prompt = path.join(this.dir, 'prompt.md');
     await Promise.all([
-      writeFile(ext, extension),
+      writeFile(ext, runtimeExtension),
       writeFile(reloadExt, piReloadModelsExtensionSource),
       writeFile(prompt, systemText(s), { mode: 0o600 }),
       this.bridge.listen(),
@@ -304,9 +306,10 @@ export class PiSession extends Session {
         const detail = typeof markerResult?.error === 'string' && markerResult.error ? '：' + markerResult.error : '';
         throw fault('UNSUPPORTED', 'Pi 模型配置已更新，但当前会话未能安全重载模型' + detail + '，请重新打开会话');
       }
-      modelRevisions.set(this, piModelsRevision(dir));
       const modelsData = await this.rpc.request('get_available_models');
       rawModels.set(this, Array.isArray(modelsData.models) ? modelsData.models : []);
+      // 只确认本次请求前的指纹；RPC 期间发生的密钥轮换留待下一次同步。
+      modelRevisions.set(this, revision);
       return 'reloaded';
     } catch (e) {
       if (e instanceof Error && e.message.includes('请重新打开会话')) throw e;
@@ -502,6 +505,7 @@ export class PiSession extends Session {
   }
 
   async interrupt(o?: { fastCancel?: boolean }) {
+    this.bridge.claimPiCompact = undefined;
     if (!this.turn || this.interrupted) return;
     this.interrupted = true;
     this.bridge.cancel();
@@ -525,6 +529,7 @@ export class PiSession extends Session {
   }
 
   protected override async shutdown() {
+    this.bridge.claimPiCompact = undefined;
     this.compactResult?.resolve();
     const probe = modelProbes.get(this.spec);
     const graceful = probe ? probe.complete && !this.levelsFailed : this.sessionSpec.launch.fastCancel;
@@ -534,7 +539,12 @@ export class PiSession extends Session {
     } else await super.shutdown();
   }
 
-  async compact(o: DriverCompactOptions) { this.requireIdle(); await this.runCompact(o); }
+  async compact(o: DriverCompactOptions) {
+    this.requireIdle();
+    // 独立压缩不经过 begin，不能继承已结算回合的中断状态。
+    this.interrupted = false;
+    await this.runCompact(o);
+  }
 
   private async runCompact({ focus, operationId }: DriverCompactOptions) {
     if (this.compactBlocked) throw fault('CONFLICT', '上次 Pi 压缩未确认，请重新启动会话后重试');
@@ -548,15 +558,27 @@ export class PiSession extends Session {
       timer = setTimeout(() => resolve(undefined), COMPACT_WAIT_MS);
     });
     try {
-      const response = this.rpc.request('compact', { customInstructions: focus }, COMPACT_WAIT_MS);
+      // RPC 只把 customInstructions 透传到 hook；随机前缀区分同焦点的迟到请求。
+      const customInstructions = randomUUID() + (focus === undefined ? '' : ':' + focus);
+      let claimed = false;
+      const claim = (received: unknown, finish: boolean): boolean => {
+        if (this.bridge.claimPiCompact !== claim || received !== customInstructions || this.closed || this.interrupted || !this.compactResult ||
+            this.compactResult.phase === 'ended') return false;
+        if (claimed !== finish) return false;
+        if (finish) this.bridge.claimPiCompact = undefined;
+        else claimed = true;
+        return true;
+      };
+      this.bridge.claimPiCompact = claim;
+      const response = this.rpc.request('compact', { customInstructions }, COMPACT_WAIT_MS);
       sent = true;
       void done.then(data => { failed = data?.phase === 'failed'; });
       await response;
       replied = true;
       const data = await done;
       if (data?.phase !== 'done') throw fault('TIMEOUT', 'Pi 压缩未完成');
-      // compaction_end 可以先于 RPC 应答。带标记的成功需两者齐备，期间不可交给下一次调用。
-      if (operationId !== undefined) this.emit({ kind: 'compaction', operationId, data });
+      // 包括 /compact 在内，手动成功必须同时取得结束事件和 RPC 应答。
+      this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }), data });
     } catch (e) {
       // 只有应答有请求号。发出后失败，旧进程迟到的 start/end 无法和下次压缩区分。
       // 事件和应答都已明确失败时不会再有迟到回执，可以重试。
@@ -564,6 +586,7 @@ export class PiSession extends Session {
       throw e;
     } finally {
       clearTimeout(timer);
+      this.bridge.claimPiCompact = undefined;
       this.compactResult = undefined;
       this.trigger = undefined;
       this.compacting = false;
@@ -720,7 +743,7 @@ export class PiSession extends Session {
         this.record(e.result?.usage);
         const data: EngineCompaction = { phase: ok ? 'done' : 'failed', trigger,
           beforeTokens: number(e.result?.tokensBefore), afterTokens: number(e.result?.estimatedTokensAfter) };
-        if (!ok || owner?.operationId === undefined) {
+        if (!ok || !owner) {
           this.emit({ kind: 'compaction', ...(owner?.operationId !== undefined && { operationId: owner.operationId }), data });
         }
         if (owner) {
@@ -742,6 +765,7 @@ export class PiSession extends Session {
           this.compacting = !!this.compactResult;
         }
         this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
+        if (this.interrupted) this.bridge.claimPiCompact = undefined;
         if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text)) {
           this.error = cliError(this.text).error;
         } else if (!this.error && /^\s*(?:⚠\s*|error:\s+)/i.test(this.text) && isPiAuthError(this.text)) {

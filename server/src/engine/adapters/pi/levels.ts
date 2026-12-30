@@ -142,13 +142,108 @@ export function parsePiThinkingLevels(data: unknown): PiThinkingLevel[] | null {
   return normalizePiLevels(data.levels);
 }
 
+// Pi 1.12.0 resolveHeadersOrThrow 对未设置和空串均报缺失；指纹仍区分两者、空白和非空值。
+function revisionEnv(name: string): string | null {
+  const env = process.env;
+  return Object.prototype.hasOwnProperty.call(env, name) ? env[name] ?? null : null;
+}
+
+// Pi 1.12.0 parseConfigValueTemplate：闭合的非法花括号整体为字面量；未闭合只消费 $。
+function collectHeaderEnv(value: string, env: Map<string, string | null>) {
+  if (value.startsWith('!')) {
+    // 不执行命令。空键不是合法变量名，用来标记已经采集过整个环境。
+    if (!env.has('')) {
+      env.set('', null);
+      for (const name of Object.keys(process.env).sort()) env.set(name, revisionEnv(name));
+    }
+    return;
+  }
+  let noClosingBrace = false;
+  for (let i = value.indexOf('$'); i >= 0; i = value.indexOf('$', i + 1)) {
+    const next = value[i + 1];
+    if (next === '$' || next === '!') {
+      i++;
+      continue;
+    }
+    let name: string;
+    if (next === '{') {
+      if (noClosingBrace) continue;
+      const end = value.indexOf('}', i + 2);
+      if (end < 0) {
+        noClosingBrace = true;
+        continue;
+      }
+      name = value.slice(i + 2, end);
+      i = end;
+      if (!/^[A-Za-z_]\w*$/.test(name)) continue;
+    } else {
+      const match = /^[A-Za-z_]\w*/.exec(value.slice(i + 1));
+      if (!match) continue;
+      name = match[0];
+      i += name.length;
+    }
+    if (!env.has(name)) env.set(name, revisionEnv(name));
+  }
+}
+
+// 只处理指纹副本。withConfiguredAuth 先展开已有鉴权头，精确命中会保留原键位，
+// 影响随后按小写合并的胜者。只对独立键组排序；组内稳定保留精确大小写和相对键序。
+function normalizeRevisionHeaders(provider: Obj, env: Map<string, string | null>) {
+  function read(entry: Obj) {
+    // composeApiKeyAuth 可在没有显式 headers 时注入 Bearer；模型沿用提供方开关。
+    if ((entry.authHeader ?? provider.authHeader) === true && typeof entry.apiKey === 'string') {
+      collectHeaderEnv(entry.apiKey, env);
+    }
+    const raw = entry.headers;
+    if (raw === undefined) return;
+    if (!isObj(raw) || (Object.getPrototypeOf(raw) !== Object.prototype && Object.getPrototypeOf(raw) !== null))
+      throw new TypeError('Invalid Pi headers');
+    const keys = Object.keys(raw);
+    if (!keys.length) delete entry.headers;
+    if (keys.length > 1) {
+      keys.sort((a, b) => {
+        const x = a.toLowerCase(), y = b.toLowerCase();
+        return x < y ? -1 : x > y ? 1 : 0;
+      });
+      entry.headers = Object.fromEntries(keys.map(key => [key, raw[key]]));
+    }
+    for (const key of keys) {
+      const value = raw[key];
+      if (typeof value !== 'string') throw new TypeError('Invalid Pi headers');
+      // 连 __proto__ 也可能在精确展开时覆盖动态值；只读自有键，不向 {} 赋值。
+      if (value.startsWith('!') || value.includes('$')) collectHeaderEnv(value, env);
+    }
+  }
+  read(provider);
+  if (Array.isArray(provider.models)) {
+    for (const model of provider.models) if (isObj(model)) read(model);
+  }
+  for (const field of ['modelOverrides', 'imageModelOverrides', 'classifierModelOverrides']) {
+    const overrides = provider[field];
+    if (isObj(overrides)) for (const override of Object.values(overrides)) if (isObj(override)) read(override);
+  }
+}
+
 /** 账号目录 models.json 的当前内容指纹（用于发现已启动 Pi 进程需要安全重载模型配置） */
 export function piModelsRevision(dir: string): string {
   try {
     const file = path.join(dir, 'models.json');
     const st = fs.statSync(file);
     if (!st.isFile() || st.size > 4 * 1024 * 1024) return '';
-    return createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+    const raw = fs.readFileSync(file);
+    const hash = createHash('sha256');
+    try {
+      const root: unknown = JSON.parse(raw.toString('utf8'));
+      if (isObj(root) && isObj(root.providers)) {
+        const env = new Map<string, string | null>();
+        for (const provider of Object.values(root.providers)) if (isObj(provider)) normalizeRevisionHeaders(provider, env);
+        if (env.size) hash.update('pi-eval\0').update(JSON.stringify([...env])).update('\0');
+        return hash.update(JSON.stringify(root)).digest('hex');
+      }
+    } catch (error) {
+      if (error instanceof TypeError) hash.update('invalid-pi-headers\0');
+    }
+    return hash.update(raw).digest('hex');
   } catch {
     return '';
   }

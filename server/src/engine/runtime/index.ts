@@ -12,6 +12,7 @@ import { accountReady } from './ready.js';
 import { RemoteRegistry } from './remote.js';
 import { Session } from './session.js';
 import type { DeliveryLane } from './deliveryLane.js';
+import { installPiReminder } from '../shared/piReminder.js';
 import { Store, type RecordData } from './store.js';
 import type { ReplayOptions } from './events.js';
 
@@ -74,6 +75,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
   constructor(readonly options: RegistryOptions) {
     this.machine = options.machine;
     this.store = new Store(options.database);
+    installPiReminder(this.store, () => '[宿主提醒，非用户消息] 请核对当前目标、约束和已完成的工作；如有重要决定或未决事项，请及时更新纪要。');
     this.mailbox = options.createMailbox(this.store);
     this.mailbox.runtime = {
       refresh: id => this.handles.get(id)?.refreshQueue(),

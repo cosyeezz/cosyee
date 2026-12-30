@@ -149,7 +149,49 @@ export function reorderProviderPayload(payload, canonicalOrder) {
 }
 
 
-export default function extension(pi) {
+export default function extension(pi, sdk) {
+  // Pi 会吞掉扩展异常；未返回明确结论便会再次发起默认摘要。
+  pi.on('session_before_compact', async (event, ctx) => {
+    const cancel = { cancel: true };
+    let timer, abort;
+    try {
+      if (event?.reason !== 'manual' || event.signal?.aborted) return cancel;
+      const { preparation: prep, signal, customInstructions } = event;
+      const model = ctx.model, registry = ctx.modelRegistry;
+      if (!model || !prep?.firstKeptEntryId || !Number.isFinite(prep.tokensBefore) || prep.tokensBefore < 0 ||
+          !signal || signal.aborted || typeof sdk?.compact !== 'function' || typeof registry?.streamSimple !== 'function' ||
+          (!prep.messagesToSummarize?.length && !(prep.isSplitTurn && prep.turnPrefixMessages?.length))) return cancel;
+      const controller = new AbortController();
+      const stopped = new Promise(resolve => {
+        abort = () => { controller.abort(); resolve(cancel); };
+        timer = setTimeout(abort, 540000);
+        signal.addEventListener('abort', abort, { once: true });
+      });
+      const run = async () => {
+        if (await request('claimPiCompact', { customInstructions }, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])) !== true || controller.signal.aborted) return cancel;
+        const auth = await registry.getApiKeyAndHeaders(model);
+        if (!auth?.ok || controller.signal.aborted) return cancel;
+        const target = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+        const instructions = customInstructions.length === 36 ? undefined : customInstructions.slice(37);
+        const stream = (m, context, options) => {
+          controller.signal.throwIfAborted();
+          return registry.streamSimple(m, context, { ...options, signal: controller.signal, maxRetries: 0 });
+        };
+        const compaction = await sdk.compact(prep, target, auth.apiKey, auth.headers, instructions,
+          controller.signal, ctx.thinkingLevel, stream, auth.env, { enabled: false }, undefined, ctx.sessionManager.getSessionId());
+        if (signal.aborted || controller.signal.aborted || typeof compaction?.summary !== 'string' || !compaction.summary.trim() ||
+            compaction.firstKeptEntryId !== prep.firstKeptEntryId || compaction.tokensBefore !== prep.tokensBefore) return cancel;
+        // 认领后仍可能被宿主撤权，摘要不可直接交回 Pi。
+        if (await request('finishPiCompact', { customInstructions }, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])) !== true || controller.signal.aborted) return cancel;
+        return { compaction };
+      };
+      return await Promise.race([stopped, run()]);
+    } catch { return cancel; }
+    finally {
+      clearTimeout(timer);
+      try { if (abort) event.signal.removeEventListener('abort', abort); } catch { return cancel; }
+    }
+  });
   let socket;
   let seq = 0;
   const pending = new Map();
@@ -250,12 +292,18 @@ export default function extension(pi) {
     return payload;
   });
 
-  pi.on('tool_call', async ({ toolName, input }) => {
+  const calls = new Map();
+  let injectedMilestone = -1;
+  pi.on('agent_end', () => calls.clear());
+  pi.on('tool_call', async ({ toolName, toolCallId, input }) => {
     try {
       const matched = pi.getAllTools().filter(t => t.name === toolName);
       const readOnly = matched.length > 0 && matched.every(t => t.annotations?.readOnlyHint === true);
-      const reason = await request('gate', { toolName, input, readOnly });
-      if (reason) return { block: true, reason };
+      calls.delete(toolCallId);
+      const reason = await request('gate', { toolName, input, readOnly, reminderV17: true });
+      if (typeof reason?.reminderTurn === 'string' && reason.reminderTurn) {
+        if (typeof toolCallId === 'string' && toolCallId.trim()) calls.set(toolCallId, { turnId: reason.reminderTurn, toolName });
+      } else if (reason) return { block: true, reason };
     } catch {
       return { block: true, reason: 'Host unavailable' };
     }
@@ -263,13 +311,39 @@ export default function extension(pi) {
   pi.on('tool_result', async ({ toolName, toolCallId, content, isError }) => {
     if (toolName === 'tool_search') await request('activeTools', { names: pi.getActiveTools() });
     const text = (Array.isArray(content) ? content : []).filter(c => c?.type === 'text').map(c => c.text).join('\n');
-    // 太短不会截短，太长超过管道单条上限，都用原结果
-    if (text.length < 1600 || text.length > 3000000) return;
-    try {
-      const short = await request('toolResult', { toolName, toolCallId, isError, text });
-      if (short) return { content: [{ type: 'text', text: short }, ...content.filter(c => c?.type !== 'text')] };
-    } catch { /* 宿主不可用时用原结果 */ }
+    const call = calls.get(toolCallId);
+    calls.delete(toolCallId);
+    // 1.12 截断的未执行调用也发 execution_start，只有执行后才进入 tool_result。
+    // 与原有截短并行，计数只传编号，不重复传工具正文。
+    const reminder = call && call.toolName === toolName && typeof isError === 'boolean' && Array.isArray(content)
+      ? request('notesReminder', { turnId: call.turnId, toolCallId, isError }, AbortSignal.timeout(3000)).catch(() => null)
+      : null;
+    let next;
+    if (text.length >= 1600 && text.length <= 3000000) {
+      try {
+        const short = await request('toolResult', { toolName, toolCallId, isError, text });
+        if (short) next = [{ type: 'text', text: short }, ...content.filter(c => c?.type !== 'text')];
+      } catch { /* 宿主不可用时用原结果 */ }
+    }
+    const part = reminder && await reminder;
+    if (!isError && Number.isSafeInteger(part?.milestone) && typeof part.text === 'string' && part.text.trim()) {
+      const receipt = { turnId: call.turnId, milestone: part.milestone };
+      if (part.milestone > injectedMilestone) {
+        // 拉取成功后再竞争持久交付权；ACK 仅负责清理，即使扩展重建也不会再领。
+        const committed = await request('commitNotesReminder', receipt, AbortSignal.timeout(3000)).catch(() => false);
+        if (committed !== true) return next ? { content: next } : undefined;
+        next = [...(next ?? content), { type: 'text', text: part.text }];
+        injectedMilestone = part.milestone;
+      }
+      void request('ackNotesReminder', receipt, AbortSignal.timeout(3000)).catch(() => {});
+    }
+    if (next) return { content: next };
   });
 
 }
 `;
+
+// 静态别名由当前 Pi 进程的扩展加载器解析，不能从临时目录动态查找 SDK。
+export const runtimeExtension = `import * as sdk from '@earendil-works/pi-coding-agent';\n` +
+  extension.replace('export default function extension(pi, sdk)', 'function extension(pi, sdk)') +
+  '\nexport default function load(pi) { return extension(pi, sdk); }\n';
