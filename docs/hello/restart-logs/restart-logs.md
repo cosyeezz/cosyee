@@ -1,6 +1,11 @@
 ---
 paths:
+  - .github/workflows/release.yml
+  - client/scripts/release.mjs
   - client/src-tauri/src/logs.rs
+  - client/src-tauri/src/priority.rs
+  - client/src-tauri/src/lib.rs
+  - client/src-tauri/src/tailnet/component.rs
   - client/src-tauri/src/local.rs
   - client/src-tauri/src/manage.rs
   - server/src/processLog.ts
@@ -27,6 +32,15 @@ paths:
 - `server/src/session/coordinator/drain.ts` 的 `DrainController` 先暂扣新消息，再并行等待主会话和委派。主会话重启和换号共用 `DrainGate`；取消全局排空不会解除独立换号的等待或暂扣。信箱先加新扣再解旧扣，未决回执不重投。
 - `drainPolicy.ts` 决定安全点。空闲、待答立即就绪；纯文本允许自然结束，生成宽限 20 秒，此后每秒复查。工具结果落地且没有其他工具运行才暂停。换号等后台不因宽限强停；总时限默认 180 秒，到时保留生成或工具阶段和工具编号。交接撤卡、等工具结束再中断，不走强停计时器。
 - `index.ts` 按引擎、信箱和流程事实算阶段。停止命令直达引擎。关停时仍在等安全点的请求按取消处理，不算空闲或排空成功；换号、交接和额度压缩不再向前执行。关闭时释放内存中的闸门和监听，磁盘上的排空记录留给下次启动。
+
+## 客户端分端发布
+
+- `release.yml` 手动触发：`platforms=auto` 按各端标签后的改动选择，`all` 全选，显式列表（如 `windows`）只选指定端，即使其他端也有改动。仅 main 且 `publish=true` 才正式分端发布。`v*` 标签仍走合并全端发布。
+
+## Windows CPU 调度
+
+- `priority.rs` 在 GUI 启动时设置 High，`--daemon`、本机 Node 服务和内置 tsnet 设 AboveNormal。只按本次启动的进程句柄设置，不接管已运行的服务，不改系统自启、外部 Chrome 或测试。Windows 普通子进程不会继承这两档高优先级。
+- Tauri 窗口就绪时订阅所属 WebView2 环境的 `ProcessInfosChanged` 并读取初始快照，渲染进程 High，其余已知辅助角色 AboveNormal。接口不支持、进程退出或权限不足时跳过。不是常驻轮询，运行时仍可能自行调整优先级。需要新版客户端和对应进程重启才生效。
 
 ## 踩坑
 

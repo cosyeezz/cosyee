@@ -30,6 +30,8 @@ mod logs;
 mod manage;
 // Android 也要：tailnet_unified_peers 和内置 Tailscale 的本机节点信息用到它
 mod peers;
+#[cfg(windows)]
+mod priority;
 #[cfg(desktop)]
 mod qrscan;
 mod remote;
@@ -46,6 +48,8 @@ mod webview_net;
 /// `--daemon`：只跑远程管理守护进程，不建窗口
 #[cfg(desktop)]
 pub fn run_daemon() {
+    #[cfg(windows)]
+    priority::daemon();
     daemon::run();
 }
 
@@ -422,6 +426,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(Servers::default())
         .manage(PeerCache::default());
+    #[cfg(windows)]
+    let builder = builder.plugin(priority::desktop());
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
