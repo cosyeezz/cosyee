@@ -1,0 +1,18 @@
+#71 A7 v4 完整替代包。只应用本包，不叠加 v1/v2/v3。禁止在封存树执行 git 或写入。
+基线：Hub 80bfb4c0 干净物理副本，或该副本先应用 Step-1 v7。后者使用 git apply --verbose --exclude=server/src/notes/prompts.ts（先加 --check 预检）应用 F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v7/step1-from-hub.patch，再用 fs.copyFileSync 从 F:/cosyee-arch-wt/cosyee-b6-entry 原样同步 server/src/notes/prompts.ts。不得打印正文。
+Step-1 v7 SHA-256 58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5
+01-a7-hub-inspect.patch SHA-256 5c92cdd37ea8b8acff499a9d195930b74f58b8bb5bc44a998496d1be167afc72
+check.cjs SHA-256 6a0bc30c2a7b661332ebfd45ff0b32e4763e8cb2e44a5833e3203f7875c32903
+在选定集成副本根执行，遇 offset、fuzz 或错误停止：
+git apply --verbose --check --whitespace=error F:/cosyee-arch-work/tools/v2-finish/contract7-a7-hub-inspect-v4/01-a7-hub-inspect.patch
+git apply --verbose --whitespace=error F:/cosyee-arch-work/tools/v2-finish/contract7-a7-hub-inspect-v4/01-a7-hub-inspect.patch
+git add -N server/src/hub/assignmentDelivery.ts server/src/hub/assignmentInspect.test.ts
+git diff --check
+
+范围：server/src/hub/{assignments,assignmentRuntime,assignmentPort,assignmentDelivery,assignmentInspect.test}.ts；docs/hello/hub/{assignments,assignmentPort}.md。assembly.ts 不变。
+旧 AssignmentAuthority.inspect(parent,result) 仍返回 accepted | absent | unknown 字符串。任何非 NULL delivery 均阻断旧签收，包括无 instanceId 的历史记录。关库后及受理期间关库，notify 返回 false，账本 inspect 返回 unknown。inspectDelivery 是可选宿主回调，现有 assembly 不透传，真实 Outbox 签收及接线仍由集成方完成。
+结构化通知严格按 SQL NULL → mailboxAccepted → segmentConfirmed 落库。首次和恢复都须先查证受理，再提供除状态外完全相同的终证。结构化 notify 返回 false 保留待投。查询 ledger/runtime/jobs.assignment.inspect({parentSessionId,assignmentId,childSessionId,instanceId,resultId,expected:{turnId,segmentId,generation}})，expected 可省，签收前须核对完整目标。身份不符 absent，缺证、目标不符或证据损坏 unknown。仅接受 UTF-8 TEXT，严格解码后按固定扁平结构检查成员数和全部必填白名单键，拒绝重复键、嵌套、尾随垃圾和损坏标识。坏行不覆盖、不签收。首次打开增加可空 delivery TEXT；旧程序 INSERT 无列名，回退前先备份并恢复匹配的数据库版本。
+
+复验：node F:/cosyee-arch-work/tools/v2-finish/contract7-a7-hub-inspect-v4/check.cjs
+Windows Node 24.22.3，F:/Cosyee-engine-wire 既有依赖，TS 5.9.3。纯 Hub、v7 两份副本均零 offset/fuzz、diff --check 空、7 文件、assembly 字节不变。Server strict noEmit 根 1931/1955（各含 9 个 engine-host），均 0 诊断。各通过 assignmentInspect 1、assignments 10 + 派生运行时探针 1、assignmentPort 8。进程内 Node 测试适配器及真实 SQLite 文件，结构化与旧协议各测 56 个非 NULL 坏行并比较存储类型和原字节；独立 Node 只读查两态。不运行 Vitest 或服务，不是全量验收。
+封存 Hub 普通文件 4248 个，含 spike，排除 .git、node_modules 和链接；受限文件仅复制、比较大小及修改时间。前后摘要 94090951d668c9117bc735f42ea74606c8b4527452abe51113e88eab414177b5。Step-1 来源仅核对同步文件元数据。v3 三文件 SHA-256 前后一致。各验证副本逐项解除 821 个 junction，lstat 确认零链接后删除。

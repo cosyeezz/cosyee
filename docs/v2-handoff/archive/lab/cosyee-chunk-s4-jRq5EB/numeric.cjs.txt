@@ -1,0 +1,4 @@
+const lines=require('node:fs').readFileSync(__dirname+'/check.cjs','utf8').split(/\r?\n/);
+const pre=lines.filter((_,i)=>i<14||i>=38&&i<99||i>=101&&i<110||i>=152&&i<177).join('\n');
+const cases=lines.slice(212,227).join('\n').replace('session.close();\n  }',"session.close(); console.log('passed',mode);\n  }");
+new Function('require',pre+'\n(async()=>{\n'+cases+'\n})().catch(e=>{console.error(e);process.exitCode=2})')(require);

@@ -1,0 +1,165 @@
+// Offline unit A only. The external registry, publication and cleanup proofs are fixture inputs.
+import { randomUUID } from 'node:crypto';
+import { closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const schema = `CREATE TABLE disk (
+  id INTEGER PRIMARY KEY CHECK(id=1), binding TEXT NOT NULL, owner TEXT,
+  phase TEXT NOT NULL CHECK(phase IN ('unpublished','publishing','published')),
+  instance TEXT, folder TEXT, image TEXT, label TEXT,
+  CHECK(phase!='publishing' OR owner IS NOT NULL),
+  CHECK((phase='unpublished' AND instance IS NULL AND folder IS NULL AND image IS NULL AND label IS NULL)
+    OR (phase!='unpublished' AND instance IS NOT NULL AND folder IS NOT NULL AND image IS NOT NULL AND label IS NOT NULL))
+) STRICT`;
+function check(ok) { if (!ok) throw new Error('unverified disk state'); }
+function absent(path) { check(!lstatSync(path, { throwIfNoEntry: false })); }
+export function identity(path, directory = false) {
+  const st = lstatSync(path, { bigint: true });
+  check(st.ino !== 0n && (directory ? st.isDirectory() : st.isFile() && st.nlink === 1n));
+  return `${st.dev}:${st.ino}`;
+}
+function text(path) {
+  identity(path);
+  check(lstatSync(path).size <= 4096);
+  return readFileSync(path, 'utf8');
+}
+function inspect(dir) {
+  const folder = identity(dir, true), image = identity(join(dir, 'root.img'));
+  const file = join(dir, 'instance-id'), label = identity(file), instance = text(file).trim();
+  check(uuid.test(instance));
+  return [instance, folder, image, label];
+}
+const empty = [null, null, null, null];
+const same = (a, b) => a.every((v, i) => v === b[i]);
+
+// Fixed private lab layout. No fallback to an empty directory or implicit database creation.
+export function occupy(lab, first = false) {
+  check(/^F:\/cosyee-arch-tmp\/cosyee-publication-a-[a-zA-Z0-9]{6}\/slot-[a-zA-Z0-9]{6}$/.test(resolve(lab).replaceAll('\\', '/')));
+  check(realpathSync(lab) === resolve(lab));
+  const root = resolve(lab, 'disk'), marker = join(root, 'anchor'), file = join(root, 'state.db');
+  const stage = join(root, 'stage'), target = join(root, 'mac-instance');
+  const receipt = join(dirname(root), 'registration.json');
+  const registration = identity(receipt), reg = JSON.parse(text(receipt));
+  const bind = r => JSON.stringify([r.version, r.diskId, r.root, r.marker, r.database]);
+  check(reg.version === 1 && typeof reg.diskId === 'string' && uuid.test(reg.diskId));
+  const binding = bind(reg);
+  function verify() {
+    check(realpathSync(root) === root && identity(root, true) === reg.root);
+    check(identity(marker) === reg.marker && text(marker) === reg.diskId && identity(file) === reg.database);
+    absent(join(root, '.mac-instance.lock'));
+  }
+  function beforeOpen() {
+    verify();
+    // Reject even empty, dangling or unknown side files before SQLite can recover/delete them.
+    check(readdirSync(root).every(name => ['anchor', 'state.db', 'stage', 'mac-instance'].includes(name)));
+  }
+  function physical(phase, ids) {
+    if (phase === 'unpublished') { absent(stage); absent(target); check(same(ids, empty)); }
+    else {
+      check(phase === 'published');
+      absent(stage);
+      check(same(inspect(target), ids));
+    }
+  }
+  const owner = randomUUID();
+  let sealed = false, active = false, phase, ids;
+  function transact(action) {
+    check(!sealed && !active);
+    active = true;
+    let db;
+    try {
+      beforeOpen();
+      const current = JSON.parse(text(receipt));
+      check(identity(receipt) === registration && bind(current) === binding &&
+        current.status === (action === 'first' ? 'consumed' : 'confirmed'));
+      if (action === 'first') {
+        // One-way attempt witness OUTSIDE the disk; no automatic retry of an interrupted fixture.
+        closeSync(openSync(join(lab, 'first-attempt'), 'wx', 0o600));
+        check(lstatSync(file).size === 0);
+      } else {
+        identity(join(lab, 'first-attempt'));
+        // Reject WAL or malformed headers before SQLite can create companion files.
+        const fd = openSync(file, 'r'), header = Buffer.alloc(20);
+        try {
+          check(readSync(fd, header, 0, header.length, 0) === header.length);
+          check(header.toString('latin1', 0, 16) === 'SQLite format 3\0' && header[18] === 1 && header[19] === 1);
+        } finally { closeSync(fd); }
+      }
+      const uri = pathToFileURL(file);
+      uri.searchParams.set('mode', 'rw');
+      db = new DatabaseSync(uri.href);
+      db.exec('PRAGMA trusted_schema=OFF; PRAGMA busy_timeout=0; PRAGMA synchronous=FULL;');
+      check(db.prepare('PRAGMA journal_mode').get().journal_mode === 'delete');
+      db.exec('BEGIN IMMEDIATE');
+      // SQLite may already own a rollback journal after BEGIN on a blank database.
+      verify();
+      const objects = db.prepare('SELECT sql FROM sqlite_schema').all();
+      let next, evidence, result;
+      if (action === 'first') {
+        check(objects.length === 0);
+        next = 'unpublished'; evidence = empty;
+        physical(next, evidence);
+        db.exec(schema);
+        result = db.prepare('INSERT INTO disk VALUES(1,?,?,?,NULL,NULL,NULL,NULL)').run(binding, owner, next);
+      } else {
+        check(objects.length === 1 && objects[0].sql === schema);
+        check(db.prepare('PRAGMA quick_check(1)').get().quick_check === 'ok');
+        const rows = db.prepare('SELECT * FROM disk LIMIT 2').all();
+        const row = rows[0];
+        check(rows.length === 1 && row.id === 1 && row.binding === binding);
+        const prior = [row.instance, row.folder, row.image, row.label];
+        if (action === 'claim') {
+          check(row.owner === null);
+          next = row.phase; evidence = prior;
+          physical(next, evidence);
+        } else {
+          check(row.owner === owner && row.phase === phase && same(prior, ids));
+          if (action === 'intent') {
+            check(phase === 'unpublished'); absent(target);
+            next = 'publishing'; evidence = inspect(stage);
+          } else if (action === 'publish') {
+            check(phase === 'publishing');
+            next = 'published'; evidence = ids;
+            physical(next, evidence);
+          } else {
+            check(action === 'release');
+            next = phase; evidence = ids;
+            physical(next, evidence);
+          }
+        }
+        const where = `WHERE id=1 AND binding=? AND owner IS ? AND phase=?
+          AND instance IS ? AND folder IS ? AND image IS ? AND label IS ?`;
+        const expected = [binding, action === 'claim' ? null : owner, row.phase, ...prior];
+        result = action === 'release'
+          ? db.prepare(`UPDATE disk SET owner=NULL ${where}`).run(...expected)
+          : db.prepare(`UPDATE disk SET owner=?,phase=?,instance=?,folder=?,image=?,label=? ${where}`)
+            .run(owner, next, ...evidence, ...expected);
+      }
+      check(result.changes === 1);
+      verify();
+      if (next === 'publishing') { absent(target); check(same(inspect(stage), evidence)); }
+      else physical(next, evidence);
+      db.exec('COMMIT');
+      phase = next; ids = evidence;
+      if (action === 'release') sealed = true;
+    } catch (err) {
+      // Never infer rollback from a thrown COMMIT. Closing rolls back only an outstanding transaction.
+      sealed = true;
+      throw err;
+    } finally {
+      try { db?.close(); } catch (err) { sealed = true; throw err; }
+      active = false;
+    }
+  }
+  transact(first ? 'first' : 'claim');
+  return Object.freeze({ owner, get phase() { return phase; }, get instance() { return ids[0]; },
+    intent() { transact('intent'); },
+    // Caller must first prove content, no-overwrite publication and filesystem durability.
+    publish() { transact('publish'); },
+    // Caller must already have settled every preparation, host and cleanup source.
+    release() { transact('release'); },
+  });
+}

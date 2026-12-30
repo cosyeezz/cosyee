@@ -1,0 +1,16 @@
+# Windows lab only. One same-parent MoveFileExW; no replace and no cross-volume copy.
+import ctypes
+import os
+import re
+import sys
+from ctypes import wintypes
+
+root = os.getcwd()
+if sys.platform != 'win32' or not re.fullmatch(
+        r'F:\\cosyee-arch-tmp\\cosyee-publication-a-[a-zA-Z0-9]{6}\\slot-[a-zA-Z0-9]{6}\\disk', root, re.I):
+    raise SystemExit('not a private lab')
+move = ctypes.WinDLL('kernel32', use_last_error=True).MoveFileExW
+move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+move.restype = wintypes.BOOL
+if not move(os.path.join(root, 'stage'), os.path.join(root, 'mac-instance'), 0x8):  # WRITE_THROUGH only
+    raise ctypes.WinError(ctypes.get_last_error())

@@ -1,0 +1,59 @@
+'use strict';
+// Execute the shipped functions with deferred API promises, without a host or DOM.
+const fs = require('node:fs'), vm = require('node:vm'), assert = require('node:assert/strict');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+let scripts = 0;
+for (const [, body] of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/gi)) {
+  if (body.trim()) { new vm.Script(body); scripts++; }
+}
+assert.ok(scripts);
+function part(a,b) {
+  const i=html.indexOf(a), j=html.indexOf(b,i+1);
+  assert.ok(i>=0 && j>i, a); return html.slice(i,j);
+}
+const requests=[], messages=[];
+function defer() { return new Promise((resolve,reject)=>requests.push({resolve,reject})); }
+const env = vm.createContext({defer, messages, setTimeout:()=>0});
+vm.runInContext([
+  part('  function samePath(', '  function createJobWatch('),
+  part('  function mergeStatus(', '  function ensureLocalEntry('),
+  part('    var st = null, busy = false, pending = null, saving = 0,',';')+';',
+  part('    function source() { return pending', '    var ignore = function'),
+  part('    function invalidateSource()', '    function setMode('),
+  part('    function doCheck(quiet)', '    function showNote('),
+  `var dead=false, gen=0, check={}, pendingMode=null, ds={check:defer}, render=function(){}, apiMsg=String;
+   var ui={src:{invalidate, isSaving:()=>!!saving}}, say=t=>{if(t)messages.push(t)};
+   var ctx={api:defer, invalidateSource, apply:r=>{st=mergeStatus(st,r)},
+     ${part('        setInfo: function (info, key)', '        gotoGh: function')}
+   }; function apply(r){ctx.apply(r)}`
+].join('\n'),env);
+const status=(branch,built,repo='one',path='/work')=>({mode:'source',npm:true,git:true,source:{branch,repo,path},sourceInfo:{path,branch:'main',isGit:true,isRepo:true,built}});
+const tick=()=>new Promise(resolve=>setImmediate(resolve));
+(async()=>{
+  env.apply(status('main',true));
+  const switchTo=async s=>{const p=env.save(s.source); requests.shift().resolve(s); await p;};
+  const inspect=()=>{env.inspect();return requests.shift()};
+  const check=()=>{env.doCheck(false);return requests.shift()};
+  await switchTo(status('test',false));
+  const test=inspect(), oldCheck=check();
+  await switchTo(status('main',true));
+  const main=inspect(), mainCheck=check();
+  main.resolve(status('main',true).sourceInfo); mainCheck.resolve({latest:'main',updateAvailable:true}); await tick();
+  test.resolve(status('test',false).sourceInfo); oldCheck.resolve({latest:'test'}); await tick();
+  assert.equal(env.info().built,true); assert.equal(env.check.res.latest,'main'); assert.equal(messages.length,0);
+  const a=inspect(), ac=check(); await switchTo(status('test',false)); await switchTo(status('main',true));
+  const current=check(); current.resolve({latest:'new',updateAvailable:true}); await tick();
+  a.resolve(status('test',false).sourceInfo); ac.reject('stale'); await tick();
+  assert.equal(env.info().built,true);assert.equal(env.check.res.latest,'new');assert.equal(env.check.err,'');
+  const first=inspect(), second=inspect();second.resolve(status('main',true).sourceInfo);first.reject('late');await tick();
+  assert.equal(env.inspectErr,'');assert.equal(env.info().built,true);
+  const stale=inspect();await switchTo(status('main',true,'two'));stale.resolve(status('test',false).sourceInfo);await tick();assert.equal(env.info().built,true);
+  for(const s of [status('test',false,'two'),status('main',false,'three'),status('main',false,'two','/else')]) {
+    const changed=env.mergeStatus({...env.st,installed:'old'},{source:s.source});
+    assert.equal(env.srcInfoOf(changed),null);assert.equal(changed.installed,null);
+  }
+  const manual=status('test',false);Object.assign(manual.sourceInfo,{isGit:false,branch:null});
+  const view=env.serviceView(env.mergeStatus(null,manual),'source',{});
+  assert.equal(view.update,'编译');assert.equal(view.canStart,false);assert.equal(view.check,false);
+  assert.equal(requests.length,0); console.log('PASS syntax, test/main, ABA, stale check/toast/error, repo/path isolation, manual');
+})().catch(e=>{console.error(e);process.exitCode=1});

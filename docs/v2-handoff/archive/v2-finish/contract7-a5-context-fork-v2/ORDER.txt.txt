@@ -1,0 +1,16 @@
+#71 A5 contextFork v2 — full replacement; do NOT stack on A5 v1.
+1. Plain copy of F:/cosyee-arch-wt/cosyee-hub-v2 (no .git or node_modules).
+2. F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v4/step1-from-hub.patch
+SHA-256 0e2d73efb9bed721894b25a77ce545de7350a615441449e0c7f9a2145997f0d2
+Compatibility alternative instead of v4: F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v3/step1-from-hub.patch
+SHA-256 b26e89af7c704107851dc6bcb5d3e549cf1fc5cca2636c323260571fb31fd47a
+3. 01-a5-context-fork.patch
+SHA-256 ad0bb7601af784977d498b5defa4c5500371c8cbd0721036cb6593544a476078
+check.cjs
+SHA-256 e21c05c32dc99979b74d1e00182b35fb9eaf2ab7c29783a402e3a6befbd9813d
+
+Replay on Windows, Node 24, local deps F:/Cosyee-engine-wire, retain adjacent v1 for integrity checks:
+node F:/cosyee-arch-work/tools/v2-finish/contract7-a5-context-fork-v2/check.cjs
+Each baseline: fresh copy, independent git init, verbose zero-offset/fuzz apply, six paths, diff --check, strict noEmit 1955 server roots + 2 shared entries, 59 Node in-memory cases without Vitest. The rejected cleanup test intentionally warns once per baseline.
+
+Adapter: one ForkLeaseManager(open) per slot; cleanup must target the isolated handle. Usage.requestId is the real model request key. timeoutMs alone: only nonblank strict cumulative text growth renews. clock takes precedence but both fields must be valid if provided. clock is a plain record with exactly preTextIdleMs, postTextIdleMs, hardLimitMs (finite positive numbers). Omit both for 300000/120000/600000. Only staged clocks accept trusted nonblank thinking.delta as progress. Usage drain removes idle deadline only.

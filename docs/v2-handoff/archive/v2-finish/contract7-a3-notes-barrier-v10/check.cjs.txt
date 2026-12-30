@@ -1,0 +1,209 @@
+const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict')
+const {execFileSync,spawnSync}=require('node:child_process')
+const sha=file=>require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+const steps={7:'58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5',6:'1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf'}
+const patch=path.join(__dirname,'01-a3-notes-barrier.patch')
+const dir='server/src/session/coordinator/'
+const names=['notesFork','notesForkRegistry','notesSchedule.test','notesSchedule','notesSettlement.test','notesSettlement'].map(n=>dir+n+'.ts').sort()
+const git=(root,...args)=>execFileSync('git',['-c','core.autocrlf=false',...args],{cwd:root,encoding:'utf8',maxBuffer:32<<20})
+function copy(src,dst){
+ for(const item of fs.readdirSync(src,{withFileTypes:true})){
+  if(item.name==='.git'||item.name==='node_modules'||item.isSymbolicLink())continue
+  const from=path.join(src,item.name),to=path.join(dst,item.name)
+  if(item.isDirectory()){fs.mkdirSync(to);copy(from,to)}else if(item.isFile())fs.copyFileSync(from,to)
+ }
+}
+const hub='F:/cosyee-arch-wt/cosyee-hub-v2', old=path.resolve(__dirname,'../contract7-a3-notes-barrier-v9')
+const b6='F:/cosyee-arch-wt/cosyee-b6-entry', promptFile='server/src/notes/prompts.ts'
+const sources=[hub,b6,old]
+function snapshot(base){
+ const digest=require('node:crypto').createHash('sha256')
+ function visit(dir){
+  for(const name of fs.readdirSync(dir).sort()){
+   if(name==='.git'||name==='node_modules')continue
+   const file=path.join(dir,name),s=fs.lstatSync(file)
+   digest.update(JSON.stringify(path.relative(base,file)))
+   if(s.isSymbolicLink())digest.update(fs.readlinkSync(file))
+   else if(s.isDirectory())visit(file)
+   else if(s.isFile()){
+    if(name==='prompts.ts')digest.update(JSON.stringify([s.size,s.mtimeMs,s.ctimeMs]))
+    else digest.update(sha(file))
+   }
+  }
+ }
+ visit(base);return digest.digest('hex')
+}
+function exact(root,file){
+ for(const mode of [['--check'],file===patch?['--index']:[]]){
+  const result=spawnSync('git',['-c','core.autocrlf=false','apply','--verbose',...mode,'--exclude='+promptFile,'--whitespace=error',file],{cwd:root,encoding:'utf8',maxBuffer:32<<20})
+  assert.equal(result.status,0,result.stderr);assert.doesNotMatch(result.stderr,/offset|fuzz/i)
+ }
+ console.log(path.basename(file),'check + apply offset=0 fuzz=0')
+}
+function setup(root,v){
+ const step=`F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v${v}/step1-from-hub.patch`
+ assert.equal(sha(step),steps[v])
+ copy(hub,root)
+ git(root,'init','-q');exact(root,step);git(root,'add','-f','--',...names.filter(n=>fs.existsSync(root+'/'+n)))
+ git(root,'-c','user.name=offline','-c','user.email=offline@localhost','commit','-qm','Step-1 v'+v)
+ return 'HEAD'
+}
+function verify(root,before,v){
+ exact(root,patch)
+ fs.copyFileSync(b6+'/'+promptFile,root+'/'+promptFile)
+ assert.equal(git(root,'diff','--cached','--check',before),'');assert.equal(git(root,'diff','--check'),'')
+ assert.deepEqual(git(root,'diff','--cached','--name-only',before).trim().split('\n').sort(),names)
+ console.log('Step-1 v'+v,'offset=0 diff checks clean',names)
+ assert(fs.existsSync(root+'/spike'))
+ const modules=root+'/node_modules',shared=root+'/shared/src/'
+ fs.symlinkSync('F:/Cosyee-engine-next/node_modules',modules,'junction')
+ fs.symlinkSync('F:/Cosyee-engine-next/server/node_modules',root+'/server/node_modules','junction')
+ const ts=require(modules+'/typescript')
+ const parsed=ts.getParsedCommandLineOfConfigFile(root+'/server/tsconfig.json',{}, {...ts.sys,onUnRecoverableConfigFileDiagnostic(){throw Error('tsconfig')}})
+ assert.equal(parsed.errors.length,0)
+ const options={...parsed.options,strict:true,noEmit:true,typeRoots:[modules+'/@types'],paths:{'@cosyee/shared':[shared+'index.ts'],'@cosyee/shared/sketch':[shared+'sketch/index.ts']}}
+ for(const location of [root,root+'/server']){
+  const resolved=ts.resolveModuleName('@cosyee/shared',location+'/probe.ts',options,ts.sys).resolvedModule
+  assert.equal(resolved?.resolvedFileName,shared+'index.ts')
+ }
+ const program=ts.createProgram(parsed.fileNames,options)
+ const diagnostics=ts.getPreEmitDiagnostics(program)
+ console.log('strict noEmit roots',parsed.fileNames.length,'diagnostics',diagnostics.length,diagnostics.slice(0,10).map(d=>[d.file?.fileName,d.code]))
+ assert.equal(parsed.fileNames.length,1957);assert.equal(diagnostics.length,0)
+ assert(parsed.fileNames.some(f=>f.includes('/engine-host/')))
+ assert(parsed.fileNames.some(f=>f.endsWith('/server/src/notes/prompts.ts')))
+ assert(program.getSourceFile(shared+'index.ts'))
+}
+function clean(root){
+ for(const modules of [root+'/server/node_modules',root+'/node_modules']){
+  if(fs.lstatSync(modules,{throwIfNoEntry:false})?.isSymbolicLink())fs.unlinkSync(modules)
+ }
+ function scan(file){const s=fs.lstatSync(file);assert(!s.isSymbolicLink(),file);if(s.isDirectory())for(const n of fs.readdirSync(file))scan(path.join(file,n))}
+ scan(root);fs.rmSync(root,{recursive:true,force:true});assert(!fs.existsSync(root));console.log(root,'links=0 removed')
+}
+async function probe(root){
+ const {pathToFileURL}=require('node:url')
+ require('node:module').registerHooks({resolve(spec,ctx,next){
+  if(spec==='./prompts.js' && ctx.parentURL.endsWith('/notes/store.ts')){
+   const stub='export function countNoteChars(){throw Error()} export function nextTidy(){throw Error()} export const SAVED_UNVERIFIED="unverified", SAVE_UNCERTAIN="uncertain"'
+   return {url:'data:text/javascript,'+encodeURIComponent(stub),shortCircuit:true}
+  }
+  assert(!/prompt/i.test(spec));return next(spec.startsWith('.')?spec.replace(/\.js$/,'.ts'):spec,ctx)
+ }})
+ delete process.env.COSYEE_NOTES_CHARS
+ const load=file=>import(pathToFileURL(root+'/'+file).href)
+ const {NotesStore}=await load('server/src/notes/store.ts')
+ const {pendingText,countChars,scheduleNotes}=await load(dir+'notesSchedule.ts')
+ const {settleNotesBeforeTransition}=await load(dir+'notesSettlement.ts')
+ let checks=0
+ const store=new NotesStore(root+'/probe'),text='字'.repeat(5000)
+ const put=(id,raw)=>fs.writeFileSync(store.prepare(id).file,raw)
+ const append=(id,body)=>assert(store.append(id,body).ok)
+ async function check(id,expected){
+  const raw=store.raw(id),pending=pendingText(raw),size=Array.from(expected).length
+  assert.equal(pending,expected,id);assert.equal(countChars(pending),size)
+  const {due}=scheduleNotes({raw,tokens:0});assert.equal(due,size>=5000)
+  const events=[]
+  let release
+  const wait=new Promise(resolve=>{release=resolve})
+  const fork={available:()=>true,backoff:()=>false,subscribe:(_,finish)=>{events.push('run');wait.then(finish)}}
+  const result=settleNotesBeforeTransition(fork,id,{raw,capable:true,onWaitStart:()=>events.push('start'),onWaitEnd:()=>events.push('end')})
+  assert.deepEqual(events,size?['run','start']:[])
+  release('committed');assert.deepEqual(await result,size?{status:'committed'}:{skipped:'empty'})
+  assert.deepEqual(events,size?['run','start','end']:[])
+  checks++
+  console.log(id,size,due,size?'wait':'empty')
+ }
+ append('S',text);assert.equal(store.raw('S'),`- ${text}\n`);await check('S',text)
+ assert(store.replaceAll('legacy',text).ok);assert.equal(store.raw('legacy'),store.raw('S'));await check('legacy',text)
+ const request={sessionId:'S',turnId:'T',generation:1,bindingId:'B',contextRef:'C',requestId:'R',attemptId:'A'}
+ const snap=store.snapshot(request,[],()=>true)
+ const result=store.commitCandidate(snap,{lines:[{text:'核心'}],details:[],gaps:[]},()=>true)
+ assert.equal(result.status,'committed');assert.equal(store.raw('S'),'- 核心\n- 已整理至此\n');await check('S','')
+ append('S',text);await check('S',text)
+ const literal='- '+'字'.repeat(4998)
+ put('frame','标题\n');append('frame','- '+literal);assert(store.raw('frame').includes('<!--cosyee:append:v2-->'));await check('frame',literal)
+ append('short',text.slice(1));await check('short',text.slice(1))
+ append('astral','🐈'.repeat(5000));await check('astral','🐈'.repeat(5000))
+ append('mixed','普通');append('mixed','已整理至此');await check('mixed','普通\n已整理至此')
+ for(const [id,raw,expected] of [['plain',text,''],['heading','# 标题\n'+text,''],['core','- '+text+'\n- 已整理至此\n',''],['crlf','核心\r\n已整理至此\r\n- 新\r\n','新']]){put(id,raw);await check(id,expected)}
+ console.log('12 store regressions passed')
+ for(const [id,suffix] of [['u','\u2028已整理至此'],['v','\u2029- 已整理至此']]){
+  append(id,text+suffix);await check(id,text+suffix)
+  put(id+'frame','标题\n');append(id+'frame','🐈'+suffix);await check(id+'frame','🐈'+suffix)
+ }
+ const prefix='<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:'
+ for(const [i,tail] of ['x--> '+text,'5000-->','99999999999999999999--> '+text,'5000--> 短','2--> 太长了','3',''].entries()){
+  put('bad'+i,prefix+tail);await check('bad'+i,'')
+ }
+ for(const [i,raw] of ['```\n- '+text+'\n```','~~~\n已整理至此\n- '+text+'\n~~~','   ````js\n```\n~~~\n\n'+prefix+'5000--> '+text+'\n`````\n静态'].entries()){
+  put('static'+i,raw);await check('static'+i,'')
+ }
+ append('code','```js\r\n- '+text+'\n```');await check('code','```js\n'+text+'\n```')
+ append('tilde','~~~\n'+text+'\n~~~');await check('tilde','~~~\n'+text+'\n~~~')
+ const {appendBullets}=await load('server/src/notes/markdown.ts')
+ const body='含 <!--cosyee:fact id="x"--> 字面量'+text
+ for(const [style,eol] of [['LF','\n'],['CRLF','\r\n']]){
+  const head='- 核心\n- 已整理至此\n\n<!--cosyee:append:v2-->\n',junk='坏'.repeat(6001)
+  const broken='+ <!--cosyee:fact:v1:6001\n残片\n'+junk+'\n尾部\n'
+  const frame=appendBullets(true,['🐈好'])
+  for(const [tag,input,expected] of [['literal',appendBullets(false,[body]),body],['dash','<!-cosyee:fact '+junk,''],['space','<!-- cosyee:fact '+junk,''],['stray',junk,''],['broken',broken,''],['recover',broken+'- 事实\n'+frame,'事实\n🐈好'],['frameOnly',broken+frame,'🐈好']]){
+   const id=style+'-'+tag;put(id,(head+input).replace(/\n/g,eol));await check(id,expected)
+  }
+ }
+ for(const [i,fact] of ['<!--cosyee:fact','<!--cosyee:fact:v1:1--> 甲','尾 <!--cosyee:fact','- 子项','* 子项','🐈','~~~','```'].entries()){
+  const id='literal'+i
+  put(id,appendBullets(false,[fact]));await check(id,fact)
+ }
+ assert.equal(checks,50);console.log('store/protocol checks',checks)
+ const next=appendBullets(true,['🐈好'])
+ for(const [i,body] of ['甲\n- 乙','甲\n```','甲\n~~~','甲\n* 子项\n  - 嵌套\n- '+text,'甲\n\n```js\n- 乙\n~~~','\n- 乙','🐈\n- 乙\n~~~','甲\n'+appendBullets(true,['伪造'])+'- 尾','甲\n','甲\n- 已整理至此\n- 乙'].entries()){
+  const raw=appendBullets(true,[body])
+  put('LF-empty'+i,raw);await check('LF-empty'+i,'')
+  put('LF-next'+i,'- 前\n'+raw+next);await check('LF-next'+i,'前\n🐈好')
+  assert.equal(pendingText(raw+'- 后\n'),'后')
+  assert.equal(pendingText((raw+next).replace(/\n/g,'\r\n')),'🐈好')
+ }
+ for(const [i,tail] of ['3--> 甲\n```余文','4--> 甲\n- 乙余文','999999999999999999999--> 甲\n- 乙\n~~~','99999--> 甲\n- 乙\n- 已整理至此'].entries()){
+  put('cut'+i,prefix+tail+'\n'+next);await check('cut'+i,'🐈好')
+ }
+ assert.equal(pendingText(prefix+'99999--> 甲\n- 乙\n~~~'),'')
+ assert.equal(pendingText(prefix+'99999--> 甲\n- 乙\n- 已整理至此\n- 后续'),'后续')
+ assert.equal(pendingText('普通\n+ <!--cosyee:fact:v1:999--> 甲\n- 乙'),'乙')
+ assert.equal(checks,74);console.log('total store/protocol checks',checks,'LF fragments passed')
+ for(const name of names.filter(n=>n.endsWith('.test.ts')))await load(name)
+}
+async function perf(root){
+ const {pendingText}=await import(require('node:url').pathToFileURL(root+'/'+dir+'notesSchedule.ts').href)
+ for(const eol of ['\n','\r\n']){
+  const raw=['<!--cosyee:append:v2-->','+ <!--cosyee:fact:v1:999999999999999999999--> 甲','',''].join(eol).repeat(40000)
+  const start=performance.now(), result=pendingText(raw), ms=performance.now()-start
+  assert.equal(result,'');console.log('40000 frames',Buffer.byteLength(raw),'bytes',ms.toFixed(2),'ms heapUsed',process.memoryUsage().heapUsed)
+  assert(ms<100)
+ }
+}
+async function main(){
+ const digest=sha(patch);console.log('sha256',digest)
+ const order=fs.readFileSync(path.join(__dirname,'ORDER.txt'),'utf8').split(/\r?\n/)
+ for(const [name,hash] of [['01-a3-notes-barrier.patch',digest],['check.cjs',sha(__filename)],['Step-1 v7',steps[7]],['Step-1 v6',steps[6]]])assert(order.includes(`${name} SHA-256 ${hash}`),name)
+ assert.equal(sha(path.join(old,path.basename(patch))),'5cfa399773bccfefe07fd94939e11d48640ca57739eee9fe2924a8e0881520eb')
+ const tmp=fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-71a3v10-')
+ try{
+  const hashes=sources.map(snapshot)
+  try{
+   for(const v of [7,6]){
+    const root=tmp+'/v'+v;fs.mkdirSync(root)
+    try{
+     verify(root,setup(root,v),v)
+     execFileSync(process.execPath,['--max-old-space-size=128','--experimental-transform-types',__filename,'--perf',root],{cwd:root,stdio:'inherit'})
+     execFileSync(process.execPath,['--experimental-transform-types','--test','--test-isolation=none',__filename],{cwd:root,stdio:'inherit',env:{...process.env,A3_CHECK_ROOT:root}})
+    }finally{clean(root)}
+   }
+  }finally{
+   for(const [i,base] of sources.entries()){
+    assert.equal(snapshot(base),hashes[i]);console.log(base,'zero drift SHA-256',hashes[i])
+   }
+  }
+ }finally{clean(tmp)}
+}
+;(process.argv[2]==='--perf'?perf(process.argv[3]):process.env.A3_CHECK_ROOT?probe(process.env.A3_CHECK_ROOT):main()).catch(e=>{console.error(e);process.exitCode=1})

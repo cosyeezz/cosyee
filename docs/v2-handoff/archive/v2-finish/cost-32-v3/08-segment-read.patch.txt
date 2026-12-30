@@ -1,0 +1,25 @@
+diff --git a/server/src/session/segmentUsage.test.ts b/server/src/session/segmentUsage.test.ts
+index 7d9b207..ae51772 100644
+--- a/server/src/session/segmentUsage.test.ts
++++ b/server/src/session/segmentUsage.test.ts
+@@ -168,12 +168,18 @@ describe('段用量', () => {
+     expect(rows.map(r => r.status)).toEqual(['partial', 'partial', 'missing']);
+     expect(rows.map(r => r.usage.total.requests)).toEqual([1, 1, 0]);
+   });
+-  it('缺文件但有库记录标部分，读失败无记录标缺失', async () => {
++  it('缺文件但有库记录标部分，读取时 ENOENT 且无记录标缺失', async () => {
+     const { run, missing, ports } = fixture();
+     missing.add('s-1');
+-    ports.readJsonlPoints.mockRejectedValueOnce(new Error());
++    ports.readJsonlPoints.mockRejectedValueOnce(Object.assign(new Error('removed'), { code: 'ENOENT' }));
+     expect((await run()).segments.map(r => r.status)).toEqual(['complete', 'partial', 'missing']);
+   });
++  it('读取时非 ENOENT 故障原样向上传播', async () => {
++    const { run, ports } = fixture();
++    const error = Object.assign(new Error('read failed'), { code: 'EIO' });
++    ports.readJsonlPoints.mockRejectedValueOnce(error);
++    await expect(run()).rejects.toBe(error);
++  });
+   it('切回原引擎仍按回合保留中段费用，同名模型用各自价格表，旧段无模型不套新模型', async () => {
+     const { run, ports } = fixture();
+     const result = await run();

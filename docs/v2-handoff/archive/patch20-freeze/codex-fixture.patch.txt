@@ -1,0 +1,19 @@
+diff --git a/server/src/engine/manager.test.ts b/server/src/engine/manager.test.ts
+--- a/server/src/engine/manager.test.ts
++++ b/server/src/engine/manager.test.ts
+@@ -599,6 +599,7 @@
+   };
+   stops.set(id, info);
+   engines.set(id, { engine: 'codex', nativeId: 'native', accountId: 'b' });
++  sessionStore.setConfig(id, { ...originalConfig, model: target.model });
+   vi.stubEnv('COSYEE_CODEX_ACCOUNTS_DIR', path.join(root, 'codex-accounts'));
+   const file = (account: string) => path.join(root, 'codex-accounts', account, 'sessions', 'native.jsonl');
+   fs.mkdirSync(path.dirname(file('b')), { recursive: true });
+@@ -619,6 +620,7 @@
+   expect(stops.get(id)?.error).toContain('服务重启');
+   expect(engines.get(id)).toEqual(originalBinding.binding);
+   expect(set).toHaveBeenCalledWith(id, originalConfig);
++  expect(sessionStore.configOf(id)).toEqual(originalConfig);
+   expect(fs.readFileSync(file('a'), 'utf8')).toBe('compacted');
+   expect(create).not.toHaveBeenCalled();
+   await m.shutdown();

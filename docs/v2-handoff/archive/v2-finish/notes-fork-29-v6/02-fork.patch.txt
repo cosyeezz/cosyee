@@ -1,0 +1,984 @@
+diff --git a/docs/hello/sessions/index.md b/docs/hello/sessions/index.md
+index 2fabfb4..62409bd 100644
+--- a/docs/hello/sessions/index.md
++++ b/docs/hello/sessions/index.md
+@@ -9,3 +9,3 @@
+ - 协调器手动压缩启动前复核与借号压缩入口、原生压缩不触发或等待整理、交接转交、纪要原件路径与先读要求、命令前快照、压完后绑定与重启核对、写库失败放行、后台任务与未读回注 → idle-compact.md
+ - 草稿连续提交与引用消费、听写跨段重输、混排占位与附件分隔符、字面 U+FFFC、同编号旧框关闭回退、缓存 handle 与队列动作只读、匿名首发认领、永久删除清空在途与积压、上传与取消门禁、拒发、撤回与回退 → composer-draft.md
+-- 引擎/分支 → main-engine.md
++- 引擎/分支原号恢复、历史回执、提交前后复核与回滚 → main-engine.md
+diff --git a/docs/hello/sessions/main-engine.md b/docs/hello/sessions/main-engine.md
+index ea3db39..8bbaf33 100644
+--- a/docs/hello/sessions/main-engine.md
++++ b/docs/hello/sessions/main-engine.md
+@@ -10,6 +10,8 @@ paths:
+ 
+ ## 概要
+ 
++- 分支 409 或断线后，在同一标签页从原消息重试。`retryFork` 只在最近发起的请求已报错后为相同来源、目录和消息点保留 requestId；重试发出即消费，仍在途时并发调用各取新号，两个分支入口共用请求序号，迟到的旧响应不改最新槽，也不自动切换会话。成功、换目标、新对话、发送或回退即清除；`fork-operations` 绑定来源、目录、分支点、纪要指纹和 child。历史刷盘后先记物理身份、长度与摘要再独占发布。首次和恢复发布均在硬链接后从正式路径重读，对照身份、链接数、长度和 SHA-256；移除暂存链接后和元数据落盘提交完成回执前均再验单链接与全文。不符即拒绝，回滚仅隔离本次新建目标并复核身份，调包件不覆盖地放回（位置被占则留在隔离目录）。无回执的旧恢复只允许在正式和临时路径均空时重建；原生分支查同号 intent，结果不明时不重复调用。完成前禁止向 child 发送、改名或永久删除；历史回执保存失败会清理未登记的暂存文件。复制后先核对来源登记指纹，按相对路径逐项比对目标正文与附件，缺席不同于实存空文件。元数据落盘后，在同号锁内保留未完成记录原文，交替复核两端纪要和正式历史，原子替换完成记录后立即再查两端纪要、历史、两端纪要，全部通过才置内存完成。后置核验失败立即原子恢复未完成原文（原无记录则删除新记录），返回 409；提交前核验或替换失败也返回 409，不改原记录。修复原件后同号重试。仅提交成功后同号直接返回原 child。永久删除 child 清理完成回执。
++
+ 以下路径相对 server/src。
+ 
+ - POST /api/sessions 分配草稿 id，首条 WS send 可带 config.engine 与账号。已开始的会话沿用[引擎绑定](../engine/binding.md)，没有记录的历史会话走 Claude（http.ts:3136、claude/manager.ts:2136、claude/manager.ts:3669）。
+diff --git a/server/src/claude/manager.ts b/server/src/claude/manager.ts
+index d2579a7..dfaa540 100644
+--- a/server/src/claude/manager.ts
++++ b/server/src/claude/manager.ts
+@@ -106,4 +106,5 @@ import type { Sessions } from '../session/index.js';
+ import { SessionChanges } from '../session/changes.js';
+ import { stopMessage } from '../engine/consumers/turn.js';
++import { ForkRecovery, type ForkOperation } from '../session/coordinator/forkRecovery.js';
+ import type { TranscriptWrites } from '../session/types.js';
+ import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
+@@ -683,4 +684,5 @@ export class Manager {
+   private readonly dots: DotState;
+   private readonly sessions: Sessions;
++  private readonly forkRecovery?: ForkRecovery;
+   private readonly transcriptWrites: TranscriptWrites;
+   private readonly store?: StateStore;
+@@ -1046,4 +1048,5 @@ export class Manager {
+     this.sessions = opts.sessions;
+     this.transcriptWrites = opts.transcriptWrites!;
++    if (opts.dots?.stateDir) this.forkRecovery = new ForkRecovery(opts.dots.stateDir);
+     this.store = opts.store;
+     this.useAccount = opts.useAccount;
+@@ -2784,4 +2787,8 @@ export class Manager {
+ 
+   /** 回退和分支期间，别的操作不能插进来 */
++  private assertForkReady(id: string) {
++    if (this.forkRecovery?.pending(id)) throw new HttpError(409, '分支尚未恢复完成');
++  }
++
+   private async exclusive<T>(id: string, name: string, work: () => Promise<T>): Promise<T> {
+     this.checkConfiguration(id, true);
+@@ -5713,4 +5720,5 @@ export class Manager {
+ 
+   async rename(id: string, cwd: string, title: string): Promise<void> {
++    this.assertForkReady(id);
+     const t = String(title ?? '').replace(/[\r\n]+/g, ' ').trim();
+     if (!t) throw new HttpError(400, '标题不能为空');
+@@ -5775,17 +5783,32 @@ export class Manager {
+    * 记下「新会话 ← 来源会话」，分支点之前的子代理记录仍在来源会话目录下，打开它们时顺着这条链找。
+    */
+-  async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+-    // Claude 只复制本地记录，源会话在做什么都不受影响。
+-    if (this.engineIdOf(id, normalizeDir(cwd)) !== 'claude') return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
+-    const done = this.trackSessionWork(id);
+-    try { return await this.forkSession(id, cwd, targetId); }
+-    finally { done(); }
++  async fork(id: string, cwd: string, targetId?: string, requestId?: string): Promise<{ sessionId: string }> {
++    const dir = normalizeDir(cwd);
++    if (!requestId && this.forkRecovery && this.engineIdOf(id, dir) === 'claude') requestId = randomUUID();
++    const run = async (prior?: ForkOperation) => {
++      if (prior?.done && prior.child) return { sessionId: prior.child };
++      const work = () => this.forkSession(id, dir, targetId, requestId, prior);
++      if (this.engineIdOf(id, dir) !== 'claude') return this.exclusive(id, '分支', work);
++      const done = this.trackSessionWork(id);
++      try { return await work(); } finally { done(); }
++    };
++    if (!requestId) return run();
++    if (!this.forkRecovery) throw new HttpError(409, '分支恢复存储不可用');
++    try { return await this.forkRecovery.run(requestId, id, dir, targetId, run); }
++    catch (error) {
++      if (error instanceof HttpError && error.status !== 409) throw error;
++      const op = this.forkRecovery.read(requestId);
++      const matching = op && op.from === id && op.cwd === dir && op.messageId === targetId;
++      throw Object.assign(new HttpError(409, error instanceof HttpError ? error.message : '分支未完成，请核实原件后重试'),
++        { requestId, childSessionId: matching ? op.child : undefined, recoverable: !op || !!matching });
++    }
+   }
+ 
+-  private async forkSession(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
++  private async forkSession(id: string, cwd: string, targetId?: string, requestId?: string, prior?: ForkOperation): Promise<{ sessionId: string }> {
+     const dir = normalizeDir(cwd);
+     const srcProfileId = this.profileIdOf(id);
+     // 发起不可撤销的原生分支前先检查；等待结束后仍须按当前原件核实复制。
+-    try { this.decisionStore?.notes.checkForkSource(id); }
++    let expected: string;
++    try { expected = this.decisionStore?.notes.checkForkSource(id) ?? 'absent'; }
+     catch { throw new HttpError(409, '来源纪要受限或不可读，未创建分支；原件已保留'); }
+     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
+@@ -5794,4 +5817,10 @@ export class Manager {
+       ? this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null
+       : this.claudeForkAccountId(id);
++    if (prior && (prior.engine !== binding.engine || prior.expected !== expected)) throw new HttpError(409, '分支来源已变化');
++    const op: ForkOperation | undefined = prior ?? (requestId ? {
++      requestId, from: id, cwd: dir, messageId: targetId, expected, engine: binding.engine,
++    } : undefined);
++    const journal = op && { op, save: () => this.forkRecovery!.save(op) };
++    if (op && binding.engine === 'claude') this.forkRecovery!.reserve(op);
+     let nativeId: string | undefined;
+     let branchId: string | undefined;
+@@ -5813,27 +5842,43 @@ export class Manager {
+       if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
+       if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
+-      const existing = this.runners.get(id);
+-      const config = existing?.config ?? this.sessionStore.configOf(id);
+-      if (!config) throw new HttpError(400, '缺少会话配置');
+-      const engine = existing ?? this.createEngine(id, dir, false, config, true);
+-      if (!engine.fork || !engine.caps.fork) throw new HttpError(400, '不支持分支');
+-      if (!existing) this.runners.set(id, engine);
+-      if (!existing) temporary = engine;
+-      try {
+-        nativeId = await engine.fork(targetId);
+-        branchId = this.dual.forkId(id, nativeId);
+-      } catch (e) {
+-        this.dropForks(id, unfinished);
+-        if (temporary) await releaseUnusedSource();
+-        else if (!existing) await this.awaitRunnerExit(id);
+-        throw e;
++      if (op?.invoking) {
++        const found = this.dual.pendingForks(id).find(i => i.data.requestId === op.requestId);
++        if (!found || found.data.messageId !== targetId || normalizeDir(found.data.cwd) !== dir ||
++            (op.nativeId && op.nativeId !== found.data.nativeId)) throw new HttpError(409, '原生分支结果未确认，不能重复创建');
++        nativeId = found.data.nativeId;
++        branchId = found.session;
++      } else {
++        const existing = this.runners.get(id);
++        const config = existing?.config ?? this.sessionStore.configOf(id);
++        if (!config) throw new HttpError(400, '缺少会话配置');
++        const engine = existing ?? this.createEngine(id, dir, false, config, true);
++        if (!engine.fork || !engine.caps.fork) throw new HttpError(400, '不支持分支');
++        if (!existing) this.runners.set(id, engine);
++        if (!existing) temporary = engine;
++        try {
++          if (op) { op.invoking = true; journal!.save(); }
++          nativeId = op ? await engine.fork(targetId, op.requestId) : await engine.fork(targetId);
++          branchId = this.dual.forkId(id, nativeId);
++        } catch (e) {
++          this.dropForks(id, unfinished);
++          if (temporary) await releaseUnusedSource();
++          else if (!existing) await this.awaitRunnerExit(id);
++          throw e;
++        }
++      }
++      if (op) {
++        op.nativeId = nativeId;
++        this.forkRecovery!.reserve(op, branchId);
+       }
+     }
+     let res: { sessionId: string };
+     try {
+-      res = branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId) : await this.transcriptWrites.fork(id, dir, targetId);
++      res = journal ? await this.transcriptWrites.fork(id, dir, targetId, journal.op.child, false, journal)
++        : branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId)
++        : await this.transcriptWrites.fork(id, dir, targetId);
++      if (op && res.sessionId !== op.child) throw new HttpError(409, '分支历史编号不符');
+     } catch (error) {
+       // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
+-      if (branchId) this.dropForks(id, unfinished);
++      if (branchId && !op) this.dropForks(id, unfinished);
+       // Only release our own still-idle probe.
+       if (temporary) await releaseUnusedSource();
+@@ -5846,5 +5891,17 @@ export class Manager {
+     }
+     if (!nativeId && this.accounts && srcAccountId) this.sessionStore.bind(res.sessionId, { engine: 'claude', accountId: srcAccountId });
+-    this.finishFork(id, res.sessionId, dir, srcProfileId);
++    this.finishFork(id, res.sessionId, dir, srcProfileId, op?.expected);
++    if (op) {
++      const notes = this.decisionStore?.notes;
++      const verifyCopy = () => {
++        if (!notes && op.expected !== 'absent') throw new HttpError(409, '来源纪要不可用');
++        return notes?.verifyForkCopy(id, res.sessionId, op.expected) ?? 'absent';
++      };
++      const installed = verifyCopy();
++      await (this.sessionStore.idle() ?? this.store?.idle());
++      await this.forkRecovery!.complete(journal!, () => {
++        if (verifyCopy() !== installed) throw new HttpError(409, '分支纪要目标已变化');
++      });
++    }
+     if (branchId) this.finishForkIntent(branchId);
+     return res;
+@@ -5858,9 +5915,9 @@ export class Manager {
+ 
+   /** 分支的历史和绑定都有了，登记其余附属信息。断电后可以重复执行 */
+-  private finishFork(from: string, child: string, dir: string, profileId = this.profileIdOf(from)) {
++  private finishFork(from: string, child: string, dir: string, profileId = this.profileIdOf(from), expected?: string) {
+     // 不走交接的布尔降级路径。409 不撤销已有历史或 fork intent，恢复时只认同一复制。
+     let copied = false;
+     try {
+-      const result = this.decisionStore?.notes.copyForFork(from, child, dir);
++      const result = this.decisionStore?.notes.copyForFork(from, child, dir, expected);
+       copied = result === 'copied' || result === 'restored';
+     } catch {
+@@ -5887,5 +5944,7 @@ export class Manager {
+     if (this.shuttingDown) return;
+     try {
+-      for (const { session } of this.dual.pendingForks(from)) if (!keep.has(session)) this.dropFork(session);
++      for (const { session, data } of this.dual.pendingForks(from)) {
++        if (!data.requestId && !keep.has(session)) this.dropFork(session);
++      }
+     } catch (error) { console.warn('[engine-v2] 撤销分支登记失败', from, error); }
+   }
+@@ -5897,5 +5956,13 @@ export class Manager {
+ 
+   /** 上次分支没建完：接着建；来源历史已经没有时撤掉登记 */
+-  private async recoverFork(child: string, { from, messageId, cwd }: ForkIntent) {
++  private async recoverFork(child: string, { from, messageId, cwd, requestId }: ForkIntent) {
++    if (requestId) {
++      const op = this.forkRecovery?.read(requestId);
++      if (!op || op.from !== from || op.cwd !== normalizeDir(cwd) || op.messageId !== messageId) throw new HttpError(409, '分支登记不符');
++      this.forkRecovery!.reserve(op, child);
++      if (op.done) return this.finishForkIntent(child);
++      // 新请求的恢复由原请求号驱动，不能退回只凭文件名恢复的旧协议。
++      return;
++    }
+     const done = this.trackSessionWork(child);
+     try {
+@@ -5938,4 +6005,5 @@ export class Manager {
+ 
+   private checkNotPurging(id: string): void {
++    this.assertForkReady(id);
+     if (this.purging.has(id)) throw new HttpError(409, '会话正在永久删除');
+   }
+@@ -5975,4 +6043,5 @@ export class Manager {
+     };
+     const check = (id: string, allowIdle: boolean) => {
++      this.assertForkReady(id);
+       const runner = this.runners.get(id);
+       if (this.hasPendingSessionWork(id) || (runner ? !allowIdle || runner.status !== 'idle' ||
+@@ -6048,5 +6117,8 @@ export class Manager {
+     this.unstarted.delete(id);
+     this.revertedDrafts.delete(id);
+-    if (!opts?.ghost) this.decisionStore?.delete(id);
++    if (!opts?.ghost) {
++      this.decisionStore?.delete(id);
++      this.forkRecovery?.forget(id);
++    }
+     this.toolResults?.deleteSession(id);
+     this.cwdOf.delete(id);
+diff --git a/server/src/engine/host/mainEngine.ts b/server/src/engine/host/mainEngine.ts
+index 3e88ccc..fbde8ea 100644
+--- a/server/src/engine/host/mainEngine.ts
++++ b/server/src/engine/host/mainEngine.ts
+@@ -1355,7 +1355,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+     },
+     compactContext: allowed => (compaction.active || compaction.injecting ? null : contextText(undefined, '', allowed) || null),
+-    fork: messageId => run('分支', async s => {
++    fork: (messageId, requestId) => run('分支', async s => {
+       requireSettled();
+-      const fork = await s.invoke('fork', 'create', { messageId, track: true });
++      const fork = await s.invoke('fork', 'create', { messageId, track: true, requestId });
+       const native = options.nativeId(fork.sessionId);
+       if (!native) throw fault('CONFLICT', '缺少分支原生会话编号');
+diff --git a/server/src/engine/runtime/operations.ts b/server/src/engine/runtime/operations.ts
+index 844ebfa..b8582af 100644
+--- a/server/src/engine/runtime/operations.ts
++++ b/server/src/engine/runtime/operations.ts
+@@ -257,5 +257,5 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
+ 
+ /** 子会话已登记，展示历史和绑定还没建完 */
+-export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
++export interface ForkIntent { requestId?: string; from: string; messageId?: string; cwd: string; nativeId: string }
+ 
+ interface RewindIntent { messageId: string; discard: string[]; anchor?: string; dropTurns: number }
+@@ -321,5 +321,5 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
+   supported(s.engine.has(cap));
+   const r = s.record;
+-  const p = payload as { [DeliveryLane.rewindIds]?: string[]; messageId?: string; interrupt?: boolean; title?: string; track?: boolean; focus?: string; on: boolean; taskId: string; toolUseId: string };
++  const p = payload as { [DeliveryLane.rewindIds]?: string[]; messageId?: string; interrupt?: boolean; title?: string; track?: boolean; requestId?: string; focus?: string; on: boolean; taskId: string; toolUseId: string };
+   if (cap === 'subagents' && op === 'history') {
+     const history = s.engine.adapter.nativeHistory;
+@@ -383,5 +383,5 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
+           if (p.track) {
+             s.store.intent(fork.sessionId, 'fork', 'created',
+-              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id } satisfies ForkIntent);
++              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id, requestId: p.requestId } satisfies ForkIntent);
+           }
+           return { sessionId: fork.sessionId };
+diff --git a/server/src/engine/runtime/persisted.ts b/server/src/engine/runtime/persisted.ts
+index 9b582c2..8b4e815 100644
+--- a/server/src/engine/runtime/persisted.ts
++++ b/server/src/engine/runtime/persisted.ts
+@@ -17,5 +17,5 @@ export function intentData<T>(kind: string, row: Record<string, unknown>): T {
+       break;
+     case 'fork':
+-      valid = object(d) && text(d.from) && text(d.cwd) && text(d.nativeId) && optionalText(d.messageId);
++      valid = object(d) && text(d.from) && text(d.cwd) && text(d.nativeId) && optionalText(d.messageId) && optionalText(d.requestId);
+       break;
+     case 'rewind':
+diff --git a/server/src/engine/types.ts b/server/src/engine/types.ts
+index 1dc8027..a82d931 100644
+--- a/server/src/engine/types.ts
++++ b/server/src/engine/types.ts
+@@ -119,5 +119,5 @@ export interface MainEngine {
+   pushExternal(e: Json): void;
+   interrupt(accepted?: (owner: object, turn: string | number) => void): void;
+-  fork?(targetId?: string): Promise<string>;
++  fork?(targetId?: string, requestId?: string): Promise<string>;
+   loadSession?(opts?: { allowDuringDrain?: boolean }): Promise<void>;
+   rewind(targetId: string, discard?: string[]): Promise<Json>;
+diff --git a/server/src/http.ts b/server/src/http.ts
+index cf464d7..b03270b 100644
+--- a/server/src/http.ts
++++ b/server/src/http.ts
+@@ -3408,5 +3408,13 @@ export function createHandler(deps: HttpDeps) {
+       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+       if (body.targetId !== undefined && typeof body.targetId !== 'string') throw new HttpError(400, 'targetId 不合法');
+-      return sendJson(res, 200, await deps.manager.fork(id, needCwd(body.cwd), body.targetId));
++      const requestId = body.requestId === undefined ? randomUUID() : body.requestId;
++      if (typeof requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(requestId)) throw new HttpError(400, 'requestId 不合法');
++      try {
++        return sendJson(res, 200, await deps.manager.fork(id, needCwd(body.cwd), body.targetId, requestId));
++      } catch (e) {
++        if (!(e instanceof HttpError) || e.status !== 409) throw e;
++        const detail = e as HttpError & { childSessionId?: string; recoverable?: boolean };
++        return sendJson(res, 409, { error: e.message, requestId, childSessionId: detail.childSessionId, recoverable: detail.recoverable ?? false });
++      }
+     }
+ 
+diff --git a/server/src/notes/copy.retry.test.ts b/server/src/notes/copy.retry.test.ts
+index ddbedf0..a226ecb 100644
+--- a/server/src/notes/copy.retry.test.ts
++++ b/server/src/notes/copy.retry.test.ts
+@@ -6,8 +6,14 @@ import { NotesStore } from './store.js';
+ import { publishedFixture } from './publishedFixture.js';
+ import { Manager } from '../claude/manager.js';
++import { DecisionStore } from '../claude/decisionStore.js';
++import { testDual } from '../engine/testing/testDual.js';
++import { SessionStore } from '../session/store.js';
++import { StateStore } from '../workspaces.js';
++import { Transcripts } from '../session/transcripts.js';
+ 
+ let root: string;
+ let cwd: string;
+ let store: NotesStore;
++let closeState: (() => void) | undefined;
+ const reopen = () => new NotesStore(root, { cwdOf: () => cwd });
+ beforeEach(async () => {
+@@ -19,4 +25,6 @@ beforeEach(async () => {
+ });
+ afterEach(() => {
++  closeState?.();
++  closeState = undefined;
+   vi.restoreAllMocks();
+   expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
+@@ -25,4 +33,91 @@ afterEach(() => {
+ });
+ 
++it.each(['retry', 'restart', 'replace', 'edit', 'before-link', 'after-link', 'native', 'damaged'])('真实分支写历史后故障：%s', async mode => {
++  const file = path.join(root, 'S1.jsonl');
++  fs.writeFileSync(file, JSON.stringify({ type: 'user', sessionId: 'S1', message: { content: '来源' } }) + '\n');
++  const pins = { autoPin: vi.fn(() => false) };
++  const stateFile = path.join(root, 'state.json');
++  fs.writeFileSync(stateFile, '{}');
++  let state = new StateStore(stateFile);
++  closeState = () => state.closeAccounts();
++  const native = vi.fn(async () => 'native-child');
++  const registered = '44444444-4444-4444-8444-444444444444';
++  const create = () => {
++    const transcripts = new Transcripts();
++    vi.spyOn(transcripts, 'locate').mockResolvedValue({ file, dir: root });
++    vi.spyOn(transcripts, 'scan').mockResolvedValue(null);
++    const decisions = new DecisionStore(root, { cwdOf: () => cwd });
++    const sessionStore = new SessionStore({ state, enginesFile: path.join(root, 'session-engines.json') });
++    const dual = testDual();
++    if (mode === 'native') {
++      sessionStore.bind('S1', { engine: 'pi', nativeId: 'native-source', accountId: 'a' });
++      vi.spyOn(dual, 'forkId').mockReturnValue(registered);
++      vi.spyOn(dual, 'pendingForks').mockImplementation(() => native.mock.calls.length ? [{ session: registered,
++        data: { from: 'S1', cwd, nativeId: 'native-child', requestId: 'req-29' }, phase: 'created' }] as never : []);
++    }
++    const manager = new Manager({ sessions: transcripts, transcriptWrites: transcripts, decisions, sessionStore,
++      accounts: { resolveForFork: () => null, boundAccount: () => null },
++      dots: { stateDir: root }, pins, dual, deferRecover: true } as never);
++    if (mode === 'native') {
++      manager['runners'].set('S1', { engine: 'pi', accountId: 'a', config: { model: 'model' }, caps: { fork: true }, fork: native } as never);
++      manager['finishForkIntent'] = async () => {};
++    }
++    return { manager, notes: decisions.notes };
++  };
++  const restart = () => {
++    state.closeAccounts();
++    state = new StateStore(stateFile);
++    return create().manager;
++  };
++  const first = create();
++  if (mode === 'before-link' || mode === 'after-link') {
++    const link = fs.promises.link;
++    vi.spyOn(fs.promises, 'link').mockImplementationOnce(async (from, to) => {
++      if (mode === 'after-link') await link(from, to);
++      throw Error('断电');
++    });
++  } else {
++    const copy = first.notes.copyForFork.bind(first.notes);
++    vi.spyOn(first.notes, 'copyForFork').mockImplementationOnce((...args) => { copy(...args); throw Error('安装后中断'); });
++  }
++  const fork = (m: Manager) => m.fork('S1', cwd, undefined, 'req-29');
++  const failure = await fork(first.manager).catch(e => e);
++  expect(failure).toMatchObject({ status: 409, requestId: 'req-29', childSessionId: expect.any(String) });
++  const child = failure.childSessionId;
++  const target = path.join(root, `${child}.jsonl`);
++  expect(fs.existsSync(target)).toBe(mode !== 'before-link');
++  const m = mode === 'retry' ? first.manager : restart();
++  await expect(m.fork(child, cwd)).rejects.toMatchObject({ status: 409 });
++  await expect(m.fork('S1', root, undefined, 'req-29')).rejects.toMatchObject({ status: 409 });
++  await expect(m.fork('S1', cwd, 'other', 'req-29')).rejects.toMatchObject({ status: 409 });
++  if (mode === 'damaged') {
++    const dir = path.join(root, 'fork-operations');
++    const file = fs.readdirSync(dir).find(name => name.endsWith('.json'))!;
++    fs.writeFileSync(path.join(dir, file), '{');
++    await expect(fork(m)).rejects.toMatchObject({ status: 409, requestId: 'req-29', recoverable: false });
++    expect(pins.autoPin).not.toHaveBeenCalled();
++  } else if (mode === 'replace' || mode === 'edit') {
++    if (mode === 'replace') {
++      fs.renameSync(target, `${target}.saved`);
++      fs.copyFileSync(`${target}.saved`, target);
++    } else fs.appendFileSync(target, 'external');
++    const before = fs.readFileSync(target);
++    await expect(fork(m)).rejects.toMatchObject({ status: 409 });
++    expect(fs.readFileSync(target)).toEqual(before);
++    expect(pins.autoPin).not.toHaveBeenCalled();
++  } else {
++    await expect(fork(m)).resolves.toEqual({ sessionId: child });
++    await expect(fork(restart())).resolves.toEqual({ sessionId: child });
++    if (mode === 'native') {
++      expect(native).toHaveBeenCalledOnce();
++      expect(native).toHaveBeenCalledWith(undefined, 'req-29');
++      expect(child).toBe(registered);
++    }
++    expect(pins.autoPin).toHaveBeenCalledTimes(1);
++    expect(reopen().detail(child, '1')).toBe('原件');
++  }
++  expect(fs.readdirSync(root).filter(f => f.endsWith('.jsonl'))).toHaveLength(2);
++});
++
+ function interrupt(after = false) {
+   const target = store.prepare('S2', cwd).dir;
+diff --git a/server/src/notes/store.ts b/server/src/notes/store.ts
+index dcd0c2e..0810694 100644
+--- a/server/src/notes/store.ts
++++ b/server/src/notes/store.ts
+@@ -332,4 +332,16 @@ export class NotesStore {
+   checkForkSource(id: string) { return this.inspectLocalSource(id).expectation; }
+ 
++  verifyForkCopy(from: string, child: string, expected: string) {
++    const source = this.inspectLocalSource(from);
++    if (source.expectation !== expected) throw new Error('来源纪要已变化');
++    const target = this.inspectLocalSource(child);
++    // 两端物理身份不同；按相对路径逐项比对正文和附件，缺席与零字节正文不同。
++    const files = new Map(source.files.map(f => [f.path, f.data]));
++    if (files.size !== target.files.length || target.files.some(f => files.get(f.path) !== f.data)) {
++      throw new Error('分支纪要目标不符');
++    }
++    return target.expectation;
++  }
++
+   copyForFork(from: string, child: string, cwd: string, expected?: string) {
+     if (from === child) throw new Error('纪要目标不能是来源');
+diff --git a/server/src/session/coordinator/forkRecovery.ts b/server/src/session/coordinator/forkRecovery.ts
+new file mode 100644
+index 0000000..723b81c
+--- /dev/null
++++ b/server/src/session/coordinator/forkRecovery.ts
+@@ -0,0 +1,221 @@
++import fs from 'node:fs';
++import path from 'node:path';
++import { createHash, randomUUID } from 'node:crypto';
++import { renameWithRetry, writeTextAtomicSync } from '../../notes/files.js';
++import { HttpError } from '../../workspaces.js';
++
++export interface ForkOperation {
++  requestId: string;
++  from: string;
++  cwd: string;
++  messageId?: string;
++  engine: string;
++  expected: string;
++  child?: string;
++  nativeId?: string;
++  invoking?: boolean;
++  receipt?: { identity: string; digest: string; bytes: number; temp: string; title: string };
++  done?: boolean;
++}
++
++const key = (value: string) => createHash('sha256').update(value).digest('hex');
++const conflict = () => new HttpError(409, '分支请求与原登记不符，已保留原件');
++
++// 与 Manager 共用状态目录和单写者生命周期。按 child 反查，不在启动或发消息时遍历历史请求。
++export class ForkRecovery {
++  private readonly root: string;
++  private readonly active = new Set<string>();
++  constructor(state: string) { this.root = path.join(state, 'fork-operations'); }
++  private file(id: string) { return path.join(this.root, `${key(id)}.json`); }
++  private index(child: string) { return path.join(this.root, `child-${key(child)}`); }
++
++  read(id: string): ForkOperation | undefined {
++    const file = this.file(id);
++    try {
++      const st = fs.lstatSync(file, { throwIfNoEntry: false });
++      if (!st) return;
++      if (!st.isFile() || st.nlink !== 1) throw conflict();
++      const { op, checksum } = JSON.parse(fs.readFileSync(file, 'utf8'));
++      if (op.requestId !== id || checksum !== key(JSON.stringify(op))) throw conflict();
++      return op;
++    } catch { throw Object.assign(conflict(), { requestId: id, recoverable: false }); }
++  }
++
++  save(op: ForkOperation) {
++    writeTextAtomicSync(this.file(op.requestId), JSON.stringify({ op, checksum: key(JSON.stringify(op)) }));
++  }
++
++  async complete({ op, history }: ForkJournal, verifyNotes?: () => void) {
++    if (!history || !op.receipt) throw conflict();
++    const done = { ...op, done: true };
++    const file = this.file(op.requestId);
++    const tmp = `${file}.${randomUUID()}.tmp`;
++    const rollback = `${tmp}.pending.tmp`;
++    let staged = true, saved = false;
++    try {
++      // 预留原文，避免后置复核失败时还需分配空间写回。锁内终检、替换和复核之间不让出事件循环。
++      writeTextAtomicSync(tmp, JSON.stringify({ op: done, checksum: key(JSON.stringify(done)) }));
++      const recheck = await verifyHistory(history, op.receipt, 1n);
++      const prior = fs.lstatSync(file, { throwIfNoEntry: false });
++      if (prior) {
++        if (!prior.isFile() || prior.nlink !== 1) throw conflict();
++        fs.copyFileSync(file, rollback, fs.constants.COPYFILE_EXCL);
++        saved = true;
++      }
++      verifyNotes?.();
++      recheck();
++      verifyNotes?.();
++      recheck();
++      fs.renameSync(tmp, file);
++      staged = false;
++      try {
++        verifyNotes?.();
++        recheck();
++        verifyNotes?.();
++      } catch {
++        op.done = false;
++        if (saved) {
++          saved = false; // 恢复本身若遇到磁盘故障，保留原文供修复。
++          renameWithRetry(rollback, file);
++        } else fs.unlinkSync(file);
++        throw conflict();
++      }
++      op.done = true;
++    } catch {
++      throw conflict();
++    } finally {
++      if (staged) try { fs.unlinkSync(tmp); } catch { /* 不覆盖原错误 */ }
++      if (saved) try { fs.unlinkSync(rollback); } catch { /* 不覆盖原结果 */ }
++    }
++  }
++
++  reserve(op: ForkOperation, child = op.child ?? randomUUID()) {
++    if (op.child && child !== op.child) throw conflict();
++    op.child = child;
++    op.done ??= false;
++    this.save(op);
++    const index = this.index(child);
++    if (!fs.lstatSync(index, { throwIfNoEntry: false })) writeTextAtomicSync(index, op.requestId);
++    else if (fs.readFileSync(index, 'utf8') !== op.requestId) throw conflict();
++  }
++
++  pending(child: string) {
++    const file = this.index(child);
++    if (!fs.lstatSync(file, { throwIfNoEntry: false })) return false;
++    const op = this.read(fs.readFileSync(file, 'utf8'));
++    if (op?.child !== child) throw conflict();
++    return !op.done;
++  }
++
++  forget(child: string) {
++    const file = this.index(child);
++    if (!fs.lstatSync(file, { throwIfNoEntry: false }) || this.pending(child)) return;
++    const id = fs.readFileSync(file, 'utf8');
++    fs.unlinkSync(file);
++    fs.unlinkSync(this.file(id));
++  }
++
++  async run<T>(id: string, from: string, cwd: string, messageId: string | undefined, work: (op?: ForkOperation) => Promise<T>) {
++    if (this.active.has(id)) throw new HttpError(409, '分支正在恢复');
++    this.active.add(id);
++    try {
++      const op = this.read(id);
++      if (op && (op.from !== from || op.cwd !== cwd || op.messageId !== messageId)) throw conflict();
++      return await work(op);
++    } finally { this.active.delete(id); }
++  }
++}
++
++export interface ForkJournal { op: ForkOperation; history?: string; save(): void }
++
++export function fileIdentity(st: fs.BigIntStats) {
++  if (!st.isFile() || !st.ino) throw conflict();
++  return `${st.dev}:${st.ino}:${st.birthtimeNs}`;
++}
++
++type Receipt = NonNullable<ForkOperation['receipt']>;
++
++// 只读打开正式路径；在同一 fd 上核验读前、读后状态，并确认名字没有在读取期间被调换。
++export async function verifyHistory(file: string, receipt: Receipt, links: bigint) {
++  if (!Number.isSafeInteger(receipt.bytes) || receipt.bytes <= 0) throw conflict();
++  const check = (st: fs.BigIntStats) => {
++    if (fileIdentity(st) !== receipt.identity || st.nlink !== links || st.size !== BigInt(receipt.bytes)) throw conflict();
++  };
++  check(fs.lstatSync(file, { bigint: true }));
++  const fd = await fs.promises.open(file, 'r');
++  try {
++    const before = await fd.stat({ bigint: true });
++    check(before);
++    const hash = createHash('sha256');
++    const buffer = Buffer.allocUnsafe(256 * 1024);
++    let total = 0;
++    while (total < receipt.bytes) {
++      const { bytesRead } = await fd.read(buffer, 0, Math.min(buffer.length, receipt.bytes - total), total);
++      if (!bytesRead) throw conflict();
++      hash.update(buffer.subarray(0, bytesRead));
++      total += bytesRead;
++    }
++    if (hash.digest('hex') !== receipt.digest) throw conflict();
++    const unchanged = (after: fs.BigIntStats) => {
++      check(after);
++      if (after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw conflict();
++    };
++    unchanged(fs.fstatSync(fd.fd, { bigint: true }));
++    const recheck = () => unchanged(fs.lstatSync(file, { bigint: true }));
++    recheck();
++    return recheck;
++  } finally { await fd.close(); }
++}
++
++// 公开名不做 check-then-unlink。先移到同卷独占空目录，在私有名内核对捕获的对象。
++// 被调包则仅用不覆盖的 link 放回；原位已被再次占用时保留隔离件。
++export function retireHistory(file: string, identity: string) {
++  const dir = fs.mkdtempSync(path.join(path.dirname(file), '.fork-'));
++  const held = path.join(dir, 'held');
++  try {
++    fs.renameSync(file, held);
++    const st = fs.lstatSync(held, { bigint: true });
++    if (!st.isFile() || fileIdentity(st) !== identity) {
++      if (st.isFile()) {
++        fs.linkSync(held, file);
++        fs.unlinkSync(held);
++      }
++      throw conflict();
++    }
++    fs.unlinkSync(held);
++  } finally {
++    try { fs.rmdirSync(dir); } catch { /* 非空即保留 */ }
++  }
++}
++
++// 只有本次 link 返回成功才取得回滚权；恢复时已存在的文件和被替换的路径一律不删。
++export async function restoreHistory(out: string, receipt: Receipt, initial = false) {
++  const tmp = `${out}.${receipt.temp}.tmp`;
++  const owned = (file: string) => {
++    const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
++    return st?.isFile() && fileIdentity(st) === receipt.identity;
++  };
++  let linked = false;
++  let retired = false;
++  try {
++    const staged = fs.lstatSync(tmp, { throwIfNoEntry: false });
++    const published = fs.lstatSync(out, { throwIfNoEntry: false });
++    if (initial && published || staged && !owned(tmp)) throw conflict();
++    if (!published) {
++      if (!staged) throw conflict();
++      if (!initial) await verifyHistory(tmp, receipt, 1n);
++      await fs.promises.link(tmp, out);
++      linked = true;
++    }
++    await verifyHistory(out, receipt, staged ? 2n : 1n);
++    if (staged) {
++      if (!owned(tmp)) throw conflict();
++      retireHistory(tmp, receipt.identity);
++      retired = true;
++      await verifyHistory(out, receipt, 1n);
++    }
++  } catch {
++    try { if (linked && !retired && owned(out)) retireHistory(out, receipt.identity); } catch { /* 保留回执，恢复时仍须核验 */ }
++    throw conflict();
++  }
++}
+diff --git a/server/src/session/transcripts.ts b/server/src/session/transcripts.ts
+index 0c00c47..62ad8d6 100644
+--- a/server/src/session/transcripts.ts
++++ b/server/src/session/transcripts.ts
+@@ -1,4 +1,5 @@
+ // 会话列表 / 历史 / 子代理 / 改名 / 分支：读 ~/.claude/projects 下的 jsonl。
+ // 写入只有两处：改名往末尾追加两行；分支写出一份新的 <新id>.jsonl（源记录始终只读）。
++import { fileIdentity, restoreHistory, retireHistory, verifyHistory, type ForkJournal } from './coordinator/forkRecovery.js';
+ import { createHash, randomUUID } from 'node:crypto';
+ import fs from 'node:fs';
+@@ -1545,7 +1546,7 @@ export class Transcripts {
+    * 未被对话消息带出的附属行（attachment、last-prompt 等）一并丢掉，新文件的内容正好等于界面上看到的分支点之前。
+    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
+-   * resume：接着完成上次断电中断的同一个分支，已复制完就直接返回。
++   * resume：无物理回执时只允许在两个路径都为空时重建。
+    */
+-  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false): Promise<{ sessionId: string }> {
++  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false, journal?: ForkJournal): Promise<{ sessionId: string }> {
+     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
+     const loc = await this.locate(id, cwd);
+@@ -1556,13 +1557,16 @@ export class Transcripts {
+     if (!isSessionUuid(newId) || newId === id) throw new HttpError(409, '分支会话编号无效');
+     const outFile = path.join(loc.dir, `${newId}.jsonl`);
+-    const tmpFile = `${outFile}.tmp`;
+-    if (branchId && resume) {
+-      // 临时文件最后才删：它还在说明上次没复制完，正式文件也可能只写了一半。
+-      if (!fs.existsSync(tmpFile)) {
+-        if (fs.existsSync(outFile)) return { sessionId: newId };
+-      } else {
+-        for (const file of [outFile, tmpFile]) {
+-          if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.unlinkSync(file);
+-        }
++    const temp = randomUUID();
++    const tmpFile = journal ? `${outFile}.${temp}.tmp` : `${outFile}.tmp`;
++    if (journal) journal.history = outFile;
++    if (journal?.op.receipt) {
++      await restoreHistory(outFile, journal.op.receipt);
++      this.titles.seed(newId, cwd, '', 'generated', journal.op.receipt.title);
++      return { sessionId: newId };
++    }
++    if (branchId && resume && !journal) {
++      // 旧 intent 没有身份与摘要，即使字节相同也无法证明归属。
++      if ([outFile, tmpFile].some(file => fs.lstatSync(file, { throwIfNoEntry: false }))) {
++        throw new HttpError(409, '旧分支缺少历史回执，已保留原件');
+       }
+     }
+@@ -1590,5 +1594,5 @@ export class Transcripts {
+         const remove = () => {
+           if (released || !owned()) return;
+-          fs.unlinkSync(name);
++          retireHistory(name, fileIdentity(original));
+           released = true;
+         };
+@@ -1598,5 +1602,11 @@ export class Transcripts {
+     };
+     const tmp = await create(tmpFile, 'wx+');
+-    const write = (s: string) => tmp.handle.writeFile(s, 'utf8');
++    const digest = createHash('sha256');
++    let bytes = 0;
++    const write = (s: string) => {
++      digest.update(s);
++      bytes += Buffer.byteLength(s);
++      return tmp.handle.writeFile(s, 'utf8');
++    };
+     let dest: ReturnType<typeof tmp.track> | undefined;
+     let source: fs.ReadStream | undefined;
+@@ -1643,4 +1653,22 @@ export class Transcripts {
+       // 只发布本次完成的普通临时文件；同卷硬链接让目标首次可见时就包含完整标题。
+       if (!tmp.owned()) throw new HttpError(409, '分支会话文件已变更');
++      if (journal) await tmp.handle.sync();
++      const stat = await tmp.handle.stat({ bigint: true });
++      if (!tmp.owned() || stat.nlink !== 1n || stat.size !== BigInt(bytes)) throw new HttpError(409, '分支会话文件已变更');
++      const receipt = { identity: fileIdentity(stat), bytes, digest: digest.digest('hex'), temp, title: forkName };
++      if (journal) {
++        journal.op.receipt = receipt;
++        try { journal.save(); }
++        catch (err) {
++          delete journal.op.receipt; // 未登记的暂存文件由外层 catch 清理
++          throw err;
++        }
++        await tmp.handle.close();
++        await restoreHistory(outFile, receipt, true);
++        this.titles.seed(newId, cwd, '', 'generated', forkName);
++        return { sessionId: newId };
++      }
++      let expected = receipt.identity;
++      let links = 2n;
+       try {
+         await fs.promises.link(tmpFile, outFile);
+@@ -1659,4 +1687,6 @@ export class Transcripts {
+         dest = copy;
+         try {
++          expected = fileIdentity(await copy.handle.stat({ bigint: true }));
++          links = 1n;
+           let offset = 0;
+           while (bytesRead) {
+@@ -1670,6 +1700,9 @@ export class Transcripts {
+       }
+       await tmp.handle.close();
+-      tmp.remove();
+-      if (!dest.owned()) throw new HttpError(409, '分支会话文件已变更');
++      try {
++        await verifyHistory(outFile, { ...receipt, identity: expected }, links);
++        tmp.remove();
++        await verifyHistory(outFile, { ...receipt, identity: expected }, 1n);
++      } catch { throw new HttpError(409, '分支会话文件已变更'); }
+       this.titles.seed(newId, cwd, '', 'generated', forkName);
+       return { sessionId: newId };
+@@ -1677,4 +1710,5 @@ export class Transcripts {
+       source?.destroy();
+       await tmp.handle.close().catch(() => {});
++      if (journal?.op.receipt) throw err;
+       for (const file of [dest, tmp]) {
+         try { file?.remove(); } catch { /* 清理失败不掩盖原错误 */ }
+diff --git a/shared/src/engine/contract.ts b/shared/src/engine/contract.ts
+index aad096f..caa997e 100644
+--- a/shared/src/engine/contract.ts
++++ b/shared/src/engine/contract.ts
+@@ -116,5 +116,5 @@ export interface CapabilityOps {
+   rewind: { apply: { in: { messageId: string; interrupt?: boolean }; out: { prefill?: EngineContent[] } } };
+   /** track：宿主还要给子会话建展示历史和绑定，先记下来，断电后可补 */
+-  fork: { create: { in: { messageId?: string; title?: string; track?: boolean }; out: { sessionId: string } } };
++  fork: { create: { in: { messageId?: string; title?: string; track?: boolean; requestId?: string }; out: { sessionId: string } } };
+   /** 立即返回受理结果，过程看 compaction 事件 */
+   compact: { start: { in: { focus?: string }; out: Record<string, never> } };
+diff --git a/web/src/app/MainApp.tsx b/web/src/app/MainApp.tsx
+index 0278a0d..145d082 100644
+--- a/web/src/app/MainApp.tsx
++++ b/web/src/app/MainApp.tsx
+@@ -35,4 +35,5 @@ import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
+ import { addQuote, type QuoteReply } from '../core/quote';
+ import { uuid } from '../core/browser';
++import { beginFork, clearForkRetry } from '../core/retryFork';
+ import { readLayout, saveLayout } from '../core/layoutPrefs';
+ import { readLastSession, saveLastSession } from '../core/lastSession';
+@@ -1259,4 +1260,6 @@ export function MainApp() {
+   }, [selRef]);
+   const setSel = useCallback((next: typeof sel, source: 'user' | 'auto' | 'outer' = 'user') => {
++    const previous = selRef.current;
++    if ((previous || source === 'user') && (previous?.id !== next?.id || previous?.cwd !== next?.cwd || previous?.fresh !== next?.fresh)) clearForkRetry();
+     if (source === 'user' || next?.id !== selRef.current?.id) selectionCount.current++;
+     if (stageViewRef.current && stageViewRef.current.sessionId !== next?.id) setStageView(null);
+@@ -1746,4 +1749,5 @@ export function MainApp() {
+   }, [boot, draftEngine, selRef, configRef, setSel, setConfig]);
+   const newSession = useCallback(() => {
++    clearForkRetry();
+     cancelStage();
+     openDraft();
+@@ -1989,4 +1993,5 @@ export function MainApp() {
+   ): string | undefined {
+     if (authLostRef.current) return undefined;
++    clearForkRetry();
+     const waiting = !target.isNew && beforeExecution(target.id, original ?? text);
+     if (waiting) {
+@@ -2173,4 +2178,5 @@ export function MainApp() {
+   const rewindReq = useRef(new Map<string, { reqId: string; targetId: string }>());
+   const onRewind = useCallback((targetId: string) => {
++    clearForkRetry();
+     if (!sel || !selCwd || rewindReq.current.has(sel.id)) return;
+     const reqId = uuid();
+@@ -2444,9 +2450,10 @@ export function MainApp() {
+     }
+     const stayed = watchSelection(sel.id);
+-    api.forkSession(sel.id, dir, targetId)
++    const fork = beginFork(sel.id, dir, targetId);
++    fork.result
+       .then(({ sessionId }) => {
+         configs.current.set(sessionId, config);
+         if (!stay && prefill) draftWrites.restore(sessionId, prefill, 'prefill');
+-        if (!stay && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
++        if (!stay && fork.isCurrent() && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
+         else flash('已分支出新会话，见侧栏');
+       })
+@@ -2462,8 +2469,9 @@ export function MainApp() {
+     const dir = selCwd;
+     const stayed = watchSelection(sel.id);
+-    api.forkSession(sel.id, dir, targetId)
++    const fork = beginFork(sel.id, dir, targetId);
++    fork.result
+       .then(({ sessionId }) => {
+         configs.current.set(sessionId, config);
+-        if (!stay && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
++        if (!stay && fork.isCurrent() && stayed() && !draftWrites.deleted(sessionId)) selectSession(sessionId, dir);
+         else flash('已分支出新会话，见侧栏');
+       })
+diff --git a/web/src/core/api.ts b/web/src/core/api.ts
+index f12db94..8d79c25 100644
+--- a/web/src/core/api.ts
++++ b/web/src/core/api.ts
+@@ -660,6 +660,6 @@ export const api = {
+   rename: (id: string, cwd: string, title: string) => req<{ ok: true }>('POST', `/api/sessions/${id}/rename`, { cwd, title }),
+   /** 分支：把 targetId 这条用户消息之前（省略 targetId 则整份）的记录复制成一个新会话（源会话不变），返回新会话 id */
+-  forkSession: (id: string, cwd: string, targetId?: string) =>
+-    req<{ sessionId: string }>('POST', `/api/sessions/${id}/fork`, targetId !== undefined ? { cwd, targetId } : { cwd }),
++  forkSession: (id: string, cwd: string, targetId?: string, requestId?: string) =>
++    req<{ sessionId: string }>('POST', `/api/sessions/${id}/fork`, { cwd, targetId, requestId }),
+   /** 计划审批卡「新会话执行」：中断原会话，在同一工作区新开 auto 会话按计划执行；account = 新会话固定到该账号 */
+   planHandoff: (id: string, promptId: string, account?: string) =>
+diff --git a/web/src/core/retryFork.test.ts b/web/src/core/retryFork.test.ts
+new file mode 100644
+index 0000000..798b924
+--- /dev/null
++++ b/web/src/core/retryFork.test.ts
+@@ -0,0 +1,27 @@
++// @vitest-environment jsdom
++import { afterEach, expect, it, vi } from 'vitest';
++import { retryFork } from './retryFork';
++
++afterEach(() => vi.unstubAllGlobals());
++
++it('分支 409 后原号重试，成功后再次分支用新号', async () => {
++  const ok = { ok: true, status: 200, json: async () => ({ sessionId: 'child' }) };
++  const fetch = vi.fn().mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: '未完成' }) }).mockResolvedValue(ok);
++  vi.stubGlobal('fetch', fetch);
++  const fork = () => retryFork('source', 'F:/project', 'point');
++  await expect(fork()).rejects.toThrow();
++  await expect(fork()).resolves.toEqual({ sessionId: 'child' });
++  await fork();
++  const [a, b, c] = fetch.mock.calls.map(([, init]) => JSON.parse(init.body));
++  expect(a).toEqual({ cwd: 'F:/project', targetId: 'point', requestId: expect.any(String) });
++  expect(b).toEqual(a);
++  expect(c.requestId).not.toBe(a.requestId);
++  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: '未完成' }) });
++  await expect(fork()).rejects.toThrow();
++  fetch.mockResolvedValueOnce({ ok: false, status: 409, json: async () => ({ error: '未完成' }) });
++  await expect(fork()).rejects.toThrow();
++  expect(JSON.parse(fetch.mock.calls[4][1].body).requestId).toBe(JSON.parse(fetch.mock.calls[3][1].body).requestId);
++  await retryFork('source', 'F:/project', 'other');
++  await fork();
++  expect(new Set(fetch.mock.calls.map(([, init]) => JSON.parse(init.body).requestId)).size).toBe(5);
++});
+diff --git a/web/src/core/retryFork.ts b/web/src/core/retryFork.ts
+new file mode 100644
+index 0000000..324f61d
+--- /dev/null
++++ b/web/src/core/retryFork.ts
+@@ -0,0 +1,52 @@
++import { api } from './api';
++import { uuid } from './browser';
++
++const slot = 'fork:latest';
++type Pending = { key: string; requestId: string; failed?: boolean };
++function restore(): Pending | undefined {
++  try {
++    const saved = JSON.parse(sessionStorage.getItem(slot) ?? 'null');
++    if (saved?.failed === true && typeof saved.key === 'string' && typeof saved.requestId === 'string') return saved;
++  } catch { /* 存储不可用时只在本页重试 */ }
++}
++let pending = restore();
++
++let generation = 0;
++
++export function clearForkRetry() {
++  generation++;
++  discard();
++}
++
++function discard() {
++  if (!pending) return;
++  pending = undefined;
++  try { sessionStorage.removeItem(slot); } catch { /* 存储不可用 */ }
++}
++
++// 在页面执行选中操作时判断，避免 Promise 回调排队期间又发起分支。
++export function beginFork(id: string, cwd: string, targetId?: string) {
++  const result = retryFork(id, cwd, targetId);
++  const token = generation;
++  return { result, isCurrent: () => generation === token };
++}
++
++// 单槽：切换目标即作废旧号。迟到的响应不改变之后发起的操作。
++export async function retryFork(id: string, cwd: string, targetId?: string) {
++  const key = JSON.stringify([id, cwd, targetId]);
++  const requestId = pending?.failed && pending.key === key ? pending.requestId : uuid();
++  clearForkRetry();
++  const current: Pending = { key, requestId };
++  pending = current;
++  try {
++    const result = await api.forkSession(id, cwd, targetId, requestId);
++    if (pending === current) discard();
++    return result;
++  } catch (error) {
++    if (pending === current) {
++      current.failed = true;
++      try { sessionStorage.setItem(slot, JSON.stringify(current)); } catch { /* 仍可在本页重试 */ }
++    }
++    throw error;
++  }
++}

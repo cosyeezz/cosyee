@@ -1,0 +1,110 @@
+'use strict';
+const fs=require('node:fs'),cp=require('node:child_process'),a=require('node:assert/strict'),crypto=require('node:crypto');
+const prefix='F:/cosyee-arch-tmp/cosyee-a7v4-',src='F:/cosyee-arch-wt/cosyee-hub-v2',deps='F:/Cosyee-engine-wire',patch=__dirname+'/01-a7-hub-inspect.patch';
+const sha=p=>crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
+const ts=require(deps+'/node_modules/typescript');
+const protectedPath='/server/src/notes/prompts.ts';
+function linkPaths(root){
+ const links=[];
+ function walk(dir){for(const n of fs.readdirSync(dir)){
+  const p=dir+'/'+n,s=fs.lstatSync(p);
+  if(s.isSymbolicLink())links.push(p);else if(s.isDirectory())walk(p);
+ }}
+ a(fs.lstatSync(root).isDirectory());walk(root);return links;
+}
+function cleanup(d){
+ a(/^F:\/cosyee-arch-tmp\/cosyee-a7v4-[\w-]{6}$/.test(d));
+ const links=linkPaths(d);
+ for(const t of links){a(fs.lstatSync(t).isSymbolicLink());fs.unlinkSync(t)}
+ a.equal(linkPaths(d).length,0);
+ fs.rmSync(d,{recursive:true,maxRetries:3});a.equal(fs.existsSync(d),false);
+ console.log(d,'detached',links.length,'remaining=0 exists=false');
+}
+function scan(dst){const h=crypto.createHash('sha256');let count=0;
+ // Only copy the restricted file; use metadata for the drift check.
+ function walk(rel){for(const n of fs.readdirSync(src+rel).sort()){
+ const r=rel+'/'+n,p=src+r,s=fs.lstatSync(p);
+ if(['.git','node_modules'].includes(n)||s.isSymbolicLink())continue;
+ if(s.isDirectory()){if(dst)fs.mkdirSync(dst+r);walk(r)}else if(s.isFile()){
+ if(dst)fs.copyFileSync(p,dst+r);count++;
+ const digest=r===protectedPath ? s.size+':'+s.mtimeMs : sha(p);
+ h.update(r+'\0'+digest+'\n');
+ }}}walk('');return count+':'+h.digest('hex')}
+function git(d,...args){const r=cp.spawnSync('git',['-c','core.autocrlf=false',...args],{cwd:d,env:{...process.env,GIT_CONFIG_GLOBAL:'NUL',GIT_CONFIG_NOSYSTEM:'1'},maxBuffer:64<<20});a.equal(r.status,0,String(r.stderr).slice(-1200));if(args.includes('apply'))a.doesNotMatch(String(r.stderr),/offset|fuzz/i);return String(r.stdout)}
+function mount(d){for(const sub of ['node_modules','server/node_modules']){
+ const root=deps+'/'+sub; for(const name of fs.readdirSync(root)){
+ if(name.startsWith('.')||name==='@cosyee'||!fs.lstatSync(root+'/'+name).isDirectory())continue;
+ for(const k of name.startsWith('@')?fs.readdirSync(root+'/'+name).map(x=>name+'/'+x):[name]){
+ const p=root+'/'+k,t=d+'/'+sub+'/'+k;if(!fs.lstatSync(p).isDirectory())continue;
+ fs.mkdirSync(require('node:path').dirname(t),{recursive:true});fs.symlinkSync(p,t,'junction');
+ }}}}
+function strict(d,ts,v){const dir=d+'/server',file=dir+'/tsconfig.json',cfg=ts.readConfigFile(file,ts.sys.readFile);a(!cfg.error);
+ const paths={'@cosyee/shared':['shared/src/index.ts'],'@cosyee/shared/sketch':['shared/src/sketch/index.ts']};
+ const c=ts.parseJsonConfigFileContent(cfg.config,ts.sys,dir,{strict:true,noEmit:true,baseUrl:d,paths},file),host=ts.createCompilerHost(c.options);host.getCurrentDirectory=()=>dir;
+ const roots=c.fileNames;a.equal(roots.length,v?1955:1931);
+ a(roots.includes(dir+'/src/notes/prompts.ts'));a.equal(roots.filter(x=>x.includes('/engine-host/')).length,9);a(roots.includes(dir+'/src/hub/assembly.ts'));
+ const pr=ts.createProgram(roots,c.options,host),ds=[...c.errors,...ts.getPreEmitDiagnostics(pr)];
+ a(c.options.strict && c.options.noEmit);
+ for(const root of [d,dir])a.equal(ts.resolveModuleName('@cosyee/shared',root+'/entry.ts',c.options,host).resolvedModule?.resolvedFileName,d+'/shared/src/index.ts');
+ console.log('strict noEmit',roots.length,'roots',roots.filter(x=>x.includes('/engine-host/')).length,'engine-host',ds.length,'diagnostics');
+ for(const e of ds.slice(0,8))console.log(e.file?.fileName,e.start,e.code,e.file?.fileName.endsWith('prompts.ts')?'':ts.flattenDiagnosticMessageText(e.messageText,' '));a.equal(ds.length,0);
+}
+async function probe(d,ts){const base=require('node:url').pathToFileURL(d+'/').href;
+ const cases=[],before=[],after=[],spy=require(deps+'/node_modules/@vitest/spy');
+ const expect=value=>{const check=(neg=false)=>({get not(){return check(!neg)},rejects:{toThrow:()=>a.rejects(value)},toThrow:()=>a.throws(value),toEqual:x=>a.deepStrictEqual(value,x),toBe:x=>a.strictEqual(value,x),toBeNull:()=>a.equal(value,null),toBeUndefined:()=>a.equal(value,undefined),toHaveLength:n=>a.equal(value.length,n),toHaveProperty:k=>a.equal(k in value,!neg),toMatchObject:x=>a.partialDeepStrictEqual(value,x),toHaveBeenCalled:()=>a.equal(!!value.mock.calls.length,!neg),toHaveBeenCalledTimes:n=>a.equal(value.mock.calls.length,n),toHaveBeenCalledOnce:()=>a.equal(value.mock.calls.length,1),toHaveBeenCalledWith:(...args)=>a(value.mock.calls.some(call=>{try{a.equal(call.length,args.length);args.forEach((arg,i)=>arg?.[partial]?a.partialDeepStrictEqual(call[i],arg[partial]):a.deepStrictEqual(call[i],arg));return true}catch{return false}}))});return check()};
+ const partial=Symbol();expect.objectContaining=x=>({[partial]:x});
+ // Independent Node process, no test runner or application imports; inspect only committed SQLite data.
+ global.__a7ReadBack=(file,expected)=>{
+  const output=cp.execFileSync(process.execPath,['--no-warnings','-e',`
+   const {DatabaseSync}=require('node:sqlite');
+   const db=new DatabaseSync(process.argv[1],{readOnly:true});
+   try{process.stdout.write(db.prepare('SELECT delivery FROM hub_assignment_results WHERE result=?').get(process.argv[2]).delivery)}finally{db.close()}
+  `,file,expected.resultId],{cwd:d,encoding:'utf8'});
+  a.deepStrictEqual(JSON.parse(output),expected);
+  console.log('fresh process SQLite',expected.status,'PASS');
+ };
+ global.__a7={it:(name,run)=>cases.push({name,run}),beforeEach:f=>before.push(f),afterEach:f=>after.push(f),expect,vi:{...spy,mocked:x=>x}};
+ const hooks=require('node:module').registerHooks({resolve(s,ctx,next){
+ if(s==='vitest')return {shortCircuit:true,url:'data:text/javascript,export const {it,beforeEach,afterEach,expect,vi}=globalThis.__a7'+`#${base}`};
+ if(s==='@cosyee/shared'||s==='@cosyee/shared/sketch')return {shortCircuit:true,url:base+'shared/src/'+(s.endsWith('sketch')?'sketch/':'')+'index.ts'};
+ if(ctx.parentURL?.startsWith(base)&&s.startsWith('.')&&s.endsWith('.js')){const u=new URL(s.slice(0,-3)+'.ts',ctx.parentURL);if(fs.existsSync(u))return {shortCircuit:true,url:u.href}}
+ return next(s,ctx)},load(u,ctx,next){if(!u.startsWith(base)||!u.endsWith('.ts'))return next(u,ctx);if(u.endsWith('/notes/prompts.ts'))return {shortCircuit:true,format:'module',source:`const blocked=()=>{throw Error('notes not in A7')}; export const notesLocation=blocked,countNoteChars=blocked,nextTidy=blocked,editFileHint=blocked,notesPrompt=blocked,renderNotes=blocked,tidyReminder=blocked,PRECOMPACT_PROMPT='',RECORD_NOTE_TOOL={},RECORDED_REPLY='',APPEND_ONLY_ERROR='',SAVED_UNVERIFIED='',SAVE_UNCERTAIN=''`};
+ let text=fs.readFileSync(new URL(u),'utf8');
+ if(u.endsWith('/assignmentInspect.test.ts')){
+  const reopen=/ledger\.close\(\);\s+(?:expect\(ledger\.inspect\(q\)\)\.toEqual\(\{ status: 'unknown' \}\);\s+)?ledger = open\(\);/g;
+  const states=['accepted','confirmed'];
+  text=text.replace(reopen,s=>s.replace('ledger = open();',`globalThis.__a7ReadBack(file,${states.shift()});ledger = open();`));
+  a.equal(states.length,0);
+ }
+ if(u.endsWith('/assignments.test.ts')){
+ const fixture=text.slice(text.indexOf("it('实际工作树闸门"));a(fixture.startsWith('it('));
+ text+='\n'+fixture.replace('实际工作树闸门','A7 runtime').replace('accepted = false','confirmed = false, accepted = false').replace("accepted ? 'accepted' : 'absent'",`'unknown', inspectDelivery: () => accepted ? { status:confirmed?'segmentConfirmed':'mailboxAccepted', resultId:result, assignmentId:id, parentSessionId:grant.ownerId, childSessionId:'session', instanceId:'run', outcome:'done', acceptedAt:123, turnId:'t',segmentId:'s',generation:1 } : {status:'absent'}`).replace('expect(await auth.notify(n)).toBe(true);',`expect(await auth.notify(n)).toBe(false);
+ const q={resultId:result,assignmentId:id,parentSessionId:grant.ownerId,childSessionId:'session',instanceId:'run'};
+ expect(auth.inspect(q).status).toBe('mailboxAccepted');confirmed=true;expect(await auth.notify(n)).toBe(false);
+ expect(table.hasPendingNotification(n)).toBe(true);expect(auth.inspect(q).status).toBe('segmentConfirmed');expect(runtime.inspect(q).status).toBe('segmentConfirmed');resourceLive=false;expect(auth.inspect(q).status).toBe('unknown');open=false;expect(auth.inspect(q).status).toBe('unknown');`);
+ }
+ const source=ts.transpileModule(text,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;return {shortCircuit:true,format:'module',source}}});
+ try{for(const [suite,count] of [['assignmentInspect',1],['assignments',11],['assignmentPort',8]]){
+ await import(base+'server/src/hub/'+suite+'.test.ts');a.equal(cases.length,count);
+ for(const {name,run} of cases){try{for(const f of before)await f();await run()}catch(e){console.error(name);throw e}finally{for(const f of after)await f()}}
+ console.log('node:sqlite',suite,count+'/'+count,'PASS',suite==='assignmentInspect'?'NULL -> mailboxAccepted -> segmentConfirmed, reopen, 56 corrupt rows per protocol (duplicate keys, invalid UTF-8, BLOB), legacy NULL, closed + in-flight PASS':'');cases.length=before.length=after.length=0;
+ }}finally{hooks.deregister();delete global.__a7;delete global.__a7ReadBack}
+}
+const previous=__dirname.slice(0,-1)+'3';
+const v3=()=>fs.readdirSync(previous).sort().map(n=>[n,sha(previous+'/'+n)]);
+const entry='F:/cosyee-arch-wt/cosyee-b6-entry'+protectedPath;
+const metadata=()=>{const s=fs.lstatSync(entry);a(s.isFile());return [s.size,s.mtimeMs]};
+async function main(){let before;const original=v3(),entryBefore=metadata();console.log('v3',original);
+ console.log('patch',sha(patch),'TS',ts.version);
+ try{for(const v of [0,7]){const d=fs.mkdtempSync(prefix);try{
+ process.env.TEMP=process.env.TMP=d;
+ const now=scan(d);if(!before){before=now;console.log('sealed before',before)}else a.equal(now,before);
+ a(fs.existsSync(d+'/spike'));git(d,'init','-q');git(d,'add','-f','server/src/hub','docs/hello/hub');if(v){const step=`F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v${v}/step1-from-hub.patch`;
+ a.equal(sha(step),'58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5');const skip='--exclude=server/src/notes/prompts.ts';git(d,'apply','--verbose','--check',skip,step);git(d,'apply','--verbose',skip,step);fs.copyFileSync(entry,d+protectedPath)}
+ const assembly=d+'/server/src/hub/assembly.ts',orig=sha(assembly);git(d,'add','-f','server/src/hub','docs/hello/hub');git(d,'apply','--verbose','--check','--whitespace=error',patch);git(d,'apply','--verbose','--whitespace=error',patch);a.equal(sha(assembly),orig);git(d,'add','-N','server/src/hub/assignmentDelivery.ts','server/src/hub/assignmentInspect.test.ts');a.equal(git(d,'diff','--check'),'');
+ const files=git(d,'diff','--name-only').trim().split('\n');a.equal(files.length,7);
+ for(const f of files)a.match(f,/^(?:server\/src\/hub\/assignment(?:s|Port|Runtime|Delivery|Inspect\.test)\.ts|docs\/hello\/hub\/assignment(?:s|Port)\.md)$/);
+ console.log(v?'v'+v:'80bfb4c0','apply zero offset/fuzz, diff --check empty, 7 files, assembly unchanged');mount(d);strict(d,ts,v);await probe(d,ts);
+ }finally{cleanup(d)}}}
+ finally{const after=scan();console.log('sealed after',after);a.equal(after,before);a.deepStrictEqual(metadata(),entryBefore);a.deepStrictEqual(v3(),original);console.log('sealed + entry metadata + v3 drift 0')}}
+main().catch(e=>{console.error(e);process.exitCode=1});

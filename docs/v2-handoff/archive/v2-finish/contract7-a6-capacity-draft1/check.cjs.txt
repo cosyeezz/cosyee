@@ -1,0 +1,66 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const { join } = require('node:path');
+const { stripTypeScriptTypes } = require('node:module');
+const { createHash } = require('node:crypto');
+const target = 'server/src/engine/adapters/pi/forkCapacity.ts';
+const patch = readFileSync(join(__dirname, '01-a6-fork-capacity.patch'), 'utf8');
+const lines = patch.split('\n');
+assert.equal(lines.pop(), '');
+const body = lines.slice(5);
+assert.deepEqual(lines.slice(0, 5), [
+  `diff --git a/${target} b/${target}`, 'new file mode 100644', '--- /dev/null',
+  `+++ b/${target}`, `@@ -0,0 +1,${body.length} @@`,
+]);
+assert(body.every(line => line.startsWith('+') && !/\s$/.test(line)));
+const ts = body.map(line => line.slice(1)).join('\n') + '\n';
+const sha = text => createHash('sha256').update(text).digest('hex');
+console.log('patch', sha(patch), 'source', sha(ts));
+
+async function main() {
+  const js = stripTypeScriptTypes(ts);
+  const { forkCapacity } = await import('data:text/javascript;base64,' + Buffer.from(js).toString('base64'));
+  const source = Object.freeze({ current: true, epoch: Symbol('fork'), rpcInstance: Symbol('rpc'), modelKey: 'provider/model' });
+  const mark = Object.freeze({ ...source, kind: 'measured', usedTokens: 10, window: 4106 });
+  let cases = 0;
+  function test(expected, s, m, text) {
+    cases++;
+    assert.equal(forkCapacity(s, m, text), expected, `case ${cases}`);
+  }
+  function boundary(text, cost) {
+    for (const window of [10000, Number.MAX_SAFE_INTEGER]) {
+      const usedTokens = window - 4096 - cost;
+      test('fits', source, { ...mark, window, usedTokens }, text);
+      test('exceeded', source, { ...mark, window, usedTokens: usedTokens + 1 }, text);
+    }
+  }
+  for (const [text, cost] of [['', 0], ['abcd', 1], ['abcde', 2], ['中a', 2], ['中abc', 2],
+    ['中abcd', 3], ['😀', 2], ['😀'.repeat(5), 6], ['abc\r\n', 2], ['\n', 1], ['e\u0301', 2],
+    ['\x7f\x80', 2], ['\x7f'.repeat(4), 1], ['\x80'.repeat(5), 6]]) boundary(text, cost);
+  for (let a = 0; a < 20; a++) for (let b = 0; b < 20; b++) {
+    boundary('a'.repeat(a) + '😀'.repeat(b), Number((5n * BigInt(a) + 24n * BigInt(b) + 19n) / 20n));
+  }
+  test('exceeded', source, { ...mark, usedTokens: Number.MAX_SAFE_INTEGER, window: 1 }, '');
+  for (const bad of [undefined, null, NaN, Infinity, -Infinity, -1, 0, 0.5, 1.5, Number.MAX_SAFE_INTEGER + 1, '10', true]) {
+    for (const field of ['usedTokens', 'window']) test('unknown', source, { ...mark, [field]: bad }, 'x');
+  }
+  for (const bad of [undefined, null, {}, false]) {
+    test('unknown', bad, mark, '');
+    test('unknown', source, bad, '');
+    test('unknown', source, mark, bad);
+  }
+  for (const kind of ['estimated', undefined, null, 'actual']) test('unknown', source, { ...mark, kind }, 'x');
+  for (const change of [{ current: false }, { current: undefined }, { current: 1 }, { epoch: Symbol('fork') },
+    { rpcInstance: Symbol('rpc') }, { modelKey: 'other/model' }]) {
+    test('unknown', { ...source, ...change }, mark, '');
+    test('unknown', source, { ...mark, ...change }, 'x');
+  }
+  for (const change of [{ generation: 1, epoch: undefined }, { epoch: 1 }, { epoch: '' }, { epoch: Symbol.for('fork') },
+    { rpcInstance: undefined }, { rpcInstance: source.epoch }, { rpcInstance: Symbol.for('rpc') },
+    { modelKey: undefined }, { modelKey: '  ' }, { modelKey: 1 }]) {
+    test('unknown', { ...source, ...change }, { ...mark, ...change }, '');
+  }
+  console.log(`PASS ${cases} capacity cases`);
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -1,0 +1,158 @@
+'use strict';
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const sha = b => require('node:crypto').createHash('sha256').update(b).digest('hex');
+const read = f => fs.readFileSync(path.join(__dirname, f));
+const deps = 'F:/Cosyee-engine-next';
+const trees = ['4067be40bbb023f4685492552cb745aa0951e139','6dccc455082652e6de81c4f196eda28ac1952fad'];
+const stacks = read('ORDER.txt').toString().trim().split(/\r?\n\r?\n/).slice(1);
+assert.equal(stacks.length, 2);
+os.setPriority(0, 19);
+const root = fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-cost32-v3-');
+console.log(root);
+function cleanup() {
+  function links(dir, found = []) {
+    for (const f of fs.readdirSync(dir)) {
+      const name = path.join(dir,f), st = fs.lstatSync(name);
+      if (st.isSymbolicLink()) found.push(name);
+      else if (st.isDirectory()) links(name, found);
+    }
+    return found;
+  }
+  const all = links(root);
+  for (const name of all) fs.unlinkSync(name);
+  assert.deepEqual(links(root), []);
+  fs.rmSync(root, { recursive:true, maxRetries:3 });
+  assert(!fs.existsSync(root));
+  console.log('removed', all.length, 'remaining 0; deleted', root);
+}
+function mount(cwd) {
+  function link(src, dst) {
+    fs.mkdirSync(path.dirname(dst),{recursive:true});
+    fs.symlinkSync(src,dst,'junction');
+  }
+  function packages(rel) {
+    if (!fs.existsSync(deps+rel)) return;
+    for (const f of fs.readdirSync(deps+rel)) {
+      if (f.startsWith('.') || f === '@cosyee') continue;
+      if (!fs.lstatSync(deps+rel+f).isDirectory()) continue;
+      if (f.startsWith('@')) packages(rel+f+'/');
+      else link(deps+rel+f,cwd+rel+f);
+    }
+  }
+  for (const loc of ['', '/server','/web','/shared']) packages(loc+'/node_modules/');
+  link(cwd+'/shared',cwd+'/node_modules/@cosyee/shared');
+  assert.equal(fs.realpathSync(cwd+'/node_modules/@cosyee/shared/src/index.ts'),fs.realpathSync(cwd+'/shared/src/index.ts'));
+  const pipe = '/server/src/engine/adapters/acp/secure-pipe.node';
+  if (fs.existsSync(cwd+pipe)) assert.equal(sha(fs.readFileSync(cwd+pipe)),sha(fs.readFileSync(deps+pipe)));
+  fs.copyFileSync(deps+pipe,cwd+pipe);
+}
+const ts = require(deps+'/node_modules/typescript');
+function strict(cwd,pkg) {
+  const config=path.join(cwd,pkg,'tsconfig.json');
+  const parsed=ts.getParsedCommandLineOfConfigFile(config,{strict:true,noEmit:true},{...ts.sys,
+    getCurrentDirectory:()=>cwd,onUnRecoverableConfigFileDiagnostic:d=>{throw Error(String(d.code));}});
+  assert(parsed.fileNames.length);
+  const host=ts.createCompilerHost(parsed.options);
+  host.getCurrentDirectory=()=>cwd;
+  const program=ts.createProgram(parsed.fileNames,parsed.options,host);
+  assert.equal(program.getRootFileNames().length,parsed.fileNames.length);
+  assert(program.getSourceFile(cwd+'/shared/src/index.ts'));
+  if(pkg==='server') assert(program.getSourceFile(cwd+'/server/src/notes/prompts.ts'));
+  const ds=[...parsed.errors,...ts.getPreEmitDiagnostics(program)];
+  console.log(pkg,ts.version,'strict',parsed.fileNames.length,'roots',ds.length,'diagnostics');
+  for(const d of ds.slice(0,10)) console.log(d.file?.fileName,d.start,d.code);
+  assert.equal(ds.length,0);
+}
+function probe(cwd) {
+  // Compile only the two validation modules; the engine catalogue is not consulted by intentData.
+  function load(file,imports) {
+    const js=ts.transpileModule(fs.readFileSync(cwd+'/server/src/engine/'+file+'.ts','utf8'),{
+      compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+    const exports={};
+    new Function('exports','require',js)(exports,key=>{assert(Object.hasOwn(imports,key));return imports[key];});
+    return exports;
+  }
+  const shared=load('shared/persisted',{});
+  const {intentData}=load('runtime/persisted',{'../shared/persisted.js':shared,'@cosyee/shared':{}});
+  const base={from:'src',cwd:'dir'}, local={...base,claude:true,until:1}, native={...base,nativeId:'x'};
+  const parse=JSON.parse;
+  function check(data,ok=false) {
+    const row={step:'created',data:'probe'};
+    const call=()=>{try {JSON.parse=()=>data;return intentData('fork',row);} finally {JSON.parse=parse;}};
+    if(ok) assert.equal(call(),data); else assert.throws(call,shared.DamagedRecord);
+  }
+  for(const d of [local,native,Object.assign(Object.create(null),local),{...native,messageId:'m',sourceSeq:0,until:2}]) check(d,true);
+  for(const proto of [{claude:true,until:1},{nativeId:'x'}]) check(Object.assign(Object.create(proto),base));
+  for(const key of ['__proto__','constructor','prototype']) check(parse(JSON.stringify({...native,[key]:{}})));
+  for(const [key,value] of Object.entries({...local,messageId:'m',sourceSeq:0,nativeId:'x',accountId:'a'})) {
+    const record={...(key==='nativeId'?native:local)};
+    delete record[key];
+    Object.defineProperty(Object.prototype,key,{configurable:true,value});
+    try {check(record);} finally {delete Object.prototype[key];}
+  }
+  check(Object.defineProperty({...native},'messageId',{get(){throw Error('getter invoked');}}));
+  console.log('fork probe: 4 accepted, 14 rejected PASS');
+}
+function verify(i) {
+  const name = i ? 'b14-v2' : 'hub-v2', cwd = root+'/'+name;
+  const [title,...rows] = stacks[i].split(/\r?\n/), hash = rows.pop();
+  const inputs = rows.map(line => {
+    const [hex,file] = line.split('  ');
+    assert(/^\d\d-[\w-]+\.patch$/.test(file));
+    const data = read(file);
+    assert.equal(sha(data), hex);
+    return data;
+  });
+  const stream = Buffer.concat(inputs);
+  assert.equal(hash,'# stream '+sha(stream));
+  console.log(title,hash);
+  fs.cpSync('F:/cosyee-arch-wt/cosyee-'+name,cwd,{recursive:true,filter:f=>
+    !['.git','node_modules'].includes(path.basename(f)) && !fs.lstatSync(f).isSymbolicLink()});
+  const prompts='/server/src/notes/prompts.ts';
+  assert(fs.lstatSync(cwd+prompts).isFile());
+  assert.equal(fs.statSync(cwd+prompts).size,fs.statSync('F:/cosyee-arch-wt/cosyee-'+name+prompts).size);
+  const tmp=cwd+'/tmp';
+  const env={...process.env,HOME:tmp,USERPROFILE:tmp,TEMP:tmp,TMP:tmp,TMPDIR:tmp,COSYEE_HOME:tmp,CLAUDE_CONFIG_DIR:tmp,NO_COLOR:'1',LC_ALL:'C',COSYEE_NO_PRICING_FETCH:'1',COSYEE_NO_UPSTREAM_FETCH:'1'};
+  function run(cmd,args,input,dir=cwd) {
+    const res=spawnSync(cmd,args,{cwd:dir,env,input,maxBuffer:32<<20,encoding:'utf8'});
+    if (res.error) throw res.error;
+    const output=res.stdout+res.stderr;
+    if (cmd!=='git' || res.status || /offset|fuzz/i.test(res.stderr)) console.log(output.slice(-6000));
+    if (cmd==='git') {
+      assert.equal(res.status,0,args.join(' '));
+      assert(!/\b(?:offset|fuzz)\b/i.test(res.stderr),res.stderr);
+    } else if (res.status!==0) process.exitCode=1;
+    else console.log(args[0],args[2],'PASS');
+    return res.stdout.trim();
+  }
+  const git=(...a)=>run('git',['-c','core.autocrlf=false',...a]);
+  git('init','-q'); git('add','-f','.');
+  assert.equal(git('write-tree'),trees[i]);
+  assert(git('ls-files','spike').length);
+  if (!i && process.argv.includes('--step1')) {
+    const step='F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v3/step1-from-hub.patch';
+    git('apply','--cached','--whitespace=error',step);
+    const result=spawnSync('git',['-c','core.autocrlf=false','apply','--cached','--verbose','--check','--whitespace=error','-'],{cwd,env,input:stream,encoding:'utf8'});
+    console.log('Step-1 hub stream exit',result.status,result.stderr.split('\n').filter(l=>/offset|fuzz|^error: .*patch does not apply/.test(l)).join('\n'));
+    git('read-tree',trees[i]);
+    git('diff','--exit-code','--quiet');
+  }
+  for (const flags of [['--check'],[]]) run('git',['-c','core.autocrlf=false','apply','--verbose','--whitespace=error',...flags,'-'],stream);
+  git('diff','--check');
+  console.log('tree, apply --check, apply, zero offsets, diff --check PASS');
+  fs.mkdirSync(tmp,{recursive:true});
+  mount(cwd);
+  if (i) probe(cwd);
+  for (const pkg of ['server','web']) strict(cwd,pkg);
+  if (!process.argv.includes('--vitest')) return;
+  const tests=['session/segmentUsage','delegateUsage','translateUsage','session/transcripts','forkAccount','engine/host/fork.crash'].map(f=>cwd+'/server/src/'+f+'.test.ts');
+  for (const f of tests) assert(!/startServer|\.listen\(/.test(fs.readFileSync(f,'utf8')));
+  const config=cwd+'/server/cost32.config.mts';
+  fs.writeFileSync(config,`import base from './vitest.config.ts'; export default {...base, cacheDir:${JSON.stringify(tmp+'/vite')}};`);
+  run(process.execPath,[cwd+'/node_modules/vitest/vitest.mjs','run',...tests,'--config',config,'--pool=forks','--minWorkers=1','--maxWorkers=1','--no-file-parallelism','--no-cache'],undefined,cwd+'/server');
+  fs.unlinkSync(config);
+
+}
+try { for (const i of [0,1]) verify(i); } finally { cleanup(); }

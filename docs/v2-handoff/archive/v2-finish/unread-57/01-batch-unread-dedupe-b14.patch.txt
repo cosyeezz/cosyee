@@ -1,0 +1,213 @@
+diff --git a/docs/hello/sessions/idle-compact.md b/docs/hello/sessions/idle-compact.md
+index 8041c0a2..95c8c746 100644
+--- a/docs/hello/sessions/idle-compact.md
++++ b/docs/hello/sessions/idle-compact.md
+@@ -41,7 +41,7 @@ paths:
+ 
+ - **统一压缩前清单（`engine/host/decisions.ts` / `engine/host/appTools.ts`）**：
+   - 首次 `request_compaction` 返回 `PRECOMPACT_PROMPT`，`appTools.ts` 同次就登记压缩请求并提交 focus；流程中再次调用可更新非空重点。宿主手动整理通过 `compactContext(before)` 登记清单。
+-  - 压缩后 `decisions.ts` 只给原会话 `notes.md` 路径，要求先读核心全文含分界线下追加，按需查详情，不内联正文。`mainEngine.ts` 的 `contextText` 汇总后台任务和分组委派。七种引擎在压缩恢复或同号重建首轮投递（含重试）时重查授权、终态、落盘可读和未读状态，不改变已读状态。只有当前正在投递的外部系统完成通知与结果号、子会话、任务号及投递回执吻合时，简报才省去该引用；主动重发沿回执核对新消息号。用户正文和其他暂扣、可撤消息不参与判重。
++  - 压缩后 `decisions.ts` 只给原会话 `notes.md` 路径，要求先读核心全文含分界线下追加，按需查详情，不内联正文。`mainEngine.ts` 的 `contextText` 汇总后台任务和分组委派。七种引擎在压缩恢复或同号重建首轮投递（含重试）时重查授权、终态、落盘可读和未读状态，不改变已读状态。只核对本次请求同批投递的外部系统单文本完成通知（含续接头之后的通知）。结果号、子会话、任务号均吻合且回执正在预留投递时，简报才省去该引用；主动重发沿回执逐跳核对到当前消息号。用户正文和批外待发消息不参与判重。签收不算已读，普通续轮不重复注入；读到结果末页前，后续压缩或重建仍会补回未读引用。
+   - 运行时 `CompactionWatchdog` 收到原生 running 后默认保护 10 分钟；协调器独立整理轮超时 10 分钟，每次压缩命令上限 11 分钟。未收到完成信号先核对完成证据，最多尝试 3 次。
+   - 手动 `/compact [focus]` 由 `session/coordinator/compaction.ts` 的 `Compaction` 持久记录推进（`manual`，`waiting → check → compact → inject`）。运行中可插话就插入整理提示，否则等待轮末。流程中再发外部手动压缩直接拒绝，不追加重点；整理期间引擎已压缩则直接进入带回阶段。
+   - 每次发原生压缩命令前，同一次 `compactions.data` 阶段写入保存 `snapshot`（引擎、账号编号、模型、强度、原生编号、队列/后台/委派/未读编号、纪要路径）。重启和注入不从快照恢复已读结果或结束任务。命令阶段已有原生编号而当前缺失时不重压；轮换引擎仅在这个阶段按摘要证据核对，缺 previousNativeId 时取快照编号。进入 `inject` 同次写入压完后的 `completedBinding`，所有引擎（含 Agy）恢复前均核对引擎、账号、最新原生编号；缺失或不符时清记录、报失败并原样放行，既不重压也不带回。借号切回只允许账号不同。
+diff --git a/docs/hello/sessions/index.md b/docs/hello/sessions/index.md
+index 8f94c295..1007719e 100644
+--- a/docs/hello/sessions/index.md
++++ b/docs/hello/sessions/index.md
+@@ -6,6 +6,6 @@
+ - 翻译、七后端文本待命槽、短文本超时 → translate.md
+ - 辅助/标题 → auxiliary-models.md
+ - 接续/回收站 → origin-nest.md
+-- 协调器手动压缩启动前复核与借号压缩入口、网页更新上下文与主会话安全点、整理可跳过、历史已受理交接补确认、同号纪要路径与先读要求、已确认异号协作来信直投、命令前快照、压完后绑定与重启核对、写库失败放行、后台任务与未读回注 → idle-compact.md
++- 协调器手动压缩启动前复核与借号压缩入口、网页更新上下文与主会话安全点、整理可跳过、历史已受理交接补确认、同号纪要路径与先读要求、已确认异号协作来信直投、命令前快照、压完后绑定与重启核对、写库失败放行、后台任务与未读回注、同批完成通知判重 → idle-compact.md
+ - 草稿 → composer-draft.md
+ - 引擎/分支 → main-engine.md
+diff --git a/server/src/engine/host/mainCompaction.test.ts b/server/src/engine/host/mainCompaction.test.ts
+index 89bbdf80..4a21bd29 100644
+--- a/server/src/engine/host/mainCompaction.test.ts
++++ b/server/src/engine/host/mainCompaction.test.ts
+@@ -9,6 +9,7 @@ import { DelegateJobs } from '../../delegate/jobsFixture.js';
+ import { PromptStore } from '../../claude/promptStore.js';
+ import { notSent, type DriverEvent } from '../contract.js';
+ import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
++import { accountKey } from '../runtime/common.js';
+ import { fixture } from '../runtime/fake-adapter.js';
+ import { createV2MainEngine, type StartInputs } from './mainEngine.js';
+ 
+@@ -320,6 +321,66 @@ it('系统消息正文是完成通知但消息号不符，不抵扣未读引用'
+   await expect.poll(() => h.asked().at(-1)).toContain(`result_id ${resultId}`);
+ });
+ 
++async function resumeWithNotice(hops: number, mismatch?: 'user' | 'conversationId' | 'toolUseId' | 'messageId') {
++  const sessionId = randomUUID();
++  const n = { resultId: 'res_' + 'd'.repeat(32), conversationId: 'job', toolUseId: 'tool', description: '任务', status: 'done', result: '' } as const;
++  const jobs = new DelegateJobs({ sessionId, results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
++    unreadNotifications: [n] }), save: async () => {} } as never });
++  const h = await open({ sessionId, claude: true, jobs, notes: '' });
++  const { store } = h.f.registry;
++  store.writeCompaction(sessionId, { id: randomUUID(), origin: 'manual', stage: 'inject', attempt: 1,
++    resume: false, startedAt: 1, userFocus: '保留重点', completedBinding: { engine: 'claude', accountId: 'a', nativeId: 'native' } });
++  await h.main.loadSession!();
++  const body = formatDelegateNotification(mismatch === 'conversationId' || mismatch === 'toolUseId' ? { ...n, [mismatch]: 'other' } : n);
++  let messageId = mismatch === 'messageId' ? randomUUID() : n.resultId;
++  // 在续接预留前直接写入原件，避免先被信箱泵单独投递。
++  store.enqueue(sessionId, { messageId, source: mismatch === 'user' ? 'user' : 'system', mode: 'queue', at: 1,
++    meta: { external: true }, content: [{ type: 'text', text: body }] });
++  const row = store.get(sessionId)!;
++  const binding = JSON.stringify([accountKey(row.account), row.cwd]);
++  for (let i = 0; i < hops; i++) {
++    const attempt = randomUUID();
++    expect(store.receipts.reserve(sessionId, attempt, store.deliveryPrefix(sessionId, -1), 'prompt', { binding })).toBeTruthy();
++    const next = store.receipts.resolve(sessionId, attempt, 'resend');
++    if (!next || !next[0]) throw new Error('重发未生成新原件');
++    expect(store.receipts.stateOf(sessionId, messageId)).toMatchObject({ state: 'resent', replacement: next[0].messageId });
++    messageId = next[0].messageId;
++  }
++  store.start(sessionId, { turnId: 'old', startedBy: 'engine', startedAt: 1, messageIds: [] });
++  await h.main.resumeInterrupted('old', '续接原文', () => true);
++  await expect.poll(() => h.f.requests.length > 0 && h.main.status === 'idle').toBe(true);
++  expect(h.f.requests).toHaveLength(1);
++  const { messages } = h.f.requests[0]!;
++  expect(messages).toHaveLength(2);
++  const receipt = store.receipts.stateOf(sessionId, messages[0]!.messageId);
++  expect(receipt?.state).toBe('confirmed');
++  expect(store.receipts.stateOf(sessionId, messageId)).toMatchObject({ state: 'confirmed', attempt: receipt!.attempt });
++  const text = h.asked()[0]!;
++  expect(text).toContain('续接原文');
++  expect(text).toContain('保留重点');
++  expect(text).toContain(body);
++  expect(h.record()).toBeUndefined();
++  expect(jobs.unreadResultIds(sessionId)).toEqual([n.resultId]);
++  return { h, text, jobs, id: n.resultId };
++}
++
++it.each([0, 1, 2, 3, 5])('中断续接头和真实完成通知同批投递，重发 %i 跳首轮只出现一次结果号', async hops => {
++  const { h, text, jobs, id } = await resumeWithNotice(hops);
++  expect(text.split(id)).toHaveLength(2);
++  expect(text).not.toContain('【未读委派结果】');
++  expect(await sendAndWait(h, '继续')).not.toContain(id);
++  await finishCompact(h);
++  expect(await sendAndWait(h, '压缩后继续')).toContain(`result_id ${id}`);
++  await jobs.callTool('delegate_result', { result_id: id }, {} as never, 'read', new AbortController().signal);
++  expect(jobs.unreadResultIds(h.sessionId)).toEqual([]);
++  await jobs.flushPersist();
++});
++
++it.each(['user', 'conversationId', 'toolUseId', 'messageId'] as const)('中断续接头同批通知 %s 不可信，仍带回真实未读引用', async mismatch => {
++  const { text, id } = await resumeWithNotice(0, mismatch);
++  expect(text).toContain(`result_id ${id}（2 字符，job） 任务 tool：任务`);
++});
++
+ it('用户正文提到编号，仍带回每条未读引用', async () => {
+   const ids = ['a', 'b'].map(c => 'res_' + c.repeat(32));
+   const jobs = new DelegateJobs({ sessionId: 's', results: persistedResults, persist: { load: () => ({ jobs: [], pendingNotifications: [],
+diff --git a/server/src/engine/host/mainEngine.ts b/server/src/engine/host/mainEngine.ts
+index d5bd5af1..74cfa239 100644
+--- a/server/src/engine/host/mainEngine.ts
++++ b/server/src/engine/host/mainEngine.ts
+@@ -336,8 +336,8 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+       new Set(added)) ?? '';
+   }
+   /** 只认本次在投的完成通知；投递不明后主动重发会换消息号。 */
+-  function deliveringNotice(item?: EngineQueueItem) {
+-    if (item?.source !== 'system' || item.meta?.external !== true || !(session instanceof Session) ||
++  function deliveringNotice(item: EngineQueueItem) {
++    if (item.source !== 'system' || item.meta?.external !== true || !(session instanceof Session) ||
+         item.content.length !== 1 || item.content[0]?.type !== 'text') return;
+     const notice = parseDelegateNotification(item.content[0].text);
+     if (!notice?.resultId) return;
+@@ -355,12 +355,22 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+     return notice;
+   }
+   /** 压缩后要带回的内容：纪要位置、接力重点、仍在跑的后台任务、启动后的工具限制 */
+-  function contextText(record?: CompactionRecord, item?: EngineQueueItem, covered?: Set<string>): string {
++  function contextText(record?: CompactionRecord, item?: EngineQueueItem, covered?: Set<string>, items?: readonly EngineQueueItem[]): string {
+     const focus = [record?.focus, record?.userFocus].filter(Boolean).join('\n');
+     const brief = init.delegateJobs?.sameSessionBrief(sessionId, covered ? item?.messageId : undefined);
+-    const notice = brief?.unreadResults.length ? deliveringNotice(item) : undefined;
+-    const unread = brief?.unreadResults.filter(r => !notice || r.resultId !== notice.resultId ||
+-      r.conversationId !== notice.conversationId || r.toolUseId !== notice.toolUseId);
++    let unread = brief?.unreadResults;
++    if (item && unread?.length) {
++      // 续接头与后面的通知一起送达。只查这次请求的原件，不查待发队列。
++      const notices = new Map<string, ReturnType<typeof deliveringNotice>>();
++      for (const candidate of items ?? [item]) {
++        const notice = deliveringNotice(candidate);
++        if (notice?.resultId) notices.set(notice.resultId, notice);
++      }
++      unread = unread.filter(r => {
++        const notice = notices.get(r.resultId);
++        return !notice || r.conversationId !== notice.conversationId || r.toolUseId !== notice.toolUseId;
++      });
++    }
+     if (covered && unread) for (const result of unread) covered.add(result.resultId);
+     return [
+       init.decisions?.compactContext({ sessionId, phase: 'after' }) ?? '',
+@@ -957,7 +967,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+     try { return init.expandText?.(text) ?? text; }
+     catch (error) { report('展开消息', error); return text; }
+   }
+-  function renderInput(item: EngineQueueItem) {
++  function renderInput(item: EngineQueueItem, items?: readonly EngineQueueItem[]) {
+     const jobs = init.delegateJobs;
+     const covered = jobs?.briefCarrier === item.messageId ? new Set<string>() : undefined;
+     const part = item.content[0];
+@@ -967,7 +977,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+       const text = item.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+       if (text.trimStart().startsWith('/') || (!text.trim() && item.content.every(block => block.type === 'text')) ||
+           !session.store.segmentHooks?.reserve(sessionId, item)) return;
+-      const recovery = contextText(undefined, item, covered);
++      const recovery = contextText(undefined, item, covered, items);
+       if (!recovery) return;
+       const body: EngineQueueItem = { ...item, content: [{ type: 'text', text: `${recovery}\n\n` }, ...item.content],
+         meta: { ...item.meta, displayText: item.meta?.displayText ?? text } };
+@@ -993,11 +1003,11 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
+     const record = compaction.injecting;
+     // 上次没投成又轮到同一条时仍由它带回。
+     if (record && !text.startsWith('/') && (carrier === item.messageId || !carried(record))) {
+-      body = { ...body, ...carry(body, record, contextText(record, item), text) };
++      body = { ...body, ...carry(body, record, contextText(record, item, undefined, items), text) };
+     }
+     if (text.trim() && !text.trimStart().startsWith('/') && item.messageId !== continuationId &&
+         !('compactInject' in body.meta) && session instanceof Session && session.store.segmentHooks?.reserve(sessionId, item)) {
+-      const recovery = contextText(undefined, item, covered);
++      const recovery = contextText(undefined, item, covered, items);
+       if (recovery) body = { ...body, content: [{ type: 'text', text: `${recovery}\n\n` }, ...body.content],
+         meta: { ...body.meta, displayText: text } };
+     }
+diff --git a/server/src/engine/runtime/session.ts b/server/src/engine/runtime/session.ts
+index f7352ebe..a3b8209d 100644
+--- a/server/src/engine/runtime/session.ts
++++ b/server/src/engine/runtime/session.ts
+@@ -660,7 +660,7 @@ export class Session implements EngineSession {
+   }
+ 
+   // 原条目是回执和撤回的身份。正文只在调用驱动时生成，不能回写原条目。
+-  renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; committed: () => void } | undefined;
++  renderInput?: (item: EngineQueueItem, items?: readonly EngineQueueItem[]) => { body: EngineQueueItem; committed: () => void } | undefined;
+   private readonly rendered = new WeakMap<EngineQueueItem, { body: EngineQueueItem; committed: () => void }>();
+ 
+   private saveDelivery(record: RecordData, turnId: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next',
+@@ -1643,8 +1643,8 @@ export class Session implements EngineSession {
+     else await this.nextTemporary();
+   }); }
+ 
+-  private message(item: EngineQueueItem): DriverMessage {
+-    const rendered = this.renderInput?.(item);
++  private message(item: EngineQueueItem, items?: readonly EngineQueueItem[]): DriverMessage {
++    const rendered = this.renderInput?.(item, items);
+     if (rendered) {
+       this.rendered.set(item, rendered);
+       item = rendered.body;
+@@ -1851,8 +1851,8 @@ export class Session implements EngineSession {
+       this.prompting = control;
+       let received = false;
+       try {
+-        const messages = [this.message(item)];
+-        if (batch) for (const q of batch) messages.push(this.message(q));
++        const items = batch?.length ? [item, ...batch] : undefined;
++        const messages = items ? items.map(q => this.message(q, items)) : [this.message(item)];
+         await live.prompt({ turnId, messages });
+         received = true;
+       } finally {

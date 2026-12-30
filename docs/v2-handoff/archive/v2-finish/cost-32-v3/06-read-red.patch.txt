@@ -1,0 +1,38 @@
+diff --git b/server/src/session/transcripts.test.ts a/server/src/session/transcripts.test.ts
+index 16a50f8..36630ee 100644
+--- b/server/src/session/transcripts.test.ts
++++ a/server/src/session/transcripts.test.ts
+@@ -830,6 +830,33 @@ describe('分段原生费用：会话查询入口', () => {
+     ]);
+   });
+ 
++  it.each([false, true])('同号候选读取失败不等于截止内无点，汇总和明细都报错，分段=%s', async segmented => {
++    const name = segmented ? 'read-segment' : 'read-legacy';
++    const { child, ancestor, agent, query } = fixture(name, cutoff);
++    const parent = `${name}-parent`;
++    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
++    fs.writeFileSync(path.join(dir, `${parent}.jsonl`), JSON.stringify({ sessionId: parent }) + '\n');
++    agent(parent, 'blocked', 7);
++    agent(ancestor, 'blocked', 99);
++    const reader = segmented ? query : testSessions(dots, {
++      forkOf: id => id === child ? { src: parent, at: cutoff, until: cutoff }
++        : id === parent ? { src: ancestor, at: cutoff, until: cutoff } : undefined,
++    });
++    const blocked = path.join(dir, parent, 'subagents', 'agent-blocked.jsonl');
++    const stat = fs.promises.stat;
++    const spy = vi.spyOn(fs.promises, 'stat').mockImplementation(((file, options) => {
++      if (file === blocked) return Promise.reject(Object.assign(new Error('test read failure'), { code: 'EIO' }));
++      return stat(file, options);
++    }) as typeof stat);
++    try {
++      await expect.soft(reader.usage(child, CWD)).rejects.toMatchObject({ code: 'EIO' });
++      await expect(reader.subagentCosts(child, CWD, BUILTIN_PRICES)).rejects.toMatchObject({ code: 'EIO' });
++      expect(spy.mock.calls.some(([file]) => file === path.join(dir, ancestor, 'subagents', 'agent-blocked.jsonl'))).toBe(false);
++    } finally {
++      spy.mockRestore();
++    }
++  });
++
+   it('主段实际计价旧 $2、当前 $1；子代理明细跨段合计 $3', async () => {
+     const { child, query, agent } = fixture('prices');
+     agent('prices-old', 'old', 2_000_000);

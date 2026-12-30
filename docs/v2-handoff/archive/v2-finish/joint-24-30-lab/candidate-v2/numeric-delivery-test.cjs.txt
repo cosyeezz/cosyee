@@ -1,0 +1,62 @@
+'use strict';
+// Independent transport inputs only. No product loader or external baseline.
+const assert = require('node:assert/strict');
+const {transport} = require('./fixtures/paging.cjs');
+const id='delivery', cwd='test';
+const prompt=i=>({type:'user',uuid:`u${i}`});
+const page=i=>[prompt(i),{type:'system',subtype:'turn_duration'}];
+const ask=(s,params={},signal=new AbortController().signal)=>s.history(id,cwd,{turns:1,...params,signal});
+async function prepare(cache=false){
+  const lab=transport();let s=lab.open(id);
+  const old=ask(s);s.reply(s.requests.shift(),[prompt(3)],2);s.settled();
+  const prior=await old;
+  if(cache)s=lab.open(id);
+  const latest=ask(s,cache?{since:prior.version}:{});
+  const refill=s.reply(s.requests.shift(),page(4),3);
+  const controller=new AbortController();
+  const pending=ask(s,{turns:2},controller.signal);
+  return {lab,s,head:await latest,controller,pending,refill};
+}
+async function rejected(mode,cache){
+  const {lab,s,controller,pending,refill,head}=await prepare(cache);
+  const req=s.requests[0];let resolved=false;pending.then(()=>{resolved=true;});
+  assert.equal(req.record.aborted,false);
+  if(mode==='abort')controller.abort();
+  if(mode==='reopen'){
+    const fresh=lab.open(id),current=ask(fresh);fresh.reply(fresh.requests.shift(),page(4),3);fresh.settled();
+    assert.equal((await current).version,head.version); // identical stats cannot establish ownership
+  }
+  const expected={abort:/aborted/,reopen:/generation/,prefix:/overlap UUID/};
+  assert.throws(()=>refill(mode==='prefix'?()=>page(99):page),expected[mode]);
+  await Promise.resolve();assert.equal(resolved,false);assert.equal(s.requests.length,1);assert.equal(s.requests[0],req);
+  if(mode==='prefix'){refill(page);s.settled();assert.deepEqual((await pending).entries,[...page(3),...page(4)]);}
+}
+(async()=>{
+  const failures=[];
+  for(const cache of [false,true]){
+    for(const mode of ['abort','reopen','prefix']){
+      try{await rejected(mode,cache);console.log('rejected',mode,{cache});}
+      catch(e){failures.push([mode,cache,e.message]);}
+    }
+    const {s,pending,refill,head}=await prepare(cache);
+    refill(page);s.settled();const body=await pending;
+    assert.deepEqual(body.entries,[...page(3),...page(4)]);assert.equal(body.version,head.version);
+    assert.deepEqual(body.range,{startLine:7,endLine:10,startTurn:2,endTurn:4,totalEntries:10,totalTurns:4});
+  }
+  assert.deepEqual(failures,[]);
+  {
+    const {lab,s,pending,refill}=await prepare();
+    const other=lab.open(id), job=other.history(id,'another',{turns:1});
+    other.reply(other.requests.shift(),page(99),2);other.settled();await job;
+    refill(page);s.settled();assert.deepEqual((await pending).entries,[...page(3),...page(4)]);
+  }
+  {
+    const lab=transport(),s=lab.open(id), c=new AbortController();
+    ask(s,{},c.signal);c.abort();assert.throws(()=>s.reply(s.requests.shift(),page(3),2),/aborted/);
+    const job=ask(s);s.reply(s.requests.shift(),page(3),2);s.settled();const {version}=await job;
+    ask(s,{since:version});const next=lab.open(id), check=ask(next,{since:version});
+    assert.throws(()=>s.unchanged(s.requests.shift()),/generation/);
+    next.unchanged(next.requests.shift());next.settled();assert.deepEqual(await check,{unchanged:true,version});
+  }
+  console.log('numeric delivery and cache controls OK');
+})().catch(e=>{console.error(e);process.exitCode=1;});

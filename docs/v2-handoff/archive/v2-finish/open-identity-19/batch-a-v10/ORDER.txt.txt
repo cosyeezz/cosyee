@@ -1,0 +1,14 @@
+#19 Batch A v9 — full replacement. Do not stack over v1–v8.
+B14 0774226169f0b9c13f6025151cd8f7730b3a9d88: apply on a clean copy in the order below.
+For Hub + Step-1 v7 or v6 use hub-step1/ORDER.txt instead.
+For each patch: git apply --verbose --check --whitespace=error <patch>, then git apply --verbose --whitespace=error <patch>. No offsets or fuzz.
+SHA-256
+d349415eace4df305861dcadaae2b1861fe4abdcb4f7cced7d73620df2694e4d  01-a1-evidence-contract.patch
+544c2a247e96a90aad2b7c8853e990fcae5e75258d95957b998ed7129ccf5463  02-a2-account-authority.patch
+3b9cff7d0d97b13122b7a3b167bba13707de58bf8acb1e27eb2b25f15b02ae26  check.cjs
+
+Windows Node 24, keep siblings batch-a-v6 through batch-a-v8 for verification:
+node --max-old-space-size=8192 --expose-gc F:/cosyee-arch-work/tools/v2-finish/open-identity-19/batch-a-v9/check.cjs
+Three independent copies, 10 files, tsc --strict --noEmit including 9 engine-host roots: 1828 / 1955 / 1955 roots, zero diagnostics. A2 net +/- identical across baselines.
+A1: only unmodified native promises are awaited. Session prototype and method descriptors are checked without invoking getters. Invalid sessions expose unknown proof and reject operations. Carrier and extra data checks reject symbols, __proto__ and over 64 own keys. Extra traversal uses reference deduplication and a 256-object budget per scan.
+A2: check clear epoch and entry identity after callbacks. Old checks cannot revoke a new lease issued after clear.

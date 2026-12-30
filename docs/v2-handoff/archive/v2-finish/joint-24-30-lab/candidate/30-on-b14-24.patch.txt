@@ -1,0 +1,2065 @@
+diff --git a/docs/hello/sessions/activity.md b/docs/hello/sessions/activity.md
+index 293f5bb15d1e2d919bc5136c6b937d7a21e390af..055502ab2d6c63fa02c59cc7cc8649dc84b9de6d 100644
+--- a/docs/hello/sessions/activity.md
++++ b/docs/hello/sessions/activity.md
+@@ -1,3 +1,14 @@
++---
++paths:
++  - web/src/ui/flow/format.ts
++  - web/src/ui/flow/SubagentList.tsx
++  - web/src/ui/flow/SubagentStatsDock.tsx
++  - web/src/core/reducer/history.ts
++  - web/src/core/reducer/live.ts
++  - server/src/activity.ts
++  - shared/src/activity.ts
++---
++
+ # 会话活动汇总（/activity）
+ 
+ 历史按轮懒加载后，前端已加载的轮次不全，会话级统计（子代理、技能、MCP、工具与技能次数）不能再从前端 conv.turns 聚合，改为以服务端汇总为准。
+@@ -18,6 +29,10 @@
+ - `listUsage` 按单个 `<toolUseId>.jsonl` mtime+size 缓存、并发 16；`readIndexFile` / `readJobsAsync` 异步带缓存（同步版仅留给启动恢复）。
+ - 内存中实时委派状态（`Manager.liveDelegateIndex` → `DelegateJobs.indexSnapshot`）在返回前叠加，**不改变 `version`**。前端判断是否变化时不能只比 `version`。
+ 
++## 主轮与委派计时
++- `getStatusLine` 的最新输出可以是已结束的委派标题；「本轮」从主轮开始计时，等待、正文更新和压缩边界都不重置。有结束时间的完成轮，含子代理时标「本轮用时」，否则标「用时」；中断只显示时刻和必要原因。列表和统计面板共用 `formatSubagentDuration`，起点和已结束任务的终点分别优先取快照、缺字段再取子轮；未结束用传入的当前时间，已结束但缺终点不显示耗时。先按秒四舍五入，满一小时只显示小时和分钟。
++- 成功 `result` 与历史 `turn_duration` 可能只结束一次 CLI 回合。截断首页看不到未结委派时，实时成功 `result` 先显示完成，仍保留与 `turn_duration` 相同的暂结边界。会话仍在运行时，逐页补出未结后台委派会让末轮恢复等待并列出任务：实时成功前只有用户输入、仍在 `understanding` 时恢复该状态，已有助手输出或历史 `turn_duration` 恢复为 `running`；在暂结前已完成的委派不会让它重开。旧轮、空闲历史、前台调用和子代理自身历史不因此重开。若后台委派在暂结后才首次完成，通知只结束委派，主轮仍等续轮或进程收尾；暂结前已经完成的调用，重复通知不触发等待。重连拼回旧轮时，以首次完成相对**末轮**暂结的位置为准：即使通知在旧轮结束之后，只要它位于更早页，就不重开末轮。补齐旧页前实时开新轮，旧轮暂结后、新轮开始前的首次完成也算在新轮暂结之前；重连首页重复通知不改委派首次完成时间。同 UUID 重放即使裁掉多轮，也按裁剪首轮最后有效的暂结判断。旧暂结后首次完成、随后助手在同轮继续输出并再次暂结，算作新暂结前完成，委派用时仍止于首次通知。断线期间才续答也一样：重连历史中同轮原暂结后有助手正文或工具调用，才把旧迟到通知归到新暂结前。仅补页恢复等待、改写暂结时间或收到空助手消息不算续答。历史、实时事件和重放中的空助手 `content: []` 都不重开主轮，随后单独收到成功结果也不把迟到通知提前。占位后再出现正文或工具调用，仍按原暂结后的实质续答判定。首次通知在补齐首轮之前或之后到达，恢复等待的主轮都沿用原暂结。此时即使再次收到成功结果，也要等实质续答后才能正常结轮；进程转空闲、出错或中断仍可收尾。重连核对同一用户轮时，首页重复通知不能把委派计时推迟到第二次通知。重连首末轮相同但中间用户轮已替换，原属该轮的通知失效。即使已经补齐首轮，也要撤回保留前缀中由该通知落定的委派结果，再按新历史首次通知计时；没有新通知则恢复等待。重连同锚点首页漏掉页外实时通知时，保留其原轮归属；最后暂结后的通知和后续插话轮的完成不能提前。补页前或补页中途转 `idle`，只有旧页证明暂结时仍有后台等待（含之后才首次完成）才把本轮结束时间改为 `idle` 时刻，否则仍按成功回合结束时刻计时。补到中间页再重连或从缓存重新校验首页，同一 UUID、同一暂结时刻仍沿用原 idle 候选；新暂结点不沿用。非运行态重取首页才看到的首次完成若位于暂结之后，补出后台调用时主轮按原 idle 收尾，委派仍按首次通知时间结束；若在暂结之前已完成，主轮仍取暂结时间。保留旧轮时，即使翻至首轮后从缓存重开，首页漏掉该通知或在暂结后再发同号通知也不改变判定。清空或整体替换历史则重新判定；同锚点截断首页也只续用新旧两边均未加载过调用的页外实时通知，旧首页删掉的本地调用不传递结束时间，缓存校验期间缓冲的同号通知也不例外。实时错误或中断 `result` 会封口活跃轮或仍待核实的暂结轮。历史 API 错误或中断若跟在 `turn_duration` 之后，只有确认当时存在未结后台委派才采用；中间轮也可在后续补页时还原终态与原始时间，但不会重开。
++
+ ## 委派不淘汰索引
+ - `~/.cosyee/delegates/<sid>/index.json`：每个委派一条（toolUseId、conversationId、描述、agent、background、state、起止时间、route），由 `DelegateJobs` 经 `persist.upsertIndex` 写入，**不受内存 `MAX_JOBS=50` 淘汰影响**。`jobs.json` 仍然只保留 50 条，用于重启续跑。
+ - 旧会话没有 index.json 时，首次读取用 `jobs.json` 加上 `<toolUseId>.jsonl` 回填一次（`DelegateRecorder.backfillIndex`）。
+diff --git a/docs/hello/sessions/history-paging.md b/docs/hello/sessions/history-paging.md
+index d9cd0454a4d9304c505be73c0446ed7289242283..e7d9dcb418dca1a182392d21afcafc6a1c6977ae 100644
+--- a/docs/hello/sessions/history-paging.md
++++ b/docs/hello/sessions/history-paging.md
+@@ -39,12 +39,12 @@ paths:
+ - `segmentCaps` 从适配器声明投影 `forkScope`，`checkSegmentAnchor` 只准操作当前段，非零段首轮拒绝分叉（`first-turn`），不能从回退能力推断按消息分叉。
+ 
+ - 会话历史按轮分页：首页 `HISTORY_PAGE_TURNS` 轮，向上翻页 `useSessionStream.fetchOlder` → `prependHistory`（`reducer/history.ts` 的 `prependFromHistory`）把更早一页拼到前面。
+-- 按目标定位：`api.history(..., { locate })` 带上 msgId 或 toolUseId，服务端 `Sessions` 分页会返回从目标所在提问轮到当前页的连续区间，不留轮次空洞。`ensureLoaded(predicate, locate?)` 先翻一页，没命中再用 locate 拉一次；引用回跳和回复跳转都会传目标 id。
++- 按目标定位：`api.history(..., { locate })` 带上 msgId 或 toolUseId，服务端 `Sessions` 分页会返回从目标所在提问轮到当前页的连续区间，不留轮次空洞。`ensureLoaded(predicate, locate?)` 先检查已加载轮；传了目标 id 时直接定位一次，否则逐页查找。
+ - 重连与缓存：`keepOlderTurns` 只在边界轮已到终态、且重叠消息 id 一致时保留旧轮；断线时边界轮还在运行的，重拉覆盖它的那一页。有效响应（包括 unchanged）会清空 `loadError`。历史请求带 `signal`，切会话或卸载时 abort；消费预取时，消费者的 signal 会接管取消。
+ - 服务端续读校验：分页缓存记录旧 offset 前 4KB 的 `endHash` 和文件 `dev/ino`，对不上就整份重读。claude、pi、codex 的 rewind 完成后调用 `Sessions.invalidateHistory(file)` 主动失效；首尾都没变、只改了中段的外部改写识别不了。
+ - 后台委派的最终状态只来自两处：完成 / 停止通知（`processEntries` 里 `noteDelegate` → `settleFromNotification`）和服务端任务快照（`applyDelegates`，快照只保留最近 50 个任务）。
+-- 每页解析时把本页通知收进 `DelegateNoteAt[]`（`buildFromHistory` 的 `notesOut`），会话流状态 `cur.delegateNotes` 累积已加载页的通知，并随 `historyCache` 一起缓存。
+-- 翻页时 `prependFromHistory(conv, older, startTurn, newerNotes, notesOut)` 先用已加载页的通知落定更早一页里的委派，再 `applyJobs()` 用任务快照兜底。
++- `cur.delegateNotes` 按 `toolUseId` 合并历史、实时 `event` 和 `replay`（含分片）通知。页内保留首次通知，实时重复不追加；向上补页时更早页的同号记录优先；重连拼回旧轮才合并旧历史通知。空历史或整体替换按新页重建首次通知和分类，再处理本次缓冲；仅同一截断首页（非首轮、起始轮号及首末用户 UUID 相同）可续用未落盘的实时通知，且调用编号必须既不在旧已加载轮里，也不在新首页里。旧首页有调用、新首页删掉时丢弃旧通知，补页的同号调用不会继承它。缓存后台校验同锚点整体替换时，重放前也从 `validationBuf` 的 event 和 replay 中过滤这些通知（含被 replay 裁掉的旧调用）；新首页仍有的调用和真正页外调用照常重放。`beforePause` 按条目顺序记录末轮暂结前及更早页已完成的调用编号，实时 `cosyee_user` 开轮、补页、转 idle / exited、重连或保存缓存前先接收 `historyBefore`；截断页新轮把旧轮暂结后已到的通知也并入新边界，不改旧轮候选。普通与分片 replay 命中同 UUID 时保留已确认的前序分类，跨多轮裁剪按 `historyNoteTurn` 的绝对轮序与首次通知相对本轮最终有效暂结的位置判断：保留更早轮及裁剪首轮自身暂结前的通知，排除首轮迟到与后续轮通知，普通和分片路径相同。实时 `touch` 收到实质续轮时按写时复制更新本轮旧迟到分类，单纯恢复等待不更新。`cachedLiveNotes` 随缓存保存页外实时通知来源和首次时间，同锚点重取仍执行本地调用过滤；去重前逐条检查覆盖段内首次通知的绝对轮号与用户 UUID。原轮被替换时一起丢弃旧首次时间、实时来源和暂结分类，`retainIdle` 也不能带回已失效的分类；保留前缀中的通知不受影响。历史与实时首次通知在 `DelegateNoteAt` 上附绝对轮序与用户 UUID；迟到时还记下原暂结时间 `pauseAt`。这些证据随通知一起缓存和淘汰，不保留轮对象。`restoreWaiting` 在清掉展示 `endedAt` 前把当前轮暂结存为 `book.waitingPauseAt`，补齐后才首次收到的实时通知也能据此填写 `pauseAt`。等待期间不以重复成功结果结轮；主轮实质续答或终态清除此标记。重连按原归属与 `pauseAt` 核对 `resumedOut`，不能靠新的结束时间推断续轮。补齐首轮仍释放 `historyNoteTurn`；重连保留前缀时，先按通知归属排除被替换轮，再以 `retractNotifications` 不可变地撤回原通知落定的后台委派，随后合并新通知并重算等待。历史和实时共用 `emptyAssistant`；普通及分片重放共用 `isTurnStart`，空助手 `content: []` 不消耗暂结，`resumedOut` 按绝对轮号记录被助手正文或工具调用重开的原暂结时间，留用的旧迟到通知仅在本轮原暂结命中时改归新边界之前并同步位置，缓存校验中已裁轮时以校验前匹配的锚点核对，写入非运行态 `historyCache` 时由 `withCacheEvidence` 让缓存与展示共用同一个 `conv`。没有委派证据时直接复用原引用；任一集合非空时独立复制 `cachedBeforePause` 和 `cachedLiveNotes`，即使翻至首轮已释放临时边界，重开时仍可恢复。证据全部清空时只从新副本移除旧字段，不改旧缓存；重开首次展示和 `unchanged` 校验都不换引用，直至新历史实际替换。同页或保留前缀重连时，先排除失效归属，再用 `noteIds` 去重，不用 `beforePause` 代替首次记录。首次完成即使迟到，也不因首页重复而改变时间；该委派已结束，主轮仍等续轮。实时通知优先用可解析的字符串时间戳，否则用处理时间。翻页合并前排空已到达的流事件；订阅重建时重新初始化，仅复用对应会话的历史缓存，不接收旧请求响应。
++- 翻页 `prependFromHistory` 与重连 `keepOlderTurns` 共用 `mergeHistoryTurns`：用较新页通知落定旧委派，按调用编号重算等待，再由 `applyJobs()` 重放已知快照。截断末轮收到实时成功 `result` 后即使暂时显示完成，也和历史 `turn_duration` 一样保留补页核实资格。`historyBefore` 与 `historyWait` 区分暂结前已完成和暂结后首次完成，按事件顺序而非毫秒判定。`historyTerminal` 待核实末轮，`historyEarlier` 按绝对轮编号保留中间轮候选；补出当时未结的后台委派才兑现，否则翻至首轮或空旧页时丢弃。停止运行清除重开资格；若暂结尚未核实就收到 `idle`，把该时刻和迟到集合保存为 `historyTerminal`，仅当更早页证明暂结时有后台等待才改用此时间，否则保留原暂结时间。提前 idle 生成候选时同步缓存；补过中间页后重连或缓存重取，`retainIdle` 只向锚点匹配、绝对轮号、用户 UUID 与暂结时间均相同的完成末轮转交候选，补齐前序证据再判定。`closeCur` 收轮时按最后有效的边界给本轮首次通知记录 `late`，再按非运行态规则清除 `historyWait`，因此重取首页新增的末轮迟到通知可参与 idle 判定，不必重新开放等待资格。空旧页或到首轮且已停止时还会收尾残留等待。见 [主轮与委派计时](activity.md#主轮与委派计时)。
+ 
+ ## 踩坑
+ 
+diff --git a/docs/hello/sessions/index.md b/docs/hello/sessions/index.md
+index d8a333bd76260b47c821404aa04b456ae11e1f8a..49e1f278e1a19399aff8c95f82e69b6ef14a60b7 100644
+--- a/docs/hello/sessions/index.md
++++ b/docs/hello/sessions/index.md
+@@ -1,7 +1,7 @@
+ - 头像/状态点/交接按提醒次数去重未读/立绘/沙漏、停止记录归属、到点重试、压缩遇忙与重试中断 → status-dots.md
+ - 加载/会话列表热查/扫描缓存/心跳/交接等待与重连/Mermaid → stream-load.md
+-- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录/页面摘要、跨代翻页拒绝、HistoryRange 轮跨度与 UUID 校验、磁盘缓存与实时回答隔离、分片接管保旧页、混合重发按时序归槽、同窗短重发保末轮及工具回填索引、工具结果按 JSON 内容判等、真实更新与工具替换、等待快照按连接隔离、会话终态顺序、残缺首页跨代缓冲隔离、旧端同版补拉与 unchanged 元数据按需提交、纯文本与未确认尾轮、开轮行号递增、旧页认领去重与跳轮拒绝、自身段主用量 → history-paging.md
+-- 会话列表摘要/按条推送与目录失效/置顶与阶段共享数据、活动/纪要面板、按编号读取详情 → activity.md
++- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录/页面摘要、跨代翻页拒绝、HistoryRange 轮跨度与 UUID 校验、磁盘缓存与实时回答隔离、分片接管保旧页、混合重发按时序归槽、同窗短重发保末轮及工具回填索引、工具结果按 JSON 内容判等、真实更新与工具替换、等待快照按连接隔离、会话终态顺序、残缺首页跨代缓冲隔离、旧端同版补拉与 unchanged 元数据按需提交、纯文本与未确认尾轮、开轮行号递增、旧页认领去重与跳轮拒绝、自身段主用量、连续页计时、首完归属与重连等待 → history-paging.md
++- 会话列表摘要/按条推送与目录失效/置顶与阶段共享数据、活动/纪要面板、按编号读取详情、主轮与委派独立计时 → activity.md
+ - 系统提示 → system-prompt.md
+ - 翻译、七后端文本待命槽、短文本超时 → translate.md
+ - 辅助/标题 → auxiliary-models.md
+diff --git a/web/src/app/useSessionStream.ts b/web/src/app/useSessionStream.ts
+index 00daa4dd39cb01229d236ef0b1817363dd501f62..37a21c9b2763b83fae1ccb2d9224b26fab62db16 100644
+--- a/web/src/app/useSessionStream.ts
++++ b/web/src/app/useSessionStream.ts
+@@ -3,12 +3,15 @@
+ // 历史回来之前收到的 event / replay / status 先排队，历史载入后按顺序应用，避免与历史重复或丢失。
+ import { useCallback, useEffect, useRef, useState } from 'react';
+ import type { AppliedSettings, ContextUsage, DelegateJobInfo, HandoffProgress, PendingPrompt, QueueItem, ReplyMap, RunStatus, TranslationMap, ServerMsg, StopInfo, WaitingDetail } from '@cosyee/shared';
++import { liveNotification } from '../core/reducer/live';
++import { mergeHistoryTurns, withCacheEvidence } from '../core/reducer/history';
++import { retractNotifications } from '../core/reducer/delegate';
+ import { setBrowserCards } from '../core/browserCards';
+ import { setVaultCards } from '../core/vaultCards';
+ import { prependNotices } from '../core/reducer/history';
+ import { api, socket, type HistoryRange, type HistoryResp } from '../core/api';
+ import { dropHistory, getHistory, HISTORY_PAGE_TURNS, putHistory } from '../core/historyCache';
+-import { applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
++import { applyDelegateNotification, applyDelegates, applyEvent, applyReplay, applyStatus, batch, fromHistory, initState, isTurnStart, prependHistory, type ConvState, type DelegateNoteAt } from '../core/reducer';
+ 
+ // numericSegmentHistory 的高位是拼接目录序号，不能用 32 位位运算截断游标。
+ const segmentOf = (line: number) => Math.floor(line / 2 ** 32);
+@@ -51,10 +54,12 @@ function pageIds(turns: ConvState['turns'], range?: HistoryRange) {
+ 
+ function parseHead(r: HistoryResp, running: boolean) {
+   const notes: DelegateNoteAt[] = [];
+-  const next = fromHistory(r.entries!, { running, turnOffset: r.range?.startTurn ?? 0,
++  const pageBefore = new Set<string>();
++  const resumed = r.range?.startTurn ? new Map<number, Set<number>>() : undefined;
++  const next = fromHistory(r.entries!, { beforePauseOut: pageBefore, resumedOut: resumed, running, turnOffset: r.range?.startTurn ?? 0,
+     crossSegment: crossesSegments(r.range), meta: r.meta, notesOut: notes, peerMsgIds: r.peerMsgIds });
+   if (r.range && (r.range.endTurn !== r.range.totalTurns || !pageIds(next.turns, r.range))) throw new Error('历史首页不完整');
+-  return { next, notes };
++  return { next, notes, pageBefore, resumed };
+ }
+ 
+ export interface SessionView {
+@@ -116,7 +121,7 @@ type SessionMsg = Extract<ServerMsg, { sessionId: string }>;
+  * 重连补拉到的最新一页从全量第 pageStart 轮开始；之前已向上翻到更早的轮次时，把 pageStart 之前的那些轮接回前面，
+  * 不让重连把已加载的历史（以及其中的子代理行）整体换成只有一页。对不上（历史被 rewind / 改写过）时返回 null，按整体替换处理。
+  */
+-export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: number, firstSeq = 0): ConvState | null {
++function retainedPrefix(prev: ConvState, next: ConvState, pageStart: number, firstSeq = 0) {
+   const prevOffset = prev.turnOffset ?? 0;
+   const keepCount = pageStart - prevOffset;
+   if (keepCount < 0 || keepCount > prev.turns.length) return null;
+@@ -125,23 +130,66 @@ export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: numb
+   if (next.turns[0]?.id !== `t${pageStart}`) return null;
+   const meta = prependNotices(next.meta, prev.meta, firstSeq);
+   // 最早一页可能只有断点，和新页同轮次，但游标更早。
+-  if (keepCount === 0) return meta === next.meta ? null : { ...next, meta };
++  if (keepCount === 0) return meta === next.meta ? null : { keep: [], meta };
+   const keep = prev.turns.slice(0, keepCount);
+   if (keep[keep.length - 1]?.id !== `t${pageStart - 1}`) return null;
+   const boundary = keep[keepCount - 1]!;
+   if (boundary.status === 'running' || boundary.status === 'understanding') return null;
+-  const turns = [...keep, ...next.turns];
+-  return prevOffset > 0
+-    ? { turns, meta, book: next.book, turnOffset: prevOffset }
+-    : { turns, meta, book: next.book };
++  return { keep, meta };
++}
++
++export function keepOlderTurns(prev: ConvState, next: ConvState, pageStart: number, firstSeq = 0, notes: readonly DelegateNoteAt[] = [], running = !!(next.book?.historyWait || next.book?.pending)): ConvState | null {
++  const keep = retainedPrefix(prev, next, pageStart, firstSeq);
++  return keep && joinPrefix(prev, { ...next, meta: keep.meta }, keep.keep, notes, running);
++}
++
++function joinPrefix(prev: ConvState, next: ConvState, keep: ConvState['turns'], notes: readonly DelegateNoteAt[], running: boolean): ConvState {
++  if (!keep.length) return next;
++  const prevOffset = prev.turnOffset ?? 0;
++  next = retainIdle(prev, next);
++  const merged = mergeHistoryTurns(next, keep, prevOffset, notes, running);
++  if (prevOffset && prev.book?.historyNoteTurn && merged.book) {
++    const historyNoteTurn = new Map(merged.book.historyNoteTurn);
++    for (const [id, pos] of prev.book.historyNoteTurn) {
++      if (pos.index < prevOffset + keep.length) historyNoteTurn.set(id, pos);
++    }
++    merged.book = { ...merged.book, historyNoteTurn };
++  }
++  if (prev.book?.historyEarlier && merged.book && prevOffset > 0) {
++    const earlier = new Map(merged.book.historyEarlier);
++    for (const turn of keep) {
++      const pending = prev.book.historyEarlier.get(turn.id);
++      if (pending) earlier.set(turn.id, pending);
++    }
++    if (earlier.size) return { ...merged, book: { ...merged.book, historyEarlier: earlier } };
++  }
++  return merged;
++}
++
++/** idle 不写入历史；只在同一用户轮、同一暂结点重取时续用，不能覆盖后续输出或错误。 */
++function retainIdle(prev: ConvState, next: ConvState, rejected?: Iterable<string>): ConvState {
++  const old = prev.turns.at(-1), last = next.turns.at(-1);
++  const idle = prev.book?.historyTerminal;
++  if (!next.book || next.book.historyTerminal || idle?.status !== 'done' || !old?.userId ||
++      last?.status !== 'done' || old.id !== last.id || old.userId !== last.userId || old.endedAt !== last.endedAt) return next;
++  const before = new Set(prev.book?.historyBefore);
++  const late = new Set(idle.late);
++  for (const id of rejected ?? []) { before.delete(id); late.delete(id); }
++  for (const id of next.book.historyWait ?? []) late.add(id);
++  const index = (next.turnOffset ?? 0) + next.turns.length - 1;
++  for (const [id, pos] of next.book.historyNoteTurn ?? []) {
++    if (pos.index === index && pos.late && !before.has(id)) late.add(id);
++  }
++  const book = { ...next.book, historyTerminal: { ...idle, late },
++    historyBefore: new Set([...before, ...next.book.historyBefore ?? []]) };
++  delete book.historyWait;
++  return { ...next, book };
+ }
+ 
+ const PENDING_CHUNK_THRESHOLD = 200;
+ const PENDING_CHUNK_SIZE = 100;
+ 
+ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+-const isTurnStart = (e: unknown): boolean =>
+-  isObj(e) && ((e.type === 'system' && e.subtype === 'init') || e.type === 'stream_event' || e.type === 'assistant');
+ 
+ const countPendingEvents = (msgs: readonly SessionMsg[]): number => {
+   let total = 0;
+@@ -407,6 +455,49 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       if (cur.delegatesKnown) cur.conv = applyDelegates(cur.conv, cur.delegates, Date.now());
+     };
+ 
++    // 每个订阅独立持有首次通知，迟到的首页不能覆盖尚未落盘的 WS 结果。
++    let noteIds = new Set(cur.delegateNotes.map(x => x.n.toolUseId));
++    // 翻至首轮会清掉 reducer 的临时边界；同一订阅重连仍需知道哪些调用在暂结前已完成。
++    const liveNotes = new Set(cur.conv.cachedLiveNotes);
++    // 仅在可能丢弃旧轮时累计本代调用，避免对每个流式事件扫描历史。
++    const knownLocalCalls = new Set<string>();
++    const rememberCalls = (state: ConvState) => {
++      for (const turn of state.turns) for (const run of turn.subagents) knownLocalCalls.add(run.toolUseId);
++    };
++    const beforePause = new Set(cur.conv.cachedBeforePause ?? cur.conv.book?.historyBefore);
++    // 补页、idle 和重连都可能释放临时边界，先把已确认的首次通知交给订阅保存。
++    const rememberBeforePause = () => {
++      for (const id of cur.conv.book?.historyBefore ?? []) beforePause.add(id);
++    };
++    const ownsNote = (base: ConvState, x: DelegateNoteAt) => x.ownerIndex != null && !!x.ownerId &&
++      base.turns[x.ownerIndex - (base.turnOffset ?? 0)]?.userId === x.ownerId;
++    const cachePage = (version: string) => {
++      // 与缓存中的轮次、通知一起快照，不让后续订阅或翻页修改缓存分类。
++      rememberBeforePause();
++      const base = authoritative;
++      const owns = (x: DelegateNoteAt) => ownsNote(base, x);
++      const notes = cur.delegateNotes.filter(owns);
++      const ids = new Set(notes.map(x => x.n.toolUseId));
++      authoritative = withCacheEvidence(base, new Set([...beforePause].filter(id => ids.has(id))), new Set([...liveNotes].filter(owns)));
++      if (cur.conv === base) cur.conv = authoritative;
++      if (legacyHeads.has(base)) legacyHeads.set(authoritative, version);
++      putHistory(cwd, sessionId, version, authoritative, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: notes });
++    };
++    const rememberNote = (note: DelegateNoteAt) => {
++      if (noteIds.has(note.n.toolUseId)) return;
++      noteIds.add(note.n.toolUseId);
++      liveNotes.add(note);
++      cur.delegateNotes = [...cur.delegateNotes, note];
++    };
++    const mergeNotes = (first: DelegateNoteAt[]) => {
++      noteIds = new Set(first.map(x => x.n.toolUseId));
++      const rest = cur.delegateNotes.filter(x => !noteIds.has(x.n.toolUseId));
++      for (const x of liveNotes) if (noteIds.has(x.n.toolUseId)) liveNotes.delete(x);
++      for (const x of rest) noteIds.add(x.n.toolUseId);
++      cur.delegateNotes = [...first, ...rest];
++      return rest;
++    };
++
+     // reducer 的普通 replay 从首个命中轮起裁尾；迟到的旧轮则在独立草稿中重建，再按用户编号归槽。
+     const mergeSlot = (prev: StreamTurn, update?: StreamTurn) =>
+       !update || losesContent(prev, update) ? prev : { ...update, id: prev.id };
+@@ -450,13 +541,34 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       } };
+     };
+ 
++    const finishReplay = (finish: (s: ConvState) => ConvState, draft: ConvState, notes: DelegateNoteAt[]) => {
++      cur.conv = finish(draft);
++      if (!notes.length) return;
++      const { disk } = partition(cur.conv);
++      const slots = new Map(disk.turns.map((turn, index) => [turn.userId, index]));
++      for (const note of notes) {
++        const owner = note.ownerIndex == null ? undefined : draft.turns[note.ownerIndex - (draft.turnOffset ?? 0)];
++        const index = note.ownerId ? slots.get(note.ownerId) : undefined;
++        if (owner && index != null && disk.turns[index]?.steps === owner.steps) rememberNote({ ...note, ownerIndex: (disk.turnOffset ?? 0) + index });
++      }
++    };
++
+     const apply = (m: SessionMsg, buffered = false) => {
+       const now = Date.now();
+       switch (m.t) {
+-        case 'event': cur.conv = applyEvent(cur.conv, m.e, now); break;
++        case 'event':
++          if (isObj(m.e) && m.e.type === 'cosyee_user') rememberBeforePause();
++          cur.conv = applyEvent(cur.conv, m.e, now, note => {
++            if (note.ownerIndex != null && previewShift) note.ownerIndex -= previewShift;
++            if (note.ownerIndex != null && note.ownerIndex >= diskStart(cur.conv)) rememberNote(note);
++          });
++          break;
+         case 'replay': {
+           const target = replayTarget(m.events, buffered || validating);
+-          cur.conv = target.finish(applyReplay(target.base, m.events));
++          if (cur.hasMore && m.events.some(e => isObj(e) && e.type === 'cosyee_user')) rememberCalls(cur.conv);
++          const notes: DelegateNoteAt[] = [];
++          const draft = applyReplay(target.base, m.events, now, note => notes.push(note));
++          finishReplay(target.finish, draft, notes);
+           cur.status = m.status;
+           applyJobs();
+           break;
+@@ -465,7 +577,13 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           cur.status = m.status;
+           cur.error = m.error;
+           if (m.status === 'idle' || m.status === 'exited') cur.waiting = null;
+-          cur.conv = applyStatus(cur.conv, m.status, m.error, now);
++          if (m.status === 'idle' || m.status === 'exited') rememberBeforePause();
++          const prior = cur.conv;
++          cur.conv = applyStatus(prior, m.status, m.error, now);
++          if (historyVersion && !validating && !rejectedHead && !previewCount && headState === 'ready' &&
++              diskEnd === (prior.turnOffset ?? 0) + prior.turns.length && m.status === 'idle' && cur.conv !== prior && cur.conv.book?.historyTerminal?.status === 'done') {
++            cachePage(historyVersion);
++          }
+           break;
+         case 'waiting':
+           if (connectionWaiting.has(m)) cur.waiting = m.waiting;
+@@ -614,22 +732,31 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           const olderNotes: DelegateNoteAt[] = [];
+           const { disk, prefix, tail } = partition(cur.conv);
+           // 在独立页上解析，避免 prependHistory 按展示编号去重掩盖回包中的重复轮。
+-          const older = prependHistory({ ...authoritative, turns: [] }, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds, crossesSegments(r.range));
+-          const confirmed = pageIds(older.turns, r.range);
+-          if (!confirmed || authoritative.turns.some(t => t.userId && confirmed.has(t.userId))) return false;
+-          const remaining = (t: ConvState['turns'][number]) => !t.userId || !confirmed.has(t.userId);
+-          authoritative = { ...older, turns: [...older.turns, ...authoritative.turns] };
+-          const merged = { ...older, book: disk.book, turns: [...older.turns, ...disk.turns] };
++          const cross = crossesSegments(r.range);
++          let confirmed: Set<string>;
++          const diskNotes = cur.delegateNotes.filter(note => ownsNote(authoritative, note));
++          const older = prependHistory(authoritative, r.entries, startTurn, diskNotes, olderNotes, r.peerMsgIds, cross, isRunning(), turns => {
++            const ids = pageIds(turns, r.range);
++            if (!ids || authoritative.turns.some(t => t.userId && ids.has(t.userId))) throw new Error('历史轮次无效');
++            confirmed = ids;
++          });
++          const remaining = (t: StreamTurn) => !t.userId || !confirmed.has(t.userId);
+           const live = tail.filter(remaining);
+-          cur.conv = prependPreview(appendTail(merged, live, cur.conv), prefix.filter(remaining));
+-          cur.delegateNotes = [...olderNotes, ...cur.delegateNotes];
++          const display = appendTail(disk, live, cur.conv);
++          rememberBeforePause();
++          const merged = display === authoritative && diskNotes.length === cur.delegateNotes.length ? older
++            : prependHistory(display, r.entries, startTurn, cur.delegateNotes, undefined, r.peerMsgIds, cross, isRunning());
++          authoritative = older;
++          cur.conv = prependPreview(merged, prefix.filter(remaining));
++          for (const { n } of olderNotes) beforePause.add(n.toolUseId);
++          mergeNotes(olderNotes);
+           // 更早一页里的后台委派：通知可能早已被丢弃（只留最近的任务），再用服务端任务快照落定一遍
+           applyJobs();
+           const nextStartLine = r.range?.startLine ?? 0;
+           cur.hasMore = turns !== 'all' && r.hasMore === true && nextStartLine > 1 && nextStartLine < before;
+           cur.startLine = nextStartLine;
+           if (!previewCount && !live.length && historyVersion && !isRunning()) {
+-            putHistory(cwd, sessionId, historyVersion, authoritative, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
++            cachePage(historyVersion);
+           }
+           return true;
+         }, (err: unknown) => ordinary && !(isObj(err) && err.status === 409) ? false : recover())
+@@ -698,18 +825,20 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       }
+       // 含 cosyee_user 时首片包含该事件，使 applyReplay 的裁剪判定与一次性调用完全等价
+       const headEnd = cuIdx >= 0 ? Math.max(PENDING_CHUNK_SIZE, cuIdx + 1) : PENDING_CHUNK_SIZE;
++      if (cur.hasMore && cuIdx >= 0) rememberCalls(cur.conv);
++      const notes: DelegateNoteAt[] = [];
+       const target = replayTarget(events, true);
+-      let draft = applyReplay(target.base, events.slice(0, headEnd));
++      let draft = applyReplay(target.base, events.slice(0, headEnd), Date.now(), note => notes.push(note));
+       for (let i = headEnd; i < events.length; i += PENDING_CHUNK_SIZE) {
+         await yieldMainThread();
+         if (stale()) return false;
+         const slice = events.slice(i, i + PENDING_CHUNK_SIZE);
+         batch(() => {
+           const now = Date.now();
+-          for (const e of slice) draft = applyEvent(draft, e, now);
++          for (const e of slice) draft = applyEvent(draft, e, now, note => notes.push(note));
+         });
+       }
+-      cur.conv = target.finish(draft);
++      finishReplay(target.finish, draft, notes);
+       cur.status = m.status;
+       applyJobs();
+       return true;
+@@ -719,6 +848,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     const replayQueue = (msgs: SessionMsg[]) => {
+       const { prefix, tail } = splitAtHead(cur.conv, msgs, previewCount);
+       const updates = new Map<string, StreamTurn>();
++      // 通知跟随草稿，只有最终被磁盘槽位接受才取得绝对轮号；预览、短包和过期草稿不落证。
++      const accepted = new Map<string, DelegateNoteAt[]>();
++      let notes: DelegateNoteAt[] = [];
++      const collect = (note: DelegateNoteAt) => { notes.push(note); };
+       let draft = initState();
+       let fragment = 0;
+       let pos = 0;
+@@ -729,17 +862,17 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           while (fragment < prefix.length && budget > 0) {
+             const messages = prefix[fragment]!;
+             const m = messages[pos]!;
+-            if (m.t === 'event') draft = applyEvent(draft, m.e);
++            if (m.t === 'event') draft = applyEvent(draft, m.e, Date.now(), collect);
+             if (m.t === 'replay') {
+               if (!cursor) {
+                 const opener = m.events.findIndex(e => isObj(e) && e.type === 'cosyee_user');
+                 const resume = opener < 0 && draft.turns.length && m.events.some(isTurnStart);
+                 cursor = resume ? m.events.length : Math.min(m.events.length, Math.max(budget, opener + 1));
+-                draft = applyReplay(draft, m.events.slice(0, cursor));
++                draft = applyReplay(draft, m.events.slice(0, cursor), Date.now(), collect);
+                 budget -= cursor;
+               }
+               while (cursor < m.events.length && budget > 0) {
+-                draft = applyEvent(draft, m.events[cursor++]);
++                draft = applyEvent(draft, m.events[cursor++], Date.now(), collect);
+                 budget--;
+               }
+               if (cursor < m.events.length) break;
+@@ -749,8 +882,11 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+               const turn = applyStatus(draft, 'idle').turns[0];
+               if (turn?.userId) {
+                 const prev = updates.get(turn.userId);
+-                updates.set(turn.userId, prev ? mergeSlot(prev, turn) : turn);
++                const update = prev ? mergeSlot(prev, turn) : turn;
++                if (prev !== update) accepted.set(turn.userId, notes);
++                updates.set(turn.userId, update);
+               }
++              notes = [];
+               draft = initState();
+               fragment++;
+               pos = 0;
+@@ -770,7 +906,13 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           return mergeSlot(turn, update);
+         };
+         const retained = existing.map(merge);
+-        const turns = disk.turns.map(merge);
++        const turns = disk.turns.map((turn, i) => {
++          const next = merge(turn);
++          if (turn !== next && turn.userId) for (const note of accepted.get(turn.userId) ?? []) {
++            if (note.ownerId === turn.userId) rememberNote({ ...note, ownerIndex: (disk.turnOffset ?? 0) + i });
++          }
++          return next;
++        });
+         const merged = appendTail({ ...disk, turns }, live.map(merge), cur.conv);
+         cur.conv = prependPreview(merged, [...retained, ...updates.values()]);
+       };
+@@ -906,9 +1048,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+               replaced = true;
+             } else if (!validateCache) {
+               cur.conv = hit.conv;
++              for (const id of hit.conv.cachedBeforePause ?? []) beforePause.add(id);
+               cur.hasMore = hit.hasMore;
+               cur.startLine = hit.startLine;
+-              cur.delegateNotes = hit.delegateNotes;
++              for (const { n, at } of mergeNotes(hit.delegateNotes)) cur.conv = applyDelegateNotification(cur.conv, n, at);
+               replaced = true;
+             }
+             historyVersion = r.version ?? hit.version;
+@@ -953,7 +1096,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+             throw new Error('实时事件过多，请重新打开会话');
+           }
+           const running = isRunning();
+-          const { next, notes } = parsed;
++          let { next, notes, pageBefore, resumed } = parsed;
+           const pageStart = r.range?.startTurn ?? 0;
+           const sameHead = historyVersion === r.version && (!!directoryOf(historyVersion) || singleFileVersion(historyVersion));
+           const sameBoundary = sameHead && (!headRange || r.range?.endLine === headRange.endLine);
+@@ -972,8 +1115,8 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           // 强制刷新只绕过预取。接管时须重新确认原首页的版本、轮界与行界。
+           const confirmed = !refresh || (sameBoundary && headRange && headRange.startLine === nextStartLine
+             && headRange.startTurn === pageStart && headRange.endTurn === r.range?.endTurn);
+-          const kept = confirmed && quiet && canKeep && pageStart < diskEnd ? keepOlderTurns(authoritative, next, pageStart, firstSeq) : null;
+-          if (kept && !pageIds(kept.turns)) throw new Error('历史轮次重复');
++          const retained = confirmed && quiet && canKeep && pageStart < diskEnd ? retainedPrefix(authoritative, next, pageStart, firstSeq) : null;
++          if (retained && !pageIds([...retained.keep, ...next.turns])) throw new Error('历史轮次重复');
+           if (oldWindow && discardWindow) {
+             validationBuf = validationBuf.slice(oldWindow);
+             replaySize = validationBuf.reduce((n, m) => n + (m.t === 'replay' ? 1 + m.events.length : 1), 0);
+@@ -981,16 +1124,116 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           rejectedHead = false;
+           if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
+           if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
++          // 校验期间 replay 已在展示副本裁轮，随后还会按 validationBuf 重放；用校验前的同页锚点核对首次通知。
++          const current = next.turns.at(-1);
++          const matchesPage = (conv: ConvState) => quiet && pageStart > 0 && pageStart === conv.turnOffset &&
++            !!current?.userId && current.userId === conv.turns.at(-1)?.userId && current.id === conv.turns.at(-1)?.id &&
++            !!next.turns[0]?.userId && next.turns[0].userId === conv.turns[0]?.userId;
++          const anchor = validateCache && hit && matchesPage(hit.conv) ? hit.conv : disk;
++          const previous = anchor.turns.at(-1);
++          const same = previous && current && previous.id === current.id && (previous.userId
++            ? previous.userId === current.userId : previous.startedAt === current.startedAt);
++          const keptTurns = retained?.keep;
++          // 未翻页的同一截断首页也可能落后于 WS；须有同一 UUID 锚点，不能跨全量替换复用。
++          const samePage = confirmed && !discardWindow && (canKeep || sameDirectory) && matchesPage(anchor);
++          if (keptTurns && cur.hasMore) rememberCalls(disk);
++          rememberBeforePause();
++          if (!keptTurns) {
++            if (!samePage) liveNotes.clear();
++            else if (liveNotes.size || validationBuf.length) {
++              // 校验期间的通知也在缓冲中。旧视图独有的调用不能随 event 或 replay 再次注入。
++              rememberCalls(cur.conv);
++              const retained = new Set(next.turns.flatMap(t => t.subagents.map(r => r.toolUseId)));
++              if (knownLocalCalls.size && validationBuf.length) {
++                const keep = (e: unknown) => {
++                  const note = liveNotification(e);
++                  return !note || !knownLocalCalls.has(note.toolUseId) || retained.has(note.toolUseId);
++                };
++                validationBuf = validationBuf.filter(m => m.t !== 'event' || keep(m.e))
++                  .map(m => m.t === 'replay' ? { ...m, events: m.events.filter(keep) } : m);
++              }
++              for (const x of liveNotes) {
++                if (knownLocalCalls.has(x.n.toolUseId) || retained.has(x.n.toolUseId)) liveNotes.delete(x);
++              }
++            }
++            knownLocalCalls.clear();
++            cur.delegateNotes = [...liveNotes];
++            noteIds = new Set(cur.delegateNotes.map(x => x.n.toolUseId));
++            // 若续用页外 WS 通知，也要保留它在 result 前后的分类，其余分类全部废弃。
++            if (!noteIds.size) beforePause.clear();
++            else for (const id of beforePause) if (!noteIds.has(id)) beforePause.delete(id);
++          }
++          // 先核对首次通知所在轮，再让旧分类参与去重。首末 UUID 相同不代表中间轮没换。
++          const positions = (samePage || keptTurns) && anchor.book?.historyNoteTurn;
++          const promoted = new Set<string>();
++          const removed = new Map<string, DelegateNoteAt>();
++          if (samePage || keptTurns) {
++            for (const note of cur.delegateNotes) {
++              const id = note.n.toolUseId;
++              const pos = positions && positions.get(id);
++              const index = note.ownerIndex ?? (pos ? pos.index : undefined);
++              if (index == null || index < pageStart) continue;
++              const old = anchor.turns[index - (anchor.turnOffset ?? 0)];
++              const owner = note.ownerId ?? old?.userId;
++              const turn = next.turns[index - pageStart];
++              if (!owner || owner !== turn?.userId) {
++                removed.set(id, note);
++                beforePause.delete(id);
++                noteIds.delete(id);
++                continue;
++              }
++              // 即使临时位置表已释放，较早用户轮的首完仍早于末轮暂结。
++              if (index < pageStart + next.turns.length - 1) beforePause.add(id);
++              // 翻至首轮后临时位置表与展示 endedAt 都可能已释放，原暂结随首次通知保留。
++              const pause = note.pauseAt ?? (pos && pos.late ? old?.endedAt : undefined);
++              if (pause != null && resumed?.get(index)?.has(pause)) {
++                beforePause.add(id);
++                promoted.add(id);
++              }
++            }
++            if (removed.size) {
++              cur.delegateNotes = cur.delegateNotes.filter(x => !removed.has(x.n.toolUseId));
++              for (const x of liveNotes) if (removed.has(x.n.toolUseId)) liveNotes.delete(x);
++            }
++          }
++          // 跨轮时旧通知均早于新边界。同轮重连不能用首页的重复通知覆盖首次结果。
++          if (!same) for (const id of noteIds) beforePause.add(id);
++          // 首次时间与暂结分类独立。通过归属检查的同轮迟到通知也不能被首页重复记录替换。
++          const missing = mergeNotes(notes.filter(({ n }) => !beforePause.has(n.toolUseId) &&
++            !((samePage || keptTurns) && noteIds.has(n.toolUseId))));
++          for (const id of pageBefore) beforePause.add(id);
++          if (samePage || keptTurns) {
++            // 过滤旧页本地调用后，续用的首次通知还须保留自己的轮序；末轮 beforePause 不能代替它。
++            if (positions && next.book) for (const { n } of missing) {
++              const id = n.toolUseId;
++              const pos = positions.get(id);
++              if (!pos || pos.index < pageStart) continue;
++              (next.book.historyNoteTurn ??= new Map()).set(id, promoted.has(id) ? { ...pos, late: false } : pos);
++            }
++            next = retainIdle(anchor, next, removed.keys());
++          }
++          const late = next.book?.historyWait ?? next.book?.historyTerminal?.late;
++          if (next.book && pageStart && (late || samePage || keptTurns)) {
++            for (const id of beforePause) {
++              late?.delete(id);
++              (next.book.historyBefore ??= new Set()).add(id);
++            }
++            if (late) for (const { n } of missing) if (!beforePause.has(n.toolUseId)) late.add(n.toolUseId);
++          }
++          if (missing.length) {
++            const runs = new Set(next.turns.flatMap(t => t.subagents.map(r => r.toolUseId)));
++            for (const { n, at } of missing) {
++              if (runs.has(n.toolUseId)) next = applyDelegateNotification(next, n, at);
++            }
++          }
++          const kept = retained && joinPrefix(authoritative, { ...next, meta: retained.meta }, retractNotifications(retained.keep, removed), cur.delegateNotes, running);
+           if (kept) {
+             // 重连补拉 / 缓存校验更新：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
+             cur.conv = kept;
+             // 零轮之前仍可能有纯提示页；已翻到底也不能因首页有前文而重新开放。
+             cur.hasMore = cur.hasMore && r.hasMore === true && cur.startLine > 1 && cur.startLine < nextStartLine;
+-            const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
+-            cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
+           } else {
+             cur.conv = next;
+-            cur.delegateNotes = notes;
+             cur.hasMore = r.hasMore === true && nextStartLine > 1;
+             cur.startLine = nextStartLine;
+           }
+@@ -1005,7 +1248,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           if (r.version && !running) {
+             if (r.range === undefined && r.hasMore === undefined && r.version.length < 43 && !singleFileVersion(r.version)
+                 && !r.version.startsWith('s4.')) legacyHeads.set(authoritative, r.version);
+-            putHistory(cwd, sessionId, r.version, authoritative, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
++            cachePage(r.version);
+           } else {
+             dropHistory(cwd, sessionId);
+           }
+diff --git a/web/src/core/reducer.ts b/web/src/core/reducer.ts
+index d87aba3f1d8d2c4cf685b12764d443dc6e2d926e..f52fdf4db1ce97c9220d911bacd2d8a67615fab8 100644
+--- a/web/src/core/reducer.ts
++++ b/web/src/core/reducer.ts
+@@ -3,9 +3,9 @@
+ // 实现拆在 reducer/ 下：core（草稿与簿记）、live（实时事件）、history（历史条目）、util（摘要等小工具）。
+ 
+ import { delegateRouteOf, type DelegateRunRoute, type RunStatus, type SessionMeta, type Turn } from '@cosyee/shared';
+-import { batch, cloneTurn, commit, finishTurn, isActive, openDraft, touch, type ConvState } from './reducer/core';
++import { batch, cloneTurn, commit, emptyAssistant, finishTurn, isActive, newBook, openDraft, touch, type ConvState } from './reducer/core';
+ import { buildFromHistory, buildSubagentHistory, buildSubagentTurn, prependFromHistory, type DelegateNoteAt, type SubagentHistory } from './reducer/history';
+-import { applyLive } from './reducer/live';
++import { applyLive, applyLiveNotification } from './reducer/live';
+ import { trimCache } from './reducer/cacheHit';
+ import { isObj, str, toolSummary } from './reducer/util';
+ import { parseUserText } from './composer';
+@@ -22,8 +22,8 @@ export function initState(): ConvState {
+  * 应用一个实时事件（CLI stdout 的一行 JSON，或后端合成的 cosyee_user）。
+  * now 用作没有时间戳的事件的结束时间，默认 Date.now()。
+  */
+-export function applyEvent(s: ConvState, e: unknown, now: number = Date.now()): ConvState {
+-  return applyLive(s, e, now);
++export function applyEvent(s: ConvState, e: unknown, now: number = Date.now(), onNote?: (note: DelegateNoteAt) => void): ConvState {
++  return applyLive(s, e, now, onNote);
+ }
+ 
+ /**
+@@ -35,7 +35,7 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
+   const last = s.turns[s.turns.length - 1];
+   if (!last || (status !== 'exited' && status !== 'idle')) return s;
+   const clearPersistent = status === 'exited' && !!last.persistentTasks?.length;
+-  if (!isActive(last) && !clearPersistent) return s;
++  if (!isActive(last) && !clearPersistent && !s.book?.historyWait && !s.book?.pending) return s;
+   const t = cloneTurn(last);
+   if (isActive(t)) {
+     // 已收到成功 result、只在等后台时进程退出：这一轮本身已成功，按 done 收尾（与服务端不重试一致）
+@@ -43,14 +43,24 @@ export function applyStatus(s: ConvState, status: RunStatus, error?: string, now
+     else finishTurn(t, 'done', now);
+   }
+   if (status === 'exited') delete t.persistentTasks;
+-  const book = status === 'exited' && s.book ? { ...s.book, bgTasks: {} } : s.book;
++  const book = s.book ? { ...s.book, pending: false } : null;
++  if (book) delete book.waitingPauseAt;
++  if (book && status === 'exited') book.bgTasks = Object.create(null);
++  if (book?.historyWait) {
++    // 暂结时若确有页外等待，整页路径会在 idle 才结束；先保留原结束时间，补页只核实终态，不再重开。
++    if (status === 'idle' && last.status === 'done' && s.turnOffset) {
++      book.historyTerminal = { status: 'done', at: now, late: book.historyWait };
++    } else delete book.historyBefore;
++    delete book.historyWait;
++    delete book.historyUnderstanding;
++  }
+   return { ...s, turns: [...s.turns.slice(0, -1), t], book };
+ }
+ 
+ /** 主会话 jsonl 条目 → 状态。opts.running：进程仍在跑，最后一轮保持未结束 */
+ export function fromHistory(
+   entries: unknown[],
+-  opts?: { running?: boolean; turnOffset?: number; crossSegment?: boolean; meta?: Pick<SessionMeta, 'cache' | 'compactions'>; notesOut?: DelegateNoteAt[]; peerMsgIds?: readonly string[] },
++  opts?: { running?: boolean; turnOffset?: number; crossSegment?: boolean; meta?: Pick<SessionMeta, 'cache' | 'compactions'>; notesOut?: DelegateNoteAt[]; beforePauseOut?: Set<string>; resumedOut?: Map<number, Set<number>>; peerMsgIds?: readonly string[] },
+ ): ConvState {
+   return buildFromHistory(entries, opts);
+ }
+@@ -69,8 +79,10 @@ export function prependHistory(
+   notesOut?: DelegateNoteAt[],
+   peerMsgIds?: readonly string[],
+   crossSegment = false,
++  running?: boolean,
++  validatePage?: (turns: ConvState['turns']) => void,
+ ): ConvState {
+-  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds, crossSegment);
++  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds, crossSegment, running, validatePage);
+ }
+ 
+ /**
+@@ -84,7 +96,7 @@ export function prependHistory(
+  * 只有空闲时的零散事件（切权限模式带来的 system/status 等）照常应用到最后一轮。
+  * 对同一份 replay 重复调用结果相同（断线重连安全）。
+  */
+-export function applyReplay(s: ConvState, events: unknown[], now: number = Date.now()): ConvState {
++export function applyReplay(s: ConvState, events: unknown[], now: number = Date.now(), onNote?: (note: DelegateNoteAt) => void): ConvState {
+   if (events.length === 0) return s;
+   let base = s;
+   const last = s.turns[s.turns.length - 1];
+@@ -94,16 +106,38 @@ export function applyReplay(s: ConvState, events: unknown[], now: number = Date.
+     const id = isObj(first) ? str(first.id) : '';
+     if (id) {
+       const at = s.turns.findIndex((t) => t.userId === id);
+-      if (at >= 0) base = { ...s, turns: s.turns.slice(0, at), meta: trimCache(s.meta, offset + at), book: null };
++      if (at >= 0) {
++        const turns = s.turns.slice(0, at);
++        // 只恢复裁剪点的已确认分类，不把被裁轮的等待、迟到集合或工具状态带入重放。
++        const book = offset && s.book ? newBook(now) : null;
++        if (book && s.book) {
++          const earlier = s.book.historyEarlier;
++          // 裁剪首轮自己的暂结前通知同样已生效；该轮迟到及后续轮通知不能提前。
++          const cut = offset + at;
++          if (s.book.historyNoteTurn) book.historyNoteTurn = new Map([...s.book.historyNoteTurn].filter(
++            ([, pos]) => pos.index < cut || (pos.index === cut && !pos.late),
++          ));
++          book.historyBefore = at === s.turns.length - 1 ? s.book.historyBefore : earlier?.get(s.turns[at]!.id)?.before;
++          if (earlier) {
++            const retained = new Set(turns.map(t => t.id));
++            book.historyEarlier = new Map([...earlier].filter(([key]) => retained.has(key)));
++          }
++        }
++        base = { ...s, turns, meta: trimCache(s.meta, offset + at), book };
++      }
+     } else if (isObj(first)) {
+       if (parseUserText(str(first.text)).userText === last.userText) {
+         base = { ...s, turns: s.turns.slice(0, -1), meta: trimCache(s.meta, offset + s.turns.length - 1), book: null };
+       }
+     } else if (events.some(isTurnStart)) {
+-      return resumeLast(s, now);
++      let resumed = resumeLast(s, now);
++      for (const e of events) {
++        if (isObj(e) && e.type === 'user') resumed = applyLiveNotification(resumed, e, now, onNote) ?? resumed;
++      }
++      return resumed;
+     }
+   }
+-  return applyEvents(base, events);
++  return applyEvents(base, events, now, onNote);
+ }
+ 
+ /** 自动续轮的 replay：最后一轮重新打开为进行中（已在进行中则内容不变） */
+@@ -115,15 +149,16 @@ function resumeLast(s: ConvState, now: number): ConvState {
+ }
+ 
+ /** 能开出一轮的 CLI 事件（与后端 runner 的判定一致）；只有 system/status 之类时不算 replay 了一轮 */
+-function isTurnStart(e: unknown): boolean {
+-  return isObj(e) && ((e.type === 'system' && e.subtype === 'init') || e.type === 'stream_event' || e.type === 'assistant');
++export function isTurnStart(e: unknown): boolean {
++  return isObj(e) && ((e.type === 'system' && e.subtype === 'init') || e.type === 'stream_event' ||
++    (e.type === 'assistant' && !emptyAssistant(e.message)));
+ }
+ 
+ /** 依次应用一批实时事件（共享草稿，只在开头克隆一次；结果与逐个 applyEvent 相同） */
+-export function applyEvents(s: ConvState, events: unknown[], now?: number): ConvState {
++export function applyEvents(s: ConvState, events: unknown[], now?: number, onNote?: (note: DelegateNoteAt) => void): ConvState {
+   return batch(() => {
+     let cur = s;
+-    for (const e of events) cur = applyLive(cur, e, now ?? Date.now());
++    for (const e of events) cur = applyLive(cur, e, now ?? Date.now(), onNote);
+     return cur;
+   });
+ }
+diff --git a/web/src/core/reducer/core.ts b/web/src/core/reducer/core.ts
+index 6cd84d68791c7e707bf35affbae6fe9b28b39bb0..b6fc8d98b1285e350847b333017cb41ed16ce52b 100644
+--- a/web/src/core/reducer/core.ts
++++ b/web/src/core/reducer/core.ts
+@@ -49,13 +49,38 @@ export interface Book {
+   inRound: boolean;
+   /** 已收到成功的 result，但还有后台子代理/任务没结束，等它们结束再收尾 */
+   pending: boolean;
++  /** 仅分页暂结时保留：按回放顺序记录边界后的通知编号，同毫秒也能区分先后。 */
++  historyWait?: Set<string>;
++  /** 补页或历史回放恢复等待时被隐藏的暂结；只存当前轮，实质续答或终态即释放。 */
++  waitingPauseAt?: number;
++  /** 实时成功暂结前仍在理解输入；补页恢复等待时还原原状态。 */
++  historyUnderstanding?: true;
++  /** 暂结前已生效的通知；重复通知不能变成首次迟到。 */
++  historyBefore?: Set<string>;
++  /** 首次通知的绝对轮序和相对该轮最终有效暂结的位置，不依赖临时等待资格。 */
++  historyNoteTurn?: Map<string, { index: number; late: boolean }>;
++  /** 已加载中间轮的待核实终态，按绝对轮 id 保存，不污染展示对象。 */
++  historyEarlier?: Map<string, EarlierTerminal>;
++  /** 待旧页证明曾经等待才采用的历史终态；它不能重开主轮。 */
++  historyTerminal?: Omit<EarlierTerminal, 'before'> & { late: Set<string> };
+   /** 匿名消息 id 计数 */
+   seq: number;
+   /** 历史回放用：最近一条条目的时间 */
+   lastTs: number;
+ }
+ 
++export interface EarlierTerminal {
++  status: 'done' | 'error' | 'interrupted';
++  at: number;
++  reason?: string;
++  before: Set<string>;
++}
++
+ export interface ConvState {
++  /** 仅历史缓存快照：末轮暂结前首次完成的委派，不依赖翻页临时边界。 */
++  cachedBeforePause?: ReadonlySet<string>;
++  /** 同锚点校验时仍须区分页外实时通知与旧页本地记录。 */
++  cachedLiveNotes?: ReadonlySet<import('./history').DelegateNoteAt>;
+   turns: Turn[];
+   meta: SessionMeta;
+   /** 当前轮的簿记；没有任何轮时为 null */
+@@ -72,17 +97,18 @@ export interface Draft {
+ 
+ export function newBook(now = 0): Book {
+   return {
+-    blocks: {},
+-    seen: {},
+-    tools: {},
+-    bufs: {},
+-    answerKey: {},
+-    textStreaming: {},
+-    curMsg: {},
+-    thinkingKey: {},
+-    taskMap: {},
+-    asyncSubs: {},
+-    bgTasks: {},
++    // scope、工具与任务编号均来自事件，不能命中或改写对象原型。
++    blocks: Object.create(null),
++    seen: Object.create(null),
++    tools: Object.create(null),
++    bufs: Object.create(null),
++    answerKey: Object.create(null),
++    textStreaming: Object.create(null),
++    curMsg: Object.create(null),
++    thinkingKey: Object.create(null),
++    taskMap: Object.create(null),
++    asyncSubs: Object.create(null),
++    bgTasks: Object.create(null),
+     bgDelegates: [],
+     inRound: true,
+     pending: false,
+@@ -94,17 +120,17 @@ export function newBook(now = 0): Book {
+ function cloneBook(b: Book): Book {
+   return {
+     ...b,
+-    blocks: { ...b.blocks },
+-    seen: { ...b.seen },
+-    tools: { ...b.tools },
+-    bufs: { ...b.bufs },
+-    answerKey: { ...b.answerKey },
+-    textStreaming: { ...b.textStreaming },
+-    curMsg: { ...b.curMsg },
+-    thinkingKey: { ...b.thinkingKey },
+-    taskMap: { ...b.taskMap },
+-    asyncSubs: { ...b.asyncSubs },
+-    bgTasks: { ...b.bgTasks },
++    blocks: Object.assign(Object.create(null), b.blocks),
++    seen: Object.assign(Object.create(null), b.seen),
++    tools: Object.assign(Object.create(null), b.tools),
++    bufs: Object.assign(Object.create(null), b.bufs),
++    answerKey: Object.assign(Object.create(null), b.answerKey),
++    textStreaming: Object.assign(Object.create(null), b.textStreaming),
++    curMsg: Object.assign(Object.create(null), b.curMsg),
++    thinkingKey: Object.assign(Object.create(null), b.thinkingKey),
++    taskMap: Object.assign(Object.create(null), b.taskMap),
++    asyncSubs: Object.assign(Object.create(null), b.asyncSubs),
++    bgTasks: Object.assign(Object.create(null), b.bgTasks),
+     bgDelegates: b.bgDelegates.slice(),
+   };
+ }
+@@ -232,6 +258,11 @@ export function finishTurn(t: Turn, status: Exclude<TurnStatus, 'understanding'
+   }
+ }
+ 
++/** 空助手占位可能带用量，但历史、实时及 replay 均不能据此重开主轮。 */
++export function emptyAssistant(message: unknown): boolean {
++  return isObj(message) && Array.isArray(message.content) && message.content.length === 0;
++}
++
+ /** 已经 done 的轮又收到实质事件（CLI 自动续轮，例如后台子代理完成后继续）：重新打开 */
+ export function reopen(d: Draft): void {
+   if (d.turn.status === 'done') {
+@@ -239,6 +270,10 @@ export function reopen(d: Draft): void {
+     delete d.turn.endedAt;
+     delete d.turn.reason;
+     d.book.pending = false;
++    delete d.book.historyBefore;
++    delete d.book.historyWait;
++    delete d.book.historyUnderstanding;
++    delete d.book.historyTerminal;
+   }
+ }
+ 
+@@ -246,8 +281,25 @@ export function reopen(d: Draft): void {
+ export function touch(d: Draft, scope: string): void {
+   // 后台委派的进度可能在主轮结束之后才到：只更新它自己，不重开主轮
+   if (scope !== '' && isDelegateRun(findRun(d, scope))) return;
++  // 仅实质续轮废弃旧暂结；单纯补页恢复等待不能提前迟到通知。复制后更新，避免污染缓存。
++  const positions = d.book.historyNoteTurn;
++  const resumed = d.turn.status === 'done' || (scope === '' && d.book.pending && !d.book.inRound);
++  const before = d.book.historyBefore;
+   reopen(d);
++  if (resumed && positions) {
++    const confirmed = new Set(before);
++    let updated: typeof positions | undefined;
++    for (const [id, pos] of positions) {
++      confirmed.add(id);
++      if (pos.late && d.turn.id === `t${pos.index}`) {
++        (updated ??= new Map(positions)).set(id, { ...pos, late: false });
++      }
++    }
++    if (updated) d.book.historyNoteTurn = updated;
++    d.book.historyBefore = confirmed;
++  }
+   if (scope === '') {
++    delete d.book.waitingPauseAt;
+     d.book.inRound = true;
+     // 自动续轮开始了：不再处于等待后台任务的静默期
+     delete d.turn.waitingTasks;
+diff --git a/web/src/core/reducer/delegate.ts b/web/src/core/reducer/delegate.ts
+index a36f0cc632fa33f8a2ae77ae16178535e8d98864..49466588d0bfad40c60351dbb1cb6d4fc181656d 100644
+--- a/web/src/core/reducer/delegate.ts
++++ b/web/src/core/reducer/delegate.ts
+@@ -127,6 +127,26 @@ function settleNote(n: DelegateNotification, fill = false): Settle {
+   return n.status === 'error' ? settleOf('error', n.result || n.error || '', n.error || n.result, fill) : settleOf(n.status, n.result, undefined, fill);
+ }
+ 
++/** 重连替换通知所在轮：只撤回保留前缀里由该次通知落定的后台任务，不改旧缓存或更新的任务快照。 */
++export function retractNotifications(turns: Turn[], removed: ReadonlyMap<string, { n: DelegateNotification; at: number }>): Turn[] {
++  if (!removed.size) return turns;
++  return mapTurns(turns, run => {
++    if (!run.background || !isDelegate(run)) return run;
++    const note = removed.get(run.toolUseId);
++    if (!note || run.turn.endedAt !== note.at) return run;
++    const st = settleNote(note.n, true);
++    if (run.status !== st.status || run.delegateState !== st.delegateState) return run;
++    const turn = cloneTurn(run.turn);
++    turn.status = 'running';
++    delete turn.endedAt;
++    delete turn.reason;
++    if (st.answer && turn.answer === st.answer) turn.answer = '';
++    const next: SubagentRun = { ...run, status: 'running', turn };
++    delete next.delegateState;
++    return next;
++  });
++}
++
+ /** 一次后台委派完成通知：找到所有轮里 toolUseId 相同的运行，落定状态（回答保留流式收到的；旧通知带正文才覆盖） */
+ export function applyDelegateNotification(s: ConvState, n: DelegateNotification, now: number = Date.now()): ConvState {
+   const st = settleNote(n);
+@@ -137,7 +157,25 @@ export function applyDelegateNotification(s: ConvState, n: DelegateNotification,
+     settle(c, st, now, true);
+     return c;
+   });
+-  return refreshWaiting(s, turns, now);
++  const next = refreshWaiting(s, turns, now);
++  // 实时通知即使还找不到调用，也发生在已加载的暂结边界之后。
++  const book = next.book;
++  const wait = book?.historyWait ?? book?.historyTerminal?.late;
++  if (!book || book.historyBefore?.has(n.toolUseId) || wait?.has(n.toolUseId)) return next;
++  const last = next.turns.at(-1);
++  if (!next.turnOffset || !last) return next;
++  const historyNoteTurn = new Map(book.historyNoteTurn);
++  if (!historyNoteTurn.has(n.toolUseId)) historyNoteTurn.set(n.toolUseId, {
++    index: next.turnOffset + next.turns.length - 1, late: !!wait || !isActive(last),
++  });
++  if (!wait) {
++    if (!isActive(last)) return { ...next, book: { ...book, historyNoteTurn } };
++    return { ...next, book: { ...book, historyNoteTurn, historyBefore: new Set(book.historyBefore).add(n.toolUseId) } };
++  }
++  const late = new Set(wait).add(n.toolUseId);
++  return { ...next, book: book.historyTerminal
++    ? { ...book, historyNoteTurn, historyTerminal: { ...book.historyTerminal, late } }
++    : { ...book, historyNoteTurn, historyWait: late } };
+ }
+ 
+ /**
+diff --git a/web/src/core/reducer/history.ts b/web/src/core/reducer/history.ts
+index b3e2604955dd57a10f94d65649644b0283ca0199..af0df785061dde743aa4597506e00a9532442ea7 100644
+--- a/web/src/core/reducer/history.ts
++++ b/web/src/core/reducer/history.ts
+@@ -6,6 +6,7 @@
+ import { formatDelegateCompactStep, isCosyeeUsageEvent, isDelegateCompactEvent, parseDelegateNotification, type CachePoint, type DelegateNotification, type SessionMeta, type Turn } from '@cosyee/shared';
+ import {
+   addUserSkill,
++  cloneTurn,
+   applyAssistantMessage,
+   applySkillBody,
+   applyToolResults,
+@@ -14,12 +15,17 @@ import {
+   makeTurn,
+   newBook,
+   parseSkillBody,
++  reopen,
++  runningBgDelegates,
++  syncTurnBgTasks,
++  emptyAssistant,
+   touch,
+   type ConvState,
+   type Draft,
++  type EarlierTerminal,
+ } from './core';
+ import { arr, isObj, str, textOf } from './util';
+-import { parseDelegateStop, settleFromNotification } from './delegate';
++import { applyDelegateNotification, parseDelegateStop, settleFromNotification } from './delegate';
+ import { cachePointOf, compactMarkOf, pushCachePoint, pushCompactMark } from './cacheHit';
+ 
+ /** 不是用户说的话的 user 文本（标签开头） */
+@@ -71,6 +77,15 @@ interface Ctx {
+   serverMeta: boolean;
+   /** 本页出现的委派完成 / 停止通知（按出现顺序）；分页时供更早一页落定其中的委派 */
+   notes: DelegateNoteAt[];
++  notified: Set<string>;
++  noteTurn?: Draft['book']['historyNoteTurn'];
++  /** 已按最终边界归类的通知数，每条首次通知只在所属轮收起时处理一次。 */
++  classified?: number;
++  /** 末轮最近一次暂结（未暂结则开轮）之前的首次通知数，空闲收尾也保留。 */
++  beforeCount?: number;
++  earlier: Map<string, EarlierTerminal>;
++  /** 与 runningBgDelegates 一样按调用编号取最新状态，避免每个 turn_duration 重扫全部旧轮。 */
++  backgroundIds: Set<string>;
+   /** 跨机协同入站任务的消息 uuid 集合（命中时标 fromPeer） */
+   peerMsgIds: ReadonlySet<string> | null;
+ }
+@@ -79,12 +94,39 @@ interface Ctx {
+ export interface DelegateNoteAt {
+   n: DelegateNotification;
+   at: number;
++  /** 归属随首次通知存活；翻至首轮释放临时分类后仍可核对重连覆盖段。 */
++  ownerIndex?: number;
++  ownerId?: string;
++  /** 首次通知迟到时的原暂结。恢复等待会清除展示结束时间，不能再从展示轮反推。 */
++  pauseAt?: number;
++}
++
++/** 普通历史直接复用展示对象；有委派证据时隔离订阅集合，清空时也不能沿用旧快照。 */
++export function withCacheEvidence(conv: ConvState, before: ReadonlySet<string>, live: ReadonlySet<DelegateNoteAt>): ConvState {
++  if (before.size || live.size) return { ...conv, cachedBeforePause: new Set(before), cachedLiveNotes: new Set(live) };
++  if (!conv.cachedBeforePause && !conv.cachedLiveNotes) return conv;
++  const clean = { ...conv };
++  delete clean.cachedBeforePause;
++  delete clean.cachedLiveNotes;
++  return clean;
+ }
+ 
+ /** 落定本页里对应的委派，并记下通知：委派调用可能在更早、尚未加载的一页（分页 / 中途 compact） */
+ function noteDelegate(ctx: Ctx, n: DelegateNotification, at: number): void {
++  if (ctx.notified.has(n.toolUseId)) return;
++  ctx.notified.add(n.toolUseId);
++  const late = ctx.cur?.book.historyWait ?? ctx.cur?.book.historyTerminal?.late;
+   settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, n, at);
+-  ctx.notes.push({ n, at });
++  ctx.backgroundIds.delete(n.toolUseId);
++  late?.add(n.toolUseId);
++  const ownerId = ctx.cur?.turn.userId;
++  const note: DelegateNoteAt = { n, at };
++  if (ownerId) {
++    note.ownerIndex = ctx.turnOffset + ctx.turns.length;
++    note.ownerId = ownerId;
++    if (late && ctx.cur?.turn.endedAt != null) note.pauseAt = ctx.cur.turn.endedAt;
++  }
++  ctx.notes.push(note);
+ }
+ 
+ /** user 条目的文字：字符串，或 text 块拼接；含 tool_result 的返回 null */
+@@ -115,18 +157,64 @@ function entryTime(raw: Record<string, unknown>, fallback: number): number {
+   return Number.isFinite(t) ? t : fallback;
+ }
+ 
++function historyTerminal(d: Draft, status: 'error' | 'interrupted', at: number, reason: string): void {
++  if (isActive(d.turn) || d.book.pending) {
++    d.book.pending = false;
++    delete d.book.historyWait;
++    finishTurn(d.turn, status, at, reason);
++  } else if (d.book.historyWait) {
++    d.book.historyTerminal = { status, at, reason, late: d.book.historyWait };
++    delete d.book.historyWait;
++  }
++}
++
++function trackBackground(ctx: Ctx, turn: Turn): void {
++  for (const run of turn.subagents) {
++    if (!run.background) continue;
++    if (run.status === 'running') ctx.backgroundIds.add(run.toolUseId);
++    else ctx.backgroundIds.delete(run.toolUseId);
++  }
++}
++
+ /** 收起当前轮（仍未结束的按 done 收尾，时间取最后一条条目） */
+ function closeCur(ctx: Ctx, running: boolean): void {
+   const cur = ctx.cur;
+   if (!cur) return;
+-  if (isActive(cur.turn) && !running) finishTurn(cur.turn, 'done', cur.book.lastTs);
++  // 实质续轮会废弃旧暂结。只看最终边界，并在非运行态释放 historyWait 前记下位置。
++  if (ctx.turnOffset && !ctx.sub) {
++    const boundary = cur.book.historyWait ?? cur.book.historyTerminal?.late;
++    for (let i = ctx.classified ?? 0; i < ctx.notes.length; i++) {
++      const id = ctx.notes[i]!.n.toolUseId;
++      (ctx.noteTurn ??= new Map()).set(id, { index: ctx.turnOffset + ctx.turns.length, late: !!boundary?.has(id) });
++    }
++    ctx.classified = ctx.notes.length;
++  }
++  if (!running) {
++    cur.book.pending = false;
++    delete cur.book.historyWait;
++    if (isActive(cur.turn)) finishTurn(cur.turn, 'done', cur.book.lastTs);
++  }
++  const late = cur.book.historyWait ?? cur.book.historyTerminal?.late;
++  if (late && ctx.notified.size > late.size) {
++    cur.book.historyBefore = new Set([...ctx.notified].filter(id => !late.has(id)));
++  }
+   ctx.turns.push(cur.turn);
+   ctx.last = cur;
+   ctx.cur = null;
+ }
+ 
++function rememberTerminal(map: Map<string, EarlierTerminal>, { book, turn }: Draft): void {
++  if (!book.historyTerminal) return;
++  const { status, at, reason } = book.historyTerminal;
++  map.set(turn.id, { status, at, reason, before: book.historyBefore ?? new Set() });
++}
++
+ function openTurn(ctx: Ctx, text: string, at: number, extra?: { userId?: string; steer?: boolean; fromPeer?: boolean }): void {
++  // 前一轮可能没有 turn_duration，开新轮时也要接住它尚未结束的后台委派。
++  if (!ctx.sub && ctx.cur) trackBackground(ctx, ctx.cur.turn);
+   closeCur(ctx, false);
++  ctx.beforeCount = ctx.notes.length;
++  if (ctx.last) rememberTerminal(ctx.earlier, ctx.last);
+   const prevTurn = ctx.turns[ctx.turns.length - 1];
+   ctx.cur = {
+     turn: makeTurn(ctx.turnOffset + ctx.turns.length, text, at, {
+@@ -249,6 +337,8 @@ function processEntries(
+   serverMeta?: Pick<SessionMeta, 'cache' | 'compactions'>,
+   peerMsgIds?: readonly string[],
+   crossSegment = false,
++  nextPage?: ConvState,
++  resumedOut?: Map<number, Set<number>>,
+ ): Ctx {
+   const hasServerMeta = !sub && Boolean(serverMeta && (serverMeta.cache?.length || serverMeta.compactions?.length));
+   const initialMeta: SessionMeta = hasServerMeta
+@@ -258,7 +348,7 @@ function processEntries(
+       }
+     : {};
+   const peerSet = !sub && peerMsgIds && peerMsgIds.length > 0 ? new Set(peerMsgIds) : null;
+-  const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta, notes: [], peerMsgIds: peerSet };
++  const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta, notes: [], notified: new Set(), earlier: new Map(), backgroundIds: new Set(), peerMsgIds: peerSet };
+   let last = 0;
+   // 跨段页已逐段裁过分支；即便从零开始且没有全量元数据，也不能把各段当作同一棵树。
+   const source = sub || crossSegment || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
+@@ -324,7 +414,7 @@ function processEntries(
+           break;
+         }
+         if (text.startsWith(INTERRUPT_PREFIX)) {
+-          if (ctx.cur && isActive(ctx.cur.turn)) finishTurn(ctx.cur.turn, 'interrupted', at, '已中断');
++          if (ctx.cur) historyTerminal(ctx.cur, 'interrupted', at, '已中断');
+           break;
+         }
+         if (sub) {
+@@ -374,17 +464,29 @@ function processEntries(
+       }
+       case 'assistant': {
+         if (raw.isApiErrorMessage === true) {
+-          // API 错误条目：把当前活跃轮落定为 error（保留错误原因，不把错误文本当作回答正文）
+-          if (!sub && ctx.cur && isActive(ctx.cur.turn)) {
++          // 等待后台时暂结的轮也能收到 API 错误；保留原因，不把错误文本当作回答正文。
++          if (!sub && ctx.cur) {
+             const content = isObj(raw.message) ? raw.message.content : undefined;
+             const reason = textOf(content).trim() || '出错了';
+-            finishTurn(ctx.cur.turn, 'error', at, reason);
++            historyTerminal(ctx.cur, 'error', at, reason);
+           }
+           break;
+         }
+         if (!ctx.cur && sub) openTurn(ctx, '', at);
+         if (!ctx.cur) break;
+-        touch(ctx.cur, '');
++        // 只交出被同轮回答实际重开的暂结，不能从两次拉取的结束时间差推断续轮。
++        if (resumedOut && ctx.cur.book.historyWait && ctx.cur.turn.status === 'done' &&
++            ctx.cur.turn.endedAt != null && isObj(raw.message)) {
++          const content = raw.message.content;
++          if (textOf(content).trim() || arr(content).some(b => isObj(b) && b.type === 'tool_use')) {
++            const index = turnOffset + ctx.turns.length;
++            const times = resumedOut.get(index) ?? new Set<number>();
++            times.add(ctx.cur.turn.endedAt);
++            resumedOut.set(index, times);
++          }
++        }
++        // 空占位消息仍可带用量，但不能先于正文或工具消耗暂结边界。
++        if (sub || !emptyAssistant(raw.message)) touch(ctx.cur, '');
+         applyAssistantMessage(ctx.cur, '', raw.message);
+         if (!ctx.serverMeta) {
+           const p = cachePointOf(raw.message, sub ? 0 : ctx.turnOffset + ctx.turns.length, at);
+@@ -418,6 +520,11 @@ function processEntries(
+         if (raw.subtype !== 'turn_duration' || !ctx.cur || !isActive(ctx.cur.turn)) break;
+         const dur = typeof raw.durationMs === 'number' ? raw.durationMs : 0;
+         const ended = typeof raw.timestamp === 'string' && Number.isFinite(Date.parse(raw.timestamp)) ? at : ctx.cur.turn.startedAt + dur;
++        // CLI 回合结束时仍有后台委派，可能只是进入等待。先保留结束时间，避免重开旧轮或已空闲的会话。
++        if (!sub) trackBackground(ctx, ctx.cur.turn);
++        ctx.cur.book.pending = ctx.backgroundIds.size > 0;
++        ctx.beforeCount = ctx.notes.length;
++        if (!sub && turnOffset > 0) ctx.cur.book.historyWait = new Set();
+         finishTurn(ctx.cur.turn, 'done', ended);
+         break;
+       }
+@@ -425,10 +532,32 @@ function processEntries(
+         break; // queue-operation / last-prompt / ai-title / 其他附件 ... 全部忽略
+     }
+   }
++  // 只有仍在运行的末轮恢复等待。通知可能已落定委派，但主轮仍要等续轮输出或 idle。
++  if (running && ctx.cur?.book.pending && ctx.cur.turn.status === 'done') {
++    const d = ctx.cur;
++    restoreWaiting(d, runningBgDelegates([...ctx.turns, d.turn]));
++  }
++  // 旧页末轮没有 turn_duration 时，全量回放会用下一条用户输入的时刻收尾；只对连续页补这个边界。
++  const nextStart = nextPage?.turns[0]?.startedAt;
++  if (nextStart != null && ctx.cur && isActive(ctx.cur.turn) && nextPage?.turnOffset === turnOffset + ctx.turns.length + 1) {
++    ctx.cur.book.lastTs = Math.max(ctx.cur.book.lastTs, nextStart);
++  }
+   closeCur(ctx, running);
+   return ctx;
+ }
+ 
++function restoreWaiting(d: Draft, jobs: ReturnType<typeof runningBgDelegates>): void {
++  const understanding = d.book.historyUnderstanding;
++  // 等待只隐藏显示时间，并非续答。后续补页再次刷新任务列表时不要丢失原边界。
++  if (d.turn.status === 'done' && d.turn.endedAt != null) d.book.waitingPauseAt = d.turn.endedAt;
++  reopen(d);
++  if (understanding) d.turn.status = 'understanding';
++  d.book.pending = true;
++  d.book.inRound = false;
++  d.book.bgDelegates = jobs;
++  syncTurnBgTasks(d);
++}
++
+ /**
+  * 主会话 jsonl 条目 → 状态。opts.running=true 表示进程仍在跑，最后一轮保持未结束（等待 replay / 实时事件接上）。
+  * opts.turnOffset：分页时本页第一轮在全量里的 0-based 轮次下标；opts.meta：服务端算好的全量 cache / compactions。
+@@ -443,20 +572,31 @@ export function buildFromHistory(
+     meta?: Pick<SessionMeta, 'cache' | 'compactions'>;
+     /** 收集本页的委派完成 / 停止通知（分页翻到更早一页时用来落定那页里的委派） */
+     notesOut?: DelegateNoteAt[];
++    beforePauseOut?: Set<string>;
++    resumedOut?: Map<number, Set<number>>;
+     /** 跨机协同入站任务的消息 uuid 列表（命中时标 fromPeer） */
+     peerMsgIds?: readonly string[];
+   } = {},
+ ): ConvState {
+   const offset = opts.turnOffset && opts.turnOffset > 0 ? opts.turnOffset : 0;
+-  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta, opts.peerMsgIds, opts.crossSegment);
++  const ctx = processEntries(entries, false, opts.running === true, offset, opts.meta, opts.peerMsgIds, opts.crossSegment, undefined, opts.resumedOut);
+   if (opts.notesOut) opts.notesOut.push(...ctx.notes);
++  if (opts.beforePauseOut) {
++    for (let i = 0; i < (ctx.beforeCount ?? 0); i++) opts.beforePauseOut.add(ctx.notes[i]!.n.toolUseId);
++  }
++  if (ctx.last && ctx.earlier.size) ctx.last.book.historyEarlier = ctx.earlier;
++  if (ctx.last && ctx.noteTurn) ctx.last.book.historyNoteTurn = ctx.noteTurn;
++  // 尚未收到 result 的截断末轮，已回放的通知都在下一次暂结之前。
++  if (offset && ctx.last && isActive(ctx.last.turn) && ctx.notified.size && !ctx.last.book.historyWait) {
++    ctx.last.book.historyBefore = ctx.notified;
++  }
+   return offset > 0
+     ? { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null, turnOffset: offset }
+     : { turns: ctx.turns, meta: ctx.meta, book: ctx.last?.book ?? null };
+ }
+ 
+ /**
+- * 把翻页拿到的更早一批历史条目拼到当前状态前面，保持当前 book / meta 与已有轮的对象引用不变。
++ * 拼接更早一批历史条目，只有恢复或补充等待时才复制末轮和 book。
+  * 按 turn.id 去重，避免边界重合时重复插入。
+  * newerNotes：已加载各页里的委派完成 / 停止通知。后台委派的调用常在更早一页、通知在后面的页（中途 compact 或用户续问），
+  * 只靠本页条目会让这些委派一直停在「运行中」、用时一直涨，所以拼接前按时间顺序再落定一遍。
+@@ -470,24 +610,123 @@ export function prependFromHistory(
+   notesOut?: DelegateNoteAt[],
+   peerMsgIds?: readonly string[],
+   crossSegment = false,
++  running = !!(conv.book?.historyWait || conv.book?.pending),
++  validatePage?: (turns: Turn[]) => void,
+ ): ConvState {
+   const offset = startTurn > 0 ? startTurn : 0;
+-  const older = buildFromHistory(olderEntries, { running: false, turnOffset: offset, notesOut, peerMsgIds, crossSegment });
+-  // older.turns 是刚构建的、没人持有引用，可以原地落定
+-  for (const { n, at } of newerNotes) settleFromNotification(older.turns, n, at);
++  const older = processEntries(olderEntries, false, false, offset, undefined, peerMsgIds, crossSegment, conv);
++  validatePage?.(older.turns);
++  if (notesOut) notesOut.push(...older.notes);
+   const meta = prependNotices(conv.meta, older.meta);
+   if (meta !== conv.meta) conv = { ...conv, meta };
+-  if (older.turns.length === 0) {
+-    return offset === (conv.turnOffset ?? 0)
+-      ? conv
+-      : offset > 0 ? { ...conv, turnOffset: offset } : { turns: conv.turns, meta: conv.meta, book: conv.book };
+-  }
++  // 纯断点页仅推进物理游标，不耗尽尚未加载的轮次。
++  if (!older.turns.length && older.meta.historyNotices?.length) return conv;
+   const seen = new Set(conv.turns.map((t) => t.id));
+-  const freshOlder = older.turns.filter((t) => !seen.has(t.id));
+-  const turns = freshOlder.length > 0 ? [...freshOlder, ...conv.turns] : conv.turns;
+-  return offset > 0
+-    ? { turns, meta: conv.meta, book: conv.book, turnOffset: offset }
+-    : { turns, meta: conv.meta, book: conv.book };
++  const fresh = older.turns.filter((t) => !seen.has(t.id));
++  if (older.last) rememberTerminal(older.earlier, older.last);
++  return mergeHistoryTurns(conv, fresh, offset, newerNotes, running, older);
++}
++
++/** 翻页与重连共用同一边界判定。只有新解析的旧页可以原地落定，重连保留的轮须不可变更新。 */
++export function mergeHistoryTurns(
++  conv: ConvState, older: Turn[], offset: number, newerNotes: readonly DelegateNoteAt[], running: boolean, fresh?: Pick<Ctx, 'notified' | 'earlier' | 'noteTurn'>,
++): ConvState {
++  let book = conv.book;
++  const last = conv.turns.at(-1);
++  const exhausted = !older.length || offset === 0;
++  if (book && (fresh?.noteTurn || (exhausted && book.historyNoteTurn))) {
++    book = { ...book };
++    if (exhausted) delete book.historyNoteTurn;
++    else book.historyNoteTurn = new Map([...book.historyNoteTurn ?? [], ...fresh?.noteTurn ?? []]);
++  }
++  // 更早页的通知必然先于所有已加载边界；同号通知只认首次生效的位置。
++  if (book && fresh?.notified.size && (book.historyWait || book.historyTerminal)) {
++    const before = new Set(book.historyBefore);
++    const late = new Set(book.historyWait ?? book.historyTerminal?.late);
++    for (const id of fresh.notified) { before.add(id); late.delete(id); }
++    book = book.historyTerminal
++      ? { ...book, historyBefore: before, historyTerminal: { ...book.historyTerminal, late } }
++      : { ...book, historyBefore: before, historyWait: late };
++  }
++  if (book && last && isActive(last) && !book.historyWait && !book.historyTerminal) {
++    if (exhausted && book.historyBefore) {
++      book = { ...book };
++      delete book.historyBefore;
++    } else if (!exhausted && fresh?.notified.size) {
++      book = { ...book, historyBefore: new Set([...book.historyBefore ?? [], ...fresh.notified]) };
++    }
++  }
++  const terminal = book?.historyTerminal;
++  const boundary = book?.historyWait ?? terminal?.late;
++  // 通知在暂结之后才到时，和整页回放一样：委派已结束，主轮仍等续轮或 idle。
++  const eligible = last && book && (last.status === 'done'
++    ? terminal || (running && boundary)
++    : running && isActive(last) && book.pending && !book.inRound);
++  const oldJobs = eligible || book?.historyEarlier ? runningBgDelegates(older) : [];
++  // 重连时保留轮可能已被上一次通知落定，仍以新首页的事件顺序判断边界。
++  const late = eligible && boundary?.size && older.some(t => t.subagents.some(r => r.background && boundary.has(r.toolUseId)));
++  const settled = new Set(fresh?.notified);
++  for (const { n, at } of newerNotes) {
++    if (settled.has(n.toolUseId)) continue;
++    settled.add(n.toolUseId);
++    if (fresh) settleFromNotification(older, n, at);
++    else older = applyDelegateNotification({ turns: older, book: null, meta: {} }, n, at).turns;
++  }
++  let turns = older.length ? [...older, ...conv.turns] : conv.turns;
++  if (book && (book.historyEarlier || fresh?.earlier.size)) {
++    const unresolved = new Map(fresh?.earlier);
++    const earlier = book.historyEarlier;
++    if (earlier) {
++      for (let i = older.length; i < turns.length; i++) {
++        const turn = turns[i]!;
++        const candidate = earlier.get(turn.id);
++        if (!candidate) continue;
++        if (oldJobs.some(j => !candidate.before.has(j.id))) {
++          const copy = cloneTurn(turn);
++          finishTurn(copy, candidate.status, candidate.at, candidate.reason);
++          turns[i] = copy;
++        } else if (!exhausted) {
++          const before = new Set(candidate.before);
++          fresh?.notified.forEach(id => before.add(id));
++          unresolved.set(turn.id, { ...candidate, before });
++        }
++      }
++    }
++    book = { ...book };
++    if (!exhausted && unresolved.size) book.historyEarlier = unresolved;
++    else delete book.historyEarlier;
++  }
++  if (eligible && (oldJobs.length || late) && last && book) {
++    const jobs = runningBgDelegates(turns);
++    if (jobs.length || late) {
++      const d = { turn: terminal ? cloneTurn(last) : { ...last }, book: { ...book }, now: book.lastTs };
++      if (terminal) {
++        finishTurn(d.turn, terminal.status, terminal.at, terminal.reason);
++        delete d.book.historyTerminal;
++        delete d.book.historyBefore;
++      } else restoreWaiting(d, jobs);
++      turns[turns.length - 1] = d.turn;
++      book = d.book;
++    }
++  }
++  if (book && !running && exhausted && last && (book.pending || last.waitingTasks?.length)) {
++    const turn = cloneTurn(last);
++    if (isActive(turn)) finishTurn(turn, 'done', Date.now());
++    else delete turn.waitingTasks;
++    book = { ...book, pending: false };
++    delete book.waitingPauseAt;
++    if (turns === conv.turns) turns = turns.slice();
++    turns[turns.length - 1] = turn;
++  }
++  if (book && ((book.historyWait && (!running || exhausted)) || (book.historyTerminal && exhausted))) {
++    book = { ...book };
++    delete book.historyWait;
++    delete book.historyUnderstanding;
++    delete book.historyBefore;
++    delete book.historyTerminal;
++  }
++  if (turns === conv.turns && book === conv.book && offset === (conv.turnOffset ?? 0)) return conv;
++  return offset > 0 ? { turns, meta: conv.meta, book, turnOffset: offset } : { turns, meta: conv.meta, book };
+ }
+ 
+ export interface SubagentHistory {
+diff --git a/web/src/core/reducer/live.ts b/web/src/core/reducer/live.ts
+index 6531e27e14f78d98c940163899e028453a30e189..5d24306c820704e1682daecc3bce4c88f55c526e 100644
+--- a/web/src/core/reducer/live.ts
++++ b/web/src/core/reducer/live.ts
+@@ -30,6 +30,7 @@ import {
+   persistentTasksOf,
+   syncTurnBgTasks,
+   thinkingStep,
++  emptyAssistant,
+   touch,
+   writeText,
+   type ConvState,
+@@ -37,6 +38,7 @@ import {
+ } from './core';
+ import { arr, isObj, str, textOf } from './util';
+ import { delegateEnded, resolveRun } from './resume';
++import type { DelegateNoteAt } from './history';
+ import { applyDelegateNotification } from './delegate';
+ import { applyCacheDelta, pushCachePoint, recordCache, recordCacheDelta, recordCompact, recordRunCache } from './cacheHit';
+ 
+@@ -78,6 +80,20 @@ export function startTurn(
+   const cmd = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(text.trim());
+   if (cmd && s.meta.skills?.includes(cmd[1]!)) addUserSkill(turn, cmd[1]!, (cmd[2] ?? '').trim());
+   const book = newBook(at);
++  // 截断页上的已确认通知早于新轮的暂结；集合按写时复制更新，分片 replay 也能跨轮继承。
++  if (offset && s.book) {
++    const late = s.book.historyWait ?? s.book.historyTerminal?.late;
++    // 对旧轮迟到的首次通知，仍然早于新轮。旧轮候选继续使用原集合。
++    const confirmed = s.book.historyNoteTurn;
++    if (confirmed) book.historyNoteTurn = confirmed;
++    if (confirmed?.size || late?.size) book.historyBefore = new Set([...s.book.historyBefore ?? [], ...confirmed?.keys() ?? [], ...late ?? []]);
++    else if (s.book.historyBefore) book.historyBefore = s.book.historyBefore;
++  }
++  if (s.book?.historyEarlier) book.historyEarlier = s.book.historyEarlier;
++  if (last && s.book?.historyTerminal) {
++    const { status, at: ended, reason } = s.book.historyTerminal;
++    book.historyEarlier = new Map(book.historyEarlier).set(last.id, { status, at: ended, reason, before: s.book.historyBefore ?? new Set() });
++  }
+   // 常驻任务跨轮保留到新一轮簿记里，等新一轮完成后继续提示
+   if (s.book) {
+     for (const p of persistentTasksOf(s.book)) book.bgTasks[p.id] = { ...p };
+@@ -232,7 +248,7 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
+     case 'background_tasks_changed': {
+       const d = openDraft(s, now);
+       if (!d) return s;
+-      const next: Record<string, BackgroundTaskInfo> = {};
++      const next: Record<string, BackgroundTaskInfo> = Object.create(null);
+       for (const raw of arr(e.tasks)) {
+         if (!isObj(raw)) continue;
+         const id = str(raw.task_id) || str(raw.id);
+@@ -431,27 +447,67 @@ function applyResult(s0: ConvState, e: Record<string, unknown>, now: number): Co
+   const d = openDraft(s, now);
+   if (!d) return s;
+   d.book.inRound = false;
+-  if (isActive(d.turn)) {
+-    const terminal = str(e.terminal_reason);
+-    const failed = e.is_error === true || (str(e.subtype) !== '' && e.subtype !== 'success');
++  const aborted = /abort|interrupt/i.test(str(e.terminal_reason));
++  const failed = e.is_error === true || (str(e.subtype) !== '' && e.subtype !== 'success');
++  if (isActive(d.turn) || (d.turn.status === 'done' && (d.book.historyWait || d.book.historyTerminal) && (aborted || failed))) {
++    // 恢复等待后，只有实质续答才开启下一次成功收尾；重复成功不能代替续答。
++    if (!aborted && !failed && d.book.pending && d.book.waitingPauseAt != null) return commit(s, d);
++    delete d.book.waitingPauseAt;
++    d.book.pending = false;
++    delete d.book.historyWait;
++    delete d.book.historyUnderstanding;
++    if (aborted || failed || !s.turnOffset) delete d.book.historyBefore;
++    delete d.book.historyTerminal;
+     // aborted_tools / aborted_streaming：被用户中断（send_now / rewind），即使 is_error 为 true 也不算出错
+-    if (/abort|interrupt/i.test(terminal)) {
++    if (aborted) {
+       finishTurn(d.turn, 'interrupted', now, '已中断');
+     } else if (failed) {
+       finishTurn(d.turn, 'error', now, str(e.result) || str(arr(e.errors)[0]) || '出错了');
+     } else {
+       // 成功：还有等结果类（awaited）后台子代理/任务在跑时先不结束，整轮保持进行中；
+       // 只剩常驻任务（如开发服务器）时直接收尾为 done
++      const understanding = d.turn.status === 'understanding';
+       d.book.pending = true;
+       d.book.bgDelegates = runningBgDelegates(s.turns, d.turn);
+       maybeFinishPending(d);
++      // 截断页的成功只暂结本回合；补出旧页调用时按 result 前后的通知顺序核实等待。
++      if (s.turnOffset && d.turn.status === 'done') {
++        d.book.historyWait = new Set();
++        if (understanding) d.book.historyUnderstanding = true;
++      }
+     }
+   }
+   return commit(s, d);
+ }
+ 
++export function liveNotification(e: unknown) {
++  if (!isObj(e) || e.type !== 'user' || scopeOf(e) !== '' || !isObj(e.message)) return;
++  const text = textOf(e.message.content);
++  return text.includes('delegate-notification') ? parseDelegateNotification(text) : null;
++}
++
++/** 续轮 replay 跳过已落盘正文时仍须接收委派通知。 */
++export function applyLiveNotification(s: ConvState, e: Record<string, unknown>, now: number, onNote?: (note: DelegateNoteAt) => void): ConvState | undefined {
++  const note = liveNotification(e);
++  if (!note) return;
++  const ts = typeof e.timestamp === 'string' ? Date.parse(e.timestamp) : NaN;
++  const at = Number.isFinite(ts) ? ts : now;
++  if (onNote) {
++    const last = s.turns.at(-1);
++    const entry: DelegateNoteAt = { n: note, at };
++    if (last?.userId) {
++      entry.ownerIndex = (s.turnOffset ?? 0) + s.turns.length - 1;
++      entry.ownerId = last.userId;
++      const pause = s.book?.waitingPauseAt ?? (last.status === 'done' ? last.endedAt : undefined);
++      if (pause != null) entry.pauseAt = pause;
++    }
++    onNote(entry);
++  }
++  return applyDelegateNotification(s, note, at);
++}
++
+ /** 应用一个实时事件。不认识的事件原样返回 */
+-export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
++export function applyLive(s: ConvState, e: unknown, now: number, onNote?: (note: DelegateNoteAt) => void): ConvState {
+   if (!isObj(e)) return s;
+   switch (e.type) {
+     case 'cosyee_user': {
+@@ -480,7 +536,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
+       const scope = scopeOf(e);
+       const run = scope !== '' ? resolveRun(s, d, { toolUseId: scope }) : undefined;
+       if (scope !== '' && !run) return s;
+-      touch(d, scope);
++      if (scope !== '' || !emptyAssistant(e.message)) touch(d, scope);
+       applyAssistantMessage(d, scope, e.message);
+       if (run) recordRunCache(run, isObj(e.message) ? e.message : null, now);
+       const next = commit(s, d);
+@@ -489,11 +545,8 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
+     }
+     case 'user': {
+       // 后台委派的完成通知（服务端注入给 CLI 的 user 消息，若被回放出来）：不开轮、不显示，只给委派子代理落定结果
+-      if (scopeOf(e) === '' && isObj(e.message)) {
+-        const nt = textOf(e.message.content);
+-        const note = nt.includes('delegate-notification') ? parseDelegateNotification(nt) : null;
+-        if (note) return applyDelegateNotification(s, note, now);
+-      }
++      const notified = applyLiveNotification(s, e, now, onNote);
++      if (notified) return notified;
+       // 技能正文：CLI 合成的 user 消息（isSynthetic），归给该代理最近一个等正文的 Skill 调用
+       if (e.isSynthetic === true) {
+         const text = textOf(isObj(e.message) ? e.message.content : undefined);
+diff --git a/web/src/ui/flow/SubagentList.tsx b/web/src/ui/flow/SubagentList.tsx
+index 90859a8fb1e34b524cf6c6a48919d7067b95e604..4385d0f560cd974f9a9267183f611b725c3b6ff4 100644
+--- a/web/src/ui/flow/SubagentList.tsx
++++ b/web/src/ui/flow/SubagentList.tsx
+@@ -9,7 +9,7 @@ import { Icon, type IconName } from '../icons/Icon';
+ import { useDelegateActions } from './delegateContext';
+ import { useFlowMeta } from './flowContext';
+ import { machineLabel, useLocalMachine } from '../../core/localMachine';
+-import { formatDuration, prettyModel, runParams } from './format';
++import { formatSubagentDuration, prettyModel, runParams } from './format';
+ import type { ActivityRun } from './sessionActivity';
+ import { BACKEND_LABEL } from './subagentLabels';
+ import { useCollapseAnchor } from './useCollapseAnchor';
+@@ -112,13 +112,8 @@ const SubagentRow = memo(function SubagentRow({
+   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');
+ 
+   const now = useTickingNow(state === 'running' || state === 'resuming');
+-  const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
+-  const endedAt = job?.endedAt ?? run.turn.endedAt;
+-  const durationMs = startedAt == null || history
+-    ? null
+-    : unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null;
++  const durationText = history ? '' : formatSubagentDuration(run, job, unfinished, now);
+   const usage = useMemo(() => runUsageSummary(run, pricing, rawModel ?? undefined), [run, pricing, rawModel]);
+-  const durationText = durationMs !== null ? formatDuration(durationMs) : '';
+   const tokensText = usage.tokens > 0 ? `${formatTokens(usage.tokens)} tokens` : '';
+   const costText = usage.usd > 0 ? formatUsd(usage.usd) : usage.credits > 0 ? formatCredits(usage.credits) : '';
+   const stats = [durationText, tokensText, costText].filter(Boolean);
+diff --git a/web/src/ui/flow/SubagentStatsDock.tsx b/web/src/ui/flow/SubagentStatsDock.tsx
+index 832035ef39d0878f6127e935fd045f2fac6e0cea..16cc3bd878a9f471102ddc1ba7e7b6a998b825fb 100644
+--- a/web/src/ui/flow/SubagentStatsDock.tsx
++++ b/web/src/ui/flow/SubagentStatsDock.tsx
+@@ -12,7 +12,7 @@ import { Chevron } from '../context/Fold';
+ import { resolveSubagentBilling } from '../context/cost';
+ import { UsageBoard } from '../context/UsageBoard';
+ import { resolveSubagentContextWindow } from '../context/usageStats';
+-import { effortText, formatDuration, prettyModel, runParams } from './format';
++import { effortText, formatSubagentDuration, prettyModel, runParams } from './format';
+ import './SubagentStatsDock.css';
+ 
+ import { BACKEND_LABEL } from './subagentLabels';
+@@ -157,16 +157,13 @@ export function SubagentStatsDock({
+   const localMachine = useLocalMachine(run.route?.backend === 'remote');
+   const accountText = resolveSubagentAccountText({ run, subagents, subagentAccounts, localMachine });
+   const fallback = resolveSubagentFallback({ run, subagentAccounts });
+-  const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
+-  const endedAt = job?.endedAt ?? run.turn.endedAt;
+-  const durationMs = startedAt != null ? (unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
+ 
+   const metaItems = [
+     prettyModel(params.model),
+     effortText(params.effort),
+     accountText,
+     `${points.length} 次请求`,
+-    durationMs !== null ? formatDuration(durationMs) : '',
++    formatSubagentDuration(run, job, unfinished, now),
+     DELEGATE_STATE_LABEL[state],
+     run.subagentType,
+     run.background && unfinished ? '后台' : '',
+diff --git a/web/src/ui/flow/format.timing.test.ts b/web/src/ui/flow/format.timing.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..c047fc80e18ad21ac992cee703eeb9d5f6f0ec44
+--- /dev/null
++++ b/web/src/ui/flow/format.timing.test.ts
+@@ -0,0 +1,441 @@
++import { expect, it } from 'vitest';
++import { DELEGATE_BG_MARKER, formatDelegateNotification, type DelegateJobInfo } from '@cosyee/shared';
++import { isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
++import {
++  applyDelegates, applyEvent, applyReplay, applyStatus, fromHistory, initState, prependHistory, subagentHistoryFromHistory,
++  type ConvState, type DelegateNoteAt,
++} from '../../core/reducer';
++import { withCacheEvidence } from '../../core/reducer/history';
++import { formatClock, formatSubagentDuration, getStatusLine } from './format';
++
++const t0 = new Date(2026, 5, 15, 12).getTime();
++const start = t0 + 890_000;
++const end = t0 + 946_768;
++const now = t0 + 954_000;
++const id = 'toolu_D';
++const description = '复核结果';
++const job: DelegateJobInfo = {
++  toolUseId: id, conversationId: 'c', description, background: true, state: 'done',
++  startedAt: start, endedAt: end, pending: 0, tail: '',
++};
++const user = (content: unknown) => ({ type: 'user', message: { role: 'user', content } });
++const assistant = (mid: string, block: unknown) => ({ type: 'assistant', message: { id: mid, role: 'assistant', content: [block] } });
++const call = assistant('m1', { type: 'tool_use', id, name: 'mcp__cosyee__delegate', input: { description, prompt: '复核' } });
++const receipt = user([{ type: 'tool_result', tool_use_id: id, content: DELEGATE_BG_MARKER }]);
++const result = { type: 'result', subtype: 'success' };
++const duration = { type: 'system', subtype: 'turn_duration' };
++const note = user(formatDelegateNotification({ ...job, status: 'done', resultId: 'res_1', result: '' }));
++const compact = { type: 'system', subtype: 'compact_boundary', uuid: 'boundary', compactMetadata: { preTokens: 1234 } };
++const answer = assistant('m2', { type: 'text', text: '正在汇总' });
++const at = (event: object, time: number) => ({ ...event, timestamp: new Date(time).toISOString() });
++const entries = [at(user('开始'), t0), at(call, start), at(receipt, start + 100), at(duration, start + 200)];
++it('裁掉同 UUID 轮及 steering 尾轮，只继承裁剪点前的完成通知', () => {
++  const next = { type: 'cosyee_user', id: 'next', text: '继续', at: start + 500 };
++  for (const early of [true, false]) {
++    let s = fromHistory([at({ ...user('旧轮'), uuid: 'old' }, start + 300)], { turnOffset: 1, running: true });
++    s = applyEvent(s, result, start + 400);
++    if (early) s = applyEvent(s, note, start + 450);
++    s = applyEvent(s, next);
++    s = applyEvent(s, { ...next, id: 'steer', at: start + 600 });
++    if (!early) s = applyEvent(s, note, start + 650);
++    const replayed = applyReplay(s, [next, result, note], end);
++    expect(replayed.book?.historyBefore?.has(id) ?? false).toEqual(early);
++    expect(replayed.book?.historyWait?.has(id)).toEqual(!early);
++  }
++});
++
++it('实时开下一轮后从上一轮重放，保留该轮自身暂结前首次完成，不提前迟到通知', () => {
++  const first = { type: 'cosyee_user', id: 'u3', text: '汇总', at: t0 + 28000 };
++  for (const early of [true, false]) {
++    const notes: DelegateNoteAt[] = [];
++    let s = fromHistory([at({ ...user(first.text), uuid: first.id }, first.at)], { turnOffset: 2, running: true });
++    const collect = (n: DelegateNoteAt) => notes.push(n);
++    if (early) s = applyEvent(s, note, t0 + 30000, collect);
++    s = applyEvent(s, result, t0 + 39000);
++    if (!early) s = applyEvent(s, note, t0 + 40000, collect);
++    s = applyEvent(s, { ...first, id: 'u4', at: t0 + 41000 });
++    s = applyReplay(s, [first, result, at(note, t0 + 44000)], t0 + 42000, collect);
++    s = prependHistory(s, [at(user('中间'), t0 + 18000), at(duration, t0 + 20000)], 1, notes, [], undefined, false, true);
++    s = prependHistory(s, [at(user('委派'), t0), at(call, t0 + 1000), at(receipt, t0 + 2000), at(duration, t0 + 3000)], 0, notes, [], undefined, false, true);
++    expect([s.turns.at(-1)?.status, s.turns.at(-1)?.endedAt, s.book?.pending]).toEqual(
++      early ? ['done', t0 + 42000, false] : ['understanding', undefined, true],
++    );
++    expect(s.turns[0]?.subagents[0]?.turn.endedAt).toEqual(t0 + (early ? 30000 : 40000));
++  }
++});
++
++it('续轮只更新相对最终暂结的分类，旧快照与最终暂结后的首次通知不变', () => {
++  const next = { type: 'cosyee_user', id: 'u3', text: '继续', at: t0 + 18000 };
++  const later = user(formatDelegateNotification({ ...job, toolUseId: 'later', status: 'done', resultId: 'res_2', result: '' }));
++  let s = fromHistory([at({ ...user(next.text), uuid: next.id }, next.at)], { turnOffset: 2, running: true });
++  s = applyEvent(s, result, t0 + 21000);
++  const old = applyEvent(s, note, t0 + 22000);
++  s = applyEvent(old, answer, t0 + 32000);
++  s = applyEvent(s, result, t0 + 39000);
++  s = applyEvent(s, later, t0 + 40000);
++  s = applyEvent(s, { ...next, id: 'u4', at: t0 + 41000 });
++  const replayed = applyReplay(s, [next, result, note, later], t0 + 42000);
++  expect(old.book?.historyNoteTurn?.get(id)?.late).toEqual(true);
++  expect([...replayed.book?.historyBefore ?? []]).toEqual([id]);
++  expect([...replayed.book?.historyWait ?? []]).toEqual(['later']);
++});
++
++it('断线续答只记录被正文重开的暂结，空助手占位和重复 duration 不消耗边界', () => {
++  const resumedOut = new Map<number, Set<number>>();
++  const duration = { type: 'system', subtype: 'turn_duration' };
++  fromHistory([
++    at({ ...user('继续'), uuid: 'u3' }, t0 + 18000),
++    at(duration, t0 + 21000), at(duration, t0 + 23000),
++    at({ type: 'assistant', message: { role: 'assistant', content: [] } }, t0 + 26000),
++    at(answer, t0 + 32000), at(duration, t0 + 39000),
++    at({ type: 'assistant', message: { role: 'assistant', content: [] } }, t0 + 41000),
++  ], { turnOffset: 2, running: true, resumedOut });
++  expect([...resumedOut].map(([index, times]) => [index, ...times])).toEqual([[2, t0 + 21000]]);
++});
++
++it('空助手 event 和 replay 不重开暂结，迟到证据与原快照保持不变', () => {
++  const start = fromHistory([at({ ...user('继续'), uuid: 'u3' }, t0 + 18000)], { turnOffset: 2, running: true });
++  const paused = applyEvent(start, result, t0 + 21000);
++  const times: (number | undefined)[] = [];
++  const saved = applyEvent(paused, note, t0 + 22000, x => times.push(x.pauseAt));
++  const empty = { type: 'assistant', message: { role: 'assistant', content: [] } };
++  for (const next of [applyEvent(saved, empty, t0 + 32000), applyReplay(saved, [empty], t0 + 32000)]) {
++    const after = applyEvent(next, result, t0 + 39000);
++    expect(after.turns.at(-1)?.endedAt).toEqual(t0 + 21000);
++    expect(after.book?.historyWait?.has(id)).toEqual(true);
++  }
++  expect(times).toEqual([t0 + 21000]);
++  expect(saved.book?.historyNoteTurn?.get(id)?.late).toEqual(true);
++});
++
++it('历史缓存无证据复用原引用，订阅证据从非空到清空不改旧快照', () => {
++  const conv = fromHistory(entries);
++  const before = new Set<string>();
++  const live = new Set<DelegateNoteAt>();
++  expect(Object.is(withCacheEvidence(conv, before, live), conv)).toEqual(true);
++  applyEvent(conv, note, end, entry => live.add(entry));
++  const first = withCacheEvidence(conv, before, live);
++  expect(first.cachedLiveNotes?.size).toEqual(1);
++  before.add(id);
++  const both = withCacheEvidence(first, before, live);
++  live.clear();
++  const onlyBefore = withCacheEvidence(both, before, live);
++  before.clear();
++  const clean = withCacheEvidence(onlyBefore, before, live);
++  expect(clean.cachedBeforePause).toEqual(undefined);
++  expect(clean.cachedLiveNotes).toEqual(undefined);
++  expect(Object.is(withCacheEvidence(clean, before, live), clean)).toEqual(true);
++  expect(Object.is(conv.turns, clean.turns)).toEqual(true);
++  expect([conv.cachedBeforePause, conv.cachedLiveNotes]).toEqual([undefined, undefined]);
++  expect([first.cachedBeforePause?.size, first.cachedLiveNotes?.size]).toEqual([0, 1]);
++  expect([both.cachedBeforePause?.has(id), both.cachedLiveNotes?.size]).toEqual([true, 1]);
++  expect([onlyBefore.cachedBeforePause?.has(id), onlyBefore.cachedLiveNotes?.size]).toEqual([true, 0]);
++});
++
++function restoredWait(notifyFirst: boolean) {
++  const notes: DelegateNoteAt[] = [];
++  const collect = (entry: DelegateNoteAt) => notes.push(entry);
++  let s = fromHistory([at({ ...user('继续'), uuid: 'u3' }, t0 + 18000)], { turnOffset: 2, running: true });
++  s = applyEvent(s, result, t0 + 21000);
++  if (notifyFirst) s = applyEvent(s, note, t0 + 22000, collect);
++  s = prependHistory(s, [at(user('中间'), t0 + 9000), at(duration, t0 + 10000)], 1, notes, [], undefined, false, true);
++  s = prependHistory(s, [at(user('委派'), t0), at(call, t0 + 1000), at(receipt, t0 + 2000), at(duration, t0 + 3000)], 0, notes, [], undefined, false, true);
++  if (!notifyFirst) s = applyEvent(s, note, t0 + 22000, collect);
++  expect(notes.map(n => [n.ownerId, n.pauseAt, n.at])).toEqual([['u3', t0 + 21000, t0 + 22000]]);
++  return s;
++}
++
++it('补齐首轮前后首次通知都保留原暂结，空助手及重复成功不结束等待', () => {
++  const empty = { type: 'assistant', message: { role: 'assistant', content: [] } };
++  for (const saved of [restoredWait(false), restoredWait(true)]) {
++    for (const s of [saved, applyEvent(saved, empty, t0 + 26000), applyReplay(saved, [empty], t0 + 26000)]) {
++      const after = applyEvent(s, result, t0 + 39000);
++      expect([after.book?.waitingPauseAt, after.book?.pending, after.turns.at(-1)?.endedAt]).toEqual([t0 + 21000, true, undefined]);
++      expect(after.turns[0]?.subagents[0]?.turn.endedAt).toEqual(t0 + 22000);
++    }
++  }
++});
++
++it('恢复等待后实质续答或终态释放原暂结，不改旧快照和委派首完', () => {
++  const saved = restoredWait(false);
++  const resumed = applyEvent(saved, answer, t0 + 32000);
++  expect(resumed.book?.waitingPauseAt).toEqual(undefined);
++  for (const next of [applyEvent(resumed, result, t0 + 39000), applyStatus(saved, 'idle', undefined, t0 + 39000),
++    applyEvent(saved, { ...result, is_error: true }, t0 + 39000)]) {
++    expect([next.book?.pending, next.book?.waitingPauseAt, next.turns.at(-1)?.endedAt]).toEqual([false, undefined, t0 + 39000]);
++    expect(next.turns[0]?.subagents[0]?.turn.endedAt).toEqual(t0 + 22000);
++  }
++  expect([saved.book?.waitingPauseAt, saved.book?.pending, saved.turns.at(-1)?.endedAt]).toEqual([t0 + 21000, true, undefined]);
++});
++
++const waiting = () => {
++  let s = applyEvent(initState(), { type: 'cosyee_user', text: '开始', at: t0 }, t0);
++  s = applyEvent(s, call, start);
++  s = applyEvent(s, receipt, start + 100);
++  return applyEvent(s, result, start + 200);
++};
++
++function check(s: ConvState, time: number, text: string, meta: string, child = '57 秒') {
++  expect(s.turns.length).toEqual(1);
++  const turn = s.turns[0]!;
++  expect(turn.startedAt).toEqual(t0);
++  const line = getStatusLine(turn, time);
++  expect([line.text, line.meta]).toEqual([text, meta]);
++  // B14 的展示层要求独立的归属证据；这里只模拟已确认归属的行，不改变 reducer 状态。
++  const run = { ...turn.subagents[0]!, owned: true };
++  expect(run.turn.startedAt).toEqual(start);
++  expect(formatSubagentDuration(run, undefined, isDelegateUnfinished(resolveDelegateState(run)), time)).toEqual(child);
++  return turn;
++}
++
++it('等待后台 → 通知后主轮仍在思考：实时、历史和历史接实时均保留两只时钟', () => {
++  for (const s of [waiting(), fromHistory(entries, { running: true })]) {
++    const turn = check(s, start + 10_000, '等待后台：复核结果', '本轮 15 分 0 秒 · 子代理 0/1', '10 秒');
++    expect(getStatusLine(turn, start + 10_000).phase).toEqual('waiting');
++    for (const done of [applyEvent(s, note, end), applyDelegates(s, [job], now)]) {
++      const t = check(done, now, '委派子代理：复核结果', '本轮 15 分 54 秒');
++      expect(t.subagents[0]!.turn.endedAt).toEqual(end);
++      expect(t.endedAt).toEqual(undefined);
++    }
++  }
++  const restored = fromHistory([...entries, at(note, end)], { running: true });
++  check(restored, now, '委派子代理：复核结果', '本轮 15 分 54 秒');
++  check(applyStatus(restored, 'idle', undefined, now), now + 60_000, '已完成', `${formatClock(now)} · 本轮用时 15 分 54 秒`);
++  expect(fromHistory(entries).turns[0]!.endedAt).toEqual(start + 200);
++});
++
++it('主轮正文和压缩不重置时间；正常完成后两边都冻结', () => {
++  let live = applyEvent(waiting(), note, end);
++  live = applyEvent(live, answer, now - 1_000);
++  check(live, now - 1_000, '正在汇总', '本轮 15 分 53 秒');
++  live = applyEvent(live, compact, now - 500);
++  const history = [...entries, at(note, end), at(answer, now - 1_000), at(compact, now - 500)];
++  for (const s of [live, fromHistory(history, { running: true })]) {
++    expect(s.meta.compactions?.[0]?.id).toEqual('boundary');
++    check(s, now, '正在汇总', '本轮 15 分 54 秒');
++  }
++  for (const s of [applyEvent(live, result, now), fromHistory([...history, at(duration, now)])]) {
++    const t = check(s, now + 60_000, '已完成', `${formatClock(now)} · 本轮用时 15 分 54 秒`);
++    expect(t.endedAt).toEqual(now);
++  }
++});
++
++it('中断不借用子轮结束时间，也不让迟到通知重开主轮', () => {
++  const abort = { type: 'result', terminal_reason: 'aborted_streaming', is_error: true };
++  const stop = user('[Request interrupted by user]');
++  for (const s of [applyEvent(applyEvent(waiting(), note, end), abort, now), fromHistory([...entries, at(note, end), at(stop, now)], { running: true })]) {
++    const t = check(s, now + 60_000, '已中断', formatClock(now));
++    expect(t.endedAt).toEqual(now);
++  }
++  const early = applyEvent(waiting(), abort, start + 10_000);
++  expect(early.turns[0]!.subagents[0]!.status).toEqual('running');
++  check(applyEvent(early, note, end), now, '已中断', formatClock(start + 10_000));
++});
++
++it('跨轮后台委派：只恢复运行中的末轮等待，不重开旧轮或空闲历史', () => {
++  const next = start + 1_000;
++  const second = at(user('继续'), next);
++  const history = [...entries, second, at(duration, next + 100)];
++  const opened = applyEvent(waiting(), { type: 'cosyee_user', text: '继续', at: next }, next);
++  const live = applyEvent(opened, result, next + 100);
++  const restored = fromHistory(history, { running: true });
++  for (const s of [live, restored, fromHistory([...entries.slice(0, 3), second, at(duration, next + 100)], { running: true })]) {
++    const [first, last] = s.turns;
++    expect(first.status).toEqual('done');
++    expect(first.subagents[0]!.status).toEqual('running');
++    expect(last.subagents.length).toEqual(0);
++    expect(last.endedAt).toEqual(undefined);
++    expect(s.book?.pending).toEqual(true);
++    expect(last.waitingTasks).toEqual([{ id, kind: 'awaited', description }]);
++    expect(getStatusLine(last, next + 5_000)).toEqual(getStatusLine(live.turns[1]!, next + 5_000));
++  }
++  const idle = fromHistory(history, { running: false });
++  expect(idle.turns.map(t => [t.status, t.endedAt])).toEqual([['done', start + 200], ['done', next + 100]]);
++  expect(idle.book?.pending).toEqual(false);
++  const settled = fromHistory([...entries, second, at(note, end), at(duration, now)], { running: true });
++  expect(settled.turns[1]!.status).toEqual('done');
++  expect(settled.book?.pending).toEqual(false);
++});
++
++it('等待后台期间直接收到 API 错误：运行中和空闲历史均保留错误并清除等待', () => {
++  const failure = at({ ...assistant('err', { type: 'text', text: 'API 超时' }), isApiErrorMessage: true }, start + 500);
++  for (const running of [true, false]) {
++    for (const history of [[...entries, failure], [...entries, failure, at(note, end)]]) {
++      const s = fromHistory(history, { running });
++      const turn = s.turns[0]!;
++      expect([turn.status, turn.reason, turn.endedAt, turn.answer]).toEqual(['error', 'API 超时', start + 500, '']);
++      expect(getStatusLine(turn, now).kind).toEqual('error');
++      expect(turn.waitingTasks).toEqual(undefined);
++      expect(s.book?.pending).toEqual(false);
++    }
++  }
++});
++
++const second = [at(user('继续'), start + 300), at(duration, start + 400)];
++const apiError = at({ ...assistant('err', { type: 'text', text: '超时' }), isApiErrorMessage: true }, start + 500);
++const interrupted = at(user('[Request interrupted by user]'), start + 500);
++const activeJob: DelegateJobInfo = { ...job, state: 'running', endedAt: undefined };
++
++// 与 fetchOlder 相同，先落定较新页的通知，再重放已知快照（包括状态完全没变的快照）。
++function comparePages(first: unknown[], tail: unknown[], running: boolean, jobs?: DelegateJobInfo[]) {
++  const applyJobs = (s: ConvState) => jobs ? applyDelegates(s, jobs, now) : s;
++  const full = applyJobs(fromHistory([...first, ...tail], { running }));
++  const notes: DelegateNoteAt[] = [];
++  const head = applyJobs(fromHistory(tail, { turnOffset: 1, notesOut: notes, running }));
++  const paged = applyJobs(prependHistory(head, first, 0, notes, [], undefined, false, running));
++  const view = (s: ConvState) => ({
++    turns: s.turns.map(t => [t.status, t.startedAt, t.endedAt, t.reason, t.waitingTasks, t.subagents.map(r => [r.toolUseId, r.status, r.turn.startedAt, r.turn.endedAt])]),
++    pending: s.book?.pending, jobs: s.book?.bgDelegates, inRound: s.book?.inRound, boundary: s.book?.historyWait,
++  });
++  expect(view(paged)).toEqual(view(full));
++  return { head, paged };
++}
++
++it('分页 01：补出后台委派，即使快照未变也恢复末轮等待，不修改首页', () => {
++  for (const jobs of [undefined, [activeJob]]) {
++    const { head, paged } = comparePages(entries, second, true, jobs);
++    expect([head.turns[0]!.status, head.book?.pending]).toEqual(['done', false]);
++    expect([paged.turns[0]!.status, paged.turns[1]!.status, paged.book?.pending]).toEqual(['done', 'running', true]);
++    expect(paged.turns[1]!.waitingTasks).toEqual([{ id, kind: 'awaited', description }]);
++    expect(applyEvent(paged, note, end).turns[1]!.waitingTasks).toEqual(undefined);
++    expect(prependHistory(head, entries, 0).turns[1]!.waitingTasks).toEqual(paged.turns[1]!.waitingTasks);
++  }
++});
++
++it('分页 02：空闲首页、翻页期间转空闲或进程退出不重开', () => {
++  expect(comparePages(entries, second, false, [activeJob]).paged.turns[1]!.status).toEqual('done');
++  const head = fromHistory(second, { turnOffset: 1, running: true });
++  expect(prependHistory(head, entries, 0, [], [], undefined, false, false).turns[1]!.status).toEqual('done');
++  for (const status of ['idle', 'exited'] as const) {
++    expect(prependHistory(applyStatus(head, status, undefined, now), entries, 0).book?.pending).toEqual(false);
++  }
++});
++
++for (const [label, terminal, status] of [['03', interrupted, 'interrupted'], ['04', apiError, 'error']] as const) {
++  it(`分页 ${label}：${status} 终态不被补页、快照或迟到通知重开`, () => {
++    for (const running of [true, false]) {
++      const { paged } = comparePages(entries, [...second, terminal], running, [activeJob]);
++      const after = applyEvent(paged, note, end);
++      expect([after.turns[1]!.status, after.turns[1]!.endedAt, after.book?.pending]).toEqual([status, start + 500, false]);
++      comparePages(entries, [...second, terminal, at(note, end)], running, [job]);
++    }
++  });
++}
++
++it('分页 05：普通前台委派与原生子代理不触发等待', () => {
++  for (const name of ['mcp__cosyee__delegate', 'Agent']) {
++    const tool = assistant('fg', { type: 'tool_use', name, id, input: { description, run_in_background: false } });
++    const { paged } = comparePages([entries[0], at(tool, start), entries[3]], second, true);
++    expect(paged.turns[1]!.status).toEqual('done');
++  }
++});
++
++it('分页 06：子代理自身历史不套用主轮等待规则', () => {
++  const sub = subagentHistoryFromHistory(entries, { title: '子轮', toolUseId: id, running: true });
++  expect([sub.turn.status, sub.turn.waitingTasks]).toEqual(['done', undefined]);
++});
++
++it('分页 07：暂结前已经收到结果，旧页或新页的通知均阻止误重开', () => {
++  const early = at(note, start + 250);
++  expect(comparePages([...entries, early], second, true, [job]).paged.book?.pending).toEqual(false);
++  expect(comparePages(entries, [early, ...second], true, [job]).paged.book?.pending).toEqual(false);
++});
++
++it('分页 08：暂结后收到通知，清除等待列表但仍等主轮续接', () => {
++  for (const timestamp of [end, start + 400]) {
++    const { paged } = comparePages(entries, [...second, at(note, timestamp)], true, [job]);
++    expect([paged.book?.pending, paged.turns[1]!.waitingTasks]).toEqual([true, undefined]);
++  }
++  const before = [second[0], at(note, start + 400), second[1]];
++  expect(comparePages(entries, before, true, [job]).paged.book?.pending).toEqual(false);
++});
++
++it('分页 09：多页向上补齐，前轮保持完成，只有最新暂结轮恢复', () => {
++  const third = [at(user('最后'), start + 600), at(duration, start + 700)];
++  const head = fromHistory(third, { running: true, turnOffset: 2 });
++  const mid = prependHistory(head, second, 1);
++  const merged = prependHistory(mid, entries, 0);
++  expect(merged.turns.map(t => t.status)).toEqual(['done', 'done', 'running']);
++  expect(merged.turns[2]!.waitingTasks).toEqual(fromHistory([...entries, ...second, ...third], { running: true }).turns[2]!.waitingTasks);
++  const next = applyEvent(mid, { type: 'cosyee_user', at: now, text: '新轮' }, now);
++  expect(prependHistory(next, entries, 0).turns.map(t => t.status)).toEqual(['done', 'done', 'done', 'understanding']);
++});
++
++it('分页 10：旧轮无结束记录或已中断、出错，后台任务仍归旧轮，末轮等待', () => {
++  for (const first of [entries.slice(0, 3), [...entries, { ...apiError, timestamp: new Date(start + 210).toISOString() }],
++    [...entries, { ...interrupted, timestamp: new Date(start + 210).toISOString() }]]) {
++    const { paged } = comparePages(first, second, true, [activeJob]);
++    expect(paged.turns[1]!.subagents.length).toEqual(0);
++    expect(paged.book?.pending).toEqual(true);
++  }
++});
++
++for (const [kind, terminal] of [['error', apiError], ['interrupted', interrupted]] as const) {
++  it(`无后台时暂结后的历史 ${kind} 不改变正常结束时间`, () => {
++    const normal = [entries[0], entries[3]];
++    const tail = [...second, terminal];
++    for (const running of [true, false]) {
++      const { paged } = comparePages(normal, tail, running);
++      expect(paged).toEqual(fromHistory([...normal, ...tail], { running }));
++      expect(paged.turns[1]!.endedAt).toEqual(start + 400);
++    }
++  });
++  it(`实时 ${kind} 先于补页到达时立即封口`, () => {
++    const head = fromHistory(second, { running: true, turnOffset: 1 });
++    const closed = applyEvent(head, { type: 'result', is_error: true, terminal_reason: kind === 'error' ? '' : 'aborted_streaming' }, now);
++    expect(closed.book?.historyWait).toEqual(undefined);
++    const after = prependHistory(closed, entries, 0, [], [], undefined, false, true);
++    expect([after.turns[1]!.status, after.turns[1]!.endedAt, after.book?.pending]).toEqual([kind, now, false]);
++  });
++}
++
++it('补页前 idle 只在当时仍有后台等待时改用 idle 时间', () => {
++  const head = fromHistory([second[0]], { running: true, turnOffset: 1 });
++  const paused = applyEvent(head, result, start + 400);
++  const closed = applyStatus(paused, 'idle', undefined, now);
++  for (const first of [entries, [entries[0], entries[3]]]) {
++    const merged = prependHistory(closed, first, 0);
++    const full = fromHistory([...first, second[0]], { running: true });
++    expect(merged.turns).toEqual(applyStatus(applyEvent(full, result, start + 400), 'idle', undefined, now).turns);
++    expect(merged.book?.historyTerminal).toEqual(undefined);
++  }
++  expect(closed.turns[0]!.endedAt).toEqual(start + 400);
++});
++
++it('截断历史连续实时开轮，暂结前首次完成不会变成迟到', () => {
++  let s = fromHistory([second[0]], { running: true, turnOffset: 1 });
++  const notes: DelegateNoteAt[] = [];
++  s = applyEvent(s, note, end, n => notes.push(n));
++  for (const text of ['继续一', '继续二']) {
++    s = applyEvent(s, result, now);
++    s = applyEvent(s, { type: 'cosyee_user', text, at: now }, now);
++  }
++  s = applyEvent(s, result, now);
++  expect(s.book?.historyBefore?.has(id)).toEqual(true);
++  s = applyEvent(s, note, now);
++  expect(prependHistory(s, entries, 0, notes).turns.at(-1)?.status).toEqual('done');
++});
++
++it('空旧页与停止翻页均释放暂结边界', () => {
++  const head = fromHistory(second, { running: true, turnOffset: 1 });
++  for (const offset of [0, 1]) {
++    expect(prependHistory(head, [], offset).book?.historyWait).toEqual(undefined);
++    expect(prependHistory(head, entries, offset, [], [], undefined, false, false).book?.historyWait).toEqual(undefined);
++  }
++});
++
++for (const status of ['idle', 'exited'] as const) {
++  it(`${status} 清理已恢复等待的 pending`, () => {
++    const { paged } = comparePages(entries, second, true);
++    const closed = applyStatus(paged, status, undefined, now);
++    expect([closed.turns[1]!.status, closed.book?.pending, closed.book?.historyWait]).toEqual(['done', false, undefined]);
++    expect(paged.book?.pending).toEqual(true);
++  });
++}
++
++it('子代理列表和统计：快照时钟优先，缺结束时间不伪造耗时', () => {
++  const run = waiting().turns[0]!.subagents[0]!;
++  expect(formatSubagentDuration(run, undefined, false, now)).toEqual('');
++  const delayed = { ...run, turn: { ...run.turn, startedAt: start + 10_000, endedAt: now } };
++  expect(formatSubagentDuration(delayed, job, false, now + 60_000)).toEqual('57 秒');
++});
+diff --git a/web/src/ui/flow/format.ts b/web/src/ui/flow/format.ts
+index 3081d102c7f660a9eb17ed480946b90a1278bc4c..8ea5519a340d4ee053270097cb532f9020dc8a2c 100644
+--- a/web/src/ui/flow/format.ts
++++ b/web/src/ui/flow/format.ts
+@@ -1,5 +1,5 @@
+ // 会话流用到的纯函数（无 React 依赖，便于单测）。
+-import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
++import type { Attachment, DelegateJobInfo, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
+ import { agyFilePath, modelLabel } from '@cosyee/shared';
+ import { effortLabel } from '../../core/effort';
+ import { toolLabel } from '../../core/reducer/util';
+@@ -14,6 +14,13 @@ export function formatDuration(ms: number): string {
+   return `${Math.floor(total / 3600)} 小时 ${Math.floor((total % 3600) / 60)} 分`;
+ }
+ 
++/** 列表和统计面板只用子代理自己的时钟。快照优先；已结束但缺终点时不再用当前时间推算。 */
++export function formatSubagentDuration(run: SubagentRun, job: DelegateJobInfo | undefined, unfinished: boolean, now: number): string {
++  const start = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
++  const end = unfinished ? now : job?.endedAt ?? run.turn.endedAt;
++  return start == null || end == null ? '' : formatDuration(end - start);
++}
++
+ /**
+  * 倒计时剩余时长：<60s「12 秒」，<1h「3 分 5 秒」，否则「1 小时 2 分 3 秒」；
+  * 已到点或无效值返回空串（调用方显示「即将自动重试」）。
+@@ -174,15 +181,15 @@ export function shortReason(reason: string | undefined, max = 60): string {
+  * 结束态：已完成（时间 · 共 N 步 · 用时）/ 已中断 / 出错了，meta 前带上结束的具体时间（非今天带日期）。
+  * now 用于进行中的用时（组件每秒传入一次）和「是否今天」；结束态用 endedAt。
+  */
+-export function getStatusLine(turn: Turn, now: number = Date.now(), merged: SubagentRun[] = turn.subagents.filter(r => !r.delegate)): StatusLine {
++export function getStatusLine(turn: Turn, now: number = Date.now(), merged?: SubagentRun[]): StatusLine {
+   const stamp = turn.endedAt != null ? formatStamp(turn.endedAt, now) : '';
+   switch (turn.status) {
+     case 'understanding':
+     case 'running': {
+-      const parts = [formatDuration(now - turn.startedAt)];
+-      const sub = subagentProgress(merged);
+-      const byId = new Map(merged.map(r => [r.toolUseId, r]));
+-      const inactive = new Set(turn.subagents.filter(r => r.delegate && byId.get(r.toolUseId)?.status !== 'running')
++      const parts = [`${turn.subagents.some(r => r.delegate) ? '本轮 ' : ''}${formatDuration(now - turn.startedAt)}`];
++      const sub = subagentProgress(merged ?? turn.subagents);
++      const byId = new Map(merged?.map(r => [r.toolUseId, r]));
++      const inactive = new Set(turn.subagents.filter(r => merged && r.delegate && byId.get(r.toolUseId)?.status !== 'running')
+         .flatMap(r => [r.toolUseId, r.taskId]));
+       const waiting = turn.waitingTasks?.filter(t => !inactive.has(t.id));
+       if (sub.total > 0 && !sub.allDone) parts.push(`子代理 ${sub.finished}/${sub.total}`);
+@@ -230,7 +237,7 @@ export function getStatusLine(turn: Turn, now: number = Date.now(), merged: Suba
+       const parts: string[] = [];
+       if (stamp) parts.push(stamp);
+       if (turn.steps.length > 0) parts.push(`共 ${turn.steps.length} 步`);
+-      if (turn.endedAt != null) parts.push(`用时 ${formatDuration(turn.endedAt - turn.startedAt)}`);
++      if (turn.endedAt != null) parts.push(`${turn.subagents.length ? '本轮用时' : '用时'} ${formatDuration(turn.endedAt - turn.startedAt)}`);
+       if (turn.persistentTasks && turn.persistentTasks.length > 0) {
+         const names = turn.persistentTasks.map((t) => plainFirstLine(t.description, 32)).filter(Boolean);
+         const n = turn.persistentTasks.length;

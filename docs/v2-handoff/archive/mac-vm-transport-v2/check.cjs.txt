@@ -1,0 +1,15 @@
+const fs=require('fs'), path=require('path');
+const deps='F:/Cosyee-engine-next/node_modules',ts=require(deps+'/typescript');
+const base='F:/cosyee-arch-wt/cosyee-hub-v2',tmp='F:/cosyee-arch-tmp/cosyee-mac-transport',dir=tmp+'/server/src/vm/';
+const opts=ts.convertCompilerOptionsFromJson(JSON.parse(fs.readFileSync(base+'/tsconfig.base.json')).compilerOptions,base).options;
+Object.assign(opts,{types:['node'],typeRoots:[deps+'/@types'],paths:{'@cosyee/shared':[base+'/shared/src/index.ts'],'vitest':[deps+'/vitest/dist/index.d.ts']}});
+const host=ts.createCompilerHost(opts), map=p=>p.replaceAll('\\','/').replace(tmp+'/shared',base+'/shared').replace(tmp+'/server/src/browser',base+'/server/src/browser').replace(tmp+'/server/src/observability',base+'/server/src/observability').replace(tmp+'/server/src/engine',base+'/server/src/engine');
+for (const k of ['fileExists','readFile','directoryExists']) {const orig=host[k];host[k]=p=>{if(p.endsWith('prompts.ts'))throw Error('excluded');return orig(map(p))}}
+const program=ts.createProgram([dir+'macTransport.ts',dir+'macTransport.test.ts'],opts,host);
+const errors=ts.getPreEmitDiagnostics(program);console.log('compiler',errors.length);for(const e of errors.slice(0,12))console.log(e.file?.fileName,e.file?.getLineAndCharacterOfPosition(e.start).line+1,ts.flattenDiagnosticMessageText(e.messageText,' '));if(errors.length)process.exitCode=1;
+const assert=require('assert/strict'),tests=[],mocks={};
+const vi={hoisted:fn=>fn(),mock:(k,fn)=>mocks[k]=fn(),fn:()=>{const fn=(...args)=>{fn.calls.push(args);return fn.value};fn.calls=[];fn.mockReturnValue=v=>fn.value=v;fn.mockResolvedValue=v=>fn.value=Promise.resolve(v);return fn},stubGlobal:(k,v)=>global[k]=v,unstubAllGlobals:()=>global.process=real,resetAllMocks:()=>Object.values(mocks).forEach(o=>Object.values(o).forEach(fn=>fn.calls=[]))};
+const real=process; let after;
+const vitest={vi,describe:(n,fn)=>fn(),it:(n,fn)=>tests.push([n,fn]),afterEach:fn=>after=fn,expect:v=>({toEqual:x=>assert.deepEqual(v,x),toBe:x=>assert.equal(v,x),toThrow:()=>assert.throws(v),toHaveBeenCalledWith:x=>assert.deepEqual(v.calls,[[x]]),not:{toHaveBeenCalled:()=>assert.equal(v.calls.length,0)},rejects:{toMatchObject:x=>assert.rejects(v,x)}})};
+function load(p){let src=fs.readFileSync(p,'utf8');if(p.endsWith('.test.ts'))src=src.replace(/import .*macTransport.ts';/,'').replace('let transport =',"const {createMacTransport}=require('./macTransport.ts');let transport =");const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;const exp={};new Function('exports','require',js)(exp,k=>k==='vitest'?vitest:k==='./macTransport.ts'?load(dir+'macTransport.ts'):k==='../engine/contract.ts'?load(base+'/server/src/engine/contract.ts'):mocks[k]??require(k));return exp}
+load(dir+'macTransport.test.ts');(async()=>{for(const [n,fn] of tests){const t=setTimeout(()=>{throw Error(n)},4000);try{await fn();console.log('ok',n)}finally{clearTimeout(t);after()}}})();

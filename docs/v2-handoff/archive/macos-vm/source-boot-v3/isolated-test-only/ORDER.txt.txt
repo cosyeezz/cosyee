@@ -1,0 +1,7 @@
+仅用于一次性隔离副本，禁止进入产品。前置：冻结的 01 + v3 完整 02。不要叠加 v1 或 v2 的测试补丁。
+UI：node <本目录绝对路径>/ui-order.cjs <副本绝对路径>/client/ui/index.html
+Rust：在副本应用本目录 branch-handoff.test.patch。设置独立 CARGO_TARGET_DIR、临时目录、COSYEE_HOME，使用本地缓存和离线工具链，在副本 client/src-tauri 下只运行：
+cargo test --offline --locked --lib -- local::tests::isolated_branch_boot_handoff --exact --nocapture --test-threads=1
+禁止直接运行 branch_boot_child 或全套启动、安装测试。子进程限制本地 file Git，禁用 gh，临时 HOME 和离线 npm，拦截 running、stop_inner、start_entry。管理请求调用实际 Rust request_* 和后台任务，不发 HTTP，不访问服务。夹具只写入口标记，不构建产品服务。
+
+Hub 定向通过：main=49c24e9aff2c1787b95adb319bd4d1acfc773714，交错后目标=启动器=51969fb9262a32299a6af5b68891ad371686855f。Git 快进后 request_build_staged + request_restart_staged(false) 成功交接 b12b10e119185c5fee2e8fb4735c87793a16a0c8；错误分支在模拟已运行时未停服。手工目录 request_start 拒绝，request_build_staged 成功，原 test/selected 和改 different-target 各测已运行、未运行，request_restart_staged 均为 failed，未停服、无启动收据，活动入口和暂存内容未变化。request_install(false) 在模拟已运行和未运行时均只编译。另测本地归档元数据+实际 pack_staged：错误分支拒绝，匹配分支成功。未实际下载归档。保留脏目录、领先分叉、打包期间 HEAD 漂移、入口替换、UI 乱序和 ABA 回归。

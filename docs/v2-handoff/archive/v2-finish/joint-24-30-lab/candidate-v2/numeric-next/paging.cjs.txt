@@ -1,0 +1,168 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const stride = 2 ** 32;
+const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('base64url');
+const directoryOf = v => /^s4\.([\w-]{43})\.[\w-]{43}$/.exec(v)?.[1];
+const numeric = v => /^\d+\.\d+\.-?\d+(?:\.\d+)?$/.test(v);
+const crosses = r => Math.floor(r.startLine / stride) !== Math.floor(r.endLine / stride);
+// Same version envelopes as Transcripts and numericSegmentHistory. Synthetic file stats/locations.
+function version(directory, stamp, {turns, limit, before, locate}) {
+  const file = `6.${Buffer.byteLength(JSON.stringify(stamp))}.${1700000000000 + parseInt(createHash('sha256').update(JSON.stringify(stamp)).digest('hex').slice(0,9),16)}.25`;
+  return directory ? `s4.${directory}.${hash([hash(['numeric-3',turns,limit,before,locate]),file])}` : file;
+}
+// Only v18 prompt records have UUIDs. Tool receipts and delegate notifications are also type:user.
+const prompts = entries => entries.filter(e => e.type === 'user' && e.uuid).map(e => e.uuid);
+function validate(page, request = {}, boundary) {
+  const { entries, range: r, hasMore, version: v } = page;
+  const ids = prompts(entries);
+  assert.ok(numeric(v) || directoryOf(v), 'version');
+  assert.ok(Array.isArray(entries) && typeof hasMore === 'boolean');
+  assert.deepEqual(Object.keys(r).sort(), ['endLine','endTurn','startLine','startTurn','totalEntries','totalTurns']);
+  assert.ok(Object.values(r).every(x => Number.isSafeInteger(x) && x >= 0));
+  assert.ok(r.endTurn <= r.totalTurns && r.totalTurns <= r.totalEntries && entries.length <= r.totalEntries);
+  assert.equal(r.endTurn - r.startTurn, ids.length, 'turn count');
+  assert.equal(new Set(ids).size, ids.length, 'duplicate prompt');
+  if (!entries.length) assert.ok(!hasMore && Object.values(r).every(x => x === 0));
+  else {
+    assert.ok(r.startLine % stride && r.endLine % stride && r.endLine-r.startLine >= entries.length-1);
+    assert.ok(hasMore ? r.startLine > 1 : r.startTurn === 0);
+    if (numeric(v)) assert.ok(r.endLine < stride);
+  }
+  if (request.before === undefined) assert.equal(r.endTurn,r.totalTurns,'head');
+  else {
+    assert.equal(request.directory,directoryOf(v),'directory');
+    assert.ok(entries.length && r.endLine < request.before, 'before');
+    assert.equal(r.endTurn,boundary,'non-contiguous turns');
+    if (request.turns === 'all') assert.equal(hasMore,false);
+  }
+  return page;
+}
+
+// v18's hidden prefix is page(1,'A'), page(2), then plain turns. Two scenarios vary its size.
+function prefixCounts(id) {
+  return [/^idle11.*absent/.test(id) ? 2 : 4, /^reference18-(early|both)$/.test(id) ? 3 : 2];
+}
+function transport({ s4 = false, trace = () => {} } = {}) {
+  let seq = 0, generation = 0;
+  // Retain cursor provenance across cache reopen, but never retain session views or pending jobs.
+  const disks = new Map();
+  function open(id, counts = prefixCounts(id)) {
+    const directory = s4 ? hash(['segment-directory-4',[id,null,'located','fixture']]) : undefined;
+    const base = s4 ? stride : 0; // One segment of a directory; high bits alone do not mean crossSegment.
+    const line = n => base + 1 + counts.slice(0,n).reduce((a,b)=>a+b,0) + Math.max(0,n-counts.length)*2;
+    const requests = [], log = [];
+    const opened = ++generation;
+    const shared = disks.get(id) ?? (s4 ? {cursors:new Map()} : new Map());
+    disks.set(id,shared);
+    // Numeric opens learn their cwd on the first request. Keep disk data across opens,
+    // but never let an earlier queued delivery commit into a newer generation.
+    const diskFor = cwd => {
+      if (s4) return shared;
+      if (!shared.has(cwd)) shared.set(cwd,{cursors:new Map(),generation:opened});
+      return shared.get(cwd);
+    };
+    let follow;
+    function history(key,cwd,opts) {
+      assert.equal(key,id);
+      const {signal,...params} = opts;
+      const kind = params.bypassPrefetch ? 'recovery' : params.before !== undefined ? 'older' : params.since ? 'validate' : follow ? 'refill' : 'head';
+      const record = {seq:++seq,id,cwd,kind,params:structuredClone(params),aborted:signal?.aborted,after:follow};
+      const disk = diskFor(cwd);
+      if (!s4) disk.generation = Math.max(opened,disk.generation);
+      const ticket = s4 ? {} : {signal,generation:opened};
+      log.push(record); trace(record);
+      return new Promise((resolve,reject) => requests.push({record,resolve,reject,...ticket}));
+    }
+    function current(req) {
+      const disk = diskFor(req.record.cwd);
+      if (!s4) {
+        assert.equal(req.generation,opened,'stale numeric generation');
+        assert.equal(opened,disk.generation,'stale numeric generation');
+        assert.ok(!req.signal?.aborted,'numeric request aborted before delivery');
+      }
+      return disk;
+    }
+    function deliver(req, body) {
+      follow = req.record.seq;
+      req.resolve(body);
+    }
+    function reply(req, entries, startTurn) {
+      const disk = current(req);
+      const q = req.record.params;
+      const previous = disk.head?.totalTurns;
+      const overlapId = disk.tailId;
+      const priorVersion = disk.version;
+      const ids = prompts(entries);
+      const endTurn = startTurn + ids.length;
+      const startLine = line(startTurn), endLine = startLine + entries.length - 1;
+      if (q.before === undefined) {
+        disk.stamp = hash([id,startTurn,counts,entries]);
+        disk.head = {totalEntries:endLine-base, totalTurns:endTurn};
+      } else {
+        assert.ok(disk.head && endTurn <= disk.head.totalTurns);
+        assert.equal(line(endTurn), q.before, 'older request cursor');
+        assert.equal(endLine+1,q.before,'prefix plan does not match entries');
+      }
+      const range = { startLine,endLine,startTurn,endTurn,...disk.head };
+      const body = {entries,range,hasMore:startTurn>0,version:version(directory,disk.stamp,q)};
+      validate(body,q,disk.cursors.get(q.before));
+      disk.cursors.set(startLine,startTurn);
+      if (q.before === undefined) {
+        disk.version = body.version;
+        if (!s4) disk.tailId = ids.at(-1);
+      }
+      deliver(req,body);
+      // Numeric reconnect: the newest single turn no longer overlaps the old disk tail.
+      const head = req.record;
+      if (s4 || !previous || startTurn < previous || !['head','validate'].includes(head.kind)) return;
+      // Optional undefined fields are absent on the wire; keep the raw trace intact.
+      const wire = p => Object.fromEntries(Object.entries(p).filter(([,v])=>v!==undefined));
+      assert.deepEqual(wire(q),head.kind === 'validate' ? {since:priorVersion,turns:1} : {turns:1});
+      assert.equal(endTurn,startTurn+1);
+      return function refill(page,expectedIds) {
+        assert.equal(requests.length,1,'expected one numeric overlap request');
+        const next = requests[0], r = next.record;
+        current(next);
+        assert.equal(opened,disk.generation,'stale numeric head generation');
+        assert.equal(r.kind,'refill');
+        assert.equal(r.after,head.seq);
+        assert.equal(r.cwd,head.cwd);
+        assert.equal(r.aborted,false);
+        const first = previous-1;
+        assert.deepEqual(wire(r.params),{turns:endTurn-first});
+        // The old tail and head cover both endpoints, but cannot attest any intervening turns.
+        if (endTurn-first>2 || expectedIds!==undefined)
+          assert.ok(Array.isArray(expectedIds),'missing overlap UUID sequence');
+        const expected = expectedIds?.slice() ?? [overlapId,ids[0]];
+        const prefix = [];
+        for (let i=first+1;i<=startTurn;i++) prefix.push(...page(i));
+        assert.equal(line(first)+prefix.length,startLine,'overlap line continuity');
+        assert.ok(overlapId,'missing overlap UUID');
+        assert.equal(prompts(prefix)[0],overlapId,'overlap UUID');
+        const expanded = {...body,entries:[...prefix,...entries],hasMore:first>0,
+          range:{...range,startLine:line(first),startTurn:first}};
+        assert.deepEqual(prompts(expanded.entries),expected,'overlap UUID sequence');
+        validate(expanded,r.params);
+        current(next);
+        disk.cursors.set(expanded.range.startLine,first);
+        requests.shift();
+        deliver(next,expanded);
+      };
+    }
+    function unchanged(req) {
+      const disk = current(req);
+      const {since,before} = req.record.params;
+      assert.ok(before === undefined && (s4 ? directoryOf(since) === directory : numeric(since)),'missing/invalid since');
+      assert.equal(since,disk.version,'unexpected cache generation');
+      deliver(req,{unchanged:true,version:since});
+    }
+    function settled() {
+      follow = undefined;
+      assert.equal(requests.length,0,`unexpected follow-up: ${JSON.stringify(log.slice(-2))}`);
+    }
+    return {id,history,requests,log,reply,unchanged,settled};
+  }
+  return {open};
+}
+module.exports = {stride,hash,directoryOf,version,crosses,validate,transport};

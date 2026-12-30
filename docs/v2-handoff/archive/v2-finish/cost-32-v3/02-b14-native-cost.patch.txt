@@ -1,0 +1,114 @@
+diff --git b/docs/hello/delegate/send-display.md a/docs/hello/delegate/send-display.md
+index 2f0a57d..f0e062f 100644
+--- b/docs/hello/delegate/send-display.md
++++ a/docs/hello/delegate/send-display.md
+@@ -24,6 +24,8 @@ paths:
+ - 委派列表、订阅、未读、追加和停止（含工具别名）只认当前创建会话；WS 找不到时回「委派不存在」。过程和系统提示先按当前会话的工具索引查归属，读取后再核对。分叉保留历史文字、费用和账本，不沿来源查委派过程。活动汇总用 ownedIndex 和实时索引标记 owned；非本会话卡片仅显示历史，不运行、不计时、不可打开或停止。会话流、分页、浮层和用量树统一要求明确归属，或有本会话任务且未被否认。汇总未到或失败时无任务的历史不运行、不计时；主轮新发出的委派可先显示标题，但任务快照到达前不进列表和进度；状态行沿用列表合并状态，已结束或否认归属的不再等待。执行前拒绝显示出错和正文，不可打开。本会话超过 50 条或续聊换号的旧卡仍能打开，停止仍需活动任务。标题执行数不含暂停和已结束，进度仍为已结束/总数。原生子代理的历史查询不变。
+ - 分叉费用：usage、subagentCosts 都按 forkOf.until 逐级取最早界限，Claude 与其他引擎在复制前均登记 fork 意图（开始时间、可选目标消息号），整份复制恢复沿用该时间；指定消息取目标前一毫秒与复制开始时间的较早者，恢复从来源重算，未保存开始时间则不继承。原生、委派、翻译均在同编号用量合并前截断。at 仅表示创建时间；旧分叉缺少有效 until 只看历史，不继承来源费用，无时间点仅计本会话。继承委派只用 toolUseId 作键；查询不写账本。
+ 
++- 原生子代理的汇总和明细共用 `nativeCostTargets`。按宿主号查段目录，核对原生文件身份后按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。来源截止不扩展到原生主请求归属。
++
+ - `updates.ts` 的 `RunUpdates` 处理进度、工具监控、文字截取、路线去重和提示存档。最后一个工具到终态时只执行一项：排空取消优先，其次压缩打断，最后追加打断。
+ 
+ delegate_send 追加的消息（steer 插话 / queue 排队 / 已结束续接）在子代理浮层以用户气泡开新轮显示，实时与刷新后一致。
+diff --git b/server/src/session/index.ts a/server/src/session/index.ts
+index e256e3c..aa7defc 100644
+--- b/server/src/session/index.ts
++++ a/server/src/session/index.ts
+@@ -1,5 +1,6 @@
+ // 会话查询只拼装读取结果。文件定位、扫描和缓存由转录层负责。
+ import fs from 'node:fs';
++import type { LocatedSession } from './types.js';
+ import type { Pins } from '../pins.js';
+ import type { Trash } from '../trash.js';
+ import { SessionActivityService, type SessionActivityDeps } from '../activity.js';
+@@ -399,6 +400,41 @@ class SessionReader {
+     return this.deps.transcripts.nativeSubagent(loc, chain, toolUseId);
+   }
+ 
++  /** 宿主号只用于查目录；从当前段向旧段、再向来源查找，先认领的代理优先。 */
++  private async nativeCostTargets(id: string, cwd: string, chain: ReadonlyMap<string, number | undefined>,
++      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession) {
++    const { transcripts, forkHead } = this.deps;
++    const targets = new Map<string, Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number]>();
++    const seen = new Set<string>();
++    const collect = async (loc: LocatedSession, native: string, until?: number) => {
++      const agents = await transcripts.collectNativeSubagents(loc, new Map([[native, until]]));
++      for (const agent of agents) if (!targets.has(agent.agentId)) targets.set(agent.agentId, agent);
++    };
++    for (const [sid, until] of chain) {
++      let sources = sid === id ? own : this.sources(sid, cwd);
++      if (!sources.length) {
++        const head = forkHead?.(sid);
++        if (!head) {
++          // 旧会话没有分段和绑定信息，仍沿用同项目目录。
++          const loc = legacy ?? await transcripts.locateSegment('native', sid, cwd);
++          if (loc && isSafeId(sid)) await collect(loc, sid, until);
++          continue;
++        }
++        sources = this.sources(sid, cwd, [head]);
++      }
++      for (let i = sources.length - 1; i >= 0; i--) {
++        const source = sources[i]!;
++        if (source.root !== 'native' || !source.id) continue;
++        const loc = await source.locate();
++        if (loc.status !== 'located' || seen.has(loc.key)) continue;
++        if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
++        seen.add(loc.key);
++        await collect({ file: loc.file, dir: path.dirname(loc.file) }, source.id, until);
++      }
++    }
++    return [...targets.values()];
++  }
++
+   /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
+   private async collectDelegateUsages(chain: ReadonlyMap<string, number | undefined>): Promise<DelegateUsageRecord[]> {
+     if (!this.deps.delegateUsages) return [];
+@@ -440,17 +476,10 @@ class SessionReader {
+       const chain = this.forkChain(id);
+       const { main, subs } = await segmentUsage(sources, async () => {
+         const nativeSubs: CachePoint[] = [];
+-        const seen = new Set<string>();
+-        for (const source of sources) {
+-          if (source.root !== 'native' || !source.id) continue;
+-          const loc = await source.locate();
+-          if (loc.status !== 'located' || seen.has(loc.key)) continue;
+-          if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
+-          seen.add(loc.key);
+-          const agents = await transcripts.collectNativeSubagents({ file: loc.file, dir: path.dirname(loc.file) }, new Map([[source.id, undefined]]));
+-          const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId }) => readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)));
+-          for (const list of lists) for (const point of list) nativeSubs.push(point);
+-        }
++        const agents = await this.nativeCostTargets(id, cwd, chain, sources);
++        const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId, until }) =>
++          readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }));
++        for (const list of lists) for (const point of list) nativeSubs.push(point);
+         return { ...segmentUsageData(id), nativeSubs, delegates: await this.collectDelegateUsages(chain), translations: this.collectTranslateUsage(chain) };
+       }, {
+         aggregatePoints, prices: () => table, pricePoints: (points, prices) => transcripts.pricePoints(points, prices),
+@@ -464,7 +493,7 @@ class SessionReader {
+ 
+     const [main, nativeTargets, delegateRecs] = await Promise.all([
+       this.deps.transcripts.mainUsage(loc.file, () => this.deps.engineUsage?.(id)),
+-      this.deps.transcripts.collectNativeSubagents(loc, chain),
++      this.nativeCostTargets(id, cwd, chain, sources, loc),
+       this.collectDelegateUsages(chain),
+     ]);
+     const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId, until }) =>
+@@ -484,12 +513,13 @@ class SessionReader {
+ 
+   /** 每个子代理的花费：原生 agent-<id>.jsonl + 委派记录 cosyee_usage，均按 forkChain 查找并按价格表计价 */
+   async subagentCosts(id: string, cwd: string, table: PriceTable): Promise<SubagentCost[]> {
+-    const loc = await this.locate(id, cwd);
+-    if (!loc) throw new HttpError(404, '会话不存在');
++    const sources = this.sources(id, cwd);
++    const loc = sources.length ? undefined : await this.locate(id, cwd);
++    if (loc === null) throw new HttpError(404, '会话不存在');
+     const chain = this.forkChain(id);
+ 
+     // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
+-    const nativeTargets = await this.deps.transcripts.collectNativeSubagents(loc, chain);
++    const nativeTargets = await this.nativeCostTargets(id, cwd, chain, sources, loc);
+     const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, until }) => {
+       let meta: Json = {};
+       try {

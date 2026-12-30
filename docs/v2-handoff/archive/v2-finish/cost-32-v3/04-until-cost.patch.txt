@@ -1,0 +1,149 @@
+diff --git b/docs/hello/accounts/index.md a/docs/hello/accounts/index.md
+index 2b9a0fe..7ea2453 100644
+--- b/docs/hello/accounts/index.md
++++ a/docs/hello/accounts/index.md
+@@ -6,6 +6,7 @@
+ - 授权、kiro.rs 手动安装和启停 → account-menu.md
+ - 看板/并发/账号管理界面登记表 kindUi → quota-panel.md
+ - 停用 → disable.md
++- 分段费用、分叉截止与归属 → ledger.md
+ - 模型 → model-map.md
+ - API、虚拟机 Kiro 列表投影与重登状态 → api-accounts.md
+ - 积分、用量账本切换 → ledger.md
+diff --git b/docs/hello/delegate/index.md a/docs/hello/delegate/index.md
+index 8919c6f..37af60e 100644
+--- b/docs/hello/delegate/index.md
++++ a/docs/hello/delegate/index.md
+@@ -1,5 +1,6 @@
+ - 按需委派/深度调研/三角色/五工具/任务表/代次/收尾与停止/排空/重启恢复/孤儿检查/执行循环/尝试/浏览器调用方/运行参数/参数校验/覆盖回退/上下文/技能/权限 → principles.md
+ - 进程池/看门狗/后端/委派协议与模型解析/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
++- 分叉原生费用截止与同号回退 → send-display.md
+ - agy 模型重载/模型发现/守卫/hook → agy.md
+ - 自动压缩/阈值/交接续接/失败 → compact.md
+ - 运行更新/工具终态/追加/steer/queue 气泡/通知投递/未读/交接收尾与汇总 → send-display.md
+diff --git b/docs/hello/delegate/send-display.md a/docs/hello/delegate/send-display.md
+index 0d55d95..e1cf0b2 100644
+--- b/docs/hello/delegate/send-display.md
++++ a/docs/hello/delegate/send-display.md
+@@ -19,7 +19,7 @@ paths:
+ 
+ ## 概要
+ 
+-- 原生子代理的汇总和明细共用 `nativeCostTargets`。按宿主号查段目录，核对原生文件身份后按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。来源截止不扩展到原生主请求归属。
++- 原生子代理的汇总和明细共用 `nativeCostTargets`。按宿主号查段目录，核对原生文件身份后按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。本会话同号文件保留优先权（含无时间点和空明细）；祖先须在链上最早截止以内（含相等）有有效用量点才认领，全部迟到或缺时间则继续查下一候选。明细只读命中目录的元数据，计价复用已筛选的点。来源截止不扩展到原生主请求归属。
+ 
+ - `updates.ts` 的 `RunUpdates` 处理进度、工具监控、文字截取、路线去重和提示存档。最后一个工具到终态时只执行一项：排空取消优先，其次压缩打断，最后追加打断。
+ 
+diff --git b/server/src/session/index.ts a/server/src/session/index.ts
+index 73b0dd6..cb53987 100644
+--- b/server/src/session/index.ts
++++ a/server/src/session/index.ts
+@@ -392,15 +392,20 @@ class SessionReader {
+     return this.deps.transcripts.nativeSubagent(loc, chain, toolUseId);
+   }
+ 
+-  /** 宿主号只用于查目录；从当前段向旧段、再向来源查找，先认领的代理优先。 */
++  /** 宿主号只用于查目录；从当前段向旧段、再向来源查找，同号按截止后的有效点认领。 */
+   private async nativeCostTargets(id: string, cwd: string, chain: ReadonlyMap<string, number | undefined>,
+-      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession) {
++      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession, tolerateReadError = false) {
+     const { transcripts, forkHead } = this.deps;
+-    const targets = new Map<string, Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number]>();
++    type Target = Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number];
++    const targets = new Map<string, Target[]>();
+     const seen = new Set<string>();
+     const collect = async (loc: LocatedSession, native: string, until?: number) => {
+       const agents = await transcripts.collectNativeSubagents(loc, new Map([[native, until]]));
+-      for (const agent of agents) if (!targets.has(agent.agentId)) targets.set(agent.agentId, agent);
++      for (const agent of agents) {
++        const candidates = targets.get(agent.agentId);
++        if (!candidates) targets.set(agent.agentId, [agent]);
++        else if (candidates[0]!.until !== undefined) candidates.push(agent);
++      }
+     };
+     for (const [sid, until] of chain) {
+       let sources = sid === id ? own : this.sources(sid, cwd);
+@@ -424,7 +429,16 @@ class SessionReader {
+         await collect({ file: loc.file, dir: path.dirname(loc.file) }, source.id, until);
+       }
+     }
+-    return [...targets.values()];
++    // 不同代理限并发，同号只读到首个有效来源。当前会话保留无时间点和空明细。
++    const selected = await mapLimit([...targets.values()], CONCURRENCY, async candidates => {
++      for (const { subDir, agentId, until } of candidates) {
++        const read = readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until });
++        const points = await (tolerateReadError ? read.catch(() => [] as CachePoint[]) : read);
++        if (until === undefined || points.length) return { subDir, agentId, points };
++      }
++      return undefined;
++    });
++    return selected.filter((target): target is NonNullable<typeof target> => target !== undefined);
+   }
+ 
+   /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
+@@ -469,9 +483,7 @@ class SessionReader {
+       const { main, subs } = await segmentUsage(sources, async () => {
+         const nativeSubs: CachePoint[] = [];
+         const agents = await this.nativeCostTargets(id, cwd, chain, sources);
+-        const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId, until }) =>
+-          readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }));
+-        for (const list of lists) for (const point of list) nativeSubs.push(point);
++        for (const { points } of agents) for (const point of points) nativeSubs.push(point);
+         return { ...segmentUsageData(id), nativeSubs, delegates: await this.collectDelegateUsages(chain), translations: this.collectTranslateUsage(chain) };
+       }, {
+         aggregatePoints, prices: () => table, pricePoints: (points, prices) => transcripts.pricePoints(points, prices),
+@@ -485,14 +497,11 @@ class SessionReader {
+ 
+     const [main, nativeTargets, delegateRecs] = await Promise.all([
+       this.deps.transcripts.mainUsage(loc.file, () => this.deps.engineUsage?.(id)),
+-      this.nativeCostTargets(id, cwd, chain, sources, loc),
++      this.nativeCostTargets(id, cwd, chain, sources, loc, true),
+       this.collectDelegateUsages(chain),
+     ]);
+-    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId, until }) =>
+-      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }).catch(() => [] as CachePoint[]),
+-    );
+     const subPoints: CachePoint[] = [];
+-    for (const pts of nativePointLists) subPoints.push(...pts);
++    for (const { points } of nativeTargets) for (const point of points) subPoints.push(point);
+     for (const rec of delegateRecs) subPoints.push(...rec.points);
+     subPoints.push(...this.collectTranslateUsage(chain));
+ 
+@@ -512,12 +521,12 @@ class SessionReader {
+ 
+     // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
+     const nativeTargets = await this.nativeCostTargets(id, cwd, chain, sources, loc);
+-    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, until }) => {
++    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, points }) => {
+       let meta: Json = {};
+       try {
+         meta = JSON.parse(await fs.promises.readFile(path.join(subDir, `agent-${agentId}.meta.json`), 'utf8')) as Json;
+       } catch { /* 没有 meta（老会话）或坏文件 */ }
+-      return this.deps.transcripts.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table, until);
++      return this.deps.transcripts.costOfAgent(points, agentId, meta, table);
+     });
+ 
+     // 2) 委派子代理（~/.cosyee/delegates/<sid>/<toolUseId>.jsonl 里的 cosyee_usage），沿分支链去重
+@@ -559,7 +568,7 @@ class SessionReader {
+       });
+     }
+ 
+-    return [...nativeCosts.filter((c, i) => nativeTargets[i]!.until === undefined || c.points?.length), ...delegateCosts, ...translateCosts];
++    return [...nativeCosts, ...delegateCosts, ...translateCosts];
+   }
+ 
+ }
+diff --git b/server/src/session/transcripts.ts a/server/src/session/transcripts.ts
+index 8799cc0..a546443 100644
+--- b/server/src/session/transcripts.ts
++++ a/server/src/session/transcripts.ts
+@@ -1508,8 +1508,7 @@ export class Transcripts {
+     return { cost, uncached, unpriced, models: [...models].sort(), credits: Math.round(credits * 1e4) / 1e4, creditPoints };
+   }
+ 
+-  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable, until?: number): Promise<SubagentCost> {
+-    const points = await readJsonlPoints(file, { until });
++  costOfAgent(points: CachePoint[], agentId: string, meta: Json, table: PriceTable): SubagentCost {
+     const { cost, uncached, unpriced, models } = this.pricePoints(points, table);
+     return {
+       agentId,

@@ -1,0 +1,17 @@
+#71 A6 draft1 — 离线纯容量比较，非产品接线、非放行、非最终签署。
+#1/#2 隔离约束；#75 Pi 七修前置已解除。仅在独立副本目标不存在时单次应用 01-a6-fork-capacity.patch，无其他补丁依赖。
+唯一新增 server/src/engine/adapters/pi/forkCapacity.ts；不改 driver、extension、普通 fork、A5、#19 身份或文档。#19B3 仍锁定。
+SHA-256 (LF):
+01-a6-fork-capacity.patch  a7a0eca4c0f420c48095a90060ff8f29005f677668925f4eaea53e9ae6b9d5c5
+server/src/engine/adapters/pi/forkCapacity.ts  e86904eb4a997c178f6637f867264c30baeef57c5e6692b7435cef69867efb86
+check.cjs  bae70ac4770e0c77bf12eb3e669e468bfe4d1fb46d5dcb7e6eddae9ef483d3a8
+Node 24.22.3: node F:/cosyee-arch-work/tools/v2-finish/contract7-a6-capacity-draft1/check.cjs
+内存校验单文件补丁结构、剥类型执行 1719 例；不做全根类型检查、真实 RPC 或服务验证。另在空白独立 Git 库验证 apply --check 和应用后源码摘要。
+
+待接线契约（需另审）：由可信生命周期持有者每次新分叉 epoch、每个 RPC 实例分别新建独立 Symbol()，不得用模型 generation、全局符号、固定常量或序列化 ID。仅同进程比较，跨 RPC 由宿主保存原始绑定，不把 symbol 发给 Pi。modelKey 须是完整且规范的模型身份（含 provider）。
+source 为实际来源，watermark 保留实测时绑定与窗口，不能用当前身份补盖旧水位。两侧 current 必须在比较时核实（失效、过期或不确定不得标 true）；纯函数不读时钟，不能自行证明上游声明真实。缺证、估算、非正安全整数或不匹配均 unknown。fits 也不是授权，unknown 的处置留待接线决策。
+Hub driver.ts:438–461 的模型代次不是分叉 epoch，560–595 普通 fork 不证明隔离。A5:364–379 仅在实际 handle.send(tail, bridge) 前有最终新增文本；须先证明 Pi 隔离句柄及证据有效期，再在发送前对未改写的最终文本比较，不得提前用原始请求代替。
+
+待合入知识（后续接线时同步，不在本单文件补丁中）：
+叶子 docs/hello/engine/pi.md：Pi 隔离分叉容量仅接受同有效 epoch、同模型和同 RPC 实例的实测水位。按最终新增文本 Unicode 码点计数，usedTokens + ceil(ASCII/4 + 非ASCII*1.2) + 4096 严格大于 window 为 exceeded，相等为 fits；证据不足为 unknown。三态不授予发送权限。
+索引 docs/hello/engine/index.md：在 pi.md 条目追加“隔离分叉容量、实测水位、epoch 与 RPC 实例、4096 预留、unknown”。

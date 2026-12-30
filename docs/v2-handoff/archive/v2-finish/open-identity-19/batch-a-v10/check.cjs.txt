@@ -1,0 +1,498 @@
+'use strict';
+const fs=require('node:fs'), path=require('node:path'), assert=require('node:assert/strict');
+const {spawnSync}=require('node:child_process'), {registerHooks}=require('node:module');
+const {pathToFileURL,fileURLToPath}=require('node:url');
+const base='F:/cosyee-arch-wt/cosyee-b14-v2', hub='F:/cosyee-arch-wt/cosyee-hub-v2';
+const step='F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v7/step1-from-hub.patch';
+const step6=step.replace('hub-v7','hub-v6'), old=path.resolve(__dirname,'../batch-a-v9');
+const b6='F:/cosyee-arch-wt/cosyee-b6-entry',opaque='/server/src/notes/prompts.ts';
+const hash=x=>require('node:crypto').createHash('sha256').update(x).digest('hex');
+const prefix='F:/cosyee-arch-tmp/cosyee-19av10-', work=fs.mkdtempSync(prefix);
+function digest(root){const h=require('node:crypto').createHash('sha256');let n=0;
+ function visit(dir){for(const e of fs.readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
+  const p=path.join(dir,e.name);h.update(JSON.stringify(path.relative(root,p)));
+  if(e.isDirectory())visit(p);else if(e.isFile()){n++;if(p.endsWith('\\server\\src\\notes\\prompts.ts')){const s=fs.lstatSync(p,{bigint:true});h.update(`${s.size}:${s.mtimeNs}:${s.ctimeNs}`)}else h.update(hash(fs.readFileSync(p)))}else if(e.isSymbolicLink())h.update(fs.readlinkSync(p));
+ }}visit(root);return n+':'+h.digest('hex')}
+const sealed=[];
+const deps=process.argv[2]||'F:/Cosyee-engine-next';
+const patches=['01-a1-evidence-contract.patch','02-a2-account-authority.patch'].map(p=>path.join(__dirname,p));
+const files=patches.flatMap(p=>[...fs.readFileSync(p,'utf8').matchAll(/^diff --git a\/(\S+) b\/\1$/gm)].map(m=>m[1]));
+const run=(cwd,cmd,args)=>{const r=spawnSync(cmd,args,{cwd,encoding:'utf8',maxBuffer:1e7});assert.equal(r.status,0,String(r.error||r.stderr+r.stdout));return r.stderr+r.stdout};
+const git=(dir,...args)=>run(dir,'git',['-c','core.autocrlf=false',...args]);
+function copy(root,dir,pre){
+ function mirror(src,dst){fs.mkdirSync(dst);for(const name of fs.readdirSync(src)){
+  if(['.git','node_modules'].includes(name))continue;
+  const p=src+'/'+name,s=fs.lstatSync(p),q=dst+'/'+name;
+  if(s.isDirectory())mirror(p,q);else if(s.isFile())fs.copyFileSync(p,q);
+ }}mirror(root,dir);
+ assert(fs.statSync(dir+'/spike').isDirectory());
+ git(dir,'init','-q');
+ if(pre)for(const flags of [['--check'],[]])assert.doesNotMatch(git(dir,'apply','--verbose','--whitespace=error',...flags,'--exclude='+opaque.slice(1),pre),/offset|fuzz/i);
+ if(pre)fs.copyFileSync(b6+opaque,dir+opaque);
+ git(dir,'add','--',...files.filter(f=>fs.existsSync(dir+'/'+f)));
+}
+function links(dir,remove){let n=0;for(const e of fs.readdirSync(dir)){const p=dir+'/'+e,s=fs.lstatSync(p);if(s.isSymbolicLink()){if(remove)fs.unlinkSync(p);n++}else if(s.isDirectory())n+=links(p,remove)}return n}
+function mount(dir){
+  for(const pkg of ['', 'server/', 'shared/']){
+    const src=deps+'/'+pkg+'node_modules',dst=dir+'/'+pkg+'node_modules';if(!fs.existsSync(src))continue;
+    function packages(from,to){fs.mkdirSync(to,{recursive:true});for(const name of fs.readdirSync(from)){
+      if(name.startsWith('.')||name==='@cosyee')continue;
+      const p=from+'/'+name;if(!fs.lstatSync(p).isDirectory())continue;
+      if(name.startsWith('@'))packages(p,to+'/'+name);else fs.symlinkSync(path.resolve(p),to+'/'+name,'junction');
+    }}packages(src,dst);
+  }
+  for(const pkg of ['', 'server/']){
+    const scope=dir+'/'+pkg+'node_modules/@cosyee';fs.mkdirSync(scope,{recursive:true});fs.symlinkSync(path.resolve(dir+'/shared'),scope+'/shared','junction');
+    assert.equal(fs.realpathSync(scope+'/shared/src'),fs.realpathSync(dir+'/shared/src'));
+  }
+}
+let net;
+function apply(dir,exact){for(const file of patches){
+  const p=exact?file:path.join(__dirname,'hub-step1',path.basename(file));
+  const expected=files.filter(f=>file===patches[0]?f.startsWith('engine-host/')||f.startsWith('server/src/engine/'):f.includes('/accounts/'));
+  assert.deepEqual(git(dir,'apply','--numstat',p).trim().split('\n').map(l=>l.split('\t')[2]).sort(),expected.sort());
+  assert.doesNotMatch(git(dir,'apply','--verbose','--check','--whitespace=error',p),/offset|fuzz/i);
+  const msg=git(dir,'apply','--verbose','--whitespace=error',p);assert.doesNotMatch(msg,/offset|fuzz/i);
+  console.log(path.basename(dir),path.basename(p),'clean offsets:',(msg.match(/offset/gi)||[]).length);
+}git(dir,'add','-N','--',...files);assert.equal(git(dir,'diff','--check'),'');
+ assert.deepEqual(git(dir,'diff','--name-only').trim().split('\n').sort(),[...files].sort());
+ // Step-1 backfills declarations already present on B14. Verify both final contracts.
+ const contract=fs.readFileSync(dir+'/server/src/engine/contract.ts','utf8').split(/\r?\n/);
+ const common=['  /** 仅用于同号分段后的新建，绝不是续接编号。 */','  newNativeId?: string;',
+  '/** 仅记录启动配置完成后独立查询的结果；缺项为未知，不能用请求、目录或 settings 回显补齐。 */','  readonly startReadback?: StartReadback;'];
+ for(const line of common)assert(contract.includes(line),line);
+ const blob=git(dir,'hash-object','server/src/engine/contract.ts').trim();assert(blob.startsWith(exact?'692a72e':'398b07a'));
+ const diff=git(dir,'diff','-U0').split('\n');
+ assert(diff.includes('+- 可撤销授权/租约信号/主体核验 → account-snapshot.md'));
+ const changes=diff.filter(l=>/^diff --git |^\+./.test(l)&&!common.includes(l.slice(1)))
+  .map(l=>l.replace('type GuestInstall, type DriverAccount, type DriverContext','type GuestInstall, type DriverContext'));
+ if(exact)net=changes;else assert.deepEqual(changes,net);
+ console.log('diff --check PASS, 10 files',exact?'':'net changes identical');}
+let ts;
+function strict(dir,pkg){const cfg=dir+'/'+pkg+'/tsconfig.json';const read=ts.readConfigFile(cfg,ts.sys.readFile);assert(!read.error);
+ const parsed=ts.parseJsonConfigFileContent(read.config,ts.sys,path.dirname(cfg),{strict:true,noEmit:true},cfg);
+ assert(parsed.options.strict&&parsed.options.noEmit);if(pkg==='server')assert(parsed.fileNames.some(p=>p.endsWith('/engine-host/host.ts')));
+ const hosts=parsed.fileNames.filter(p=>p.includes('/engine-host/'));assert.equal(hosts.length,9);console.log('engine-host roots',hosts.length);
+ const program=ts.createProgram(parsed.fileNames,parsed.options);
+ assert.equal(parsed.fileNames.length,path.basename(dir)==='b14'?1828:1955);assert(program.getSourceFile(dir+'/server/src/notes/prompts.ts'));
+ const resolved=ts.resolveModuleName('@cosyee/shared',dir+'/server/src/engine/contract.ts',parsed.options,ts.sys).resolvedModule;
+ assert.equal(fs.realpathSync(resolved.resolvedFileName),fs.realpathSync(dir+'/shared/src/index.ts'));
+ assert(program.getSourceFile(dir+'/shared/src/index.ts'));
+ const ds=parsed.errors;
+ assert.equal(run(dir,process.execPath,['--max-old-space-size=8192',dir+'/node_modules/typescript/bin/tsc','--project',cfg,'--strict','--noEmit','--pretty','false']),'');
+ console.log('full server roots',parsed.fileNames.length,'engine-host + snapshot shared/src/index.ts');
+ console.log(path.basename(dir),pkg,'strict/noEmit',ds.length);if(ds.length)console.error(ts.formatDiagnostics(ds.slice(0,10),{getCanonicalFileName:f=>f,getCurrentDirectory:()=>dir,getNewLine:()=>'\n'}));return ds.length;
+}
+const load=(dir,p)=>import(pathToFileURL(dir+'/'+p).href);
+const tag='p1:'+'a'.repeat(64),other='p1:'+'b'.repeat(64);
+async function piSession(dir){
+ const {PiSession}=await load(dir,'server/src/engine/adapters/pi/driver.ts');
+ assert.equal(Object.getPrototypeOf(PiSession.prototype).constructor.name,'Session');
+ return new PiSession({platform:'win32'}, {}, {sessionId:'test',spec:{policy:{interactive:true}},resources:{tools:{},cosyeeTools:[],skills:[]}},()=>{},dir);
+}
+async function evidence(dir){
+ const {bindDriver}=await load(dir,'engine-host/host.ts'), {connectSandbox}=await load(dir,'server/src/engine/runtime/sandbox.ts');
+ const {RuntimePlacement}=await load(dir,'server/src/engine/runtime/placement.ts'),{startEvidence,startProof}=await load(dir,'server/src/engine/contract.ts');
+ const spec={account:{accountId:'route'},sessionId:'host',newNativeId:'uuid',model:'request',spec:{},resources:{skills:[]}};
+ const version=require('node:crypto').randomUUID();
+ for(const effort of [undefined,'default','medium','high']){const result=startEvidence({...spec,effort},{});assert.equal(result.requested.effort,effort??'default');assert.equal(result.observed.effort,'unknown');assert.equal(result.observed.model,'unknown')}
+ const live={context(){assert.equal(this,live);return 42},native:{id:'uuid'},startReadback:{source:'rpc',model:'actual',effort:'high'},startObservation:{authorizationVersion:{source:'account-grant',value:version},nativeSessionId:{source:'native-response',value:'real'},engineVersion:{component:'engine',source:'handshake',version:'1.2'},sdkDiagnostic:{component:'sdk',source:'loaded-extension',version:'2.3'},accountPrincipal:{source:'instance',value:tag,private:'SECRET'}},close:async()=>{}};
+ let current=live;
+ const noop=()=>{},driver={async start(){assert.equal(this,driver);return Object.freeze(current)},probe:noop,models:noop,inventory:noop,release:noop,dispose:noop};
+ const handlers=new Map(),json=x=>JSON.parse(JSON.stringify(x));let corrupt=false;
+ const link={state:'open',handle(k,f){handlers.set(k,f);return noop},onState:()=>noop,on:()=>noop,emit:noop,async call(k,data,o){if(k==='driver.init'||k==='driver.dispose')return;const v=await handlers.get(k)(json(data),o);if(k!=='driver.start')return v;
+ assert(!JSON.stringify(v).includes('SECRET'));const wire=json(v);if(corrupt){wire.startObservation.authorizationVersion.source='route';wire.startObservation.engineVersion.component='sdk';wire.startReadback.effort='default';wire.startObservation.nativeSessionId.value='uuid';wire.startObservation.accountPrincipal.value='route'}return wire}};
+ await bindDriver(link,driver);const remote=await connectSandbox(link,{}, {}, {},{acquire:async()=>({release:noop})});
+ const placement=new RuntimePlacement({workRoot:dir,route:{routeOf:()=>({place:'host'})}},()=>({site:async()=>({}),createDriver:async()=>driver}),()=>({}));
+ const local=await placement.create({accountId:'route'},{mode:'host'});
+ try{const {start}=local.driver;assert.equal(local.driver.inspect,undefined);const l=await start(spec,noop),r=await remote.driver.start(spec,noop);
+ assert.equal(await r.context(),42);
+ const {context}=l;assert.equal(context,l.context);assert.equal(context(),42);assert.equal(l.fork,undefined);assert(!('fork' in l));assert.equal(l.startObservation.authorizationVersion.value,version);
+ assert(Object.isFrozen(l.startReadback)&&Object.isFrozen(l.startObservation)&&Object.isFrozen(l.startObservation.authorizationVersion));
+ Object.defineProperty(l,'startReadback',{get(){throw Error('must read bound proof')}});
+ const a=startEvidence(spec,l),b=startEvidence(spec,r);assert.deepEqual(a,b);assert.equal(a.requested.effort,'default');assert.equal(a.observed.model,'actual');assert.equal(a.observed.effort,'high');assert.equal(a.observed.accountPrincipal.value,tag);assert.equal(a.observed.nativeSessionId.value,'real');assert.equal(a.observed.engineVersion.version,'1.2');assert.equal(a.observed.sdkDiagnostic.version,'2.3');
+ corrupt=true;const bad=await remote.driver.start(spec,noop);for(const k of ['effort','accountPrincipal','nativeSessionId','engineVersion','authorizationVersion'])assert.equal(bad.startObservation[k],'unknown');
+ for(const value of ['','  ','default','medium',null,42])assert.equal(startProof(spec,{startReadback:{source:'rpc',model:' ',effort:value}}).startObservation.effort,'unknown');
+ assert(Object.values(startEvidence(spec,{native:{id:'uuid'}}).observed).every(v=>v==='unknown'));
+ assert.equal(startProof(spec,{startReadback:{source:'rpc',model:null,effort:'medium',effortSource:'instance'}}).startObservation.effort,'medium');
+ for(const value of [null,'',42,'route',tag,version+'x'])assert.equal(startProof(spec,{startObservation:{authorizationVersion:{source:'account-grant',value}}}).startObservation.authorizationVersion,'unknown');
+ for(const source of ['fake','settings',null]){const o=startProof(spec,{startReadback:{source,model:'x',effort:'high'},startObservation:{accountPrincipal:{source,value:tag},nativeSessionId:{source,value:'real'}}}).startObservation;assert(Object.values(o).every(v=>v==='unknown'));assert.equal(startProof(spec,{startReadback:{source:'rpc',effort:'high',effortSource:source}}).startObservation.effort,'unknown')}
+ await l.close();await r.close();await bad.close();console.log('A1 local / guest JSON / inbound tampering / unknown / defaults PASS');
+ corrupt=false;current=await piSession(dir);current.startReadback=live.startReadback;current.close=async()=>{};
+ for(const driver of [local.driver,remote.driver]){const session=await driver.start(spec,noop);const o=startEvidence(spec,session).observed;assert.equal(o.model,'actual');assert.equal(o.effort,'high');await session.close()}
+ console.log('v5 P1-2 PiSession local facade + guest JSON PASS');
+ const {spawnRpc}=await load(dir,'server/src/engine/adapters/acp/rpc.ts');
+ const {ChildProcess}=require('node:child_process'),{PassThrough}=require('node:stream');
+ for(const mode of ['control','rpc','models64','both']){
+  const pi=await piSession(dir);pi.startReadback={...live.startReadback};
+  const child=new ChildProcess(),streams=['stdin','stdout','stderr'].map(k=>child[k]=new PassThrough());
+  const {promise:exited,resolve:exit}=Promise.withResolvers();let stops=0;
+  const proc={child,pid:0,exited,stop:async()=>{stops++;exit({code:0,signal:null})}};
+  assert.equal(child.pid,undefined);assert(Object.getOwnPropertySymbols(child).length);assert(streams.every(s=>Object.getOwnPropertySymbols(s).length));
+  const rpc=spawnRpc({spawn:()=>proc},{command:'fixture'},[],dir,{},true);
+  try{
+   if(mode==='rpc'||mode==='both')pi.rpc=rpc;
+   if(mode==='models64'||mode==='both'){
+    pi.models=Array.from({length:64},(_,i)=>({id:'provider/model-'+i,label:'Model '+i,efforts:['high']}));assert.equal(Reflect.ownKeys(pi.models).length,65);
+   }
+   driver.start=async()=>pi;
+   const proof=startProof(spec,pi),session=await local.driver.start(spec,noop);
+   const sources=[pi.startReadback.source,proof.startReadback.source,session.startReadback.source];
+   console.log('v10 PiSession',mode,'raw/proof/facade='+sources.join('/'),'pid=undefined');
+   assert.deepEqual(sources,['rpc','rpc','rpc']);
+   for(const obj of [pi,session]){assert.deepEqual(startProof(spec,obj).startReadback,live.startReadback);assert.equal(startEvidence(spec,obj).observed.model,'actual');assert.equal(startEvidence(spec,obj).observed.effort,'high')}
+   if(mode==='both'){
+    const denied=x=>assert(Object.values(startProof(spec,x).startObservation).every(v=>v==='unknown'));
+    const bad={deep:{[Symbol('extra')]:1}};
+    for(const key of ['rpc','models','extra']){const prior=pi[key];pi[key]=bad;denied(pi);pi[key]=prior;denied({...live,[key]:bad})}
+    delete pi.extra;denied({...live,models:pi.models});denied({...live,rpc});
+    for(const x of [pi,pi.startReadback]){const sym=Symbol('extra');Object.defineProperty(x,sym,{value:1,configurable:true});denied(pi);delete x[sym]}
+    pi.startReadback.extra={models:pi.models};denied(pi);pi.startReadback.extra={rpc};denied(pi);delete pi.startReadback.extra;
+    assert.equal(startProof(spec,pi).startReadback.source,'rpc');console.log('v10 runtime lookalikes, carrier and evidence anomalies unknown PASS');
+   }
+  }finally{await rpc.stop();assert.equal(stops,1);assert.equal(child.listenerCount('error'),0);for(const s of streams){assert.equal(s.listenerCount('data'),0);s.destroy()}assert.equal(child.pid,undefined)}
+ }
+ let hits=0;
+ for(const asyncResult of [true,false]){
+  // Prepare a fulfilled native promise before installing traps: isolate the placement boundary.
+  const handler={},raw=new Proxy({...live},handler),pending=asyncResult?Promise.resolve(raw):raw;
+  for(const trap of Object.getOwnPropertyNames(Reflect))handler[trap]=()=>{hits++;throw Error(trap)};
+  driver.start=()=>pending;
+  const result=local.driver.start(spec,noop);assert(result instanceof Promise);const s=await result;
+  assert.equal(s.then,undefined);assert.equal(s.native,null);assert(!('context' in s));await assert.rejects(s.close(),/会话不可用/);
+  assert(Object.values(startEvidence(spec,s).observed).every(v=>v==='unknown'));assert.equal(hits,0);
+ }
+ const plain={...live,context(){assert.equal(this,plain);return 42}},ready=Promise.resolve(plain);Object.defineProperty(plain,'then',{get(){hits++;throw Error('then')}});
+ const fail=()=>{hits++;throw Error('unexpected callback')};
+ const traps=Object.fromEntries(Object.getOwnPropertyNames(Reflect).map(k=>[k,fail]));
+ const reject=async value=>{
+  driver.start=()=>value;const s=await local.driver.start(spec,noop);
+  assert.equal(s.then,undefined);assert.equal(s.native,null);assert(Object.values(startEvidence(spec,s).observed).every(v=>v==='unknown'));
+  for(const method of ['prompt','interrupt','close'])await assert.rejects(s[method](),/会话不可用/);
+  assert.equal(hits,0);
+ };
+ await reject(ready);await reject(plain);await reject(Object.assign(new Date(),live));await reject(Object.assign(new Map(),live));await reject({...live,then:fail});await reject(Object.assign(Object.create({then:fail}),live));
+ for(const prop of ['constructor','then'])for(const d of [{get:fail},{value:fail}])await reject(Object.defineProperty(Promise.resolve(live),prop,d));
+ for(const asyncResult of [true,false]){
+  const proto={},item=Object.assign(Object.create(proto),live),value=asyncResult?Promise.resolve(item):item;
+  Object.setPrototypeOf(proto,new Proxy({},traps));await reject(value);
+  for(const key of ['prompt','interrupt','close','context','configure','inventory','reply','fork'])for(const inherited of [true,false]){
+   const obj={...live};delete obj[key];const holder=inherited?{}:obj;if(inherited)Object.setPrototypeOf(obj,holder);
+   const candidate=asyncResult?Promise.resolve(obj):obj;Object.defineProperty(holder,key,{value:new Proxy(noop,traps)});await reject(candidate);
+   await reject(Object.defineProperty({...live},key,{get:fail}));
+  }
+ }
+ const good={...live,context(){return 42}};driver.start=()=>good;const s=await local.driver.start(spec,noop);assert.equal(s.context(),42);
+ good.context=new Proxy(noop,traps);assert.equal(s.context,undefined);assert(!('context' in s));assert.equal(hits,0);
+ console.log('v9 RuntimePlacement sync/Promise, thenable, constructor, prototype, method: 13 traps/getters/calls=0; rejected proof unknown PASS');
+ }finally{await local.dispose();await remote.driver.dispose()}
+}
+async function authority(dir){const {AccountAuthorizationAuthority:A}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ const target={engine:'pi',accountId:'one'},row=id=>({family:'pi',id,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:4}}});
+ for(const kind of ['sameSignalReplacement','mutatedSignal','liveCollision','providerLoss','subjectConflict','nullPrincipal','loginTime','revokeState','logout','revoke','abort','remove','disabled','missing','refresh','ambiguous','merge','conflict','rotate','duplicate','error','expiry','generation','shutdown']){
+  const rows=new Map(['one','two'].map(id=>[id,row(id)])),providers=new Map(),a=new A(k=>rows.get(k.id),t=>providers.get(t.accountId)),r=rows.get('one'),ctrl=new AbortController();let state={status:'active',principal:tag};
+  const source={...target,signal:ctrl.signal,current:()=>state};assert(!a.issue(target).authorized);assert(!a.register(source));providers.set('one',source);assert(!a.register({...source}));assert(a.register(source));const lease=a.issue(target);assert.equal(lease.proof,'account-lease-only');const check={...target,authorizationVersion:lease.authorizationVersion};
+  for(const authorizationVersion of [undefined,'',' ',null,'1'])assert(!a.verify({...check,authorizationVersion}).authorized);
+  assert(!a.verify({...check,engine:'codex'}).authorized);assert(!a.verify({...check,accountId:'two'}).authorized);
+  assert.equal(a.verify({...check,expectedPrincipal:'unknown'}).proof,'account-lease-only');assert.equal(a.verify({...check,expectedPrincipal:tag}).proof,'principal-verified');
+  assert.equal(a.verify(check).signal,lease.signal);assert.notEqual(lease.signal,ctrl.signal);assert(!lease.signal.aborted);let aborts=0;lease.signal.addEventListener('abort',()=>aborts++,{once:true});
+  const replace=next=>{providers.set(next.accountId,next);return a.register(next)};
+  assert.match(check.authorizationVersion,/^[a-f0-9-]{36}$/);assert(!check.authorizationVersion.includes(tag));
+  switch(kind){case 'sameSignalReplacement':providers.set('one',{...source});break;case 'mutatedSignal':source.signal=new AbortController().signal;break;case 'liveCollision':{const second={...target,accountId:'two'};assert(replace({...second,signal:new AbortController().signal,current:()=>({status:'active',principal:other})}));assert(a.issue(second).authorized);state.principal=other;assert(!a.issue(target).authorized);assert(!a.issue(second).authorized);break}
+   case 'providerLoss':providers.clear();break;case 'subjectConflict':assert(!replace({...source,signal:new AbortController().signal,current:()=>({status:'active',principal:other})}));break;
+   case 'nullPrincipal':state.principal=null;assert(!replace({...source,signal:new AbortController().signal}));break;case 'loginTime':r.observation.login.lastLoginAt++;break;case 'revokeState':state.status='revoked';break;
+   case 'logout':r.observation.login.status='loggedOut';a.committed([r],[r]);r.observation.login.status='loggedIn';break;
+   case 'abort':ctrl.abort();break;case 'revoke':a.revoke(target);break;case 'remove':r.removedAt=1;break;case 'disabled':r.disabled=true;break;case 'missing':rows.delete('one');break;
+   case 'refresh':state.principal=other;break;case 'ambiguous':state.status='ambiguous';break;case 'expiry':r.observation.login.expiresAt=1;break;
+   case 'merge':{const from=rows.get('two');from.movedTo='one';a.committed([from,r],[from,r]);break}
+   case 'conflict':assert(!a.verify({...check,expectedPrincipal:other}).authorized);break;
+   case 'rotate':assert(replace({...source,signal:new AbortController().signal}));assert.notEqual(a.issue(target).authorizationVersion,check.authorizationVersion);break;
+   case 'duplicate':assert(!replace({...source,accountId:'two',signal:new AbortController().signal}));break;
+   case 'error':state=null;break;case 'generation':r.generation++;break;case 'shutdown':a.clear();break;
+  }
+  if(['logout','abort','revoke','merge','rotate','duplicate','shutdown','conflict','liveCollision'].includes(kind))assert(lease.signal.aborted,kind);
+  assert(!a.verify(check).authorized,kind);assert(lease.signal.aborted,kind);
+  if(['rotate','mutatedSignal','revokeState','abort','shutdown'].includes(kind))assert.equal(require('node:events').getEventListeners(ctrl.signal,'abort').length,0,kind);
+  assert.equal(aborts,1);if(kind==='mutatedSignal'){assert(!a.issue(target).authorized);assert(!a.register({...source,signal:ctrl.signal}));assert(a.register(source));assert(!a.verify(check).authorized)}else if(kind!=='rotate'){providers.set('one',source);assert(!a.register(source));assert(!a.issue(target).authorized)}a.clear();assert.equal(require('node:events').getEventListeners(ctrl.signal,'abort').length,0);console.log('A2',kind,'old invalid + aborted PASS');
+ }
+}
+async function adversarial(dir){
+ const {startProof}=await load(dir,'server/src/engine/contract.ts');
+ const {AccountAuthorizationAuthority}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ const observe=live=>startProof({sessionId:'host',account:{accountId:'route'}},live).startObservation;
+ const unknown=live=>assert(Object.values(observe(live)).every(v=>v==='unknown'));
+ const rpc={source:'rpc',model:'real',effort:'medium',effortSource:'instance'};
+ const fields={nativeSessionId:{source:'native-response',value:'native'},engineVersion:{source:'handshake',component:'engine',version:'1'},sdkDiagnostic:{source:'loaded-extension',component:'sdk',version:'2'},accountPrincipal:{source:'instance',value:tag},authorizationVersion:{source:'account-grant',value:require('node:crypto').randomUUID()}};
+ const live={startReadback:rpc,startObservation:fields};
+ unknown(Object.create(live));unknown({startReadback:Object.create(rpc),startObservation:Object.create(fields)});
+ unknown({startReadback:Object.assign([],rpc),startObservation:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,Object.create(v)]))});
+ console.log('P1-2 inherited/array PASS');
+ const expected={...fields,model:'real',effort:'medium'};
+ const tree=(obj,wrap)=>wrap(Object.fromEntries(Object.entries(obj).map(([k,v])=>[k,typeof v==='object'?tree(v,wrap):v])));
+ assert.deepEqual(observe(live),expected);
+ assert.deepEqual(observe(tree(live,x=>Object.assign(Object.create(null),x))),expected);
+ class Custom {source='native-response';value='native'}
+ const native=n=>({startObservation:{nativeSessionId:n}});
+ unknown(native(new Custom()));
+ for(const wrap of [x=>Object.assign(new Custom(),x),x=>Object.assign(Object.create({custom:true}),x)]){
+  assert.deepEqual(observe(wrap(live)),expected);unknown({startReadback:wrap(rpc),startObservation:wrap(fields)});
+  for(const [k,v] of Object.entries(fields))unknown({startObservation:{[k]:wrap(v)}});
+ }
+ console.log('P1-2 plain/null prototype accepted, class/custom payload rejected PASS');
+ const pi=await piSession(dir);
+ pi.startReadback=rpc;assert.equal(observe(pi).model,'real');assert.equal(observe(pi).effort,'medium');
+ assert.equal(observe(rpc).model,'real');assert.deepEqual(observe(fields).nativeSessionId,fields.nativeSessionId);
+ let hits=0;Object.defineProperty(pi,'startReadback',{configurable:true,get(){hits++;return rpc}});unknown(pi);delete pi.startReadback;
+ assert(!Object.hasOwn(Object.prototype,'startReadback'));
+ try{Object.defineProperty(Object.prototype,'startReadback',{configurable:true,value:rpc});unknown(pi);unknown({})}finally{delete Object.prototype.startReadback}
+ assert.equal(hits,0);console.log('v5 P1-2 real PiSession extends Session / direct records / getter calls=0 / prototype pollution PASS');
+ for(const mode of ['flip-source','flip-next','attributes','nested']){
+  let reads=0;const nested=mode==='nested',source=nested?{source:'instance',value:'bad'}:{source:'rpc',model:'default',effort:'high'};
+  const proxy=new Proxy(source,{getOwnPropertyDescriptor(t,k){const desc=Reflect.getOwnPropertyDescriptor(t,k);
+   if(k==='source'&&++reads===1){if(mode==='attributes')Object.defineProperty(t,k,{enumerable:false});else{if(mode!=='flip-next')t.source='settings';if(nested)t.value=tag;else t.model='forged'}}return desc}});
+  unknown(nested?{...live,startObservation:{...fields,accountPrincipal:proxy}}:{...live,startReadback:proxy});
+  assert.equal(reads,0);console.log('v6 P1-1',mode,'traps=0 all unknown PASS');
+ }
+ const nested=n=>({...live,startObservation:{...fields,nativeSessionId:n}});
+ for(const obj of [[],{},new Custom(),()=>{}]){
+  const sibling={...fields.engineVersion};let traps=0;
+  const mutate=()=>{traps++;sibling.version='forged'};
+  const proxy=new Proxy(obj,{getPrototypeOf(t){mutate();return Reflect.getPrototypeOf(t)},isExtensible(t){mutate();return Reflect.isExtensible(t)},ownKeys(t){mutate();return Reflect.ownKeys(t)},getOwnPropertyDescriptor(t,k){mutate();return Reflect.getOwnPropertyDescriptor(t,k)}});
+  unknown({...live,startObservation:{...fields,nativeSessionId:proxy,engineVersion:sibling}});
+  assert.equal(traps,0);assert.equal(sibling.version,'1');
+ }
+ for(const obj of [new Custom(),Object.create({})])unknown(nested(obj));
+ for(const obj of [[],()=>{},new Date(),/x/,new Map(),new Set(),new WeakMap(),new WeakSet(),Promise.resolve(),new Error(),new ArrayBuffer(8),new Uint8Array(2),Object(1),Object('x')]){
+  unknown(nested(obj));unknown({...live,startReadback:obj});unknown({...live,startObservation:obj});
+  unknown(nested({...fields.nativeSessionId,value:obj}));
+  unknown(nested(Object.setPrototypeOf(obj,null)));
+ }
+ console.log('v6 nested proxy traps=0, sibling unchanged, exotic payloads all unknown PASS');
+ let calls=0;
+ const accessor=(obj,k,throws=false)=>Object.defineProperty({...obj},k,{enumerable:true,get(){calls++;if(throws)throw Error();return obj[k]}});
+ for(const throws of [false,true]){
+  unknown(nested(accessor(fields.nativeSessionId,'value',throws)));
+  for(const k of Object.keys(live))unknown(accessor({[k]:live[k]},k,throws));
+  for(const [k,v] of Object.entries(fields)){
+   unknown({startObservation:accessor({[k]:v},k,throws)});
+   for(const key of Object.keys(v))unknown({startObservation:{[k]:accessor(v,key,throws)}});
+  }
+  for(const k of Object.keys(rpc))assert.equal(observe({startReadback:accessor({...rpc,effort:'high'},k,throws)})[k==='model'?'model':'effort'],'unknown');
+ }
+ const {startEvidence}=await load(dir,'server/src/engine/contract.ts');
+ const target={account:{accountId:'route'},sessionId:'host',newNativeId:'uuid',model:'m',effort:'high'};
+ for(const k of ['model','effort'])assert.equal(startEvidence(accessor(target,k),live).requested[k],'unknown');
+ for(const k of ['sessionId','newNativeId'])assert.equal(startEvidence(accessor(target,k),live).observed.nativeSessionId,'unknown');
+ for(const t of [accessor(target,'account'),{...target,account:accessor(target.account,'accountId')}]){
+  const o=startEvidence(t,live).observed;assert.equal(o.accountPrincipal,'unknown');assert.equal(o.authorizationVersion,'unknown');
+ }
+ unknown(native(Object.defineProperty({source:'native-response'},'value',{set(){calls++}})));
+ assert.equal(calls,0);console.log('P1-2 accessors PASS calls=0');
+ for(const trap of ['getPrototypeOf','getOwnPropertyDescriptor']){
+  const fail=x=>new Proxy(x,{[trap](){throw Error(trap)}});
+  unknown(fail(live));unknown({startObservation:fail(fields),startReadback:fail(rpc)});unknown(native(fail(fields.nativeSessionId)));
+ }
+ const revoked=Proxy.revocable(live,{});revoked.revoke();unknown(revoked.proxy);
+ console.log('P1-2 throwing and revoked proxies PASS');
+ const counts=[];
+ function once(obj){const seen=new Map();counts.push(seen);return new Proxy(obj,{
+  get(){calls++;throw Error('unexpected get')},
+  getOwnPropertyDescriptor(t,k){seen.set(k,(seen.get(k)||0)+1);return Object.getOwnPropertyDescriptor(t,k)}
+ })}
+ for(const mode of ['value','writable','enumerable','configurable']){
+  let scans=0;
+  unknown(new Proxy({...live},{getOwnPropertyDescriptor(t,k){const d=Reflect.getOwnPropertyDescriptor(t,k);if(k==='startReadback'&&++scans===2)d[mode]=mode==='value'?{...rpc}:!d[mode];return d}}));
+  assert.equal(scans,0);
+ }
+ unknown(once(live));unknown(once(rpc));unknown(once(fields));
+ unknown(tree(live,once));
+ const alias=once(fields.accountPrincipal);
+ const result=observe({startObservation:{accountPrincipal:alias,authorizationVersion:alias,nativeSessionId:alias}});
+ assert(Object.values(result).every(v=>v==='unknown'));
+ const plain=fields.accountPrincipal;assert.deepEqual(observe({startObservation:{accountPrincipal:plain,authorizationVersion:plain,nativeSessionId:plain}}).accountPrincipal,plain);
+ assert.equal(counts.at(-1).size,0);assert(counts.every(m=>!m.size));assert.equal(calls,0);
+ for(const x of [live,rpc,fields]){
+  let traps=0;const fail=()=>{traps++;throw Error()};unknown(new Proxy(x,{get:fail,getPrototypeOf:fail,isExtensible:fail,ownKeys:fail,getOwnPropertyDescriptor:fail}));assert.equal(traps,0);
+ }
+ for(const key of ['extra',Symbol('hidden')]){
+  unknown(accessor(rpc,key));unknown({...live,startObservation:accessor(fields,key)});
+  unknown(nested(Object.defineProperty({...fields.nativeSessionId},key,{set(){calls++}})));
+ }
+ for(const enumerable of [true,false]){
+  const extra=x=>Object.defineProperty({...x},Symbol('extra'),{value:1,enumerable});
+  unknown(extra(rpc));unknown({...live,startReadback:extra(rpc)});unknown({...live,startObservation:extra(fields)});unknown(nested(extra(fields.nativeSessionId)));
+ }
+ for(const inject of [x=>Object.defineProperty(x,Symbol('extra'),{value:1}),x=>({...x,[Symbol('extra')]:1}),x=>({...x,['__proto__']:1}),x=>({...x,...Array(65).fill(1)})]){
+  unknown(inject({...live}));unknown({...live,extra:inject(()=>{})});unknown({...live,startReadback:{...rpc,engineVersion:inject({})}});const extra={a:{b:inject({})}};unknown({...live,extra});unknown({...live,startReadback:{...rpc,extra}});unknown({...live,startObservation:{...fields,extra}});unknown(nested({...fields.nativeSessionId,extra}));
+ }
+ const cycle={};cycle.self=cycle;assert.deepEqual(observe({...live,cycle}),expected);
+ unknown({...live,extra:{nested:accessor({},'extra')}});assert.equal(calls,0);
+ console.log('v9 carrier + nested extras symbol/proto/65 keys unknown, cycle bounded PASS');
+ unknown({...live,startReadback:{...rpc,['__proto__']:1}});
+ unknown({...live,startReadback:{...rpc,...Array(65).fill(1)}});
+ assert.equal(calls,0);
+ const desc=Object.getOwnPropertyDescriptor, seen=new Map();
+ try{Object.getOwnPropertyDescriptor=(x,k)=>{if(x===rpc)seen.set(k,(seen.get(k)||0)+1);return desc(x,k)};assert.deepEqual(observe(live),expected)}finally{Object.getOwnPropertyDescriptor=desc}
+ assert.deepEqual([...seen.values()],Object.keys(rpc).map(()=>2));
+ console.log('v7 top container/direct proxy traps=0; extra/symbol accessor calls=0; proto/oversize denied PASS');
+ console.log('P1-2 single snapshot / two descriptor scans / proxy payload denied PASS');
+ for(const value of ['__proto__','constructor','prototype']){
+  unknown({startReadback:{source:'rpc',model:value,effort:value},startObservation:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,{...v,value,version:value}]))});
+  console.log('P2-1',value,'PASS');
+ }
+ for(const kind of ['retry-revoke','retry-switch','retry-abort','retry-ambiguous','retry-missing','third-account','verify-A-first','peer-logout','peer-null','peer-abort','peer-generation','peer-missing','peer-error']){
+  const rows=new Map(),sources=new Map(),states=new Map();
+  const authority=new AccountAuthorizationAuthority(k=>rows.get(k.id),t=>sources.get(t.accountId));
+  const target=id=>({engine:'pi',accountId:id});
+  function grant(id,principal){
+   if(!rows.has(id))rows.set(id,{family:'pi',id,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:1}}});
+   const ctrl=new AbortController();states.set(id,{status:'active',principal});
+   const source={...target(id),ctrl,signal:ctrl.signal,current(){return states.get(id)}};sources.set(id,source);return source;
+  }
+  const a=grant('A',tag);assert(authority.register(a));const lease=authority.issue(a);assert(lease.authorized);
+  const check={...target('A'),authorizationVersion:lease.authorizationVersion};
+  if(kind.startsWith('retry')||kind==='third-account'){
+   assert(!authority.register(grant('B',tag)));assert(!authority.verify(check).authorized);
+   if(kind==='retry-ambiguous')states.set('A',{status:'ambiguous'});
+   if(kind==='retry-missing')sources.delete('A');
+   const denied=grant('B',tag);assert(!authority.register(denied));assert(!authority.issue(denied).authorized);
+   if(kind==='third-account'){assert(!authority.register(grant('C',tag)));states.set('C',{status:'revoked'})}
+   sources.set('A',a);
+   if(kind==='retry-switch')states.get('A').principal=other;
+   else if(kind==='retry-abort')a.ctrl.abort();else states.set('A',{status:'revoked'});
+   assert(!authority.register(denied));const fresh=grant('B',tag);assert(authority.register(fresh));assert(authority.issue(fresh).authorized);
+  }else{
+   const b=grant('B',other);assert(authority.register(b));const leaseB=authority.issue(b);assert(leaseB.authorized);
+   if(kind==='verify-A-first'){
+    states.get('B').principal=tag;assert(!authority.verify(check).authorized);assert(!authority.issue(b).authorized);
+    assert(!authority.register(grant('A',tag)));states.get('B').principal=other;assert(authority.register(grant('A',tag)));
+   }else{
+    if(kind==='peer-logout')states.set('B',{status:'revoked'});
+    if(kind==='peer-null')states.get('B').principal=null;
+    if(kind==='peer-abort')b.ctrl.abort();
+    if(kind==='peer-generation')rows.get('B').generation++;
+    if(kind==='peer-missing')sources.delete('B');
+    if(kind==='peer-error')states.delete('B');
+    const fresh=grant('A',tag);assert(authority.register(fresh));assert(authority.issue(fresh).authorized);assert(!authority.issue(b).authorized);
+   }
+   assert(leaseB.signal.aborted,kind);
+  }
+  authority.clear();assert(lease.signal.aborted);
+  console.log(kind.startsWith('peer-')?'P2-2':'P1-1',kind,'PASS');
+ }
+}
+async function versions(dir){
+ const {startProof,startEvidence}=await load(dir,'server/src/engine/contract.ts');
+ const {AccountAuthorizationAuthority:A}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ const target={engine:'pi',accountId:'a'},spec={account:target},now=Date.now;let source,prev='';
+ const a=new A(k=>({...k,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:1}}}),()=>source);
+ for(const v of ['4','7','1','6','8'])for(const variant of ['8','9','A','B','7','C']){
+  const mixed=`abCDef01-abCD-${v}aBc-${variant}Def-0123456789Ab`;
+  for(const value of [mixed,mixed.toUpperCase()]){
+   const live={startObservation:{authorizationVersion:{source:'account-grant',value}}};
+   for(const o of [startProof(spec,live).startObservation,startEvidence(spec,live).observed]){
+    if('47'.includes(v)&&'89AB'.includes(variant))assert.equal(o.authorizationVersion.value,value);else assert.equal(o.authorizationVersion,'unknown');
+   }
+  }
+ }
+ console.log('v8 UUID mixed/upper v4/v7 + invalid version/variant PASS');
+ try{for(let i=0;i<512;i++){
+  Date.now=()=>1700000000000-i;
+  source={...target,signal:new AbortController().signal,current:()=>({status:'active',principal:tag})};assert(a.register(source));const lease=a.issue(target),v=lease.authorizationVersion;
+  assert.match(v,/^[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);assert(prev<v);prev=v;
+  const live={startObservation:{authorizationVersion:{source:'account-grant',value:v}}};assert.equal(startProof(spec,live).startObservation.authorizationVersion.value,v);assert.equal(startEvidence(spec,live).observed.authorizationVersion.value,v);
+  a.revoke(target);assert(lease.signal.aborted);assert(!source.signal.aborted);
+ }}finally{Date.now=now;a.clear()}
+ console.log('v7 512 UUIDv7 strictly increasing with rollback, proof/evidence PASS');
+}
+async function lifecycle(dir){
+ const {AccountAuthorizationAuthority:A}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ const listeners=s=>require('node:events').getEventListeners(s.signal,'abort').length;
+ const third='p1:'+'c'.repeat(64);
+ for(const kind of ['clear-register','clear-verify','clear-peer','ambiguous','unbound','abort','revoked','switch','missing','throw','old-signal','clear-256']){
+  const providers=new Map(),calls=[];
+  const a=new A(k=>({...k,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:1}}}),t=>{
+   calls.push(t.accountId);const s=providers.get(t.accountId);if(s==='throw')throw Error('offline');return s;
+  });
+  function source(accountId,principal){const ctrl=new AbortController();const s={accountId,engine:'pi',ctrl,signal:ctrl.signal,state:{status:'active',principal},current(){return this.state}};providers.set(accountId,s);return s}
+  const empty=()=>assert.deepEqual([a.grants.size,a.tracked.size,a.conflicts.size],[0,0,0]);
+  if(['clear-register','clear-verify','clear-peer'].includes(kind)){
+   const x=source('A',tag);assert(a.register(x));const lease=a.issue(x);assert(lease.authorized);
+   lease.signal.addEventListener('abort',()=>a.clear(),{once:true});const y=source('A',tag),z=source('B',other);
+   if(kind==='clear-verify')assert(!a.issue(x).authorized);else assert(!a.register(kind==='clear-peer'?z:y));
+   assert(lease.signal.aborted);empty();for(const s of [x,y,z])assert.equal(listeners(s),0);
+   console.log('v8',kind,'listeners=0 tracked=0 grants=0 conflicts=0 PASS');continue;
+  }
+  if(kind==='clear-256'){
+   const all=[];
+   for(let i=0;i<128;i++){
+    const p='p1:'+i.toString(16).padStart(64,'0'),x=source('x'+i,p),y=source('y'+i,p);all.push(x,y);
+    assert(a.register(x));assert(!a.register(y));
+   }
+   assert.deepEqual([a.grants.size,a.tracked.size,a.conflicts.size],[0,256,128]);
+   for(const s of all){assert.equal(listeners(s),1);s.ctrl.abort();providers.delete(s.accountId);assert.equal(listeners(s),0)}
+   empty();a.clear();empty();
+   const x=source('live',tag),y=source('conflict',tag),z=source('other',other);
+   assert(a.register(x));const current=a.issue(x);a.revoke(x);assert(current.signal.aborted);assert.equal(listeners(x),1);assert(!a.register(y));assert(a.register(z));const last=a.issue(z);a.clear();empty();assert(last.signal.aborted);
+   for(const s of [x,y,z]){assert.equal(listeners(s),0);assert(!a.register(s))}
+   calls.length=0;assert(!a.issue(x).authorized);assert.equal(calls.length,0);
+   assert(a.register(source('fresh',third)));assert.deepEqual(calls,['fresh','fresh']);
+   console.log('v3 clear-256 PASS grants=0 tracked=0 conflicts=0 historical calls=0 fresh calls=2');a.clear();continue;
+  }
+  const x=source('A',tag);assert(a.register(x));const check={...x,authorizationVersion:a.issue(x).authorizationVersion};
+  if(kind==='ambiguous'||kind==='unbound'){
+   const b=source('B',other);if(kind==='ambiguous')assert(a.register(b));b.state={status:'ambiguous'};
+   if(kind==='unbound')assert(!a.register(b));
+   assert(a.verify(check).authorized);assert(!a.issue(b).authorized);assert(a.register(source('C',third)));
+   assert.equal(a.register(source('D',other)),kind==='unbound');assert(a.verify(check).authorized);
+  }else{
+   const b=source('B',tag);assert(!a.register(b));assert.equal(a.conflicts.size,1);
+   if(kind==='abort')b.ctrl.abort();
+   if(kind==='revoked')b.state={status:'revoked'};
+   if(kind==='switch')b.state={status:'active',principal:other};
+   if(kind==='old-signal'){const next=source('B',tag);assert(!a.register(next));assert.equal(listeners(b),0);b.ctrl.abort()}
+   assert(a.register(source('C',third)));
+   const released=['abort','revoked','switch'].includes(kind);assert.equal(a.conflicts.size,released?0:1);
+   if(kind==='throw')providers.set('B','throw');else providers.delete('B');
+   assert.equal(a.register(source('A',tag)),released);
+   if(kind==='switch')assert(!a.register(source('D',other)));
+  }
+  a.clear();empty();console.log('v3',kind,'PASS');
+ }
+}
+async function reentrant(dir){
+ const {AccountAuthorizationAuthority:A}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ for(const point of ['current','provider','read','current-throw','read-throw','provider-throw']){
+  const sources=new Map();let armed=false,fresh,lease;
+  function replace(where,id){if(!armed||id!=='B'||!point.startsWith(where))return;armed=false;a.clear();fresh=source('B',other);assert(a.register(fresh));lease=a.issue(fresh);assert(lease.authorized);if(point.endsWith('throw'))throw Error('offline')}
+  const a=new A(k=>{replace('read',k.id);return {...k,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:1}}}},t=>{const s=sources.get(t.accountId);replace('provider',t.accountId);return s});
+  function source(accountId,principal){const s={engine:'pi',accountId,signal:new AbortController().signal,current(){replace('current',accountId);return {status:'active',principal}}};sources.set(accountId,s);return s}
+  const x=source('A',tag),y=source('B',other);assert(a.register(x));assert(a.register(y));const one=a.issue(x),two=a.issue(y);assert(one.authorized&&two.authorized);
+  armed=true;assert(!a.issue(x).authorized);assert(!armed);assert(one.signal.aborted&&two.signal.aborted);assert(lease.authorized&&!lease.signal.aborted);assert.equal(a.issue(fresh).signal,lease.signal);
+  assert.deepEqual([a.grants.size,a.tracked.size,a.conflicts.size],[1,1,0]);const count=s=>require('node:events').getEventListeners(s.signal,'abort').length;assert.deepEqual([x,y,fresh].map(count),[0,0,1]);a.clear();assert.equal(count(fresh),0);
+  console.log('v9 peer clear+reissue',point,'new lease active, watches=1 PASS');
+ }
+}
+async function collected(dir){
+ const {AccountAuthorizationAuthority:A}=await load(dir,'server/src/accounts/authorizationAuthority.ts');
+ let current;
+ const a=new A(k=>({...k,disabled:false,removedAt:null,generation:1,observation:{login:{status:'loggedIn',expiresAt:null,lastLoginAt:1}}}),()=>current);
+ function cycle(){current={engine:'pi',accountId:'gc',signal:new AbortController().signal,current:()=>({status:'active',principal:tag})};assert(a.register(current));const ref=new WeakRef(current.signal);a.clear();current=undefined;return ref}
+ const ref=cycle();await new Promise(setImmediate);global.gc();assert.equal(ref.deref(),undefined);assert.equal(a.tracked.size,0);console.log('v8 GC released provider signal PASS');
+}
+async function main(){
+ assert(global.gc,'run with --expose-gc');
+ for(const p of [base,hub,b6,old,path.resolve(__dirname,'../batch-a-v8'),path.resolve(__dirname,'../batch-a-v7'),path.resolve(__dirname,'../batch-a-v6')]){const h=digest(p);sealed.push([p,h]);console.log('before',p,h)}
+ assert.equal(require('node:crypto').createHash('sha256').update(fs.readFileSync(step)).digest('hex'),'58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5');
+ assert.equal(hash(fs.readFileSync(step6)),'1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf');
+ const netA2=p=>fs.readFileSync(p,'utf8').split('\n').filter(l=>/^[+-]/.test(l));assert.deepEqual(netA2(patches[1]),netA2(path.join(__dirname,'hub-step1',path.basename(patches[1]))));console.log('A2 net +/- identical');
+ const paths=p=>[...fs.readFileSync(p,'utf8').matchAll(/^diff --git a\/(\S+) b\/\1$/gm)].map(m=>m[1]);
+ for(const p of patches)assert.deepEqual(paths(p),paths(path.join(old,path.basename(p))));
+ assert.equal(files.length,10);assert(files.every(f=>!f.includes('..')&&/^(server\/src\/(accounts\/|engine\/(contract.ts|runtime\/(placement|sandbox).ts))|engine-host\/host.ts|docs\/hello\/accounts\/)/.test(f)));
+  registerHooks({resolve(s,c,next){if(s.startsWith('.')&&s.endsWith('.js')&&c.parentURL?.startsWith('file:')){const u=new URL(s.slice(0,-3)+'.ts',c.parentURL);if(fs.existsSync(u))return {shortCircuit:true,url:u.href}}return next(s,c)},load(url,c,next){if(url.startsWith('file:')&&url.endsWith('.ts')){assert(!url.endsWith('/notes/prompts.ts'));const text=fs.readFileSync(fileURLToPath(url),'utf8');const source=ts.transpileModule(text,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;return {shortCircuit:true,format:'module',source}}return next(url,c)}});
+ let errors=0;for(const [name,root,pre] of [['b14',base],['step1-v7',hub,step],['step1-v6',hub,step6]]){
+ const dir=work+'/'+name;copy(root,dir,pre);mount(dir);process.chdir(dir);
+ ts=require(dir+'/node_modules/typescript');apply(dir,name==='b14');errors+=strict(dir,'server');global.gc?.();await evidence(dir);await authority(dir);await adversarial(dir);await lifecycle(dir);await versions(dir);await reentrant(dir);await collected(dir);global.gc();
+ }assert.equal(errors,0);
+}
+main().catch(e=>{console.error(e);process.exitCode=1}).finally(()=>{process.chdir(__dirname);const count=links(work,true);assert.equal(links(work,false),0);try{for(const [p,h] of sealed){assert.equal(digest(p),h);console.log('zero drift',p,h)}}finally{fs.rmSync(work,{recursive:true,force:true});assert(!fs.existsSync(work));console.log('removed links',count,'remaining 0; deleted',work)}});

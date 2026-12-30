@@ -1,0 +1,138 @@
+'use strict';
+const fs=require('node:fs'), cp=require('node:child_process'), a=require('node:assert/strict');
+const prefix='F:/cosyee-arch-tmp/cosyee-71a5v2-', hub='F:/cosyee-arch-wt/cosyee-hub-v2', deps='F:/Cosyee-engine-wire';
+const patch=__dirname+'/01-a5-context-fork.patch';
+const hashes={3:'b26e89af7c704107851dc6bcb5d3e549cf1fc5cca2636c323260571fb31fd47a',4:'0e2d73efb9bed721894b25a77ce545de7350a615441449e0c7f9a2145997f0d2'};
+const hash=file=>require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+const old=__dirname.slice(0,-3),original=old+'/01-a5-context-fork.patch';
+const files=['contextFork','forkLease','forkProgress'].flatMap(n=>['.test.ts','.ts'].map(s=>'server/src/engine/runtime/'+n+s)).sort();
+function fingerprint(){
+ a.equal(hash(original),'3e01d2c0dc6da8d10ae2d42cc808a7c83cd54b63226a7d00885d2e03a95ab91f');
+ function tree(root){
+  const h=require('node:crypto').createHash('sha256');
+  function walk(dir){for(const entry of fs.readdirSync(dir,{withFileTypes:true})){
+   const p=dir+'/'+entry.name;h.update(p.slice(root.length)+'\0');
+   if(entry.isDirectory())walk(p);else if(entry.isFile())h.update(hash(p));else h.update(fs.readlinkSync(p));
+  }}walk(root);return h.digest('hex');
+ }
+ return {hub:tree(hub),old:tree(old)};
+}
+function git(d,...args){
+ const r=cp.spawnSync('git',['-c','core.autocrlf=false','-c','user.name=offline','-c','user.email=offline@example.invalid',...args],{cwd:d,env:{...process.env,GIT_CONFIG_GLOBAL:'NUL',GIT_CONFIG_NOSYSTEM:'1'},maxBuffer:128<<20});
+ a.equal(r.status,0,String(r.stderr).slice(-700)); if(args.includes('apply'))a.doesNotMatch(String(r.stderr),/offset|fuzz/i);return r.stdout;
+}
+function copy(src,dst){
+ for(const name of fs.readdirSync(src)){
+  if(['.git','node_modules'].includes(name))continue;
+  const s=src+'/'+name,t=dst+'/'+name,st=fs.lstatSync(s);
+  if(st.isDirectory()){fs.mkdirSync(t);copy(s,t)}else if(st.isFile())fs.copyFileSync(s,t);
+ }
+}
+function baseline(d,v){
+ const step=`F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v${v}/step1-from-hub.patch`;
+ a.equal(hash(step),hashes[v]); copy(hub,d);git(d,'init','-q');git(d,'apply','--verbose',step);git(d,'add','-f','--',...files.filter(p=>fs.existsSync(d+'/'+p)));git(d,'commit','-qm','step1');
+}
+function cleanup(d){
+ a(d.startsWith(prefix)&&/^[a-z0-9]{6}$/i.test(d.slice(prefix.length)));let left=0,detached=0;
+ function walk(dir,remove){for(const n of fs.readdirSync(dir)){
+  const file=dir+'/'+n,s=fs.lstatSync(file);
+  if(s.isSymbolicLink()){if(remove){fs.unlinkSync(file);detached++}else left++}else if(s.isDirectory())walk(file,remove);
+ }}
+ walk(d,true);walk(d,false);a.equal(left,0);fs.rmSync(d,{recursive:true,force:true});a(!fs.existsSync(d));console.log(d,{detached,left,removed:true});
+}
+function mount(d){
+ for(const sub of ['node_modules','server/node_modules']){
+  const src=deps+'/'+sub,dst=d+'/'+sub;
+  function link(s,t){fs.mkdirSync(require('path').dirname(t),{recursive:true});fs.symlinkSync(s,t,'junction')}
+  for(const k of fs.readdirSync(src)){
+   if(k.startsWith('.')||k==='@cosyee'||!fs.lstatSync(src+'/'+k).isDirectory())continue;
+   for(const n of k.startsWith('@')?fs.readdirSync(src+'/'+k).map(x=>k+'/'+x):[k]){
+    if(fs.lstatSync(src+'/'+n).isDirectory())link(src+'/'+n,dst+'/'+n);
+   }
+  }
+  link(d+'/shared',dst+'/@cosyee/shared');
+ }
+}
+function strict(d,ts){
+ const dir=d+'/server',file=dir+'/tsconfig.json',cfg=ts.readConfigFile(file,ts.sys.readFile);a(!cfg.error);
+ const paths={'@cosyee/shared':['shared/src/index.ts'],'@cosyee/shared/sketch':['shared/src/sketch/index.ts']};
+ const c=ts.parseJsonConfigFileContent(cfg.config,ts.sys,dir,{strict:true,noEmit:true,baseUrl:d,paths},file),host=ts.createCompilerHost(c.options);host.getCurrentDirectory=()=>dir;
+ a(c.fileNames.includes(dir+'/src/notes/prompts.ts'));a(c.fileNames.some(x=>x.includes('/engine-host/')));
+ const roots=[...new Set([...c.fileNames,...Object.values(paths).flat().map(x=>d+'/'+x)])];
+ const pr=ts.createProgram(roots,c.options,host),ds=[...c.errors,...ts.getPreEmitDiagnostics(pr)];
+ console.log({server:c.fileNames.length,withShared:roots.length,diagnostics:ds.length});
+ for(const e of ds.slice(0,10))console.log(e.file?.fileName,e.start,e.code,e.file?.fileName.endsWith('prompts.ts')?'':ts.flattenDiagnosticMessageText(e.messageText,' '));
+ a.equal(roots.length,1957);a.equal(ds.length,0);
+}
+// Minimal in-memory test API for the exact assertions used by these suites. No Vitest runtime.
+const cases=[],after=[],it=(name,run)=>cases.push({name,run});
+it.each=rows=>(name,run)=>rows.forEach(x=>it(name.replace(/%[si]/,String(x)),()=>run(x)));
+const subset=Symbol('subset');
+function equal(actual,wanted,partial=false){
+ if(wanted?.[subset])return equal(actual,wanted[subset],true);
+ if(!wanted||typeof wanted!=='object')return a.deepStrictEqual(actual,wanted);
+ a(actual&&typeof actual==='object');a.equal(Array.isArray(actual),Array.isArray(wanted));
+ if(Array.isArray(wanted))a.equal(actual.length,wanted.length);
+ if(!partial)for(const k of Object.keys(actual))if(!(k in wanted))a.equal(actual[k],undefined);
+ for(const k of Object.keys(wanted))equal(actual[k],wanted[k],partial);
+}
+function expect(x,label){
+ const methods={toBe:y=>a.strictEqual(x,y,label),toBeTruthy:()=>a.ok(x),toEqual:y=>equal(x,y),toStrictEqual:y=>a.deepStrictEqual(x,y),
+  toMatchObject:y=>equal(x,y,true),toHaveLength:n=>a.equal(x.length,n,label),toHaveBeenCalledTimes:n=>a.equal(x.mock.calls.length,n),
+  toHaveBeenCalledOnce:()=>a.equal(x.mock.calls.length,1),toHaveBeenCalledWith:(...ys)=>a(x.mock.calls.some(xs=>{try{equal(xs,ys);return true}catch{return false}})),
+  not:{toBe:y=>a.notStrictEqual(x,y),toHaveBeenCalled:()=>a.equal(x.mock.calls.length,0),toMatch:r=>a.doesNotMatch(x,r),toContain:y=>a(!x.includes(y))}};
+ methods.resolves={toEqual:async y=>equal(await x,y),toMatchObject:async y=>equal(await x,y,true)};return methods;
+}
+expect.objectContaining=y=>({[subset]:y});
+expect.poll=fn=>({async toBe(y){for(let i=0;i<300&&fn()!==y;i++)await new Promise(r=>setTimeout(r,5));a.strictEqual(fn(),y)}});
+const real={setTimeout,clearTimeout,performance},timers=new Set();let now=0;
+const vi={fn(impl){function mock(...xs){mock.mock.calls.push(xs);return impl?.(...xs)}mock.mock={calls:[]};
+ mock.mockImplementation=f=>{impl=f;return mock};mock.mockRejectedValue=e=>mock.mockImplementation(()=>Promise.reject(e));mock.mockReturnValue=v=>mock.mockImplementation(()=>v);return mock},
+ spyOn(obj,key){const saved=obj[key];return {mockReturnValue(v){obj[key]=()=>v;return this},mockRestore(){obj[key]=saved}}},
+ useFakeTimers(){now=0;timers.clear();global.performance={now:()=>now};global.clearTimeout=t=>timers.delete(t);
+ global.setTimeout=(fn,ms)=>{const timer={fn,refresh(){timer.at=now+ms;timers.add(timer);return timer}};return timer.refresh()}},
+ useRealTimers(){Object.assign(global,real);timers.clear()},getTimerCount:()=>timers.size,
+ advanceTimersByTime(ms){const end=now+ms;while(timers.size){const t=[...timers].sort((x,y)=>x.at-y.at)[0];if(t.at>end)break;now=t.at;timers.delete(t);t.fn()}now=end},
+ async advanceTimersByTimeAsync(ms){await new Promise(r=>setImmediate(r));vi.advanceTimersByTime(ms);await new Promise(r=>setImmediate(r))}};
+async function probe(d,ts){
+ const base=require('url').pathToFileURL(d+'/').href;
+ global.__forkTests={it,test:it,expect,vi,afterEach:fn=>after.push(fn)};
+ const hooks=require('node:module').registerHooks({resolve(s,ctx,next){
+  if(s==='vitest')return {shortCircuit:true,url:'data:text/javascript,export const {it,test,expect,vi,afterEach}=globalThis.__forkTests'};
+  if(s==='@cosyee/shared'||s==='@cosyee/shared/sketch')return {shortCircuit:true,url:base+'shared/src/'+(s.endsWith('sketch')?'sketch/':'')+'index.ts'};
+  if(ctx.parentURL?.startsWith(base)&&s.startsWith('.')&&s.endsWith('.js')){
+   const u=new URL(s.slice(0,-3)+'.ts',ctx.parentURL);if(fs.existsSync(u))return {shortCircuit:true,url:u.href};
+  }
+  return next(s,ctx);
+ },load(u,ctx,next){
+  if(!u.startsWith(base)||!u.endsWith('.ts'))return next(u,ctx);
+  a(!u.endsWith('/notes/prompts.ts'));
+  const source=ts.transpileModule(fs.readFileSync(new URL(u),'utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
+  return {shortCircuit:true,format:'module',source};
+ }});
+ try{
+  for(const suite of ['engine/runtime/contextFork','engine/runtime/forkProgress','usageService/forkMeter','engine/runtime/forkLease']){
+   await import(base+'server/src/'+suite+'.test.ts');a(cases.length>0);
+   for(const {name,run} of cases){let guard;try{await Promise.race([run(),new Promise((_,reject)=>{guard=real.setTimeout(()=>reject(Error('hung test')),8000)})])}
+    catch(e){console.error(name);throw e}finally{real.clearTimeout(guard);for(const f of after)await f();vi.useRealTimers()}}
+   for(const {name} of cases)if(/旧单窗口|未调度|数字槽|连续思考|互斥/.test(name))console.log('PASS',name);
+   console.log(suite,cases.length,'passed');cases.length=after.length=0;
+  }
+ }finally{hooks.deregister();delete global.__forkTests}
+}
+async function main(){
+ const before=fingerprint();console.log('before',before);
+ const leases=p=>fs.readFileSync(p,'utf8').split(/(?=^diff --git )/m).filter(s=>s.startsWith('diff --git a/server/src/engine/runtime/forkLease'));
+ a.equal(leases(original).length,2);a.deepEqual(leases(patch),leases(original));
+ try{for(const v of [4,3]){
+  const d=fs.mkdtempSync(prefix);
+  try{
+   baseline(d,v);git(d,'apply','--verbose','--check',patch);git(d,'apply','--verbose','--index',patch);
+   a.deepEqual(String(git(d,'diff','--cached','--name-only')).trim().split(/\r?\n/).sort(),files);
+   git(d,'diff','--check','HEAD');git(d,'diff','--check');console.log('v'+v,'6 paths, zero offset/fuzz',hash(patch));
+   mount(d);const ts=require(d+'/node_modules/typescript');strict(d,ts);await probe(d,ts);
+  }finally{cleanup(d)}
+ }}finally{const end=fingerprint();a.deepEqual(end,before);console.log('zero drift',end)}
+}
+module.exports={fingerprint,files,original,baseline,cleanup,git,prefix,mount,strict,probe};
+if(require.main===module)main().catch(e=>{console.error(e);process.exitCode=1});

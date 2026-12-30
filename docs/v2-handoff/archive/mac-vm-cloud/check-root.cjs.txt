@@ -1,0 +1,18 @@
+// Only exercise the shell control flow with synthetic disk metadata. No real devices or service calls.
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const tmp='F:/cosyee-arch-tmp/cosyee-mac-transport/';
+const script=fs.readFileSync(tmp+'preflight.sh','utf8');
+assert(script.includes('[ -b "$dev" ]'));
+const section=script.slice(script.indexOf('for module')).replace('[ -b "$dev" ]','[ "$dev" = /fake/disk ]');
+const fake=`set -eu
+modprobe() { [ "$1" != "$missing" ]; }
+findmnt() { case "$2" in FSTYPE) echo ext4;; MAJ:MIN) echo 111:0;; esac; }
+readlink() { [ "$2" = /dev/block/111:0 ] && echo /fake/disk; }
+lsblk() { echo "$type"; }
+blkid() { echo cloudimg-rootfs; }
+blockdev() { echo "$disk"; }
+tune2fs() { printf 'Block count: %s\\nBlock size: 4096\\n' "$blocks"; }
+resize2fs() { [ "$1" = /fake/disk ] || exit 1; echo resize; blocks=$after; }
+`;
+const cases=[['full',4194304,0,0,''],['short',100,4194304,0,'resize'],['incomplete',100,110,1,'resize'],['oversize',5000000,0,1,''],['type',100,0,1,''],['module',100,0,1,''],['device',100,0,1,'']];
+let all='set -eu\n';for(const [name,b,a,status,out] of cases){all+=`set +e\nresult=$(\n${fake}\nblocks=${b} after=${a} disk=${name==='device'?123:17179869184} type=${name==='type'?'part':'disk'} missing=${name==='module'?'nf_tables':'none'}\n${section}\n)\ncode=$?\nset -e\n[ "$code" = ${status} ] && [ "$result" = '${out}' ] || { echo 'failed ${name}'; exit 1; }\necho 'ok ${name}'\n`;}fs.writeFileSync(tmp+'simulate.sh',all);

@@ -1,0 +1,7 @@
+#57 同批未读判重（离线交付，未改工作树）
+1. 唯一主补丁 01-batch-unread-dedupe-b14.patch，SHA-256 9dd635f4eb3e91f0bcb007ee3e4e01fe300768a5b053533aef617af7aea38ea3。
+   在块 14 0774226169f0b9c13f6025151cd8f7730b3a9d88 上应用一次；不依赖旧 supplement，勿重复叠加其同名测试。
+2. 离线复核：node F:/cosyee-arch-work/tools/v2-finish/unread-57/check.cjs
+   Node 24，复用 F:/cosyee-arch-wt/cosyee-b14-v2 的本地 Git 对象和已装依赖。每次在 F:/cosyee-arch-tmp/ 建干净临时克隆，检查后解除三个依赖 junction，递归断言无残留才删除。仅 Git 使用子进程；TypeScript API 与 9 个回归样例在同一 Node 进程运行。小型注册/断言替身仅替代 Vitest，使用原测试的模拟驱动与真实主引擎、协调器、信箱、SQLite、委派未读逻辑。
+3. Step-1 核查：0e4b3b901a97d542ccc63850a0814ebef3c8d236 没有 server/src/session/coordinator/mainEngine.ts；真实入口 server/src/engine/host/mainEngine.ts:341-347,1122,1143。该版以 unreadResultIds + 正则扫描 body 和 state.queue，没有 deliveringNotice / sameSessionBrief；step1-from-hub.patch 亦保留 body、增加 allowNotes，未引入该机制。本补丁是块 14 增量，不能直接套用 Step-1 的旧判重。
+   合流时先引入块 14 的结构化简报、回执和本补丁；保留 Step-1 的 allowNotes、canCarryNotes、recordAllowed、carriedRecord 及其他独立生命周期逻辑。用块 14 的已核验同批通知替换旧正文和全队列正则，不并用；保留 session.ts 的实际请求原件数组传递，renderInput 的三处压缩/恢复调用均透传，非投递预览不抵扣。合流后需在最终树再验，未声称该增量在 Step-1 单独可应用。

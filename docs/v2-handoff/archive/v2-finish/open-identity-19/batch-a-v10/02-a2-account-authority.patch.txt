@@ -1,0 +1,503 @@
+diff --git a/docs/hello/accounts/account-snapshot.md b/docs/hello/accounts/account-snapshot.md
+index bb0a151..62427a3 100644
+--- a/docs/hello/accounts/account-snapshot.md
++++ b/docs/hello/accounts/account-snapshot.md
+@@ -8,6 +8,7 @@ paths:
+   - server/src/accounts/account-state.ts
+   - server/src/accounts/account-snapshot.ts
+   - server/src/accounts/account-service.ts
++  - server/src/accounts/authorizationAuthority.ts
+   - server/src/accounts/account-collector.ts
+   - server/src/accounts/account-observation.ts
+   - server/src/accounts/sources/
+@@ -23,6 +24,8 @@ paths:
+ 
+ ## 概要
+ 
++`AccountService.authorization` 是进程内授权权威。`authorizationProvider` 必须按引擎与账号同步返回同一份存活授权对象，登记及复核都比对对象引用。仅可信账号提供者可用独占的撤销信号和实时唯一主体查询登记授权；未接入时拒签，不从登录快照或代次推断。凭据替换前先撤销。新签发的 UUIDv7 在模块存活期内按字典序严格递增。签发与复核返回同一租约专属 `signal`，任何原因导致租约失效时权威同步 abort，消费者应立即停止使用旧许可；这不代表上游授权已释放。登记与复核逐一核对尚未释放的授权。撤销租约后仍监听最新授权信号；主体歧义或查询缺失只保留该账号最后确认的主体占用，不影响无关主体。明确撤销或中止即回收跟踪记录，切换主体即释放旧占用。全局清理解除监听并清空租约及冲突记录，已消费信号仍不可重放。`clear()` 递增清理代次。登记和复核在提供者、账号查询及同步中止回调返回后核对代次与条目身份；旧调用不得回填监听、跟踪、冲突或租约，也不得按账号撤销清理后重新签发的租约。试开、停止和提交分别复核同一版本；`account-lease-only` 不是实例主体证明。仅比较 `p1:` 加 64 位小写十六进制匿名标签，不跨层返回原始主体或把版本写进账号快照。
++
+ - Kiro 重登在同一条 `api` 变更中提交配置和 `identityHash`，两者同时变化也只增加一代；两者都未变时显式 `invalidate`。同批 `observe` 写入原代次加一，旧代结果不再有效。仅 Kiro 配置接受这个可选字段，`null` 清空，省略保留原值。
+ - 账号以 `(family,id)` 定位。`claude / agy / codex / codebuddy / dsh / pi` 六族可重名，`default` 也要带族。订阅、普通 API、Kiro、CodeBuddy 主代理都在 Claude 族。`accounts.sqlite` 管登记、顺序、目录、指针、停用、隐藏、并发、看板、分组、映射、代次与观测。`StateStore` 按提交更新内存兼容字段，不再把这些字段写回 `state.json`。后者保留 `migrationId`、`accounts.sessions` 和其它业务状态。[离线回退](../../account-sqlite-rollback.md)要先停写、排空并干净关闭，再用同次封存的最新精简状态和已核验的库副本调用 `db.prepareRollback(current)`。首次备份即使与当前导出同为 v1、迁移 ID 相同，也不能代替当前库，否则可能带回已彻底清理的账号。
+ - `AccountService` 启动从库建索引，`GET /api/accounts/snapshot` 只从内存生成展示快照，不查库、不读账号文件、不探测登录或额度。[订阅目录的配置冲突](api-accounts.md)由后台采集到该账号时异步核实，不在快照读取时扫描。提交后按变更键和受影响的关联项更新，包括重复胜者、组映射跟随者、生效默认和移除记录。运行态信号合并后只提交有变化的投影，不伪造登录或额度采样。七个委派后端的安装信息和版本用装配、组件变更及预热成功回调维护，投影不逐个调 `status()`。这不等于启动、[后台采集](quota.md)或实际执行不读文件、不起进程。
+diff --git a/docs/hello/accounts/index.md b/docs/hello/accounts/index.md
+index 283a9dd..097d1fc 100644
+--- a/docs/hello/accounts/index.md
++++ b/docs/hello/accounts/index.md
+@@ -10,5 +10,6 @@
+ - API → api-accounts.md
+ - 积分、用量账本切换 → ledger.md
+ - 重置 → agy-reset-probe.md
++- 可撤销授权/租约信号/主体核验 → account-snapshot.md
+ - SQLite/Kiro 重登原子换代/快照/perPlace 按位置去重与默认选择/运行位置/AccountRow.place/隔离目录归属/位置回填/拓扑账号投影 → account-snapshot.md
+ - 账号门面/resolveSupportedPlaces/旧 HTTP 入口移除/生产装配/无拓扑本机管理/占用校验/登录列表与推送/提示撤下/manage 路由/展示组与并发校验/本机导入状态/登录发起者/管理器装配/登录临时身份与沙箱 fetch/七类 vmLogin 执行声明与登录页位置/Codex 双位置登录与隔离重登 stageRelogin/Pi 双位置登录、客体登录助手与虚拟机登录页/DeepSeek 双位置登录与客体 PKCE 与密钥验证/CodeBuddy 虚拟机网页登录、侧边栏与导入限制/出口核验与绑定回滚/登录流程与停止标记/七类账号登录句柄/重登换入与回滚/七类重登身份与当前凭据查重/确认替换复核/Kiro 导入状态与服务资源回收/Kiro 换位置登录参数/API 延迟提交/授权码/暂存清理与外部占用保护/换位置/moved_to → facade-login.md
+diff --git a/server/src/accounts/account-service.ts b/server/src/accounts/account-service.ts
+index 10d53e2..265fdde 100644
+--- a/server/src/accounts/account-service.ts
++++ b/server/src/accounts/account-service.ts
+@@ -1,3 +1,4 @@
++import { AccountAuthorizationAuthority, type AuthorizationProvider } from './authorizationAuthority.js';
+ import { ACCOUNT_FAMILIES } from '@cosyee/shared';
+ import { cleanupRequirement } from './sources/claude.js';
+ import { accountSource, canHideLocal, ledgerName } from './sources/index.js';
+@@ -35,6 +36,7 @@ interface AccountServiceDeps {
+   db: AccountDatabase;
+   /** 只查宿主内存中的库引用；状态订阅失败时宿主会清掉它。 */
+   isOpen?(): boolean;
++  authorizationProvider?: AuthorizationProvider;
+   onUnavailable?(): void;
+   onUsageInvalid?(id: string): void;
+   onGenerationChange?(key: AccountKey, identityChanged: boolean, kiro: boolean): void;
+@@ -51,6 +53,7 @@ interface AccountServiceDeps {
+     claude: {
+       bindQuotaRunner?(run: ClaudeQuotaRunner, available: () => boolean): void;
+       currentUsageGeneration?(id: string): number | undefined;
++      onAuthorizationInvalidated?(listener: (id?: string) => void): () => void;
+       isLoggingIn(id: string): boolean;
+       observeStatus(id: string, generation: number, signal: AbortSignal): Promise<boolean>;
+     };
+@@ -91,6 +94,12 @@ function claudeAvailabilitySig(row: AccountRecord): string | null {
+ 
+ /** HTTP 读只走内存；数据库通知同步生成唯一的回执与广播，采集不依赖旧列表通知。 */
+ export class AccountService implements AccountSnapshots {
++  readonly authorization = new AccountAuthorizationAuthority(key => {
++    if (!this.available() || this.deps.sources[key.family].isLoggingIn(key.id)) return;
++    assertAccountAvailable(this.deps.db, key);
++    return this.deps.db.get(key);
++  }, target => this.deps.authorizationProvider?.(target));
++  private readonly offAuthorization?: () => void;
+   private index?: AccountSnapshotIndex;
+   private version = 0;
+   private readonly history: AccountDelta[] = [];
+@@ -134,6 +143,10 @@ export class AccountService implements AccountSnapshots {
+     this.purge = async raw => { this.ready(); await purge(raw); };
+     this.rebuild(true);
+     this.unsubscribe = deps.db.subscribe(event => this.commit(event));
++    this.offAuthorization = deps.sources.claude.onAuthorizationInvalidated?.(id => {
++      if (id === undefined) this.authorization.clear();
++      else this.authorization.changed({ family: 'claude', id });
++    });
+     // 绑定时会立即恢复重置探测，先装好目标表和写库监听。
+     for (const family of ACCOUNT_FAMILIES) {
+       const source = deps.sources[family];
+@@ -163,6 +176,8 @@ export class AccountService implements AccountSnapshots {
+   stop(): void {
+     if (this.stopped) return;
+     this.stopped = true;
++    this.offAuthorization?.();
++    this.authorization.clear();
+     this.projection = undefined;
+     this.history.length = 0;
+     this.unsubscribe();
+@@ -505,6 +520,7 @@ export class AccountService implements AccountSnapshots {
+     try {
+       if (!this.open()) return;
+       const changed = this.deps.db.readCommit(event);
++      this.authorization.committed(event.keys, changed.accounts);
+       const delta = this.ready().apply(event, changed);
+       this.version = delta.revision;
+       // apply 只返回白名单帧。广播与回执均不向外暴露历史中的可变引用。
+@@ -540,6 +556,7 @@ export class AccountService implements AccountSnapshots {
+   }
+ 
+   private recover(revision: number) {
++    this.authorization.clear();
+     if (!this.open()) return;
+     this.history.length = 0;
+     this.projection = undefined;
+diff --git a/server/src/accounts/authorizationAuthority.test.ts b/server/src/accounts/authorizationAuthority.test.ts
+new file mode 100644
+index 0000000..4ab3ece
+--- /dev/null
++++ b/server/src/accounts/authorizationAuthority.test.ts
+@@ -0,0 +1,59 @@
++import { describe, expect, it } from 'vitest';
++import { AccountAuthorizationAuthority } from './authorizationAuthority.js';
++import type { AccountRecord } from './database.js';
++
++const target = { engine: 'pi', accountId: 'a' } as const;
++const principal = `p1:${'a'.repeat(64)}`;
++function fixture() {
++  const row = { family: 'pi', id: 'a', disabled: false, removedAt: null, generation: 1,
++    observation: { login: { status: 'loggedIn', expiresAt: null, lastLoginAt: 1 } } } as AccountRecord;
++  const controller = new AbortController();
++  const grant = { ...target, signal: controller.signal, current: () => ({ status: 'active' as const, principal }) };
++  const authority = new AccountAuthorizationAuthority(() => row, () => grant);
++  expect(new AccountAuthorizationAuthority(() => row).register(grant)).toBe(false);
++  expect(authority.register({ ...grant })).toBe(false);
++  expect(authority.issue(target).authorized).toBe(false);
++  expect(authority.register(grant)).toBe(true);
++  const lease = authority.issue(target);
++  if (!lease.authorized) throw new Error('未签发');
++  return { authority, row, grant, controller, signal: lease.signal, check: { ...target, authorizationVersion: lease.authorizationVersion } };
++}
++
++describe('账号授权权威', () => {
++  it('撤销只中止租约；换信号后签发更大的 UUIDv7', () => {
++    const { authority, grant, check, signal } = fixture();
++    authority.revoke(target);
++    expect(signal.aborted).toBe(true);
++    expect(grant.signal.aborted).toBe(false);
++    grant.signal = new AbortController().signal;
++    expect(authority.register(grant)).toBe(true);
++    const next = authority.issue(target);
++    if (!next.authorized) throw new Error('未续签');
++    expect(next.authorizationVersion > check.authorizationVersion).toBe(true);
++    expect(next.authorizationVersion[14]).toBe('7');
++    authority.clear();
++    expect(next.signal.aborted).toBe(true);
++  });
++  it('未观测主体时只证明租约；失配撤销同版本', () => {
++    const { authority, check } = fixture();
++    expect(authority.verify(check)).toMatchObject({ proof: 'account-lease-only' });
++    expect(authority.verify({ ...check, expectedPrincipal: principal })).toMatchObject({ proof: 'principal-verified' });
++    expect(authority.verify({ ...check, expectedPrincipal: 'wrong' }).authorized).toBe(false);
++    expect(authority.verify(check).authorized).toBe(false);
++  });
++  it('撤销后即使行代次不变也不能恢复旧信号', () => {
++    const { controller, grant, authority, check, signal } = fixture();
++    controller.abort();
++    expect(signal.aborted).toBe(true);
++    expect(authority.register(grant)).toBe(false);
++    expect(authority.verify(check).authorized).toBe(false);
++  });
++  it('提交时看到登出，随后恢复登录也不能复活', () => {
++    const { row, authority, check, signal } = fixture();
++    row.observation!.login.status = 'loggedOut';
++    authority.committed([row], [row]);
++    expect(signal.aborted).toBe(true);
++    row.observation!.login.status = 'loggedIn';
++    expect(authority.verify(check).authorized).toBe(false);
++  });
++});
+diff --git a/server/src/accounts/authorizationAuthority.ts b/server/src/accounts/authorizationAuthority.ts
+new file mode 100644
+index 0000000..6e308c8
+--- /dev/null
++++ b/server/src/accounts/authorizationAuthority.ts
+@@ -0,0 +1,296 @@
++import { randomBytes } from 'node:crypto';
++import { familyForBackend, type AccountKey, type MainEngineId } from '@cosyee/shared';
++import type { AccountRecord } from './database.js';
++
++export interface AuthorizationTarget { engine: MainEngineId; accountId: string }
++export interface AuthorizationCheck extends AuthorizationTarget {
++  authorizationVersion?: string;
++  /** 同实例给出的匿名主体标签；缺证不能提升为主体已核验。 */
++  expectedPrincipal?: string;
++}
++export type AuthorizationResult = { authorized: false } | {
++  authorized: true; authorizationVersion: string; signal: AbortSignal; proof: 'principal-verified' | 'account-lease-only';
++};
++
++/** 仅可信账号提供者持有。授权撤销或凭据替换前必须 abort；每份授权独占一个 signal。
++ * current 同步查提供者的存活授权和唯一主体，不得读路由、账号行或实例回显来背书。 */
++export interface LiveAuthorization extends AuthorizationTarget {
++  signal: AbortSignal;
++  current(): { status: 'active'; principal: string | null } | { status: 'ambiguous' | 'revoked' };
++}
++export type AuthorizationProvider = (target: AuthorizationTarget) => LiveAuthorization | undefined;
++
++interface Grant extends AuthorizationTarget {
++  source: LiveAuthorization;
++  signal: AbortSignal;
++  controller: AbortController;
++  principal: string;
++  generation: number;
++  loginAt: number | null;
++  version: string;
++}
++
++// UUIDv7：48 位逻辑毫秒，同毫秒或时钟回拨时递增；余下 74 位独立随机。
++let lastMillis = 0;
++function nextVersion(accountId: string): string {
++  lastMillis = Math.max(Date.now(), lastMillis + 1);
++  if (!Number.isSafeInteger(lastMillis) || lastMillis >= 2 ** 48) throw new RangeError('授权版本溢出');
++  const time = lastMillis.toString(16).padStart(12, '0');
++  let version: string;
++  do {
++    const bytes = randomBytes(10);
++    bytes[0] = 0x70 | (bytes[0] & 15);
++    bytes[2] = 0x80 | (bytes[2] & 63);
++    const tail = bytes.toString('hex');
++    version = `${time.slice(0, 8)}-${time.slice(8)}-${tail.slice(0, 4)}-${tail.slice(4, 8)}-${tail.slice(8)}`;
++  } while (version === accountId);
++  return version;
++}
++
++interface Tracked {
++  target: AuthorizationTarget;
++  signal: AbortSignal;
++  abort(): void;
++  /** 明确切换即释放旧主体，因此每个账号最多持有一个未释放主体。 */
++  held?: string;
++}
++
++function keyOf({ engine, accountId }: AuthorizationTarget): AccountKey | undefined {
++  const family = familyForBackend(engine);
++  if (family && typeof accountId === 'string' && accountId && accountId.trim() === accountId) return { family, id: accountId };
++}
++function tag(value: unknown): value is string {
++  return typeof value === 'string' && /^p1:[a-f0-9]{64}$/.test(value);
++}
++function eligible(row: AccountRecord | undefined, key: AccountKey): row is AccountRecord {
++  const login = row?.observation?.login;
++  return !!row && row.family === key.family && row.id === key.id && row.disabled === false && row.removedAt === null
++    && !row.movedTo && !row.hiddenIdentity && login?.status === 'loggedIn'
++    && (login.expiresAt === null || login.expiresAt > Date.now());
++}
++
++/** 进程内每个引擎/账号至多一份授权。行代次仅作额外失效栅栏，不签发授权。 */
++export class AccountAuthorizationAuthority {
++  private notifying = false;
++  private clearEpoch = 0;
++  private readonly grants = new Map<string, Grant>();
++  private readonly consumed = new WeakSet<AbortSignal>();
++  // 租约被撤销不代表提供者已登出。中止监听跟随最新授权，而非租约。
++  private readonly tracked = new Map<string, Tracked>();
++  private readonly conflicts = new Map<string, Set<string>>();
++  constructor(private readonly read: (key: AccountKey) => AccountRecord | undefined,
++    private readonly provider?: AuthorizationProvider) {}
++
++  private id(t: AuthorizationTarget) { return `${t.engine}:${t.accountId}`; }
++
++  private leave(id: string, entry: Tracked): void {
++    if (!entry.held) return;
++    const group = this.conflicts.get(entry.held);
++    if (group?.delete(id) && group.size < 2) this.conflicts.delete(entry.held);
++    delete entry.held;
++  }
++
++  private release(id: string, signal: AbortSignal): void {
++    const entry = this.tracked.get(id);
++    if (!entry || entry.signal !== signal) return;
++    this.consumed.add(signal);
++    signal.removeEventListener('abort', entry.abort);
++    this.leave(id, entry);
++    this.tracked.delete(id);
++    this.invalidate(id);
++  }
++
++  /** 缺失、异常或歧义不能释放旧主体，也不能占用未见过的主体。 */
++  private observe(epoch: number, target: AuthorizationTarget, source?: LiveAuthorization): string | undefined {
++    if (epoch !== this.clearEpoch || !source || source.engine !== target.engine || source.accountId !== target.accountId) return;
++    const id = this.id(target), signal = source.signal;
++    if (!(signal instanceof AbortSignal) || epoch !== this.clearEpoch) return;
++    const lease = this.grants.get(id);
++    let entry = this.tracked.get(id);
++    if (entry?.signal !== signal) {
++      if (entry) {
++        entry.signal.removeEventListener('abort', entry.abort);
++        if (epoch !== this.clearEpoch || this.tracked.get(id) !== entry || this.grants.get(id) !== lease) return;
++        this.consumed.add(entry.signal);
++      }
++      if (lease) this.invalidate(id, lease);
++      if (epoch !== this.clearEpoch || this.tracked.get(id) !== entry) return;
++      const prior = entry;
++      const abort = () => this.release(id, signal);
++      entry = { target: { engine: target.engine, accountId: target.accountId }, signal, abort, held: entry?.held };
++      signal.addEventListener('abort', abort, { once: true });
++      if (epoch !== this.clearEpoch || this.tracked.get(id) !== prior) {
++        signal.removeEventListener('abort', abort);
++        return;
++      }
++      this.tracked.set(id, entry);
++    }
++    const active = this.grants.get(id);
++    const current = () => epoch === this.clearEpoch && this.tracked.get(id) === entry && this.grants.get(id) === active;
++    const state = signal.aborted ? undefined : source.current();
++    if (!current()) return;
++    const status = state?.status, principal = state && status === 'active' ? state.principal : null;
++    if (!current()) return;
++    if (signal.aborted || status === 'revoked') {
++      this.release(id, signal);
++      return;
++    }
++    if (!tag(principal) || principal === target.accountId) return;
++    if (entry.held !== principal) {
++      this.leave(id, entry);
++      entry.held = principal;
++    }
++    return entry.held;
++  }
++
++  /** 不递归调用 verify。其他账号的租约失效与其提供者仍持有同主体是两件事。 */
++  private unique(epoch: number, target: AuthorizationTarget, principal: string): boolean {
++    const id = this.id(target);
++    const owner = this.tracked.get(id), lease = this.grants.get(id);
++    const current = () => epoch === this.clearEpoch && this.tracked.get(id) === owner && this.grants.get(id) === lease;
++    const blocked = new Set<string>();
++    for (const [key, entry] of this.tracked) {
++      const peer = entry.target;
++      if (key === id) continue;
++      const grant = this.grants.get(key);
++      let source: LiveAuthorization | undefined, subject: string | undefined;
++      try {
++        source = this.provider?.({ ...peer });
++        if (!current() || this.tracked.get(key) !== entry || this.grants.get(key) !== grant) return false;
++        subject = this.observe(epoch, peer, source);
++      } catch { /* 查询失败不是已解除冲突的证明。 */ }
++      if (!current()) return false;
++      const observed = this.tracked.get(key), active = this.grants.get(key);
++      if (active && active !== grant) return false;
++      if (grant && active === grant && observed === entry) {
++        let valid = false;
++        try {
++          const account = keyOf(peer)!, row = this.read(account);
++          if (!current() || this.tracked.get(key) !== observed || this.grants.get(key) !== grant) return false;
++          valid = source === grant.source && source.signal === grant.signal && subject === grant.principal
++            && eligible(row, account) && row.generation === grant.generation && row.observation!.login.lastLoginAt === grant.loginAt;
++        } catch { /* 只撤销该账号。 */ }
++        if (!current() || this.tracked.get(key) !== observed || this.grants.get(key) !== grant) return false;
++        if (!valid) this.invalidate(key, grant);
++      }
++      if (!current() || this.tracked.get(key) !== observed) return false;
++      if (observed?.held === principal) {
++        blocked.add(key);
++        if (grant) this.invalidate(key, grant);
++        if (!current() || this.tracked.get(key) !== observed) return false;
++      }
++    }
++    if (!current()) return false;
++    if (!blocked.size) {
++      this.conflicts.delete(principal);
++      return true;
++    }
++    blocked.add(id);
++    this.conflicts.set(principal, blocked);
++    if (lease) this.invalidate(id, lease);
++    return false;
++  }
++
++  register(source: LiveAuthorization): boolean {
++    const epoch = this.clearEpoch;
++    const { engine, accountId, signal } = source;
++    const target = { engine, accountId }, key = keyOf(target);
++    if (this.notifying || !key || !(signal instanceof AbortSignal)) return false;
++    if (this.consumed.has(signal)) {
++      const grant = this.grants.get(this.id(target));
++      if (grant && (source !== grant.source || signal !== grant.signal)) this.issue(target);
++      return false;
++    }
++    try {
++      const id = this.id(target), previous = this.grants.get(id), prior = this.tracked.get(id);
++      if (this.provider?.({ ...target }) !== source || epoch !== this.clearEpoch
++        || this.grants.get(id) !== previous || this.tracked.get(id) !== prior) return false;
++      this.consumed.add(signal);
++      if (previous) this.invalidate(id, previous);
++      if (epoch !== this.clearEpoch || this.tracked.get(id) !== prior || this.grants.has(id)) return false;
++      const principal = this.observe(epoch, target, source);
++      const entry = this.tracked.get(id);
++      const current = () => epoch === this.clearEpoch && this.tracked.get(id) === entry && !this.grants.has(id);
++      if (!principal || !current() || entry?.signal !== signal || !this.unique(epoch, target, principal)) return false;
++      const row = this.read(key);
++      if (!current() || !eligible(row, key) || signal.aborted) return false;
++      if (previous && previous.principal !== principal) return false;
++      if (source.signal !== signal || this.provider?.({ ...target }) !== source || !current() || signal.aborted) return false;
++      const grant: Grant = { engine, accountId, source, signal, principal, generation: row.generation,
++        loginAt: row.observation!.login.lastLoginAt, version: nextVersion(accountId), controller: new AbortController() };
++      if (!current()) return false;
++      this.grants.set(id, grant);
++      return true;
++    } catch { return false; }
++  }
++
++  issue(target: AuthorizationTarget): AuthorizationResult {
++    const version = this.grants.get(this.id(target))?.version;
++    return this.verify({ engine: target.engine, accountId: target.accountId, authorizationVersion: version });
++  }
++
++  verify(check: AuthorizationCheck): AuthorizationResult {
++    const epoch = this.clearEpoch;
++    const { expectedPrincipal: expected, authorizationVersion: version } = check;
++    const grant = this.grants.get(this.id(check));
++    if (this.notifying || !grant || !version || version !== grant.version || grant.engine !== check.engine || grant.accountId !== check.accountId) return { authorized: false };
++    try {
++      const key = keyOf(grant)!, id = this.id(grant), entry = this.tracked.get(id);
++      const current = () => epoch === this.clearEpoch && this.grants.get(id) === grant && this.tracked.get(id) === entry;
++      const source = this.provider?.({ engine: grant.engine, accountId: grant.accountId });
++      if (!current()) return { authorized: false };
++      const principal = this.observe(epoch, grant, source);
++      if (!current()) return { authorized: false };
++      const unique = principal && this.unique(epoch, grant, principal);
++      if (!current()) return { authorized: false };
++      const row = this.read(key);
++      if (!current()) return { authorized: false };
++      const observed = expected !== undefined && expected !== 'unknown';
++      if (unique && eligible(row, key) && row.generation === grant.generation && row.observation!.login.lastLoginAt === grant.loginAt
++        && source === grant.source && source.signal === grant.signal && principal === grant.principal && !grant.signal.aborted
++        && this.grants.get(this.id(check)) === grant && (!observed || (tag(expected) && expected === grant.principal))) {
++        return { authorized: true, authorizationVersion: version, signal: grant.controller.signal, proof: observed ? 'principal-verified' : 'account-lease-only' };
++      }
++    } catch { /* 提供者或库异常，不能继续沿用旧许可。 */ }
++    if (epoch === this.clearEpoch) this.invalidate(this.id(grant), grant);
++    return { authorized: false };
++  }
++
++  revoke(target: AuthorizationTarget): void {
++    this.invalidate(this.id(target));
++  }
++
++  private invalidate(id: string, expected?: Grant): void {
++    const grant = this.grants.get(id);
++    if (!grant || (expected && grant !== expected)) return;
++    this.grants.delete(id);
++    // abort 同步通知，回调不能在撤销或清表途中重新签发。
++    const previous = this.notifying;
++    this.notifying = true;
++    try { grant.controller.abort(); }
++    finally { this.notifying = previous; }
++  }
++
++
++  committed(keys: readonly AccountKey[], rows: readonly AccountRecord[]): void {
++    if (!this.grants.size) return;
++    const byKey = new Map(rows.map(row => [`${row.family}:${row.id}`, row]));
++    for (const key of keys) this.changed(key, byKey.get(`${key.family}:${key.id}`));
++  }
++
++  /** 数据库提交栈不读文件或调用提供者；合并时同时撤销来源与目标。 */
++  changed(key: AccountKey, row?: AccountRecord): void {
++    for (const grant of this.grants.values()) {
++      if (familyForBackend(grant.engine) !== key.family) continue;
++      if (row?.movedTo === grant.accountId || (grant.accountId === key.id && (!eligible(row, key)
++        || row.generation !== grant.generation || row.observation!.login.lastLoginAt !== grant.loginAt))) this.revoke(grant);
++    }
++  }
++
++  clear(): void {
++    this.clearEpoch++;
++    for (const [id, entry] of this.tracked) this.release(id, entry.signal);
++    for (const id of this.grants.keys()) this.invalidate(id);
++    this.conflicts.clear();
++  }
++}
+diff --git a/server/src/accounts/index.ts b/server/src/accounts/index.ts
+index bf74ab6..b8ca0b6 100644
+--- a/server/src/accounts/index.ts
++++ b/server/src/accounts/index.ts
+@@ -815,8 +815,16 @@ export class Accounts {
+     return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
+   }
+ 
++  private readonly authorizationListeners = new Set<(id?: string) => void>();
++
++  onAuthorizationInvalidated(listener: (id?: string) => void): () => void {
++    this.authorizationListeners.add(listener);
++    return () => this.authorizationListeners.delete(listener);
++  }
++
+   /** 标记可用性缓存过期 */
+   invalidateLoginCache(id?: string): void {
++    for (const listener of this.authorizationListeners) listener(id);
+     if (id !== undefined) {
+       this.usableCache.delete(id);
+     } else {
+@@ -2426,6 +2434,8 @@ export class Accounts {
+ 
+   /** 服务关闭时：结束进行中的登录进程，停止重置探测调度 */
+   dispose(): void {
++    for (const listener of this.authorizationListeners) listener();
++    this.authorizationListeners.clear();
+     this.disposed = true;
+     this.pendingProbes.clear();
+     this.resetProbe.dispose();

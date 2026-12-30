@@ -1,0 +1,53 @@
+diff --git a/server/src/engine/adapters/pi/forkCapacity.ts b/server/src/engine/adapters/pi/forkCapacity.ts
+new file mode 100644
+--- /dev/null
++++ b/server/src/engine/adapters/pi/forkCapacity.ts
+@@ -0,0 +1,48 @@
++// Local evidence only: mint a fresh symbol per fork epoch and per RPC instance.
++// Neither model generation nor a serialized identifier proves either identity.
++interface ForkEvidence {
++  readonly epoch: symbol;
++  readonly rpcInstance: symbol;
++  readonly modelKey: string;
++  readonly current: boolean;
++}
++
++interface ForkWatermark extends ForkEvidence {
++  readonly kind: 'measured' | 'estimated';
++  readonly usedTokens: number;
++  readonly window: number;
++}
++
++function positive(value: number): boolean {
++  return Number.isSafeInteger(value) && value > 0;
++}
++
++// Compare the actual source at send time with the original measurement snapshot.
++// This verdict describes capacity only; it never grants permission to send.
++export function forkCapacity(
++  source: ForkEvidence | null | undefined,
++  watermark: ForkWatermark | null | undefined,
++  finalText: string,
++): 'fits' | 'exceeded' | 'unknown' {
++  if (source?.current !== true || watermark?.current !== true || watermark.kind !== 'measured'
++    || typeof finalText !== 'string') return 'unknown';
++
++  const { epoch, rpcInstance, modelKey } = source;
++  const { usedTokens, window } = watermark;
++  if (typeof epoch !== 'symbol' || epoch !== watermark.epoch
++    || typeof rpcInstance !== 'symbol' || rpcInstance !== watermark.rpcInstance || epoch === rpcInstance
++    || Symbol.keyFor(epoch) !== undefined || Symbol.keyFor(rpcInstance) !== undefined
++    || typeof modelKey !== 'string' || !modelKey.trim() || modelKey !== watermark.modelKey
++    || !positive(usedTokens) || !positive(window)) return 'unknown';
++
++  // Subtract first: usedTokens + overhead can round at the safe integer limit.
++  const remaining = window - usedTokens;
++  if (remaining < 4096) return 'exceeded';
++
++  // Exact twentieths per Unicode code point; round only the combined estimate.
++  let twentieths = 0;
++  for (const point of finalText) {
++    twentieths += point.charCodeAt(0) < 128 ? 5 : 24;
++  }
++  return Math.ceil(twentieths / 20) > remaining - 4096 ? 'exceeded' : 'fits';
++}

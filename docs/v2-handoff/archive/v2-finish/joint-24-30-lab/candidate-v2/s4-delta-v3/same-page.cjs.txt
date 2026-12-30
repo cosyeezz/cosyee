@@ -1,0 +1,61 @@
+'use strict';
+// Run beside the pinned fixtures in the isolated s4 copy.
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const text=fs.readFileSync(__dirname+'/check.cjs','utf8');
+assert.equal(require('node:crypto').createHash('sha256').update(text).digest('hex'),'192ab63e59d5b344f4c3156bb58651884b88477bbfa0255d5e7a20fbbf599d97');
+const pre=text.split(/\r?\n/).filter((_,i)=>i<14||i>=38&&i<66||i>=68&&i<77||i>=119&&i<144).join('\n');
+async function samePage(){
+  const {stride,hash,version,validate}=require('./paging.cjs');
+  const now=Date.now,clock=s=>Date.now=()=>T+s*1000,sec=t=>t==null?null:(t-T)/1000;
+  const real=R.prependHistory,passes=[];
+  R.prependHistory=(...args)=>{
+    const out=real(...args);
+    if(args[2]===0)passes.push({out,ordinary:args[4]?.map(x=>x.n.toolUseId),display:args[9]?.displayWinners});
+    return out;
+  };
+  const loser=at(user('<delegate-notification>\nconversation_id: conv\ntool_use_id: A\nstatus: error\ndescription: job\nerror: must-not-survive\nresult:\nlosing-body\n</delegate-notification>'),44);
+  try{for(const late of [false,true])for(const separate of [false,true]){
+    const id=`same-page-${late}-${separate}`,dir=hash(['segment-directory-4',[id,null,'located','fixture']]),first=late?32:30;
+    const cut=at(user('[Request interrupted by user]'),45);
+    const pages=[page(1,'A'),page(2),[start(3),at(duration,31),note('B',42),loser,cut],[at(start(4),46),at(duration,49)]];
+    const control=R.fromHistory(pages.flat(),{running:true}).turns[0].subagents[0];
+    assert.equal(control.status,'error');assert.ok(control.turn.answer.includes('losing-body'));
+    const line=i=>stride+1+pages.slice(0,i).flat().length;
+    async function deliver(i,j){
+      const job=i===0?session.hook.loadAllOlder():null;
+      assert.equal(session.requests.length,1);const req=session.requests.shift(),q=req.record.params;
+      assert.equal(req.record.kind,job?'older':'head');assert.equal(q.turns,job?'all':1);
+      assert.equal(q.before,job?line(j):undefined);assert.equal(q.directory,job?dir:undefined);assert.equal(q.since,undefined);
+      const range={startTurn:i,endTurn:j,startLine:line(i),endLine:line(j)-1,totalEntries:pages.flat().length,totalTurns:4};
+      req.resolve(validate({entries:pages.slice(i,j).flat(),range,version:version(dir,pages,q),hasMore:i>0},q,j));
+      await tick();if(job)assert.equal(await job,true);session.settled();assert.ok(!session.view.loadError);
+    }
+    let expectedBody;
+    function inspect(conv){
+      const run=conv.turns[0].subagents[0],u3=conv.turns[2];
+      assert.deepEqual([run.status,sec(run.turn.endedAt),run.turn.answer,run.turn.reason,run.delegateState],['done',first,expectedBody,undefined,undefined]);
+      assert.deepEqual([u3.status,sec(u3.endedAt)],late?['interrupted',45]:['done',31]);
+    }
+    clock(30);open(id);status('running');try{
+      await respond([start(3)],2);if(!late)event(note('A',30));clock(31);event(result);status('running');
+      if(late){clock(32);event(note('A',32));status('running');}
+      await older(page(2),1);await older(page(1,'A'),0);
+      const old=session.view.conv,snapshot=JSON.stringify(old),winner=session.view.delegateNotes[0];
+      expectedBody=old.turns[0].subagents[0].turn.answer;assert.ok(!expectedBody.includes('losing-body'));
+      assert.equal(sec(winner.at),first);assert.equal(sec(winner.pauseAt),late?31:null);
+      clock(50);session.reconnect();status('running');await deliver(3,4);assert.deepEqual(session.view.delegateNotes,[]);
+      if(separate){clock(51);event({type:'cosyee_user',id:'u5',text:'display-only',at:T+51000});status('running');}
+      else status('idle');
+      passes.length=0;await deliver(0,3);assert.ok(passes.length===1||passes.length===2);
+      if(passes.length===2){assert.equal(passes[1].display.get('A').note,winner);assert.notEqual(passes[0].out.turns[0],passes[1].out.turns[0]);inspect(passes[1].out);}
+      assert.deepEqual(passes[0].ordinary,['B']);inspect(passes[0].out);inspect(session.view.conv);
+      if(separate){assert.equal(passes.length,2);assert.equal(session.view.conv.turns.at(-1).userId,'u5');assert.equal(passes[0].out.turns.at(-1).userId,'u4');assert.equal(C.getHistory('test',id),undefined);}
+      else{const c=C.getHistory('test',id);assert.ok(c);inspect(c.conv);assert.ok(c.conv.cachedLiveNotes.has(winner));assert.deepEqual(c.delegateNotes.map(x=>x.n.toolUseId),['B','A']);}
+      assert.equal(JSON.stringify(old),snapshot);assert.equal(session.view.delegateNotes[1],winner);
+      assert.deepEqual(session.view.delegateNotes.map(x=>[x.n.toolUseId,sec(x.at),x.ownerId]),[['B',42,'u3'],['A',first,'u3']]);
+      console.log(id,'OK',passes.length,'parses, winner',first);
+    }finally{session.close()}
+  }}finally{Date.now=now;R.prependHistory=real;}
+  console.log('same-page 4/4');
+}
+new Function('require',pre+'\n('+samePage.toString()+')().catch(e=>{console.error(e);process.exitCode=1})')(require);

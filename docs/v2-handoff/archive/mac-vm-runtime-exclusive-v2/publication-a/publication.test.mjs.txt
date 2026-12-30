@@ -1,0 +1,220 @@
+import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { identity, occupy } from './publication.mjs';
+
+const base = 'F:/cosyee-arch-tmp/';
+const path = (lab, ...names) => join(lab, 'disk', ...names);
+const file = lab => path(lab, 'state.db');
+function registry(lab, status) {
+  const data = { version: 1, diskId: readFileSync(path(lab, 'anchor'), 'utf8'), root: identity(path(lab), true),
+    marker: identity(path(lab, 'anchor')), database: identity(file(lab)), status };
+  writeFileSync(join(lab, 'registration.json'), JSON.stringify(data), { mode: 0o600, flush: true });
+}
+function blank(root) {
+  const lab = mkdtempSync(join(root, 'slot-'));
+  mkdirSync(path(lab), { mode: 0o700 });
+  writeFileSync(path(lab, 'anchor'), randomUUID(), { flag: 'wx', mode: 0o600 });
+  writeFileSync(file(lab), '', { flag: 'wx', mode: 0o600 });
+  return lab;
+}
+function first(root) {
+  const lab = blank(root);
+  registry(lab, 'consumed'); // Pre-provisioned lab evidence only; not an allocator.
+  const h = occupy(lab, true);
+  assert.equal(row(lab).owner, h.owner);
+  assert.equal(h.phase, 'unpublished');
+  registry(lab, 'confirmed');
+  return { lab, h };
+}
+function sql(lab, command) {
+  const db = new DatabaseSync(pathToFileURL(file(lab)).href + '?mode=rw');
+  try { return command ? db.exec(command) : db.prepare('SELECT * FROM disk').get(); }
+  finally { db.close(); }
+}
+const row = lab => sql(lab);
+function stage(lab) {
+  mkdirSync(path(lab, 'stage'), { mode: 0o700 });
+  const id = randomUUID();
+  for (const [name, data] of [['instance-id', id + '\n'], ['root.img', 'lab image']]) {
+    writeFileSync(path(lab, 'stage', name), data, { flag: 'wx', mode: 0o600, flush: true });
+  }
+  return id;
+}
+function move(lab) {
+  assert.ok(!existsSync(path(lab, 'mac-instance')));
+  renameSync(path(lab, 'stage'), path(lab, 'mac-instance'));
+}
+function publish(lab, h) {
+  const id = stage(lab); h.intent();
+  assert.equal(row(lab).phase, 'publishing'); move(lab); h.publish();
+  assert.equal(h.phase, 'published'); assert.equal(h.instance, id);
+}
+function lostReply(run) {
+  const original = DatabaseSync.prototype.exec;
+  let committed = false;
+  DatabaseSync.prototype.exec = function (statement) {
+    const result = original.call(this, statement);
+    if (statement === 'COMMIT') { committed = true; throw Error('lost commit receipt'); }
+    return result;
+  };
+  try { assert.throws(run, /lost commit receipt/); assert.ok(committed); }
+  finally { DatabaseSync.prototype.exec = original; }
+}
+function sealed(h) {
+  for (const op of [h.release, h.intent, h.publish]) assert.throws(op, /unverified/);
+}
+
+if (process.send) {
+  process.once('message', ({ lab, action }) => {
+    let answer;
+    try {
+      const h = occupy(lab);
+      if (action !== 'race') stage(lab);
+      if (action === 'intent' || action === 'move') h.intent();
+      if (action === 'move') move(lab);
+      answer = { owner: h.owner };
+    } catch (err) { answer = { refused: err.message }; }
+    process.send(answer, () => process.exit(0)); // exit without handoff
+  });
+  process.send('ready');
+} else {
+  const root = mkdtempSync(base + 'cosyee-publication-a-');
+  console.log('private fixture', root);
+  const env = { SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root, HOME: root, USERPROFILE: root };
+  async function contenders(lab, action, count) {
+    const kids = [];
+    try {
+      for (let i = 0; i < count; i++) {
+        const child = fork(new URL(import.meta.url), [], { cwd: root, env, execArgv: [], stdio: ['ignore','ignore','inherit','ipc'] });
+        const ready = Promise.withResolvers(), done = Promise.withResolvers();
+        let reply;
+        child.on('message', msg => { if (msg === 'ready') ready.resolve(); else reply = msg; });
+        child.on('error', e => { ready.resolve(); done.resolve({ error: e }); });
+        child.once('exit', code => { ready.resolve(); done.resolve(code === 0 ? reply : { error: code }); });
+        kids.push({ child, ready, done });
+      }
+      const timer = setTimeout(() => { for (const { child } of kids) child.kill(); }, 10000);
+      try {
+        await Promise.all(kids.map(k => k.ready.promise));
+        for (const { child } of kids) { assert.ok(child.connected); child.send({ lab, action }); }
+        const results = await Promise.all(kids.map(k => k.done.promise));
+        for (const r of results) assert.ok(r?.owner || r?.refused, JSON.stringify(r));
+        return results;
+      } finally { clearTimeout(timer); }
+    } finally {
+      for (const { child } of kids) if (child.exitCode === null) child.kill();
+      await Promise.all(kids.map(k => k.done.promise));
+    }
+  }
+  {
+    const lab = blank(root);
+    assert.throws(() => occupy(lab, true)); registry(lab, 'reserved'); assert.throws(() => occupy(lab, true));
+    registry(lab, 'consumed'); const h = occupy(lab, true);
+    assert.throws(() => occupy(lab, true)); assert.throws(() => occupy(lab));
+    assert.throws(h.release); assert.equal(row(lab).owner, h.owner);
+    console.log('ok missing, unconsumed, duplicate, unconfirmed');
+  }
+  {
+    const { lab, h } = first(root);
+    assert.throws(() => occupy(lab)); h.release(); sealed(h);
+    const fresh = occupy(lab); assert.equal(fresh.phase, 'unpublished'); publish(lab, fresh);
+    const prior = row(lab); fresh.release(); assert.deepEqual({ ...row(lab) }, { ...prior, owner: null });
+    const next = occupy(lab); assert.equal(next.instance, fresh.instance); assert.notEqual(next.owner, fresh.owner);
+    assert.throws(fresh.release); assert.equal(row(lab).owner, next.owner); next.release();
+    console.log('ok unpublished retry, publish, conditional release, reuse, stale handle');
+  }
+  for (const mode of ['publishing-release','wrong-owner','wrong-phase','wrong-binding','wrong-image','backward','missing','residue','bad-receipt']) {
+    const { lab, h } = first(root);
+    if (mode === 'publishing-release') { stage(lab); h.intent(); }
+    if (mode === 'wrong-owner') sql(lab, `UPDATE disk SET owner='${randomUUID()}'`);
+    if (mode === 'wrong-phase') sql(lab, `UPDATE disk SET phase='published',instance='${randomUUID()}',folder='x',image='x',label='x'`);
+    if (mode === 'wrong-binding') sql(lab, "UPDATE disk SET binding='other'");
+    if (mode === 'residue') stage(lab);
+    if (mode === 'bad-receipt') { stage(lab); h.intent(); move(lab); writeFileSync(path(lab,'mac-instance','instance-id'), randomUUID()); }
+    if (['wrong-image','missing','backward'].includes(mode)) publish(lab, h);
+    if (mode === 'wrong-image' || mode === 'missing') {
+      const img = path(lab,'mac-instance','root.img'); renameSync(img, join(lab,'retained'));
+      if (mode === 'wrong-image') copyFileSync(join(lab,'retained'), img);
+    }
+    const before = row(lab);
+    assert.throws(mode === 'backward' ? h.intent : mode === 'bad-receipt' ? h.publish : h.release);
+    sealed(h); assert.deepEqual(row(lab), before); assert.throws(() => occupy(lab));
+  }
+  console.log('ok 9 ownership, identity and phase gates');
+  for (const change of ["phase='publishing'", "phase='published'", "phase='unknown'", "image='unexpected'"]) {
+    const { lab, h } = first(root); h.release();
+    sql(lab, `PRAGMA ignore_check_constraints=ON; UPDATE disk SET ${change}`);
+    assert.throws(() => occupy(lab));
+  }
+  for (const mode of ['missing','swap','anchor','-journal','-wal','-shm','-foreign','.mac-instance.lock','empty','instance-lost','image-swap']) {
+    const { lab, h } = first(root);
+    if (mode === 'instance-lost' || mode === 'image-swap') publish(lab,h);
+    h.release();
+    if (mode === 'instance-lost') renameSync(path(lab,'mac-instance'),join(lab,'retained'));
+    else if (mode === 'image-swap') {
+      const img = path(lab,'mac-instance','root.img'); renameSync(img, join(lab,'retained')); copyFileSync(join(lab,'retained'), img);
+    } else if (mode === 'empty') sql(lab, 'DELETE FROM disk');
+    else if (['missing','swap','anchor'].includes(mode)) {
+      const p = mode === 'anchor' ? path(lab,'anchor') : file(lab);
+      renameSync(p,join(lab,'retained')); if (mode !== 'missing') copyFileSync(join(lab,'retained'),p);
+    } else {
+      const p = mode.startsWith('-') ? file(lab)+mode : path(lab,mode);
+      writeFileSync(p,'stranger'); assert.throws(() => occupy(lab)); assert.equal(readFileSync(p,'utf8'),'stranger');
+    }
+    assert.throws(() => occupy(lab)); if (mode === 'missing') assert.ok(!existsSync(file(lab)));
+  }
+  console.log('ok 4 corrupt combinations, 11 missing/replaced/foreign object gates');
+  {
+    const { lab, h } = first(root); stage(lab); h.intent();
+    sql(lab, 'PRAGMA ignore_check_constraints=ON; UPDATE disk SET owner=NULL');
+    assert.throws(() => occupy(lab)); assert.throws(h.release);
+    const other = first(root); other.h.release();
+    const bytes = readFileSync(file(other.lab)); bytes[18] = bytes[19] = 2;
+    writeFileSync(file(other.lab), bytes); assert.throws(() => occupy(other.lab));
+    for (const suffix of ['-shm','-wal']) assert.ok(!existsSync(file(other.lab)+suffix));
+    const missing = join(root, 'never-created.db');
+    assert.throws(() => new DatabaseSync(pathToFileURL(missing).href + '?mode=rw'));
+    assert.ok(!existsSync(missing));
+    console.log('ok idle publishing with full identity, WAL header, mode=rw no-create');
+  }
+  {
+    const lab = blank(root); registry(lab,'consumed'); lostReply(() => occupy(lab, true));
+    assert.ok(row(lab).owner); assert.throws(() => occupy(lab,true)); assert.throws(() => occupy(lab));
+    const other = first(root); other.h.release(); lostReply(() => occupy(other.lab));
+    assert.ok(row(other.lab).owner); assert.throws(() => occupy(other.lab));
+    console.log('ok initial and subsequent claim COMMIT / lost receipt');
+  }
+  for (const op of ['intent','publish','release']) {
+    const { lab, h } = first(root);
+    if (op !== 'release') stage(lab);
+    if (op === 'publish') { h.intent(); move(lab); }
+    const lastAcknowledged = h.phase;
+    lostReply(h[op]); assert.equal(h.phase, lastAcknowledged); sealed(h);
+    const actual = row(lab);
+    assert.equal(actual.phase, { intent:'publishing', publish:'published', release:'unpublished' }[op]);
+    assert.equal(actual.owner, op === 'release' ? null : h.owner);
+    if (op !== 'release') assert.throws(() => occupy(lab));
+  }
+  console.log('ok 3 actual COMMIT / lost receipt gates');
+  for (const action of ['stage','intent','move']) {
+    const { lab, h } = first(root); h.release();
+    const [winner] = await contenders(lab, action, 1);
+    assert.ok(winner.owner); assert.equal(row(lab).owner, winner.owner);
+    assert.equal(row(lab).phase, action === 'stage' ? 'unpublished' : 'publishing');
+    assert.throws(() => occupy(lab));
+  }
+  console.log('ok subprocess exit before intent, after intent, after rename');
+  for (let i=0; i<8; i++) {
+    const { lab, h } = first(root); if (i%2) publish(lab,h); h.release();
+    const contendersResult = await contenders(lab, 'race', 2);
+    const winners = contendersResult.filter(r => r.owner);
+    assert.equal(winners.length,1,JSON.stringify(contendersResult));
+    assert.equal(row(lab).owner,winners[0].owner); assert.throws(() => occupy(lab));
+  }
+  console.log('ok 8/8 two independent processes, barrier start, exactly one durable winner');
+}

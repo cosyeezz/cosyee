@@ -1,0 +1,302 @@
+diff --git a/server/src/engine/host/appResources.ts b/server/src/engine/host/appResources.ts
+index 88c17c4..fb70f63 100644
+--- a/server/src/engine/host/appResources.ts
++++ b/server/src/engine/host/appResources.ts
+@@ -189,5 +189,5 @@ export function appResources(
+       c.onPromptMode?.(mode);
+       const notes = init.decisions && init.decisionStore && allowed('record_decision')
+-        ? init.decisionStore.notes.prepare(init.sessionId, init.cwd) : undefined;
++        ? init.decisionStore.notes.promptLocation(init.sessionId, init.cwd) : undefined;
+       const prompt = composeMainPrompt({
+         engine,
+diff --git a/server/src/notes/notes.test.ts b/server/src/notes/notes.test.ts
+index 5544c0d..80b4f05 100644
+--- a/server/src/notes/notes.test.ts
++++ b/server/src/notes/notes.test.ts
+@@ -499,4 +499,47 @@ describe('旧正文、普通工单与冷读兼容', () => {
+   });
+ 
++  it('L01 预选路径无痕，已建目录缺正文拒绝，零字节正文实际复制', () => {
++    expect(fs.existsSync(store.promptLocation(A).dir)).toBe(false);
++    expect(reopen().copyForFork(A, B, project)).toBe('absent');
++    const { file } = store.prepare(A);
++    expect(() => reopen().copyForFork(A, B, project)).toThrow();
++    write(file, '');
++    expect(reopen().copyForFork(A, B, project)).toBe('copied');
++    expect(fs.statSync(store.filePath(B)).size).toBe(0);
++  });
++
++  it('L02 唯一正文消失，即使位置和目录也丢失仍拒绝', () => {
++    expect(store.append(A, '决定').ok).toBe(true);
++    fs.unlinkSync(store.filePath(A));
++    expect(() => reopen().checkForkSource(A)).toThrow();
++    fs.rmdirSync(projectDir());
++    expect(() => reopen().checkForkSource(A)).toThrow();
++    fs.unlinkSync(path.join(state, 'notes-index', `${A}.json`));
++    expect(() => reopen().checkForkSource(A)).toThrow();
++    store.delete(A);
++    expect(reopen().checkForkSource(A)).toBe('absent');
++  });
++
++  it.each(['pending', 'head', 'copy', 'detail-3'])('L03 仅剩账本 %s 不能判空', async name => {
++    const { createHash } = await import('node:crypto');
++    write(path.join(state, 'notes-publications', createHash('sha256').update(A).digest('hex'), `${name}.json`), '{}');
++    expect(() => reopen().checkForkSource(A)).toThrow();
++  });
++
++  it('L04 无记录空目录和仅剩详情均拒绝', () => {
++    fs.mkdirSync(projectDir(), { recursive: true });
++    expect(() => store.checkForkSource(A)).toThrow();
++    write(path.join(projectDir(), '1.md'), '详情');
++    expect(() => store.checkForkSource(A)).toThrow();
++  });
++
++  it('L05 同文替换原件不能沿用原身份', () => {
++    store.append(A, '决定');
++    const file = store.filePath(A);
++    fs.renameSync(file, `${file}.old`);
++    fs.copyFileSync(`${file}.old`, file);
++    expect(() => reopen().checkForkSource(A)).toThrow();
++  });
++
+   it('已知 cwd 且确无原件才可按 absent 处理', () => {
+     expect(() => store.checkForkSource(A)).not.toThrow();
+diff --git a/server/src/notes/publish.ts b/server/src/notes/publish.ts
+index 29d9d69..18d4c9f 100644
+--- a/server/src/notes/publish.ts
++++ b/server/src/notes/publish.ts
+@@ -188,5 +188,5 @@ function fileId(file: string) {
+   return `${st.dev}:${st.ino}`;
+ }
+-function physical(file: string, directory = false) {
++export function physical(file: string, directory = false) {
+   const st = fs.lstatSync(file, { bigint: true });
+   if (!st.ino || (directory ? !st.isDirectory() : !st.isFile() || st.nlink !== 1n)) throw new Error('纪要受限：文件身份不明');
+@@ -239,5 +239,6 @@ export class NotesPublisher {
+   private readonly issued = new WeakMap<NotesSnapshot, { dir: string; original: string; unread: Map<string, string> }>();
+   private fence(dir: string) { return path.join(dir, '.publication.tmp'); }
+-  constructor(private readonly state: string, private readonly locate: (id: string) => string | undefined) {}
++  constructor(private readonly state: string, private readonly locate: (id: string) => string | undefined,
++    private readonly publishedBody?: (id: string, dir: string) => void) {}
+ 
+   private dir(id: string) {
+@@ -295,4 +296,16 @@ export class NotesPublisher {
+   private ledger(id: string) { return path.join(this.state, 'notes-publications', hash(id)); }
+ 
++  inspectLedger(id: string): 'none' | 'present' | 'unreadable' {
++    const root = this.ledger(id);
++    try {
++      for (const dir of [path.dirname(root), root]) {
++        const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
++        if (!stat) return 'none';
++        if (!stat.isDirectory()) return 'unreadable';
++      }
++      return fs.readdirSync(root).length ? 'present' : 'none';
++    } catch { return 'unreadable'; }
++  }
++
+   forget(id: string) {
+     const root = this.ledger(id);
+@@ -520,4 +533,5 @@ export class NotesPublisher {
+     }
+     if (after) for (const d of p.assigned) this.attest(r.sessionId, dir, dir, d.id, d.version, p.identity, p.staged[d.id]);
++    if (after) this.publishedBody?.(r.sessionId, dir);
+     const final: Receipt = { ...p, status: after ? 'committed' : 'aborted' };
+     this.save(path.join(root, `${p.identity}.json`), final);
+diff --git a/server/src/notes/store.ts b/server/src/notes/store.ts
+index 82a3562..dcd0c2e 100644
+--- a/server/src/notes/store.ts
++++ b/server/src/notes/store.ts
+@@ -1,5 +1,6 @@
+ // 会话纪要的存取。每个会话一个目录：notes.md 是纪要，<编号>.md 是详情。
+ // 日常只追加；后台整理仅凭已读快照发布，显示用的解析结果不写回。
+-import { NotesPublisher, type NotesRequest, type NotesSnapshot, type NotesCandidate, type NotesGuard } from './publish.js';
++import { createHash } from 'node:crypto';
++import { physical, NotesPublisher, type NotesRequest, type NotesSnapshot, type NotesCandidate, type NotesGuard } from './publish.js';
+ export type { NotesRequest, NotesSnapshot, NotesCandidate, NotesGuard, NotesOutcome } from './publish.js';
+ import fs from 'node:fs';
+@@ -42,5 +43,6 @@ export class NotesStore {
+     this.stateDir = path.resolve(stateDir);
+     this.cwdOf = options.cwdOf ?? (() => undefined);
+-    this.publisher = new NotesPublisher(this.stateDir, (id) => this.locate(id)?.dir);
++    this.publisher = new NotesPublisher(this.stateDir, (id) => this.locate(id)?.dir,
++      (id, dir) => this.markPresent(id, path.join(dir, NOTES_FILE)));
+   }
+ 
+@@ -63,5 +65,13 @@ export class NotesStore {
+   }
+ 
+-  /** 建好目录并带入旧纪要，返回给提示词用的位置 */
++  /** 提示词只预选路径；有旧纪要时仍须将原件带入。 */
++  promptLocation(sessionId: string, cwd?: string) {
++    this.assertId(sessionId);
++    if (!this.locate(sessionId) && this.legacyRaw(sessionId) !== null) return this.prepare(sessionId, cwd);
++    const dir = this.resolveDir(sessionId, cwd);
++    return { dir, file: path.join(dir, NOTES_FILE) };
++  }
++
++  /** 显式准备会建立目录和位置记录，之后缺正文不再视为无纪要。 */
+   prepare(sessionId: string, cwd?: string): { dir: string; file: string } {
+     const { dir } = this.ensure(sessionId, cwd);
+@@ -117,4 +127,5 @@ export class NotesStore {
+       const separate = prior?.raw === before ? prior.separate : undefined;
+       const chunk = (before && !before.endsWith('\n') ? '\n' : '') + appendBullets(separate ?? parseNotes(before).separate, texts);
++      writeTextAtomicSync(this.presence(sessionId), 'writing');
+       const fd = fs.openSync(file, 'a');
+       try {
+@@ -123,4 +134,5 @@ export class NotesStore {
+         fs.fsyncSync(fd);
+         saved = true;
++        this.markPresent(sessionId, file);
+       } finally {
+         fs.closeSync(fd);
+@@ -144,5 +156,8 @@ export class NotesStore {
+     try {
+       if (!raw && !this.raw(sessionId)) return { ok: true, added: [], items: [] };
+-      writeTextAtomicSync(path.join(this.ensure(sessionId).dir, NOTES_FILE), raw);
++      const file = path.join(this.ensure(sessionId).dir, NOTES_FILE);
++      writeTextAtomicSync(this.presence(sessionId), 'writing');
++      writeTextAtomicSync(file, raw);
++      this.markPresent(sessionId, file);
+       this.mem.delete(sessionId);
+       const items = this.itemsOf(sessionId, raw, at);
+@@ -226,5 +241,15 @@ export class NotesStore {
+       renameWithRetry(tmp, dir);
+     };
+-    if (source) return this.publisher.localCopy(source, sessionId, dir, cwd, checked, ids, stage, install);
++    if (source) {
++      const result = this.publisher.localCopy(source, sessionId, dir, cwd, checked, ids, stage, install);
++      if (result !== 'occupied') {
++        const file = path.join(dir, NOTES_FILE);
++        const evidence = this.presence(sessionId);
++        if (result === 'restored' && fs.lstatSync(evidence, { throwIfNoEntry: false })) {
++          if (!isRealFile(evidence) || readTextOrNull(evidence) !== `present:${physical(file)}`) throw new Error('分支纪要正文已变化');
++        } else this.markPresent(sessionId, file);
++      }
++      return result;
++    }
+     if (fs.readdirSync(dir).length) return 'occupied';
+     if (this.publisher.hasCopy(sessionId)) throw new Error('纪要受限：目标已有本机复制意图');
+@@ -233,4 +258,5 @@ export class NotesStore {
+       stage(tmp);
+       install(tmp);
++      if (isRealFile(path.join(dir, NOTES_FILE))) this.markPresent(sessionId, path.join(dir, NOTES_FILE));
+       return 'copied';
+     } catch (e) {
+@@ -246,34 +272,72 @@ export class NotesStore {
+     const target = this.locate(targetId);
+     if (target && fs.readdirSync(target.dir).length) return false;
+-    return this.install(targetId, this.localSource(sourceId), targetCwd, sourceId) === 'copied';
++    return this.install(targetId, this.inspectLocalSource(sourceId).files, targetCwd, sourceId) === 'copied';
+   }
+ 
+   // 分支不能把读取错误、丢失位置记录或已占用目标当作“没有纪要”。
+-  private localSource(id: string) {
++  private presence(id: string) { return path.join(this.stateDir, 'notes-presence', `${id}.json`); }
++
++  private markPresent(id: string, file: string) {
++    writeTextAtomicSync(this.presence(id), `present:${physical(file)}`);
++  }
++
++  private inspectLocalSource(id: string) {
+     this.assertId(id);
+     const record = this.readRecord(id);
+     const exists = (file: string) => !!fs.lstatSync(file, { throwIfNoEntry: false });
+-    if (exists(this.recordPath(id)) && (!record || !isRealDir(record.dir))) throw new Error('纪要来源目录不可用');
+-    const files = this.exportBundle(id);
+-    if (files.length) {
+-      if (!files.some((f) => f.path === NOTES_FILE)) throw new Error('纪要正文缺失');
+-      return files;
++    if (exists(this.recordPath(id)) && (!isRealFile(this.recordPath(id)) || !record || !isRemovableNotesDir(record.dir, id, this.stateDir))) {
++      throw new Error('纪要来源目录不可用');
+     }
+-    // 索引、回退目录及旧版都没找到时，子会话的 cwd 不能证明来源项目为空。
+     const project = projectNotesDir(this.cwdOf(id), id);
+-    if (!record && !project) throw new Error('纪要来源位置无法核实');
+     const dirs = [record?.dir, project, fallbackNotesDir(this.stateDir, id)];
+-    if (dirs.some((dir) => dir && exists(dir) && (!isRealDir(dir) || fs.readdirSync(dir).length))
+-      || exists(this.legacyPath(id, 'md')) || exists(this.legacyPath(id, 'json')) || this.publisher.hasCopy(id)) {
++    const dir = this.locate(id)?.dir;
++    const file = dir && path.join(dir, NOTES_FILE);
++    const evidence = this.presence(id);
++    if (dir && file && exists(file)) {
++      if (!isRemovableNotesDir(dir, id, this.stateDir)) throw new Error('纪要来源目录不可用');
++      const identity = physical(file);
++      if (exists(evidence) && (!isRealFile(evidence) || readTextOrNull(evidence) !== `present:${identity}`)) {
++        throw new Error('纪要受限：正文身份变化或写入中断');
++      }
++      const directory = physical(dir, true);
++      const files = collectFiles(dir, this.publisher.bundleReader(id, dir));
++      if (!files.some(f => f.path === NOTES_FILE) || physical(file) !== identity || physical(dir, true) !== directory) {
++        throw new Error('纪要正文缺失或已变化');
++      }
++      return { files, expectation: this.fingerprint(files, `${directory}:${identity}`) };
++    }
++    if (record || exists(evidence) || this.publisher.inspectLedger(id) !== 'none' || dirs.some(d => d && exists(d))) {
+       throw new Error('纪要来源无法核实');
+     }
+-    return files;
++    const legacyFile = [this.legacyPath(id, 'md'), this.legacyPath(id, 'json')].find(exists);
++    const legacyIdentity = legacyFile && physical(legacyFile);
++    const legacy = this.legacyRaw(id);
++    if (legacyFile && legacyIdentity === physical(legacyFile) && legacy !== null) {
++      this.publisher.requireStandalone(legacy);
++      const files = [{ path: NOTES_FILE, data: Buffer.from(legacy).toString('base64') }];
++      return { files, expectation: this.fingerprint(files, `legacy:${legacyIdentity}`) };
++    }
++    if (!project || exists(this.legacyPath(id, 'md')) || exists(this.legacyPath(id, 'json')) || exists(this.legacyPath(id, 'archive.md'))) {
++      throw new Error('纪要来源位置无法核实');
++    }
++    return { files: [], expectation: 'absent' };
++  }
++
++  private fingerprint(files: NoteFile[], identity: string) {
++    const digest = createHash('sha256').update(identity);
++    for (const f of [...files].sort((a, b) => a.path < b.path ? -1 : 1)) digest.update(`\0${f.path}\0`).update(f.data);
++    return digest.digest('hex');
+   }
+ 
+-  checkForkSource(id: string) { this.localSource(id); }
++  checkForkSource(id: string) { return this.inspectLocalSource(id).expectation; }
+ 
+-  copyForFork(from: string, child: string, cwd: string) {
++  copyForFork(from: string, child: string, cwd: string, expected?: string) {
+     if (from === child) throw new Error('纪要目标不能是来源');
+-    const result = this.install(child, this.localSource(from), cwd, from);
++    this.assertId(child);
++    const source = this.inspectLocalSource(from);
++    if (!source.files.length && (this.locate(child) || this.publisher.inspectLedger(child) !== 'none' ||
++        fs.lstatSync(this.presence(child), { throwIfNoEntry: false }))) throw new Error('分支纪要目标已有其他内容');
++    if (expected !== undefined && source.expectation !== expected) throw new Error('来源纪要已变化');
++    const result = this.install(child, source.files, cwd, from);
+     if (result === 'occupied') throw new Error('分支纪要目标已有其他内容');
+     return result;
+@@ -301,5 +365,5 @@ export class NotesStore {
+     const files = [this.legacyPath(sessionId, 'md'), this.legacyPath(sessionId, 'json'), this.legacyPath(sessionId, 'archive.md')];
+     if (!left) {
+-      files.push(this.recordPath(sessionId));
++      files.push(this.recordPath(sessionId), this.presence(sessionId));
+       this.publisher.forget(sessionId);
+     }
+@@ -365,4 +429,5 @@ export class NotesStore {
+       if (legacy !== null) {
+         writeTextAtomicSync(file, legacy);
++        this.markPresent(sessionId, file);
+         this.mem.set(sessionId, { raw: legacy, items: this.legacyItems(sessionId) });
+       }
+diff --git a/docs/hello/plan/index.md b/docs/hello/plan/index.md
+index b419b83..adad705 100644
+--- a/docs/hello/plan/index.md
++++ b/docs/hello/plan/index.md
+@@ -1 +1,2 @@
++- 本机分支纪要正文防失、存在性和严格空源核验 → intent-and-decisions.md
+ - 模型主动进入计划模式：EnterPlanMode 直接放行切 plan、模式同步（含 CLI status 兜底同步、订阅快照补发 mode）与交接提示注入 → enter-plan.md
+diff --git a/docs/hello/plan/intent-and-decisions.md b/docs/hello/plan/intent-and-decisions.md
+index ecc4895..e701f43 100644
+--- a/docs/hello/plan/intent-and-decisions.md
++++ b/docs/hello/plan/intent-and-decisions.md
+@@ -34,2 +34,4 @@ paths:
+ 
++- 本机分支先核实原件。只有已知项目且没有位置、正文存在性、发布账本、目录和旧文件证据，才按无纪要处理。提示词预选新位置不建立目录或记录；显式 prepare 已建目录即使为空也不能判无纪要。零字节正文仍复制。`notes-presence` 在追加前记录 writing，刷盘后记正文身份，永久删除时清理。缺正文、写入中断或身份变化时先修复原件再重试，不要删除凭据绕过。裸包不能继承本机详情凭据；普通交接仍允许布尔降级。
++
+ 流内卡片标题为「意图识别」和「执行计划」，底部操作条保留「意图确认」。点击引用时通过 REVEAL_PROMPT 展开历史轮和目标卡片，下一帧定位并闪烁。

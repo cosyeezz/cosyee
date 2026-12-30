@@ -1,0 +1,595 @@
+diff --git a/server/src/engine/runtime/contextFork.test.ts b/server/src/engine/runtime/contextFork.test.ts
+index 11045f26621a1e9040a8d9c28d259c6c4182eacc..530affa9e175b595dcf3ce5cdd11c8b1aa4f5f3f 100644
+--- a/server/src/engine/runtime/contextFork.test.ts
++++ b/server/src/engine/runtime/contextFork.test.ts
+@@ -184,6 +184,57 @@ it.each(['tool_call', 'approval', 'native', 'write', 'message', 'side_effect'] a
+     expect(f.release).toHaveBeenCalledOnce();
+   });
+ 
++it('数字槽和策略槽分别校验，非法值不得获取租约', async () => {
++  const f = controlled(async () => 'unexpected');
++  const acquire = vi.fn(f.port.acquire);
++  const clock = { preTextIdleMs: 10, postTextIdleMs: 5, hardLimitMs: 20 };
++  const invalid = { status: 'restricted', reason: 'invalid' };
++  for (const value of [clock, { startupMs: 100, idleMs: 50, totalMs: 200 }, NaN, Infinity, 0, -1, '10', null]) {
++    for (const policy of [undefined, clock]) {
++      await expect(contextFork({ ...f.request, timeoutMs: value as never, clock: policy }, { ...f.port, acquire }))
++        .resolves.toEqual(invalid);
++    }
++    for (const key of Object.keys(clock)) {
++      await expect(contextFork({ ...f.request, clock: { ...clock, [key]: value } }, { ...f.port, acquire }))
++        .resolves.toEqual(invalid);
++    }
++  }
++  for (const value of [null, 10, {}, Object.assign([], clock), Object.assign(new Date(), clock), Object.create(clock)]) {
++    await expect(contextFork({ ...f.request, clock: value }, { ...f.port, acquire })).resolves.toEqual(invalid);
++  }
++  expect(acquire).not.toHaveBeenCalled();
++});
++
++it('分阶段模式计量排空撤空闲钟但保留绝对硬限', async () => {
++  vi.useFakeTimers();
++  try {
++    const f = controlled(async (_, host) => {
++      host.event({ kind: 'text', snapshot: '答' });
++      host.usage(usage);
++      return 'candidate';
++    });
++    f.onUsage.mockReturnValue(new Promise<void>(() => {}));
++    const clock = { preTextIdleMs: 8, postTextIdleMs: 3, hardLimitMs: 10 };
++    const pending = contextFork({ ...f.request, clock }, f.port);
++    clock.hardLimitMs = 100;
++    await vi.advanceTimersByTimeAsync(9);
++    expect(f.release).not.toHaveBeenCalled();
++    vi.advanceTimersByTime(1);
++    await expect(pending).resolves.toEqual({ status: 'timeout', partial: { text: '答', totalChars: 1, truncated: false } });
++    expect(f.release).toHaveBeenCalledOnce();
++    expect(vi.getTimerCount()).toBe(0);
++  } finally { vi.useRealTimers(); }
++});
++
++it.each([point.requestId, point.attemptId])('业务号 %s 不得充当实际模型请求号', async requestId => {
++  const f = controlled(async (_, host) => {
++    host.usage({ ...usage, requestId });
++    return 'ignored';
++  });
++  await expect(contextFork(f.request, f.port)).resolves.toEqual({ status: 'unknown' });
++  expect(f.onUsage).not.toHaveBeenCalled();
++});
++
+ it.each(['cancel', 'drain'] as const)('候选生成后排空跨多个空闲期：%s', async mode => {
+   vi.useFakeTimers();
+   try {
+diff --git a/server/src/engine/runtime/contextFork.ts b/server/src/engine/runtime/contextFork.ts
+index 97e620dee5470768f9ae0bade9146666acff2340..de88ca2853b188a91fe16e4985ca616e86bee7e4 100644
+--- a/server/src/engine/runtime/contextFork.ts
++++ b/server/src/engine/runtime/contextFork.ts
+@@ -1,5 +1,6 @@
+ import type { EngineUsage } from '@cosyee/shared';
+-import { emptyOutput, forkProgress, type PartialOutput } from './forkProgress.js';
++import { DEFAULT_FORK_CLOCK, emptyOutput, forkProgress, type ForkClock, type PartialOutput } from './forkProgress.js';
++export { DEFAULT_FORK_CLOCK, type ForkClock } from './forkProgress.js';
+ 
+ export type ContextForkSource = Readonly<{
+   sessionId: string;
+@@ -15,7 +16,9 @@ export type ContextForkSource = Readonly<{
+ export type ContextForkRequest = ContextForkSource & Readonly<{
+   tail: string;
+   signal: AbortSignal;
+-  timeoutMs: number;
++  /** 仅传 timeoutMs 沿用旧单窗口；clock 优先，两者均省略使用标准三段时钟。 */
++  timeoutMs?: number;
++  clock?: ForkClock;
+ }>;
+ 
+ // requestId 是实际模型请求键，独立于外层分叉身份；修正仍用同一键，不能累加快照。
+@@ -23,7 +26,9 @@ export type ContextForkUsage = Omit<EngineUsage, 'scope' | 'turnId' | 'toolUseId
+ 
+ export type ForkEvent =
+   | { kind: 'text'; snapshot: string }
+-  | { kind: 'thinking' | 'heartbeat' | 'tool_args' | 'tool_result' | 'control'; snapshot?: string }
++  /** 仅受信的新增思考内容可续期，旧 snapshot 不是增量证明。 */
++  | { kind: 'thinking'; delta?: string; snapshot?: string }
++  | { kind: 'heartbeat' | 'tool_args' | 'tool_result' | 'control'; snapshot?: string }
+   | { kind: 'tool_call' | 'approval' | 'native' | 'write' | 'message' | 'side_effect'; snapshot?: string };
+ 
+ export interface ContextForkHost {
+@@ -63,12 +68,35 @@ function present(value: string) {
+   return typeof value === 'string' && value.trim().length > 0;
+ }
+ 
++export function freezeForkSource(value: ContextForkSource): ContextForkSource | null {
++  const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId } = value;
++  if (![sessionId, turnId, segmentId, contextRef, requestId, attemptId].every(present)
++    || requestId === attemptId || !Number.isSafeInteger(generation) || generation < 0) return null;
++  return Object.freeze({ sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId });
++}
++
++function validMs(ms: unknown): ms is number {
++  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
++}
++
++function readClock(clock: ForkClock): ForkClock | null {
++  if (!clock || typeof clock !== 'object') return null;
++  const proto = Object.getPrototypeOf(clock);
++  if ((proto !== Object.prototype && proto !== null) || Reflect.ownKeys(clock).length !== 3) return null;
++  const { preTextIdleMs, postTextIdleMs, hardLimitMs } = Object.getOwnPropertyDescriptors(clock);
++  if (!validMs(preTextIdleMs?.value) || !validMs(postTextIdleMs?.value) || !validMs(hardLimitMs?.value)) return null;
++  return { preTextIdleMs: preTextIdleMs.value, postTextIdleMs: postTextIdleMs.value, hardLimitMs: hardLimitMs.value };
++}
++
+ export async function contextFork(request: ContextForkRequest, port?: ContextForkPort): Promise<ContextForkResult> {
+-  const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId, tail, signal, timeoutMs } = request;
+-  const source = Object.freeze({ sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId });
+-  if (![sessionId, turnId, segmentId, contextRef, requestId, attemptId, tail].every(present)
+-    || requestId === attemptId || !Number.isSafeInteger(generation) || generation < 0
+-    || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 || !signal) {
++  const started = performance.now();
++  const { tail, signal, timeoutMs, clock } = request;
++  const source = freezeForkSource(request);
++  if (!source || !present(tail) || !signal || (timeoutMs !== undefined && !validMs(timeoutMs))) {
++    return { status: 'restricted', reason: 'invalid' };
++  }
++  const policy = clock === undefined ? timeoutMs ?? DEFAULT_FORK_CLOCK : readClock(clock);
++  if (policy === null) {
+     return { status: 'restricted', reason: 'invalid' };
+   }
+   if (signal.aborted) return { status: 'cancelled', partial: emptyOutput };
+@@ -84,7 +112,7 @@ export async function contextFork(request: ContextForkRequest, port?: ContextFor
+ 
+   let result: ContextForkResult;
+   try {
+-    result = await run(lease, source, tail, signal, timeoutMs, port);
++    result = await run(lease, source, tail, signal, policy, started, port);
+   } catch {
+     result = { status: 'failed' };
+   }
+@@ -95,7 +123,7 @@ export async function contextFork(request: ContextForkRequest, port?: ContextFor
+ }
+ 
+ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, source: ContextForkSource,
+-  tail: string, signal: AbortSignal, timeoutMs: number, port: ContextForkPort): Promise<ContextForkResult> {
++  tail: string, signal: AbortSignal, clock: ForkClock | number, started: number, port: ContextForkPort): Promise<ContextForkResult> {
+   const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId } = source;
+   const controller = new AbortController();
+   let finish!: (result: ContextForkResult) => void;
+@@ -107,7 +135,7 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
+     controller.abort();
+   }
+   const cancel = () => stop('cancelled');
+-  const progress = forkProgress(timeoutMs, () => stop('timeout'), delta => port.onProgress?.(source, delta));
++  const progress = forkProgress(clock, () => stop('timeout'), delta => port.onProgress?.(source, delta), started);
+   try {
+     if (lease.mode !== 'same-point-isolated-text' || typeof lease.send !== 'function') {
+       return { status: 'restricted', reason: 'unsupported' };
+@@ -134,7 +162,8 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
+         if (controller.signal.aborted) return;
+         switch (frame?.kind) {
+           case 'text': return progress.output(frame.snapshot);
+-          case 'thinking': case 'heartbeat': case 'tool_args': case 'tool_result': case 'control': return;
++          case 'thinking': return progress.thinking(frame.delta);
++          case 'heartbeat': case 'tool_args': case 'tool_result': case 'control': return;
+           // 含工具调用、审批、原生动作及任何未识别的新事件，禁止退化为普通文本。
+           default: return stop('denied');
+         }
+@@ -142,7 +171,7 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
+       usage(value) {
+         try {
+           const { requestId, at, model, input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, amounts, estimated, final } = value;
+-          if (!present(requestId)) return stop('unknown');
++          if (!present(requestId) || requestId === source.requestId || requestId === source.attemptId) return stop('unknown');
+           const receipt = report(source, { requestId, at, model, input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, amounts, estimated, final });
+           if (receipt !== undefined) {
+             if (writing++ === 0) drained = new Promise<void>(resolve => { drain = resolve; });
+@@ -160,15 +189,17 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
+     } catch { return { status: 'restricted', reason: 'unauthorized' }; }
+     if (signal.aborted) return { status: 'cancelled', partial: emptyOutput };
+     if (!sameSource()) return { status: 'restricted', reason: 'source' };
++    if (progress.expired()) return stopped;
+     const sent = send(tail, host).then<ContextForkResult>(async candidate => {
+-      progress.close(); // 排空不再受正文空闲时限约束，仍可独立取消。
++      if (controller.signal.aborted || progress.expired()) return stopped;
++      progress.endText(); // 排空不再受正文空闲时限约束，仍可独立取消。
+       while (writing && !controller.signal.aborted) await Promise.race([drained, stopped]);
+       return typeof candidate === 'string' ? { status: 'ok', candidate } : { status: 'failed' };
+     });
+     const result = await Promise.race([stopped, sent]);
+-    return controller.signal.aborted ? await stopped : result;
++    return controller.signal.aborted || progress.expired() ? await stopped : result;
+   } catch {
+-    return controller.signal.aborted ? await stopped : { status: 'failed' };
++    return controller.signal.aborted || progress.expired() ? await stopped : { status: 'failed' };
+   } finally {
+     progress.close();
+     signal.removeEventListener('abort', cancel);
+diff --git a/server/src/engine/runtime/forkLease.test.ts b/server/src/engine/runtime/forkLease.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a1d5eab111db3ad4fddbcca33d9cf30fdd4d459
+--- /dev/null
++++ b/server/src/engine/runtime/forkLease.test.ts
+@@ -0,0 +1,85 @@
++import assert from 'node:assert/strict';
++import { it, vi } from 'vitest';
++import { contextFork, type ContextForkHost } from './contextFork.js';
++import { ForkLeaseManager } from './forkLease.js';
++
++const point = { sessionId: 's', turnId: 't', segmentId: 'b', generation: 2, contextRef: 'snap', requestId: 'job', attemptId: 'try' };
++const usage = { requestId: 'wire', at: 1, input: 2, output: 3, cacheRead: null, cacheWrite: null };
++
++it('冻结七元组，互斥至同步脱离；拒绝重复 send，回收不依赖 send 结束', async () => {
++  let driver!: ContextForkHost;
++  let cleaned = 0;
++  const manager = new ForkLeaseManager(source => ({ source, mode: 'same-point-isolated-text',
++    send(_, host) { driver = host; return new Promise<string>(() => {}); },
++    cleanup() { cleaned++; },
++  }));
++  assert.equal(manager.acquire({ ...point, generation: -1 }), null);
++  const input = { ...point };
++  const lease = manager.acquire(input)!;
++  input.turnId = 'moved';
++  assert.ok(Object.isFrozen(lease.source));
++  assert.deepEqual(lease.source, point);
++  assert.equal(manager.acquire(input), null);
++  const frames: string[] = [];
++  const host: ContextForkHost = { signal: new AbortController().signal, event(f) { frames.push(f.kind); },
++    allow: () => false, usage() {} };
++  void lease.send('one', host);
++  await assert.rejects(lease.send('two', host));
++  driver.event({ kind: 'text', snapshot: 'a' });
++  driver.signal.addEventListener('abort', () => {
++    lease.release();
++    driver.event({ kind: 'text', snapshot: 'late' });
++  });
++  lease.release();
++  assert.ok(driver.signal.aborted);
++  const next = manager.acquire(input)!;
++  lease.release();
++  driver.event({ kind: 'thinking', delta: 'late' });
++  assert.equal(manager.acquire(input), null);
++  assert.deepEqual(frames, ['text']);
++  await Promise.resolve();
++  assert.equal(cleaned, 1);
++  next.release();
++});
++
++it('来源不符不发送，回收异常不阻塞下一次领取', async () => {
++  let cleaned = 0;
++  const manager = new ForkLeaseManager(source => ({
++    source: cleaned ? source : { ...source, contextRef: 'wrong' }, mode: 'same-point-isolated-text',
++    async send() { throw new Error('unexpected'); },
++    async cleanup() { if (++cleaned === 1) throw new Error('cleanup failed'); },
++  }));
++  assert.equal(manager.acquire(point), null);
++  await new Promise<void>(resolve => setImmediate(resolve));
++  assert.equal(cleaned, 1);
++  manager.acquire(point)!.release();
++  await Promise.resolve();
++  assert.equal(cleaned, 2);
++});
++
++it('超时后回收窗口只收原来源的独立模型号修正，不向下一租约转投', async () => {
++  vi.useFakeTimers();
++  try {
++    let driver!: ContextForkHost;
++    const reports: unknown[] = [];
++    const manager = new ForkLeaseManager(source => ({ source, mode: 'same-point-isolated-text',
++      send(_, host) { driver = host; host.usage(usage); return new Promise<string>(() => {}); },
++      cleanup() {},
++    }));
++    const request = { ...point, tail: 'task', signal: new AbortController().signal };
++    const pending = contextFork(request, { acquire: manager.acquire, authorize: () => true,
++      onUsage(source, value) { reports.push([source, value.requestId, value.output]); },
++    });
++    request.turnId = 'next';
++    vi.advanceTimersByTime(300_000);
++    assert.ok(driver.signal.aborted);
++    const next = manager.acquire(request)!;
++    assert.equal((await pending).status, 'timeout');
++    for (const requestId of [point.requestId, point.attemptId, usage.requestId]) {
++      driver.usage({ ...usage, requestId, output: 4, final: true });
++    }
++    assert.deepEqual(reports, [[point, 'wire', 3], [point, 'wire', 4]]);
++    next.release();
++    assert.equal(vi.getTimerCount(), 0);
++  } finally { vi.useRealTimers(); }
++});
+diff --git a/server/src/engine/runtime/forkLease.ts b/server/src/engine/runtime/forkLease.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..958f8028dace1aa4c8782a98222fe853b3dcaded
+--- /dev/null
++++ b/server/src/engine/runtime/forkLease.ts
+@@ -0,0 +1,85 @@
++import { freezeForkSource, type ContextForkHost, type ContextForkPort, type ContextForkSource } from './contextFork.js';
++
++type Lease = NonNullable<ReturnType<ContextForkPort['acquire']>>;
++
++/** 只接已证实隔离的独立句柄。cleanup 必须绑定本次资源，不能按当前会话查找。 */
++export interface ForkHandle {
++  readonly source: ContextForkSource;
++  readonly mode: Lease['mode'];
++  send: Lease['send'];
++  cleanup(): void | Promise<void>;
++}
++
++/** 每个适配器槽位共享一个管理器；跨进程互斥仍由持久登记负责。 */
++export class ForkLeaseManager {
++  private readonly active = new Set<string>();
++
++  constructor(private readonly open: (source: ContextForkSource) => ForkHandle | null) {}
++
++  readonly acquire = (value: ContextForkSource): Lease | null => {
++    const source = freezeForkSource(value);
++    if (!source || this.active.has(source.sessionId)) return null;
++    this.active.add(source.sessionId); // open 也可能同步重入。
++    const detach = () => { this.active.delete(source.sessionId); };
++    let handle: ForkHandle | null;
++    try {
++      handle = this.open(source);
++    } catch (error) {
++      detach();
++      throw error;
++    }
++    if (handle) return createForkLease(source, handle, detach);
++    detach();
++    return null;
++  };
++}
++
++/** 已有外部互斥时可直接包装单次句柄；失败也接管回收。 */
++export function createForkLease(value: ContextForkSource, handle: ForkHandle, detach = () => {}): Lease | null {
++  const controller = new AbortController();
++  let parent: AbortSignal | undefined;
++  let released = false;
++  function release() {
++    if (released) return;
++    released = true;
++    parent?.removeEventListener('abort', release);
++    parent = undefined;
++    void Promise.resolve().then(() => handle.cleanup()).catch(() => {
++      console.warn('contextFork: isolated handle cleanup failed');
++    });
++    try { detach(); } finally { controller.abort(); }
++  }
++  try {
++    const source = freezeForkSource(value);
++    const pinned = freezeForkSource(handle.source);
++    if (!source || !pinned || (Object.keys(source) as (keyof ContextForkSource)[]).some(k => source[k] !== pinned[k])
++      || handle.mode !== 'same-point-isolated-text' || typeof handle.send !== 'function' || typeof handle.cleanup !== 'function') {
++      release();
++      return null;
++    }
++    const send = handle.send.bind(handle);
++    return Object.freeze<Lease>({
++      source, mode: 'same-point-isolated-text', release,
++      async send(tail, host) {
++        if (released || parent) throw new Error('Fork lease unavailable');
++        parent = host.signal;
++        parent.addEventListener('abort', release, { once: true });
++        if (parent.aborted) {
++          release();
++          throw new Error('Fork cancelled');
++        }
++        // 原宿主已捕获冻结来源并核对模型请求键；不随脱离或下一次 acquire 改绑。
++        const bridge = Object.freeze<ContextForkHost>({
++          signal: controller.signal,
++          event(frame) { if (!released) host.event(frame); },
++          allow(action) { return released ? false : host.allow(action); },
++          usage: host.usage.bind(host),
++        });
++        return send(tail, bridge);
++      },
++    });
++  } catch (error) {
++    release();
++    throw error;
++  }
++}
+diff --git a/server/src/engine/runtime/forkProgress.test.ts b/server/src/engine/runtime/forkProgress.test.ts
+index 166b6b65d23a76a2fb27323aa7c0ee50328af7a0..44bfd6a68bbbf431d852a761d6e57eae276a2225 100644
+--- a/server/src/engine/runtime/forkProgress.test.ts
++++ b/server/src/engine/runtime/forkProgress.test.ts
+@@ -6,14 +6,14 @@ const source: ContextForkSource = { sessionId: 'S1', turnId: 'T1', segmentId: 'B
+ 
+ afterEach(() => { vi.useRealTimers(); });
+ 
+-function start(timeoutMs: number, display: 'normal' | 'missing' | 'throws' = 'normal') {
++function start(timeoutMs?: number, display: 'normal' | 'missing' | 'throws' = 'normal', clock?: import('./forkProgress.js').ForkClock) {
+   vi.useFakeTimers();
+   const cancel = new AbortController();
+   const release = vi.fn();
+   let host!: ContextForkHost;
+   let finish!: (text: string) => void;
+   const visible: string[] = [];
+-  const pending = contextFork({ ...source, tail: 'notes', timeoutMs, signal: cancel.signal }, {
++  const pending = contextFork({ ...source, tail: 'notes', timeoutMs, clock, signal: cancel.signal }, {
+     authorize: () => true, onUsage() {},
+     onProgress: display === 'missing' ? undefined : (point, delta) => {
+       if (display === 'throws') throw new Error('display');
+@@ -27,6 +27,96 @@ function start(timeoutMs: number, display: 'normal' | 'missing' | 'throws' = 'no
+   return { cancel, host, pending, visible, finish, release };
+ }
+ 
++it('旧单窗口思考不续期，显式策略思考续期但不能越过硬限', async () => {
++  const legacy = start(10);
++  vi.advanceTimersByTime(9);
++  legacy.host.event({ kind: 'thinking', delta: '思考' });
++  expect(legacy.host.signal.aborted).toBe(false);
++  vi.advanceTimersByTime(1);
++  expect(legacy.host.signal.aborted).toBe(true);
++  await expect(legacy.pending).resolves.toMatchObject({ status: 'timeout' });
++  expect(vi.getTimerCount()).toBe(0);
++
++  const staged = start(10, 'normal', { preTextIdleMs: 10, postTextIdleMs: 4, hardLimitMs: 15 });
++  vi.advanceTimersByTime(9);
++  staged.host.event({ kind: 'thinking', delta: '思考' });
++  vi.advanceTimersByTime(5);
++  expect(staged.host.signal.aborted).toBe(false);
++  vi.advanceTimersByTime(1);
++  expect(staged.host.signal.aborted).toBe(true);
++  await expect(staged.pending).resolves.toMatchObject({ status: 'timeout' });
++  expect(vi.getTimerCount()).toBe(0);
++});
++
++it.each(['text', 'thinking', 'finish'] as const)('定时器未调度也拒绝过期事件：%s', async kind => {
++  const f = start(undefined, 'normal', { preTextIdleMs: 10, postTextIdleMs: 4, hardLimitMs: 30 });
++  if (kind !== 'text') f.host.event({ kind: 'text', snapshot: '早' });
++  const spy = vi.spyOn(performance, 'now').mockReturnValue(performance.now() + (kind === 'text' ? 11 : 4));
++  try {
++    if (kind === 'text') f.host.event({ kind, snapshot: '迟' });
++    if (kind === 'thinking') f.host.event({ kind, delta: '迟' });
++    if (kind !== 'finish') expect(f.host.signal.aborted).toBe(true);
++    f.finish('late');
++    await expect(f.pending).resolves.toMatchObject({ status: 'timeout', partial: { text: kind === 'text' ? '' : '早' } });
++    expect(f.host.signal.aborted).toBe(true);
++    expect(f.visible).toEqual(kind === 'text' ? [] : ['早']);
++    expect(f.release).toHaveBeenCalledOnce();
++    expect(vi.getTimerCount()).toBe(0);
++  } finally { spy.mockRestore(); }
++});
++
++it('思考只续当前窗口，首正文切换；空帧、重复、回退与改写均不续期', async () => {
++  const f = start();
++  vi.advanceTimersByTime(299_999);
++  f.host.event({ kind: 'thinking', delta: '推理' });
++  vi.advanceTimersByTime(130_000);
++  expect(f.visible).toEqual([]);
++  f.host.event({ kind: 'text', snapshot: '正文' });
++  vi.advanceTimersByTime(119_999);
++  f.host.event({ kind: 'thinking', delta: '继续' });
++  vi.advanceTimersByTime(20_000);
++  expect(f.host.signal.aborted).toBe(false);
++  f.cancel.abort();
++  await expect(f.pending).resolves.toEqual({ status: 'cancelled', partial: { text: '正文', totalChars: 2, truncated: false } });
++  expect(f.visible).toEqual(['正文']);
++
++  const g = start();
++  g.host.event({ kind: 'text', snapshot: '正文' });
++  vi.advanceTimersByTime(119_999);
++  for (const snapshot of ['正文', '正', '正文 \n', '其他前缀']) g.host.event({ kind: 'text', snapshot });
++  for (const delta of [undefined, '', ' \n']) g.host.event({ kind: 'thinking', delta });
++  for (const kind of ['control', 'heartbeat', 'tool_args', 'tool_result'] as const) g.host.event({ kind, snapshot: 'x' });
++  expect(g.host.signal.aborted).toBe(false);
++  vi.advanceTimersByTime(1);
++  await expect(g.pending).resolves.toEqual({ status: 'timeout', partial: { text: '正文', totalChars: 2, truncated: false } });
++});
++
++it('连续思考和新增正文不能推迟绝对硬限', async () => {
++  const f = start();
++  for (let i = 1; i <= 6; i++) {
++    vi.advanceTimersByTime(99_999);
++    f.host.event({ kind: 'thinking', delta: '思考' });
++    if (i % 2 === 0) f.host.event({ kind: 'text', snapshot: '字'.repeat(i / 2) });
++  }
++  vi.advanceTimersByTime(5);
++  expect(f.host.signal.aborted).toBe(false);
++  vi.advanceTimersByTime(1);
++  expect(f.host.signal.aborted).toBe(true);
++  await expect(f.pending).resolves.toEqual({ status: 'timeout', partial: { text: '字字字', totalChars: 3, truncated: false } });
++  expect(f.visible).toEqual(['字', '字', '字']);
++  expect(vi.getTimerCount()).toBe(0);
++});
++
++it('显式策略优先，空思考和空正文不进入正文阶段', async () => {
++  const f = start(1, 'normal', { preTextIdleMs: 10, postTextIdleMs: 2, hardLimitMs: 30 });
++  vi.advanceTimersByTime(9);
++  f.host.event({ kind: 'thinking', delta: ' ' });
++  f.host.event({ kind: 'text', snapshot: ' ' });
++  expect(f.host.signal.aborted).toBe(false);
++  vi.advanceTimersByTime(1);
++  await expect(f.pending).resolves.toEqual({ status: 'timeout', partial: { text: '', totalChars: 0, truncated: false } });
++});
++
+ it.each([120_000, 300_000])('%i ms 从最后一次有效新增计时，超时不交候选', async ms => {
+   const f = start(ms);
+   for (const text of ['甲', '甲 乙']) {
+diff --git a/server/src/engine/runtime/forkProgress.ts b/server/src/engine/runtime/forkProgress.ts
+index 8dc1fadffa7929c5852b162275946bd091155be5..1cdb457d3a026e930ddb33030f82eddb2fbaab5c 100644
+--- a/server/src/engine/runtime/forkProgress.ts
++++ b/server/src/engine/runtime/forkProgress.ts
+@@ -3,20 +3,58 @@ const limit = 64 * 1024;
+ export type PartialOutput = Readonly<{ text: string; totalChars: number; truncated: boolean }>;
+ export const emptyOutput: PartialOutput = Object.freeze({ text: '', totalChars: 0, truncated: false });
+ 
+-/** 只接收宿主筛过的累计正文。结束后仅保留有界审计窗口。 */
+-export function forkProgress(idleMs: number, timeout: () => void, display: (delta: string) => void) {
++export type ForkClock = Readonly<{ preTextIdleMs: number; postTextIdleMs: number; hardLimitMs: number }>;
++export const DEFAULT_FORK_CLOCK: ForkClock = Object.freeze({
++  preTextIdleMs: 300_000, postTextIdleMs: 120_000, hardLimitMs: 600_000,
++});
++
++/** 数字沿用旧单窗口。分阶段模式下，计量排空只撤空闲钟，不撤硬限。 */
++export function forkProgress(clock: number | ForkClock, timeout: () => void, display: (delta: string) => void,
++  started = performance.now()) {
+   let closed = false;
+   let previous = '';
+   let partial = emptyOutput;
+-  const timer = setTimeout(() => {
++  const pre = typeof clock === 'number' ? clock : clock.preTextIdleMs;
++  const post = typeof clock === 'number' ? clock : clock.postTextIdleMs;
++  const hardAt = typeof clock === 'number' ? Infinity : started + clock.hardLimitMs;
++  let idleAt = performance.now() + pre;
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  schedule();
++
++  // 续期只移动截止点。旧闹钟唤醒时复核；首正文可能缩短窗口，须立即重排。
++  function schedule() {
++    clearTimeout(timer);
++    const at = Math.min(idleAt, hardAt);
++    if (at === Infinity) return;
++    const delay = Math.min(2_147_483_647, Math.max(1, Math.ceil(at - performance.now())));
++    timer = setTimeout(() => { if (!expired()) schedule(); }, delay);
++  }
++
++  function expired(now = performance.now()) {
++    if (now < hardAt && now < idleAt) return false;
++    timeout(); // 同步授权、发送或微任务可能抢在到期的定时器前执行。
++    return true;
++  }
++
++  function thinking(delta?: string) {
+     if (closed) return;
+-    timeout();
+-  }, idleMs);
++    const now = performance.now();
++    if (!expired(now) && typeof clock !== 'number' && typeof delta === 'string' && delta.trim()) {
++      idleAt = now + (previous ? post : pre);
++    }
++  }
+ 
+   function close() {
++    const result = endText(false);
++    clearTimeout(timer);
++    return result;
++  }
++
++  function endText(draining = true) {
+     if (!closed) {
+       closed = true;
+-      clearTimeout(timer);
++      idleAt = Infinity;
++      if (draining) schedule();
+       const totalChars = previous.length;
+       // 脱离可能很大的底层字符串；按 UTF-16 代码单元保留展示前缀。
+       const text = Buffer.from(previous.slice(0, limit), 'utf16le').toString('utf16le');
+@@ -27,16 +65,18 @@ export function forkProgress(idleMs: number, timeout: () => void, display: (delt
+   }
+ 
+   function output(snapshot: string) {
+-    if (closed || typeof snapshot !== 'string' || snapshot.length <= previous.length
++    const now = performance.now();
++    if (closed || expired(now) || typeof snapshot !== 'string' || snapshot.length <= previous.length
+       || !snapshot.startsWith(previous)) return;
+     const offset = previous.length;
+     if (!snapshot.slice(offset).trim()) return;
+     // 显示截断不等于停止生成。只保留最新一份用于校验前缀，结束即释放。
+     previous = snapshot;
+-    timer.refresh();
++    idleAt = now + post;
++    if (!offset && post < pre) schedule();
+     if (offset < limit) {
+       try { display(snapshot.slice(offset, limit)); } catch { /* 展示失败不影响执行。 */ }
+     }
+   }
+-  return { output, close };
++  return { output, thinking, expired, endText, close };
+ }

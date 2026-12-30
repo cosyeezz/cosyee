@@ -1,0 +1,180 @@
+diff --git a/docs/hello/engine/capabilities.md b/docs/hello/engine/capabilities.md
+index ab5d651..7aac831 100644
+--- a/docs/hello/engine/capabilities.md
++++ b/docs/hello/engine/capabilities.md
+@@ -16,6 +16,8 @@ paths:
+ 
+ ## 概要
+ 
++- `ContextPanel` 直接读取上下文接口和 `context` 事件共用的 `ContextUsage`。各引擎均可展示 `compressionMode`（`native` 原生压缩、`handoff` 交接换段、`legacy` 传统压缩）。`hostCompactThreshold` 为正安全整数时，以它为参考阈值，减去已用量后最少显示剩余 0；否则沿用 `autoCompactThreshold` 与 `untilAutocompact`。窗口设置仍限 Claude，不用设置值推算宿主阈值。
++
+ - `MainApp` 按 `MAIN_ENGINES[engine].ui.capabilityPanel` 开放管理入口。回退和按消息分叉优先看会话能力，再看引擎目录，两者都没加载时仅 Claude、Pi 开放。Agy 的目录 `fork` 不开放消息分叉；已有会话能力时仍按通用 `fork`，两种分叉尚未拆开。SDK 专属的压缩设置和 MCP 控件按 `tools.route` 展示，手动压缩的忙碌与草稿限制不变。
+ 
+ 从已建立的本机会话右栏进入能力管理。主界面只传会话与工作区标识，服务端从当前绑定取得账号、引擎、环境、项目及账号执行代次。每个 startServer 持有一个 CapabilityService。Manager.openCapabilities 对接宿主，CapabilitySession 管理当轮许可、驱动回执和活动。在草稿或静态查询时不发消息、不启动 CLI。管理请求受会话登录、同源与本机检查限制。
+diff --git a/docs/hello/engine/index.md b/docs/hello/engine/index.md
+index 708209f..86e3447 100644
+--- a/docs/hello/engine/index.md
++++ b/docs/hello/engine/index.md
+@@ -14,3 +14,4 @@
+ - Usage 计量、Pi 用量去重、旧账后台自动迁入、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
+ - 决策 API、关键词 → decision-engine.md
+ - 工具权限、七引擎权限差异、委派调优、无人值守、工具注册、回执与 Codex 委派停止编号 → tooling.md
++- 上下文面板、主会话压缩阈值与交接换段 → capabilities.md
+diff --git a/shared/src/protocol.ts b/shared/src/protocol.ts
+index 3533dc8..22b1373 100644
+--- a/shared/src/protocol.ts
++++ b/shared/src/protocol.ts
+@@ -2286,6 +2286,10 @@ export interface ContextUsage {
+   untilAutocompact: number | null;
+   /** 自动压缩的触发点（CLI 报告的 autoCompactThreshold，约等于 窗口 - 33k）；未开启自动压缩时没有 */
+   autoCompactThreshold?: number;
++  /** 宿主下发的压缩或交接参考阈值（token）；缺省沿用引擎报告。 */
++  hostCompactThreshold?: number;
++  /** 当前会话的压缩方式，不代表可编辑引擎设置。 */
++  compressionMode?: 'native' | 'handoff' | 'legacy';
+   /** Cosyee 设置的自动压缩窗口（全局，CLAUDE_CODE_AUTO_COMPACT_WINDOW）；null = 不覆盖，沿用用户设置 / CLI 默认 */
+   compactWindow?: number | null;
+   /** 闲置预压缩设置（全局）；缺省按默认值显示 */
+diff --git a/web/src/ui/context/ContextPanel.test.tsx b/web/src/ui/context/ContextPanel.test.tsx
+index 66eb949..a5f078f 100644
+--- a/web/src/ui/context/ContextPanel.test.tsx
++++ b/web/src/ui/context/ContextPanel.test.tsx
+@@ -357,6 +357,34 @@ describe('ContextPanel 自动压缩窗口', () => {
+     expect(parseCompactWindow('abc')).toBeUndefined();
+   });
+ 
++  it.each([
++    ['native', '原生压缩', 1_000_000, 150_000, 120_000, '150k · 还剩 30k'],
++    ['handoff', '交接换段', 200_000, 150_000, 151_000, '150k · 还剩 0'],
++    ['legacy', '传统压缩', 32_000, 20_800, 800, '20.8k · 还剩 20k'],
++  ] as const)('非 Claude 也显示 %s 的宿主阈值，不开放窗口设置', (compressionMode, label, totalTokens, hostCompactThreshold, usedTokens, text) => {
++    const usage = { ...mockContextUsage, compressionMode, totalTokens, hostCompactThreshold, usedTokens, untilAutocompact: null };
++    const el = render(<ContextPanel usage={usage} showClaudeControls={false} loading={false} onRefresh={vi.fn()} onCompact={vi.fn()} />);
++    expect(el.querySelector('.cz-ctx__foot')?.textContent).toContain(`${label} · 阈值 ${text}`);
++    expect(el.querySelector('.cz-ctx__cw-chip')).toBeNull();
++  });
++
++  it('宿主阈值覆盖 CLI 触发点和剩余量，不覆盖可编辑窗口', () => {
++    const el = mountCw({ ...mockContextUsage, compactWindow: 200_000, usedTokens: 100_000, hostCompactThreshold: 150_000,
++      autoCompactThreshold: 167_000, untilAutocompact: 67_000 }, vi.fn());
++    expect(el.querySelector('.cz-ctx__foot')?.textContent).toContain('自动压缩 · 阈值 150k · 还剩 50k');
++    const chip = el.querySelector('.cz-ctx__cw-chip') as HTMLButtonElement;
++    expect(chip.textContent).toBe('窗口 200k');
++    expect(chip.title).not.toContain('33k');
++    click(chip);
++    expect(el.querySelector('.cz-ctx__cw-edit')?.textContent).not.toContain('33k');
++  });
++
++  it.each([undefined, NaN, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])('宿主阈值 %s 回退到 CLI 数据', (hostCompactThreshold) => {
++    const el = mountCw({ ...mockContextUsage, hostCompactThreshold, autoCompactThreshold: 167_000, untilAutocompact: 67_000 });
++    expect(el.querySelector('.cz-ctx__foot')?.textContent).toContain('距自动压缩还剩 67k');
++    expect(el.querySelector('.cz-ctx__cw-chip')?.getAttribute('title')).toContain('当前触发点 167k');
++  });
++
+   it('显示当前窗口；点开输入新值回车保存', () => {
+     const on = vi.fn();
+     const el = mountCw({ ...mockContextUsage, compactWindow: 150_000 }, on);
+diff --git a/web/src/ui/context/ContextPanel.tsx b/web/src/ui/context/ContextPanel.tsx
+index 532421c..5dcb861 100644
+--- a/web/src/ui/context/ContextPanel.tsx
++++ b/web/src/ui/context/ContextPanel.tsx
+@@ -681,12 +681,7 @@ export const ContextPanel = memo(function ContextPanel({
+           value={usage.idleCompact ?? IDLE_COMPACT_DEFAULT}
+           onChange={onIdleCompact}
+         />}
+-        {showClaudeControls && <CompactWindowRow
+-          until={usage.untilAutocompact}
+-          value={usage.compactWindow ?? null}
+-          threshold={usage.autoCompactThreshold}
+-          onChange={onCompactWindow}
+-        />}
++        <CompactWindowRow usage={usage} showClaudeControls={showClaudeControls} onChange={onCompactWindow} />
+         <GhostButton className="cz-ctx__btn cz-ctx__btn--block" onClick={onCompact} disabled={compactDisabled}>
+           <Icon name="compact" size={14} />
+           <span>压缩会话</span>
+@@ -858,17 +853,17 @@ export function parseCompactWindow(text: string): number | null | undefined {
+   return Math.round(k * 1000);
+ }
+ 
+-/** 底部一行：距自动压缩还剩多少 + 自动压缩窗口（点开就地编辑，单位 k token） */
+-function CompactWindowRow({
+-  until, value, threshold, onChange,
+-}: {
+-  until: number | null;
+-  /** Cosyee 设置的窗口；null = 不覆盖 */
+-  value: number | null;
+-  /** CLI 报告的触发点 */
+-  threshold?: number;
++/** 所有引擎共用只读策略；窗口编辑仍限 Claude。 */
++function CompactWindowRow({ usage, showClaudeControls, onChange }: {
++  usage: ContextUsage;
++  showClaudeControls: boolean;
+   onChange?: (window: number | null) => void;
+ }) {
++  const { hostCompactThreshold: host, compressionMode: mode, compactWindow: value = null } = usage;
++  const label = mode === 'native' ? '原生压缩' : mode === 'handoff' ? '交接换段' : mode === 'legacy' ? '传统压缩' : null;
++  const managed = host !== undefined && Number.isSafeInteger(host) && host > 0;
++  const threshold = managed ? host : usage.autoCompactThreshold;
++  const until = managed ? Math.max(0, host - usage.usedTokens) : usage.untilAutocompact;
+   const [editing, setEditing] = useState(false);
+   const [text, setText] = useState('');
+   const [invalid, setInvalid] = useState(false);
+@@ -887,7 +882,7 @@ function CompactWindowRow({
+     else finish(w);
+   };
+ 
+-  if (editing) {
++  if (showClaudeControls && editing) {
+     return (
+       <div className="cz-ctx__cw-edit">
+         <div className="cz-ctx__cw-line">
+@@ -928,15 +923,19 @@ function CompactWindowRow({
+         <p className={`cz-ctx__note${invalid ? ' is-error' : ''}`}>
+           {invalid
+             ? `需在 ${WINDOW_MIN_K}–${WINDOW_MAX_K}k 之间（留空 = 默认）`
+-            : '保存后自动开启自动压缩，上下文达到「窗口 − 约 33k」时触发。对所有会话生效，运行中的会话立即生效。'}
++            : managed || label
++              ? '修改的是 Claude 自动压缩窗口，当前会话的参考阈值以服务端为准。'
++              : '保存后自动开启自动压缩，上下文达到「窗口 − 约 33k」时触发。对所有会话生效，运行中的会话立即生效。'}
+         </p>
+       </div>
+     );
+   }
+ 
++  if (!showClaudeControls && !managed && !label) return null;
++  const policy = managed || label;
+   const tip = [
+-    '自动压缩窗口：上下文达到「窗口 − 约 33k」时自动压缩',
+-    threshold !== undefined && `当前触发点 ${formatTokens(threshold)}`,
++    policy ? 'Claude 自动压缩窗口' : '自动压缩窗口：上下文达到「窗口 − 约 33k」时自动压缩',
++    !policy && threshold !== undefined && `当前触发点 ${formatTokens(threshold)}`,
+     value === null && '未覆盖，沿用 ~/.claude/settings.json 或 CLI 默认',
+     value === null && until === null && '设置窗口会同时开启自动压缩',
+     onChange && '点击修改（对所有会话生效）',
+@@ -945,9 +944,15 @@ function CompactWindowRow({
+     <SettingRow
+       className="cz-ctx__cw-row"
+       labelClassName="cz-ctx__autocompact"
+-      label={until !== null ? `距自动压缩还剩 ${formatTokens(until)}` : '自动压缩未开启'}
++      label={policy ? (
++        <span title={threshold !== undefined ? `参考阈值 ${threshold} token` : undefined}>
++          {label ?? '自动压缩'}
++          {threshold !== undefined && ` · 阈值 ${formatTokens(threshold)}`}
++          {until !== null && ` · 还剩 ${formatTokens(until)}`}
++        </span>
++      ) : until !== null ? `距自动压缩还剩 ${formatTokens(until)}` : '自动压缩未开启'}
+     >
+-      <GhostButton
++      {showClaudeControls && <GhostButton
+         className="cz-ctx__link cz-ctx__cw-chip"
+         title={tip}
+         disabled={!onChange}
+@@ -959,7 +964,7 @@ function CompactWindowRow({
+       >
+         <span>窗口 {value ? formatTokens(value) : '默认'}</span>
+         {onChange && <Icon name="pencil" size={12} />}
+-      </GhostButton>
++      </GhostButton>}
+     </SettingRow>
+   );
+ }

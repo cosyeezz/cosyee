@@ -1,0 +1,574 @@
+'use strict';
+// Later joint run only: node check.cjs <copy> --cross-first|--running-first [--s4] [--trace]
+const { transport } = require('./paging.cjs');
+const { bindPrepend, exercise } = require('./cases.cjs');
+const jointArgs = process.argv.slice(3);
+// Require an explicit signature before loading any module from the proposed joint copy.
+bindPrepend(null, jointArgs);
+const paging = transport({s4:process.argv.includes('--s4'), trace:r=>{
+  if (process.argv.includes('--trace') || r.kind==='recovery' || r.kind==='refill') console.error(JSON.stringify(r));
+}});
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const root = path.resolve(process.argv[2]), web = path.join(root, 'web/src');
+const ts = require(path.join(root, 'node_modules/typescript'));
+assert.equal(ts.version, '5.9.3');
+function types() {
+  for (const project of process.argv.includes('--web') ? ['web'] : ['web', 'server', 'shared', 'design']) {
+    const dir = path.join(root, project), file = path.join(dir, 'tsconfig.json');
+    let cfg;
+    if (project === 'design' && !fs.existsSync(file)) {
+      const files = ts.sys.readDirectory(dir, ['.ts', '.tsx', '.json']);
+      for (const p of files.filter(p => p.endsWith('.json'))) JSON.parse(fs.readFileSync(p, 'utf8'));
+      cfg = { fileNames: files, options: { resolveJsonModule: true, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext, types: [], skipLibCheck: true }, errors: [] };
+    } else cfg = ts.getParsedCommandLineOfConfigFile(file, {}, { ...ts.sys, onUnRecoverableConfigFileDiagnostic: e => { throw Error(e.code); } });
+    const prog = ts.createProgram(cfg.fileNames, { ...cfg.options, strict: true, noEmit: true });
+    if (project === 'web') {
+      assert.equal(cfg.fileNames.length, 990);
+      assert.ok(prog.getSourceFile(path.join(root,'design/ui-spec.json')));
+      assert.ok(prog.getSourceFile(path.join(root,'shared/src/index.ts')));
+      assert.ok(!fs.existsSync(path.join(root,'node_modules/.vite')));
+      for (const sub of ['design','server/src','shared/src']) assert.ok(prog.getSourceFiles().some(f => f.fileName.replaceAll('\\','/').includes('/'+sub+'/')), sub);
+    }
+    const errors = [...cfg.errors, ...ts.getPreEmitDiagnostics(prog)];
+    console.log(ts.version, project, cfg.fileNames.length, 'roots, diagnostics:', errors.length);
+    for (const e of errors.slice(0, 8)) console.log(e.file?.fileName, e.start, e.code, /notes[\\/]prompts.ts/.test(e.file?.fileName || '') ? '' : ts.flattenDiagnosticMessageText(e.messageText, ' '));
+    if (errors.length) process.exitCode = 1;
+  }
+}
+if (process.argv.includes('--types') || process.argv.includes('--web')) types();
+const local = require('node:module').createRequire(path.join(root, 'web/package.json'));
+const modules = new Map(); let tests = 0, session;
+const mocks = {
+  vitest: { it(name, run) { try { run(); tests++; } catch (e) { console.error(name); throw e; } }, expect: value => ({ toEqual: expected => assert.deepStrictEqual(value, expected) }) },
+  react: { useRef: current => ({current}), useState: v => [v, x => {session.view = x;}], useEffect: fn => {session.close = fn();}, useCallback: fn => fn },
+  '../core/api': {
+    api: { context: async () => null, browserCards: async () => ({ cards: [] }), history: (...args) => session.history(...args) },
+    socket: { on(fn) { session.on = fn; return () => {}; }, onReconnect(fn) { session.reconnect = fn; return () => {}; }, send() {} },
+  },
+  '../core/browserCards': { setBrowserCards() {} }, '../core/vaultCards': { setVaultCards() {} },
+};
+// Observe the actual replay promise in the numeric fixture only. The first
+// visible commit can already contain outside while paging is still blocked.
+let replayWatch;
+function watchReplay(owner) {
+  const signal = owner.requests[0]?.signal;
+  if (!signal || signal.aborted || replayWatch) throw Error('invalid replay watch');
+  const watch = replayWatch = {signal};
+  return async () => {
+    try {
+      if (!watch.done) throw Error('missing chunked replay');
+      const result = await watch.done;
+      if (result.error) throw result.error;
+      if (!result.current || signal.aborted || session !== owner || !watch.current()) throw Error('stale replay');
+    } finally { replayWatch = undefined; }
+  };
+}
+function observeReplay(signal, current, done) {
+  const watch = replayWatch;
+  if (!watch || signal !== watch.signal) return;
+  if (watch.done) throw Error('duplicate chunked replay');
+  watch.current = current;
+  watch.done = done.then(() => ({current:current()}), error => ({error}));
+}
+function load(p) {
+  if (modules.has(p)) return modules.get(p);
+  const exports = {}; modules.set(p, exports);
+  const code = ts.transpileModule(fs.readFileSync(p, 'utf8'), { fileName: p, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX } }).outputText;
+  const resolve = name => {
+    if (Object.hasOwn(mocks, name)) return mocks[name];
+    if (name === '@cosyee/shared') return load(path.join(root, 'shared/src/index.ts'));
+    if (!name.startsWith('.')) return local(name);
+    const base = path.resolve(path.dirname(p), name);
+    return load([base, base+'.ts', base+'.tsx', path.join(base,'index.ts')].find(f => fs.statSync(f,{throwIfNoEntry:false})?.isFile()) || local.resolve(base));
+  };
+  if (p === path.join(web,'app/useSessionStream.ts') && !jointArgs.includes('--s4')) {
+    let sites = 0;
+    const observed = code.replace(/void (finishQueuedChunked\([^;]+\));/g, (_, call) => {
+      sites++;
+      return `observeReplay(signal, () => !stale() && seq === loadSeq && replayBase === undefined && headState === 'ready', ${call});`;
+    });
+    if (sites !== 3) throw Error('unexpected chunked replay call sites');
+    new Function('require','exports','observeReplay',observed)(resolve, exports, observeReplay);
+    return exports;
+  }
+  new Function('require','exports',code)(resolve, exports);
+  return exports;
+}
+const src = n => load(path.join(web, n+'.ts'));
+const R = src('core/reducer'), C = src('core/historyCache'), { useSessionStream } = src('app/useSessionStream');
+const { DELEGATE_BG_MARKER, formatDelegateNotification } = load(path.join(root, 'shared/src/index.ts'));
+src('ui/flow/format.timing.test');
+console.log('timing suite', tests);
+const T = 1700000000000, at = (e,s) => ({...e,timestamp:new Date(T+s*1000).toISOString()});
+const user = content => ({type:'user',message:{role:'user',content}});
+const assistant = (id,block) => ({type:'assistant',message:{id,role:'assistant',content:[block]}});
+const result = {type:'result',subtype:'success'}, duration = {type:'system',subtype:'turn_duration'};
+const call = id => assistant('msg'+id,{type:'tool_use',id,name:'mcp__cosyee__delegate',input:{description:'job',prompt:'work'}});
+const receipt = id => user([{type:'tool_result',tool_use_id:id,content:DELEGATE_BG_MARKER}]);
+const note = (id,s=30) => at(user(formatDelegateNotification({toolUseId:id,conversationId:'conv',description:'job',status:'done',resultId:'res',result:''})),s);
+const start = i => at({...user('q'+i),uuid:'u'+i,parentUuid:i>1?'u'+(i-1):null},10*i-2);
+const page = (i,id) => [start(i),...(id?[at(call(id),10*i-1),at(receipt(id),10*i-.5)]:[]),at(duration,10*i)];
+const idle = state => R.applyStatus(state,'idle',undefined,T+40000);
+const eq = (a,b) => assert.deepStrictEqual([a.turns,a.book.pending],[b.turns,b.book.pending]);
+const prepend = bindPrepend(R.prependHistory, jointArgs);
+if (jointArgs.includes('--segments')) exercise(R,jointArgs);
+let cases = 0;
+for (const body of [false,true]) for (const when of [-1,0,1,2]) for (const mask of [1,2,3]) for (const timing of [0,1,2,3]) {
+  const a = page(1,mask&1?'A':null), b = page(2,mask&2?'B':null), h = [start(3)];
+  if (body) h.push(at(assistant('body',{type:'text',text:'answer'}),29));
+  let paged = R.fromHistory(h,{running:true,turnOffset:2}), full = R.fromHistory([...a,...b,...h],{running:true});
+  const notes = [], ids = ['A','B'].filter((_,i)=>mask&(1<<i));
+  function event(e,s) { full=R.applyEvent(full,e,T+s*1000); paged=R.applyEvent(paged,e,T+s*1000,n=>notes.push(n)); }
+  if (timing&1) for (const id of ids) event(note(id),30);
+  event(result,31);
+  if (timing&2) for (const id of ids) event(note(id,32),32);
+  for (let i=0;i<=2;i++) {
+    if (when===i) {full=idle(full);paged=idle(paged);}
+    if (i<2) paged=prepend(paged,i?a:b,1-i,notes,[],undefined,{running:when<0||when>i,crossSegment:false});
+  }
+  try { eq(paged,full); } catch(e) {console.error({body,when,mask,timing});throw e;}
+  assert.equal(paged.turns.at(-1).endedAt,timing&1?T+31000:when<0?undefined:T+40000);
+  cases++;
+}
+console.log('three-page matrix',cases);
+const special = ['__proto__','constructor','toString','valueOf','hasOwnProperty'];
+for (const id of special) {
+  const entries=page(1,id), hist=R.fromHistory(entries,{running:true});
+  let live=R.applyReplay(R.initState(),[{type:'cosyee_user',text:'q'},call(id),receipt(id),result],T);
+  for (const state of [hist,live]) {
+    assert.equal(state.turns[0].subagents[0].toolUseId,id);
+    assert.equal(state.book.pending,true);
+    for (const done of [R.applyEvent(state,note(id)),R.applyReplay(state,[note(id)]),R.applyDelegates(state,[{toolUseId:id,conversationId:'conv',state:'done',startedAt:T,endedAt:T+30000}],T+30000)]) {
+      assert.equal(done.turns[0].subagents[0].status,'done');assert.equal(idle(done).book.pending,false);
+    }
+  }
+  const notes=[];
+  let s=R.fromHistory([start(3)],{turnOffset:2,running:true});
+  s=prepend(s,page(2),1,notes,[],undefined,{running:true,crossSegment:false});
+  s=R.applyEvent(s,result,T+31000);s=R.applyEvent(s,note(id,32),T+32000,n=>notes.push(n));
+  s=prepend(s,entries,0,notes,[],undefined,{running:true,crossSegment:false});
+  assert.equal(s.turns[0].subagents[0].status,'done');assert.equal(s.book.pending,true);
+}
+console.log('special ids',special.length);
+const tick = () => new Promise(resolve=>setImmediate(resolve));
+global.requestAnimationFrame = fn => (session.frame=fn,1);
+global.cancelAnimationFrame = () => {session.frame=null;};
+function open(id) {
+  session=paging.open(id);
+  session.hook=useSessionStream(id,'test',false);
+}
+const send = m=>session.on({...m,sessionId:session.id}), status = status=>send({t:'status',status}), event = e=>send({t:'event',e});
+async function respond(entries,offset,expectedIds) {
+  assert.equal(session.requests.length,1);
+  const refill=session.reply(session.requests.shift(),entries,offset);
+  await tick();assert.ok(!session.view.loadError,session.view.loadError);
+  if (refill) {
+    refill(page,expectedIds);
+    await tick();
+    if (session.view.loadError) throw Error(session.view.loadError);
+  }
+  session.settled();
+}
+async function older(entries,offset) {const task=session.hook.loadOlder();await respond(entries,offset);assert.equal(await task,true);}
+function verify(id) {
+  const {turns,book}=session.view.conv;
+  assert.equal(turns[0].subagents[0].toolUseId,id);assert.equal(turns[0].subagents[0].status,'done');
+  assert.equal(turns.at(-1).status,'done');assert.equal(book.pending,false);
+}
+async function stream() {
+  let count=0;
+  for (const id of ['A',...special]) for (const mode of ['same','once','twice','middle','resultAfterPage']) for (const cache of [false,true]) {
+    const key='s'+count++;open(key);status('running');await respond([start(3)],2);
+    if (mode==='resultAfterPage') await older(page(2),1);
+    event(note(id));event(result);status('running');
+    if (mode==='middle') await older(page(2),1);
+    // Declare the numeric overlap independently of page() and its UUID generator.
+    const expectedIds=mode==='twice'?['u3','u4','u5']:['u3','u4'];
+    let last=3;
+    for (let i=0;i<(mode==='twice'?2:mode==='same'||mode==='resultAfterPage'?0:1);i++) {
+      last++;event({type:'cosyee_user',id:'u'+last,text:'q'+last,at:T+last*10000-2000});event(result);
+    }
+    if (cache) status('idle');
+    if (!['middle','resultAfterPage'].includes(mode)) await older(page(2),1);
+    await older(page(1,id),0);verify(id);
+    if (cache) {
+      // Numeric only: let HTTP claim the live tail before testing the idle cache.
+      if (last>3 && !jointArgs.includes('--s4')) {
+        const mark=session.log.length, since=C.getHistory('test',key)?.version;
+        session.reconnect();await respond(page(last),last-1,expectedIds);
+        const [head,refill]=session.log.slice(mark);
+        if (session.log.length!==mark+2 || head.kind!==(since?'validate':'head') || head.params.since!==since ||
+            head.params.turns!==1 || refill.kind!=='refill' || refill.after!==head.seq || refill.params.turns!==last-2)
+          throw Error(`${key}: unexpected numeric claim ${JSON.stringify(session.log.slice(mark))}`);
+        const claimed=C.getHistory('test',key)?.conv;
+        if (!claimed || (claimed.turnOffset??0)+claimed.turns.length!==last || claimed.turns.at(-1)?.userId!=='u'+last)
+          throw Error(`${key}: HTTP tail u${last} not claimed in cache`);
+      }
+      const snap=C.getHistory('test',key).conv.cachedBeforePause;assert.ok(snap.has(id));
+      session.close();open(key);status('running');assert.ok(snap.has(id));
+    } else session.reconnect();
+    await respond(page(last),last-1,expectedIds);verify(id);session.close();
+  }
+  console.log('reconnect/cache',count);
+  for (const mode of ['sync','frame','replay','chunk','cut','cutChunk']) {
+    const key='replace'+mode;
+    open(key);await respond(page(2,'local'),1);session.close();open(key);status('running');
+    const notifications=[note('local'),note('outside')];
+    if(mode.startsWith('cut')) notifications.unshift({type:'cosyee_user',id:'u2',text:'q2',at:T+18000});
+    if (mode==='sync'||mode==='frame') {notifications.forEach(event);if(mode==='sync')status('running');}
+    else send({t:'replay',status:'running',events:[...(mode.toLowerCase().includes('chunk')?Array(220).fill({type:'noop'}):[]),...notifications]});
+    const completed = !jointArgs.includes('--s4') && mode.toLowerCase().includes('chunk') ? watchReplay(session) : null;
+    await respond(page(2),1);
+    if (completed) await completed();
+    // 等分片完成后的 commit，而不是校验前的实时视图。
+    for(let i=0;i<100&&session.view.delegateNotes.map(x=>x.n.toolUseId).join(',')!=='outside';i++) await new Promise(r=>setTimeout(r,2));
+    assert.deepStrictEqual(session.view.delegateNotes.map(x=>x.n.toolUseId),['outside']);
+    await older(page(1,'local'),0);assert.equal(session.view.conv.turns[0].subagents[0].status,'running');session.close();
+  }
+  for (const id of special) {
+    const key='retained'+id;
+    open(key);await respond(page(2,id),1);session.close();open(key);status('running');
+    event(note(id));await respond(page(2,id),1);
+    assert.equal(session.view.conv.turns[0].subagents[0].status,'done');session.close();
+  }
+  open('isolated');status('running');await respond(page(2),1);await older(page(1,'A'),0);
+  assert.equal(session.view.conv.book.pending,true);assert.equal(session.view.delegateNotes.length,0);session.close();
+  console.log('validation isolation 6/6, retained 5/5, separate session OK');
+  const realNow=Date.now, clock=s=>{Date.now=()=>T+s*1000;};
+  const cu=i=>({type:'cosyee_user',id:'u'+i,text:'q'+i,at:T+(10*i-2)*1000});
+  const end=(s,job)=>{
+    const {turns,book}=session.view.conv;
+    assert.deepStrictEqual([turns.at(-1).status,turns.at(-1).endedAt,book.pending],['done',T+s*1000,false]);
+    if(job) {const run=turns[0].subagents[0];assert.deepStrictEqual([run.status,run.turn.endedAt],['done',T+job*1000]);}
+  };
+  try {
+    for(const chunk of [false,true]) for(const body of [false,true]) {
+      clock(42);open('cut11'+chunk+body);status('running');
+      send({t:'replay',status:'running',events:[cu(3),...(chunk?Array(225).fill({type:'noop'}):[]),...(body?[assistant('msg',{type:'text',text:'answer'})]:[]),result,note('A',44)]});
+      await respond([start(3),note('A',30),at(duration,39)],2);
+      for(let i=0;i<100&&session.view.conv.turns.at(-1)?.endedAt!==T+42000;i++)await new Promise(r=>setTimeout(r,2));
+      assert.equal(session.view.loading,false);assert.equal(!!session.view.conv.book?.historyUnderstanding,!body);
+      assert.ok(session.view.conv.book.historyBefore?.has('A'));await older(page(2),1);await older(page(1,'A'),0);end(42,30);session.close();
+    }
+    console.log('UUID replay sync/chunk, understanding/body 4/4');
+    for(const cache of [false,true])for(const repeat of [false,true])for(const middle of [false,true]) {
+      const key='between11'+cache+repeat+middle;clock(21);open(key);status('running');await respond([start(3)],2);
+      event(result);status('running');event(note('A',22));status('running');clock(42);event(cu(4));event(result);status('running');
+      assert.ok(session.view.conv.book.historyBefore.has('A'));
+      if(cache)status('idle');if(middle)await older(page(2),1);
+      if(cache){if(!middle){session.reconnect();await respond([start(3),at(duration,21),start(4),at(duration,42)],2);}assert.ok(C.getHistory('test',key));session.close();open(key);status('running');}else session.reconnect();
+      await respond([start(3),at(duration,21),start(4),at(duration,42),...(repeat?[note('A',44)]:[])],2);
+      assert.equal(session.view.delegateNotes[0]?.at,T+22000,key);
+      if(!middle)await older(page(2),1);await older(page(1,'A'),0);end(42,22);session.close();
+    }
+    console.log('between turns reconnect/cache duplicate/omitted prefix/same 8/8');
+    for(const cache of [false,true])for(const timing of ['waiting','early','late','absent','changed'])for(const before of [false,true]) {
+      const key='idle11'+cache+timing+before;clock(21);open(key);status('running');await respond([start(3)],2);
+      if(timing==='early')event(note('A',19));event(result);status('running');if(timing==='late')event(note('A',22));
+      if(!before)await older(page(2),1);clock(28);status('idle');if(before)await older(page(2),1);
+      assert.equal(session.view.conv.book.historyTerminal?.at,T+28000);
+      if(cache){assert.ok(C.getHistory('test',key)?.conv.book.historyTerminal,key);session.close();open(key);}else session.reconnect();status('idle');
+      await respond([start(3),at(duration,timing==='changed'?25:21)],2);
+      if(timing!=='changed')assert.equal(session.view.conv.book.historyTerminal?.at,T+28000,key);
+      await older(page(1,timing==='absent'?null:'A'),0);
+      end(timing==='changed'?25:['waiting','late'].includes(timing)?28:21,timing==='late'?22:timing==='early'?19:0);
+      assert.equal(session.view.conv.book.historyTerminal,undefined);session.close();
+    }
+    console.log('idle before/after middle, refresh/cache, waiting/early/late/absent/changed 20/20');
+    const failures=[];
+    for(const chunk of [false,true])for(const position of ['before','late','tail']) {
+      const key='cut12'+chunk+position;clock(42);open(key);status('running');
+      send({t:'replay',status:'running',events:[cu(3),...(chunk?Array(225).fill({type:'noop'}):[]),result,note('A',44)]});
+      await respond([start(3),...(position==='before'?[note('A',30)]:[]),at(duration,39),...(position==='late'?[note('A',40)]:[]),at(start(4),41),...(position==='tail'?[note('A',41)]:[])],2);
+      for(let i=0;i<150&&session.view.conv.turns.at(-1)?.endedAt!==T+42000;i++)await new Promise(r=>setTimeout(r,2));
+      assert.equal(session.view.conv.turns.at(-1)?.userId,'u3');assert.equal(session.view.conv.turns.at(-1)?.endedAt,T+42000);
+      await older(page(2),1);await older(page(1,'A'),0);
+      const {turns,book}=session.view.conv, last=turns.at(-1), early=position==='before';
+      assert.equal(turns[0].subagents[0].status,'done');
+      if(!early)assert.equal(last.endedAt,undefined);
+      const observed=[last.status,last.endedAt-T,book.pending,turns[0].subagents[0].turn.endedAt-T];
+      console.log(key,observed);
+      try{assert.deepStrictEqual(observed,[early?'done':'understanding',early?42000:NaN,!early,early?30000:position==='late'?40000:41000]);}catch{failures.push(key);}session.close();
+    }
+    for(const cache of [false,true])for(const position of ['before','late','none','changed']) {
+      const key='idle12'+cache+position;clock(21);open(key);status('running');await respond([start(3)],2);
+      event(result);status('running');await older(page(2),1);clock(28);status('idle');
+      assert.equal(session.view.conv.book.historyTerminal?.at,T+28000);
+      if(cache){assert.ok(C.getHistory('test',key));session.close();open(key);}else session.reconnect();
+      status('idle');await respond([start(3),...(position==='before'?[note('A',19)]:[]),at(duration,position==='changed'?23:21),...(['late','changed'].includes(position)?[note('A',22)]:[])],2);
+      assert.equal(session.view.conv.turns.at(-1).status,'done');
+      assert.equal(session.view.conv.book.historyWait,undefined);
+      await older(page(1,'A'),0);const last=session.view.conv.turns.at(-1);console.log(key,last.status,last.endedAt-T);
+      assert.equal(session.view.conv.book.historyTerminal,undefined);
+      try{end(position==='changed'?23:position==='before'?21:28,position==='before'?19:position==='none'?0:22);}catch{failures.push(key);}session.close();
+    }
+    const cont=at(assistant('resume',{type:'text',text:'continued'}),32);
+    const u3=at(start(3),18),u4=at(start(4),41);
+    let count13=0;
+    for(const mode of ['history','live','refresh','prefix','twice','cache','duplicate','after'])for(const chunk of [false,true])for(const pos of ['resume','early','late','tail','noResume']) {
+      const key='v13-'+mode+'-'+chunk+'-'+pos, first={resume:22,early:30,late:40,tail:41,noResume:22}[pos];
+      const early=pos==='resume'||pos==='early', replay={t:'replay',status:'running',events:[{...cu(3),at:T+18000},...(chunk?Array(225).fill({type:'noop'}):[]),result,note('A',44)]};
+      const entries=include=>[u3,...(['resume','noResume'].includes(pos)?[at(duration,21)]:[]),...(include&&(early||pos==='noResume')?[note('A',first)]:[]),...(pos==='resume'?[cont]:[]),...(pos!=='noResume'?[at(duration,39)]:[]),...(include&&pos==='late'?[note('A',40)]:[]),u4,...(include&&pos==='tail'?[note('A',41)]:[])];
+      clock(42);open(key);status('running');
+      if(mode==='history'){send(replay);await respond(entries(true),2);}
+      else {
+        await respond([u3],2);
+        if(pos==='resume'||pos==='noResume'){clock(21);event(result);status('running');}
+        if(early||pos==='noResume')event(note('A',first));
+        if(pos==='resume'){clock(32);event(cont);status('running');assert.equal(session.view.conv.turns.at(-1).status,'running');}
+        if(pos!=='noResume'){clock(39);event(result);status('running');}
+        if(pos==='late')event(note('A',40));event({...cu(4),at:T+41000});if(pos==='tail')event(note('A',41));status('running');
+        assert.equal(session.view.conv.turns[0].endedAt,T+(pos==='noResume'?21:39)*1000);
+        if(mode==='prefix')await older(page(2),1);
+        clock(42);
+        if(mode==='live')send(replay);
+        else {
+          if(mode==='twice'){session.reconnect();await respond(entries(false),2);}
+          if(mode==='cache'){
+            event(result);status('idle');assert.ok(C.getHistory('test',key));session.close();open(key);status('running');
+          } else session.reconnect();
+          if(mode==='after'){
+            await respond(entries(false),2);
+            const position=session.view.conv.book.historyNoteTurn?.get('A');
+            assert.deepStrictEqual(position,{index:pos==='tail'?3:2,late:pos==='late'||pos==='noResume'});
+            send(replay);
+          }else{send(replay);await respond([...entries(false),...(mode==='duplicate'?[note('A',43)]:[])],2);}
+        }
+      }
+      for(let i=0;i<150&&session.view.conv.turns.at(-1)?.endedAt!==T+42000;i++)await new Promise(r=>setTimeout(r,2));
+      assert.equal(session.view.conv.turns.at(-1)?.userId,'u3');assert.equal(session.view.conv.turns.at(-1)?.endedAt,T+42000);
+      if(mode!=='prefix')await older(page(2),1);await older(page(1,'A'),0);
+      const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];
+      const observed=[last.status,last.endedAt,book.pending,run.status,run.turn.endedAt];
+      try{assert.deepStrictEqual(observed,[early?'done':'understanding',early?T+42000:undefined,!early,'done',T+first*1000]);}catch{console.log(key,last.status,last.endedAt-T,book.pending,run.turn.endedAt-T);failures.push(key);}session.close();count13++;
+    }
+    for(const chunk of [false,true]){
+      const key='v13-replace-'+chunk;clock(42);open(key);status('running');await respond([u3],2);
+      event(note('A',30));event(result);event({...cu(4),at:T+41000});status('running');session.reconnect();
+      send({t:'replay',status:'running',events:[{...cu(3),id:'replacement'},...(chunk?Array(225).fill({type:'noop'}):[]),result,note('A',44)]});
+      await respond([{...u3,uuid:'replacement'},at(duration,39),{...u4,parentUuid:'replacement'}],2);
+      for(let i=0;i<150&&session.view.conv.turns.at(-1)?.endedAt!==T+42000;i++)await new Promise(r=>setTimeout(r,2));
+      await older(page(2),1);await older(page(1,'A'),0);
+      const {turns,book}=session.view.conv;
+      assert.deepStrictEqual([turns.at(-1).userId,turns.at(-1).status,book.pending,turns[0].subagents[0].turn.endedAt],['replacement','understanding',true,T+44000]);
+      session.close();count13++;
+    }
+    console.log('v13 cases',count13,'failed',failures.length);
+    assert.deepStrictEqual(failures,[]);
+    let count14=0;
+    async function check14(key,prefix,first,index,early,ended,cacheProbe=false){
+      const {conv,delegateNotes}=session.view, book=conv.book;
+      const ids=delegateNotes.filter(x=>x.n.toolUseId==='A').map(x=>x.at-T);
+      const info=[ids,!!book.historyBefore?.has('A'),!!book.historyWait?.has('A'),book.historyNoteTurn?.get('A')];
+      const expected=[first?[first*1000]:[],early,!!first&&!early,first?{index,late:!early}:undefined];
+      if(cacheProbe){
+        clock(50);status('idle');const cached=C.getHistory('test',key).conv;
+        // Only the retained 22s/30s first notifications came from the live stream.
+        const realTime=first===22||first===30;
+        if(!early&&!realTime)assert.deepStrictEqual([cached.cachedBeforePause,cached.cachedLiveNotes],[undefined,undefined],key);
+        else {
+          assert.deepStrictEqual([...cached.cachedBeforePause],early?['A']:[],key);
+          assert.deepStrictEqual([...cached.cachedLiveNotes].map(x=>[x.n.toolUseId,x.at-T]),realTime?[['A',first*1000]]:[],key);
+        }
+        info.push(new Set(cached.cachedBeforePause).has('A'));expected.push(early);
+      }
+      else {
+        if(!prefix)await older(page(2),1);await older(page(1,'A'),0);
+        const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];
+        info.push(last.status,last.endedAt,book.pending,run.status,run.turn.endedAt);
+        expected.push(early?'done':'running',early?T+ended*1000:undefined,!early,first?'done':'running',first?T+first*1000:undefined);
+      }
+      try{assert.deepStrictEqual(info,expected);}catch{console.log(key,info);failures.push(key);}session.close();count14++;
+    }
+    for(const prefix of [false,true])for(const resume of [false,true])for(const probe of [false,true]){
+      const key=`resume14-${prefix}-${resume}-${probe}`;clock(21);open(key);status('running');await respond([u3],2);
+      event(result);status('running');event(note('A',22));status('running');if(prefix)await older(page(2),1);
+      session.reconnect();status('running');await respond([u3,at(duration,21),...(resume?[cont,at(duration,39)]:[])],2);
+      await check14(key,prefix,22,2,resume,39,probe);
+    }
+    for(const prefix of [false,true])for(const replace of [false,true])for(const probe of [false,true]){
+      const key=`owner14-${prefix}-${replace}-${probe}`;clock(31);open(key);status('running');await respond([u3,at(duration,21),at(start(4),28)],2);
+      event(note('A',30));event(result);status('running');clock(42);event({...cu(5),at:T+38000});event(result);status('running');if(prefix)await older(page(2),1);
+      const owner=replace?'replacement':'u4';session.reconnect();status('running');
+      await respond([u3,at(duration,21),at({...start(4),uuid:owner},28),at(duration,31),at({...start(5),parentUuid:owner},38),at(duration,42),note('A',44)],2);
+      assert.deepStrictEqual(session.view.conv.turns.slice(-3).map(t=>t.userId),['u3',owner,'u5']);
+      await check14(key,prefix,replace?44:30,replace?4:3,!replace,42,probe);
+    }
+    for(const prefix of [false,true])for(const variant of ['changed','unrelated','double','duplicate','empty','repeat'])for(const probe of [false,true]){
+      const key=`boundary14-${prefix}-${variant}-${probe}`;clock(21);open(key);status('running');await respond([u3],2);
+      event(result);status('running');event(note('A',22));status('running');if(prefix)await older(page(2),1);
+      const early=['double','duplicate','repeat'].includes(variant);
+      const entries=[u3,...(variant==='changed'?[]:[at(duration,variant==='unrelated'?23:21),variant==='empty'?{...cont,message:{role:'assistant',content:[]}}:cont]),
+        ...(variant==='double'?[at(duration,34),at(cont,37)]:[]),at(duration,39),...(variant==='duplicate'?[note('A',44)]:[])];
+      for(let i=0;i<(variant==='repeat'?2:1);i++){session.reconnect();status('running');await respond(entries,2);}
+      await check14(key,prefix,22,2,early,39,probe);
+    }
+    for(const prefix of [false,true])for(const variant of ['none','early','repeat','history'])for(const probe of [false,true]){
+      const key=`isolate14-${prefix}-${variant}-${probe}`;clock(42);open(key);status('running');
+      await respond([u3,at(duration,21),at(start(4),28),...(variant==='history'?[note('A',30)]:[])],2);
+      if(variant!=='history')event(note('A',30));event({...cu(5),at:T+38000});event(result);status('running');if(prefix)await older(page(2),1);
+      const entries=[u3,at(duration,21),at({...start(4),uuid:'replacement'},28),at(duration,31),at({...start(5),parentUuid:'replacement'},38),
+        ...(variant==='early'?[note('A',40)]:[]),at(duration,42),...(['history','repeat'].includes(variant)?[note('A',44)]:[])];
+      for(let i=0;i<(variant==='repeat'?2:1);i++){session.reconnect();status('running');await respond(entries,2);}
+      await check14(key,prefix,variant==='none'?0:variant==='early'?40:44,4,variant==='early',42,probe);
+    }
+    for(const prefix of [false,true])for(const cache of [false,true])for(const replace of [false,true]){
+      const key=`idle14-${prefix}-${cache}-${replace}`;clock(42);open(key);status('running');await respond([u3,at(duration,21),at(start(4),28)],2);
+      event(note('A',30));event({...cu(5),at:T+38000});event(result);status('running');if(prefix)await older(page(2),1);
+      clock(50);status('idle');assert.ok(C.getHistory('test',key));if(cache){session.close();open(key);}else session.reconnect();
+      const owner=replace?'replacement':'u4';await respond([u3,at(duration,21),at({...start(4),uuid:owner},28),at(duration,31),at({...start(5),parentUuid:owner},38),at(duration,42),note('A',44)],2);
+      const {book}=session.view.conv;
+      assert.deepStrictEqual([book.historyTerminal?.late.has('A'),!!book.historyBefore?.has('A'),session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at],[replace,!replace,T+(replace?44000:30000)],key);
+      if(!prefix)await older(page(2),1);await older(page(1,'A'),0);
+      const turns=session.view.conv.turns;
+      assert.deepStrictEqual([turns.at(-1).endedAt,turns[0].subagents[0].turn.endedAt],[T+(replace?50000:42000),T+(replace?44000:30000)],key);session.close();count14++;
+    }
+    console.log('v14 cases',count14,'failed',failures.length);assert.deepStrictEqual(failures,[]);
+    const empty15=at({...cont,message:{role:'assistant',content:[]}},26), tool15=at({...cont,message:{role:'assistant',content:[{type:'tool_use',id:'read-1',name:'Read',input:{file_path:'x'}}]}},32);
+    for(const prefix of [false,true])for(const kind of ['empty','text','tool']){
+      const key=`empty15-${prefix}-${kind}`;clock(21);open(key);status('running');await respond([u3],2);event(result);status('running');event(note('A',22));status('running');if(prefix)await older(page(2),1);
+      session.reconnect();status('running');await respond([u3,at(duration,21),empty15,...(kind==='empty'?[]:[kind==='text'?cont:tool15]),at(duration,39)],2);
+      await check14(key,prefix,22,2,kind!=='empty',39);
+    }
+    for(const replace of [false,true]){
+      const key=`full15-${replace}`;clock(42);open(key);status('running');await respond([u3,at(duration,21),at(start(4),28)],2);
+      event(note('A',30));event({...cu(5),at:T+38000});event(result);status('running');await older(page(2),1);await older(page(1,'A'),0);
+      const old=session.view.conv;assert.deepStrictEqual([old.turns.length,old.turns[0].subagents[0].turn.endedAt,old.turns.at(-1).endedAt,old.book.historyNoteTurn],[5,T+30000,T+42000,undefined]);
+      const owner=replace?'replacement':'u4';session.reconnect();status('running');await respond([u3,at(duration,21),at({...start(4),uuid:owner},28),at(duration,31),at({...start(5),parentUuid:owner},38),at(duration,42),note('A',44)],2);
+      const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];
+      assert.deepStrictEqual(turns.map(t=>t.userId),['u1','u2','u3',owner,'u5']);
+      const got=[session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at,run.turn.endedAt,last.status,last.endedAt,book.pending];
+      try{assert.deepStrictEqual(got,replace?[T+44000,T+44000,'running',undefined,true]:[T+30000,T+30000,'done',T+42000,false]);}catch{console.log(key,got);failures.push(key);}session.close();count14++;
+    }
+    for(const cache of [false,true])for(const source of ['history','live','full'])for(const replace of [false,true])for(const variant of ['absent','early','late']){
+      const key=`full15-${source}-${cache}-${replace}-${variant}`;clock(42);open(key);status('running');
+      await respond([u3,at(duration,21),at(start(4),28),...(source==='history'?[note('A',30)]:[])],2);
+      if(source==='full'){await older(page(2),1);await older(page(1,'A'),0);}
+      if(source!=='history')event(note('A',30));event({...cu(5),at:T+38000});event(result);status('running');
+      if(source!=='full'){await older(page(2),1);await older(page(1,'A'),0);}
+      const saved=session.view.conv;assert.equal(saved.book.historyNoteTurn,undefined);assert.equal(saved.turns[0].subagents[0].turn.endedAt,T+30000);
+      if(cache){clock(50);status('idle');session.reconnect();await respond([u3,at(duration,21),at(start(4),28),at(duration,31),at(start(5),38),at(duration,42)],2);assert.ok(C.getHistory('test',key));session.close();open(key);}else session.reconnect();status('running');
+      const owner=replace?'replacement':'u4';const entries=[u3,at(duration,21),at({...start(4),uuid:owner},28),at(duration,31),at({...start(5),parentUuid:owner},38),...(variant==='early'?[note('A',40)]:[]),at(duration,42),...(variant==='late'?[note('A',44)]:[])];
+      await respond(entries,2);
+      const at15=!replace?T+30000:variant==='absent'?undefined:variant==='early'?T+40000:T+44000;
+      const waits=replace&&variant!=='early';
+      for(let pass=0;pass<2;pass++){
+        if(pass){session.reconnect();status('running');await respond(entries,2);}
+        const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];
+        const got=[session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at,run.turn.endedAt,run.status,last.status,last.endedAt,book.pending,book.historyNoteTurn,saved.turns[0].subagents[0].turn.endedAt];
+        try{assert.deepStrictEqual(got,[at15,at15,at15?'done':'running',waits?'running':'done',waits?undefined:T+42000,waits,undefined,T+30000]);}catch{console.log(key,pass,got);failures.push(key);break;}
+      }
+      session.close();count14++;
+    }
+    console.log('v15 cases',count14-64,'failed',failures.length);assert.deepStrictEqual(failures,[]);
+    let count16=0;
+    for(const mode of ['full','history','event','replay'])for(const kind of ['empty','text','both','tool']){
+      const key=`v16-${mode}-${kind}`;clock(21);open(key);status('running');await respond([u3],2);event(result);status('running');event(note('A',22));status('running');
+      const prior=session.view.conv;
+      assert.deepStrictEqual([prior.turns.at(-1).endedAt,prior.book.historyNoteTurn.get('A').late],[T+21000,true]);
+      if(mode==='full'){await older(page(2),1);await older(page(1,'A'),0);}
+      const saved=session.view.conv;
+      if(mode==='full')assert.deepStrictEqual([saved.turns.length,saved.turns.at(-1).endedAt,saved.book.pending,saved.book.historyNoteTurn,saved.turns[0].subagents[0].turn.endedAt],[3,undefined,true,undefined,T+22000]);
+      const body=kind==='empty'?[empty15]:kind==='text'?[cont]:[empty15,kind==='both'?cont:tool15];clock(39);
+      if(mode==='full'||mode==='history'){session.reconnect();status('running');await respond([u3,at(duration,21),...body,at(duration,39)],2);}
+      else if(mode==='event'){for(const e of body)event(e);event(result);status('running');}
+      else {send({t:'replay',status:'running',events:body});event(result);status('running');}
+      if(mode!=='full'){await older(page(2),1);await older(page(1,'A'),0);}
+      const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];
+      const got=[last.status,last.endedAt,book.pending,run.turn.endedAt,session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at];
+      const wait=kind==='empty';try{assert.deepStrictEqual(got,[wait?(mode==='event'||mode==='replay'?'understanding':'running'):'done',wait?undefined:T+39000,wait,T+22000,T+22000]);}catch{console.log(key,got);failures.push(key);}
+      assert.deepStrictEqual([prior.turns.at(-1).endedAt,prior.book.historyNoteTurn.get('A').late],[T+21000,true]);
+      if(mode==='full')assert.deepStrictEqual([saved.turns.at(-1).endedAt,saved.book.pending,saved.book.historyNoteTurn],[undefined,true,undefined]);
+      session.close();count16++;
+    }
+    for(const source of ['live','history'])for(const kind of ['empty','resume','oldMismatch','duplicate','tool','duration'])for(const repeat of [false,true]){
+      const key=`lifetime16-${source}-${kind}-${repeat}`;clock(21);open(key);status('running');
+      await respond(source==='live'?[u3]:[u3,at(duration,21),note('A',22)],2);
+      if(source==='live'){event(result);status('running');event(note('A',22));status('running');}
+      await older(page(2),1);await older(page(1,'A'),0);
+      const saved=session.view.conv,first=session.view.delegateNotes.find(x=>x.n.toolUseId==='A');
+      assert.deepStrictEqual([saved.turns.at(-1).endedAt,saved.book.pending,saved.book.historyNoteTurn,first.pauseAt],[undefined,true,undefined,T+21000]);
+      const entries=[u3,at(duration,kind==='oldMismatch'?23:21),empty15,...(['duration','empty'].includes(kind)?[]:[kind==='tool'?tool15:cont]),at(duration,39),...(kind==='duplicate'?[note('A',44)]:[])];
+      const done=['resume','duplicate','tool'].includes(kind);
+      for(let pass=0;pass<(repeat?2:1);pass++){
+        session.reconnect();status('running');await respond(kind==='duration'?[u3,at(duration,39)]:entries,2);
+        const {turns,book}=session.view.conv,last=turns.at(-1);
+        assert.deepStrictEqual([last.status,last.endedAt,book.pending,book.historyNoteTurn,turns[0].subagents[0].turn.endedAt,session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at],[done?'done':'running',done?T+39000:undefined,!done,undefined,T+22000,T+22000],key);
+      }
+      assert.deepStrictEqual([saved.turns.at(-1).endedAt,saved.book.pending,saved.book.historyNoteTurn,first.pauseAt],[undefined,true,undefined,T+21000]);session.close();count16++;
+    }
+    for(const chunk of [false,true])for(const includeResult of [false,true])for(const prefix of [false,true]){
+      const key=`queued16-${chunk}-${includeResult}-${prefix}`;clock(21);open(key);status('running');await respond([u3],2);event(result);status('running');event(note('A',22));status('running');if(prefix)await older(page(2),1);
+      const prev=session.view.conv;clock(39);session.reconnect();send({t:'replay',status:'running',events:[...(chunk?Array(225).fill({type:'noop'}):[]),empty15,...(includeResult?[result]:[])]});if(!includeResult)event(result);status('running');await respond([u3,at(duration,21)],2);
+      for(let i=0;i<150&&session.view.conv===prev;i++)await new Promise(r=>setTimeout(r,2));
+      assert.notEqual(session.view.conv,prev);assert.equal(session.view.conv.turns.at(-1).endedAt,T+21000,key);
+      if(!prefix)await older(page(2),1);await older(page(1,'A'),0);
+      const {turns,book}=session.view.conv;assert.deepStrictEqual([turns.at(-1).status,turns.at(-1).endedAt,book.pending,turns[0].subagents[0].turn.endedAt],['running',undefined,true,T+22000],key);
+      session.close();count16++;
+    }
+    console.log('v16 cases',count16,'failed',failures.length);assert.deepStrictEqual(failures,[]);
+    let count17=0;const failed17={};
+    for(const order of ['A','A2','2A','A21','2A1','21A'])for(const mode of ['history','event','replay','replace'])for(const body of ['none','empty','text','tool'])for(const dup of [false,true]){
+      if(mode==='replace'&&body!=='none')continue;
+      const key=`v17-${order}-${mode}-${body}-${dup}`;clock(21);open(key);status('running');await respond([u3],2);event(result);status('running');
+      for(const token of order){if(token==='A'){event(note('A',22));status('running');}else if(token==='2')await older(page(2),1);else await older(page(1,'A'),0);}
+      const saved=session.view.conv,orig=session.view.delegateNotes.find(x=>x.n.toolUseId==='A');assert.equal(orig.at,T+22000);
+      const full=order.includes('1'),replaced=mode==='replace',real=body==='text'||body==='tool',reload=mode==='history'||replaced;
+      if(full)assert.deepStrictEqual([saved.turns.at(-1).endedAt,saved.book.pending,saved.book.historyNoteTurn,saved.turns[0].subagents[0].turn.endedAt],[undefined,true,undefined,T+22000],key);
+      const events=body==='none'?[]:body==='empty'?[empty15]:body==='tool'?[empty15,tool15]:[cont];clock(39);
+      if(reload){session.reconnect();status('running');await respond([replaced?{...u3,uuid:'other'}:u3,at(duration,21),...events,...(body!=='none'?[at(duration,39)]:[]),...(dup?[note('A',44)]:[])],2);}
+      else {if(mode==='event')for(const e of events)event(e);else send({t:'replay',status:'running',events});event(result);status('running');if(dup)event(note('A',44));}
+      if(replaced||!order.includes('2'))await older(page(2),1);if(replaced||!full)await older(page(1,'A'),0);
+      const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0],first=session.view.delegateNotes.find(x=>x.n.toolUseId==='A');
+      const expectedTime=replaced?(dup?T+44000:undefined):T+22000;
+      const got=[last.userId,last.status,last.endedAt,book.pending,run.status,run.turn.endedAt,first?.at];
+      try{assert.deepStrictEqual(got,[replaced?'other':'u3',real?'done':reload?'running':'understanding',real?T+39000:undefined,!real,expectedTime?'done':'running',expectedTime,expectedTime]);}catch{const group=mode+'-'+body+'-'+dup;failed17[group]=(failed17[group]??0)+1;if(['A2','A21','21A'].includes(order))console.log(key,got,orig.pauseAt);failures.push(key);}
+      assert.deepStrictEqual([orig.at,saved.turns.at(-1).endedAt,saved.book.pending],[T+22000,full?undefined:T+21000,full],key);
+      session.close();count17++;
+    }
+    for(const seq of ['R21A','2R1A','21RA','A2R1','2AR1','21AR'])for(const kind of ['empty','text','tool','none'])for(const replace of [false,true])for(const dup of [false,true]){
+      const key=`chain17-${seq}-${kind}-${replace}-${dup}`;clock(21);open(key);status('running');await respond([u3],2);event(result);status('running');
+      for(const token of seq){
+        if(token==='A'){event(note('A',22));status('running');}
+        else if(token==='R'){session.reconnect();status('running');await respond([u3,at(duration,21),...(seq.indexOf('A')<seq.indexOf('R')?[note('A',27)]:[])],2);}
+        else if(token==='2')await older(page(2),1);else await older(page(1,'A'),0);
+      }
+      const saved=session.view.conv,entry=session.view.delegateNotes.find(x=>x.n.toolUseId==='A');
+      assert.deepStrictEqual([saved.turns.length,saved.book.pending,saved.book.waitingPauseAt,entry?.at,entry?.pauseAt,saved.turns[0].subagents[0].turn.endedAt],[3,true,T+21000,T+22000,T+21000,T+22000],key);
+      const start17=replace?{...u3,uuid:'replacement'}:u3,real=['text','tool'].includes(kind);
+      const entries=[start17,at(duration,21),...(kind==='none'?[]:[empty15]),...(real?[kind==='text'?cont:tool15,at(duration,39)]:[]),...(dup?[note('A',44)]:[])];
+      for(let pass=0;pass<2;pass++){
+        session.reconnect();status('running');await respond(entries,2);
+        if(replace&&!pass){await older(page(2),1);await older(page(1,'A'),0);}
+        const {turns,book}=session.view.conv,last=turns.at(-1),run=turns[0].subagents[0];const first=replace?(dup?T+44000:undefined):T+22000,done=!replace&&real;
+        const got=[last.userId,last.status,last.endedAt,book.pending,run.turn.endedAt,session.view.delegateNotes.find(x=>x.n.toolUseId==='A')?.at,book.historyNoteTurn];
+        assert.deepStrictEqual(got,[start17.uuid,done?'done':'running',done?T+39000:undefined,!done,first,first,undefined],key+' pass '+pass);
+      }
+      assert.deepStrictEqual([saved.book.waitingPauseAt,saved.book.pending,entry.at,saved.turns[0].subagents[0].turn.endedAt],[T+21000,true,T+22000,T+22000],key);session.close();count17++;
+    }
+    console.log('v17 cases',count17,'failed',failures.length,failed17);assert.equal(failures.length,0);
+    for(const evidence of ['empty','early','live','both']){
+      const key=`reference18-${evidence}`;open(key);status('idle');await respond([u3,at(duration,21)],2);
+      if(evidence==='live'||evidence==='both'){event(note('A',22));status('idle');}
+      if(evidence==='early'||evidence==='both')await older([start(2),note('B',19),at(duration,20)],1);
+      else if(evidence==='live')await older(page(2),1);
+      const original=session.view.conv;
+      assert.equal(C.getHistory('test',key).conv,original,key);
+      const oldBefore=[...original.cachedBeforePause??[]],oldLive=[...original.cachedLiveNotes??[]].map(x=>x.n.toolUseId);
+      assert.deepStrictEqual(oldBefore,evidence==='early'||evidence==='both'?['B']:[],key);
+      assert.deepStrictEqual(oldLive,evidence==='live'||evidence==='both'?['A']:[],key);
+      session.close();open(key);assert.equal(session.view.conv,original,key);
+      session.unchanged(session.requests.shift());await tick();assert.equal(session.view.conv,original,key);
+      session.settled();
+      session.close();open(key);assert.equal(session.view.conv,original,key);
+      await respond([{...u3,uuid:'other18'},at(duration,39)],0);
+      const next=session.view.conv;assert.notEqual(next,original,key);assert.equal(C.getHistory('test',key).conv,next,key);
+      assert.deepStrictEqual([next.cachedBeforePause,next.cachedLiveNotes],[undefined,undefined],key);
+      assert.deepStrictEqual([...original.cachedBeforePause??[]],oldBefore,key);
+      assert.deepStrictEqual([...original.cachedLiveNotes??[]].map(x=>x.n.toolUseId),oldLive,key);
+      session.close();open(key);assert.equal(session.view.conv,next,key);session.close();
+    }
+    console.log('v18 cache reference/unchanged/replacement/clear 4/4');
+  } finally {Date.now=realNow;}
+}
+stream().catch(e=>{console.error(e);process.exitCode=1;});

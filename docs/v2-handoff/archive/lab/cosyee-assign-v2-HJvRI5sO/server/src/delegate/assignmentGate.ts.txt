@@ -1,0 +1,19 @@
+import { isReadOnlyAgent, type DelegateAgent } from './agents.js';
+import type { DelegateCtx } from './jobTypes.js';
+
+type Step = 'bind' | 'resume' | 'append' | 'restore' | 'dispatch' | 'compact';
+export type AssignmentAttempt = Readonly<{ kind: 'ordinaryOnly'; ctx: DelegateCtx } | {
+  kind: Step; conversationId: string; ctx: DelegateCtx; cwd: string;
+  agent: DelegateAgent; readOnly: boolean; remote: boolean;
+  backend?: string; accountId?: string;
+}>;
+export type AssignmentGate = (attempt: AssignmentAttempt) => boolean;
+
+/** 不把宿主未装配或身份未知当成非 Hub。 */
+export function allowed(gate: AssignmentGate | undefined, kind: Step, conversationId: string,
+  ctx: DelegateCtx, agent: DelegateAgent, cwd: string, backend?: string, accountId?: string) {
+  if (!gate) return false;
+  return gate({ kind, conversationId, ctx, agent, cwd, backend, accountId,
+    readOnly: ctx.readOnly === true || isReadOnlyAgent(agent),
+    remote: !!agent.remote || backend === 'remote' }) === true;
+}

@@ -1,0 +1,550 @@
+diff --git a/server/src/claude/compactAdvisor.test.ts b/server/src/claude/compactAdvisor.test.ts
+new file mode 100644
+index 0000000..d40892f
+--- /dev/null
++++ b/server/src/claude/compactAdvisor.test.ts
+@@ -0,0 +1,152 @@
++import { expect, it } from 'vitest';
++import { CompactAdvisor } from './compactAdvisor.js';
++
++it('大窗口从首档起每 25000 提醒一次，小窗口沿用 13%，跳档只提醒一次', () => {
++  for (const [window, autoAt, first, step] of [
++    [1_000_000, null, 150_000, 25_000],
++    [1_000_000, 967_000, 150_000, 25_000],
++    [200_000, null, 130_000, 25_000],
++    [200_000, 100_000, 65_000, 13_000],
++    [128_000, null, 83_200, 16_640],
++  ] as const) {
++    const advisor = new CompactAdvisor({ limits: () => ({ window, autoAt }) });
++    const check = (input_tokens: number) => {
++      advisor.observeAssistant({ input_tokens });
++      return advisor.reminder();
++    };
++    expect(check(first - 1)).toBeNull();
++    expect(check(first)).toContain('Good time:');
++    expect(check(first + step - 1)).toBeNull();
++    expect(check(first + step)).toContain('remains available');
++    expect(check(first + 3 * step)).toContain('remains available');
++    expect(advisor.reminder()).toBeNull();
++  }
++});
++
++it('handoff 不提醒，回放不改变用量，真实达线后锁存到显式清除或压缩完成', () => {
++  const advisor = new CompactAdvisor({
++    limits: () => ({ window: 1_000_000, autoAt: 100_000 }),
++    mode: () => 'handoff',
++  });
++  advisor.observeAssistant({ input_tokens: 149_999 });
++  advisor.observeAssistant({ input_tokens: 200_000 }, { isReplay: true });
++  advisor.observeAssistant({ input_tokens: 200_000, isReplay: true });
++  advisor.observeAssistant({ input_tokens: 200_000, replay: true });
++  expect(advisor.used).toBe(149_999);
++  expect(advisor.isHandoffDue()).toBe(false);
++  expect(advisor.reminder()).toBeNull();
++  advisor.observeAssistant({ input_tokens: 149_999, output_tokens: 1 });
++  expect(advisor.isHandoffDue()).toBe(true);
++  expect(advisor.reminder()).toBeNull();
++  advisor.observeAssistant({ input_tokens: 1 });
++  expect(advisor.isHandoffDue()).toBe(true);
++  advisor.resetHandoffDue();
++  expect(advisor.isHandoffDue()).toBe(false);
++  expect(advisor.used).toBe(1);
++  advisor.observeAssistant({ input_tokens: 150_000 });
++  expect(advisor.isHandoffDue()).toBe(true);
++  advisor.observeCompact();
++  expect(advisor.used).toBe(0);
++  expect(advisor.isHandoffDue()).toBe(false);
++});
++
++it('通用引擎实测窗口也能触发交接，非交接模式保留提醒', () => {
++  let mode: 'auto' | 'handoff' = 'auto';
++  const advisor = new CompactAdvisor({ limits: () => null, mode: () => mode });
++  advisor.observeContext(103_424, 128_000);
++  expect(advisor.isHandoffDue()).toBe(false);
++  expect(advisor.reminder()).toContain('Good time:');
++  mode = 'handoff';
++  advisor.observeContext(103_423, 128_000);
++  expect(advisor.isHandoffDue()).toBe(false);
++  advisor.observeContext(103_424, 128_000);
++  expect(advisor.isHandoffDue()).toBe(true);
++  expect(advisor.reminder()).toBeNull();
++});
++
++it('压缩后丢弃旧段窗口，重新观测前按配置窗口判定交接', () => {
++  const limits = { window: 1_000_000, autoAt: null };
++  const advisor = new CompactAdvisor({ limits: () => limits, mode: () => 'handoff' });
++  advisor.observeContext(110_000, 128_000);
++  expect(advisor.isHandoffDue()).toBe(true);
++  advisor.observeCompact();
++  expect(advisor.used).toBe(0);
++  expect(advisor.currentLimits()).toBe(limits);
++  expect(advisor.isHandoffDue()).toBe(false);
++  advisor.observeAssistant({ input_tokens: 110_000 });
++  expect(advisor.isHandoffDue()).toBe(false);
++  advisor.observeAssistant({ input_tokens: 150_000 });
++  expect(advisor.isHandoffDue()).toBe(true);
++  advisor.observeCompact();
++  advisor.observeContext(103_424, 128_000);
++  expect(advisor.isHandoffDue()).toBe(true);
++});
++
++it('跨模式压缩后无配置时等待新窗口，旧交接及提醒档位不跨段', () => {
++  let mode: 'auto' | 'handoff' | 'legacy' = 'auto';
++  const advisor = new CompactAdvisor({ limits: () => null, mode: () => mode });
++  advisor.observeContext(110_000, 128_000);
++  expect(advisor.reminder()).toContain('Good time:');
++  mode = 'handoff';
++  advisor.observeAssistant({ input_tokens: 110_000 });
++  expect(advisor.isHandoffDue()).toBe(true);
++  mode = 'legacy';
++  advisor.observeCompact();
++  expect(advisor.currentLimits()).toBeNull();
++  advisor.observeAssistant({ input_tokens: 110_000 });
++  expect(advisor.reminder()).toBeNull();
++  mode = 'handoff';
++  advisor.observeAssistant({ input_tokens: 110_000 });
++  expect(advisor.isHandoffDue()).toBe(false);
++  mode = 'auto';
++  advisor.observeContext(110_000, 128_000);
++  expect(advisor.reminder()).toContain('Good time:');
++});
++
++it('无效的动态水位、窗口和配置不能覆盖有效观测或锁存交接', () => {
++  const advisor = new CompactAdvisor({ limits: () => null, mode: () => 'handoff' });
++  advisor.observeContext(10_000, 128_000);
++  for (const bad of [2 ** 53, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, -1, 1.5]) {
++    advisor.observeContext(bad, 200_000);
++    advisor.observeContext(198_000, bad);
++    expect(advisor.used).toBe(10_000);
++    expect(advisor.currentLimits()).toEqual({ window: 128_000, autoAt: null });
++    expect(advisor.isHandoffDue()).toBe(false);
++    const invalid = new CompactAdvisor({ limits: () => ({ window: bad, autoAt: null }), mode: () => 'handoff' });
++    invalid.observeAssistant({ input_tokens: 198_000 });
++    expect(invalid.isHandoffDue()).toBe(false);
++    const auto = new CompactAdvisor({ limits: () => ({ window: 200_000, autoAt: bad }) });
++    auto.observeAssistant({ input_tokens: 198_000 });
++    expect(auto.reminder()).toBeNull();
++  }
++  advisor.observeContext(150_000, Number.MAX_SAFE_INTEGER);
++  expect(advisor.isHandoffDue()).toBe(true);
++});
++
++it('四项用量任一非法或合计越界均忽略整帧，最大安全合计仍可用', () => {
++  const advisor = new CompactAdvisor({ limits: () => ({ window: 200_000, autoAt: null }), mode: () => 'handoff' });
++  advisor.observeAssistant({ input_tokens: 1 });
++  for (const bad of [2 ** 53, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, -1, 1.5]) {
++    for (const key of ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) {
++      advisor.observeAssistant({ input_tokens: 150_000, output_tokens: 150_000, [key]: bad });
++      expect(advisor.used).toBe(1);
++      expect(advisor.isHandoffDue()).toBe(false);
++    }
++  }
++  advisor.observeAssistant({ input_tokens: Number.MAX_SAFE_INTEGER, output_tokens: 1 });
++  expect(advisor.used).toBe(1);
++  expect(advisor.isHandoffDue()).toBe(false);
++  advisor.observeAssistant({ input_tokens: Number.MAX_SAFE_INTEGER - 1, output_tokens: 1 });
++  expect(advisor.used).toBe(Number.MAX_SAFE_INTEGER);
++  expect(advisor.isHandoffDue()).toBe(true);
++});
++
++it('无效窗口不触发交接或提醒', () => {
++  const limits = () => ({ window: NaN, autoAt: null });
++  const handoff = new CompactAdvisor({ limits, mode: () => 'handoff' });
++  handoff.observeAssistant({ input_tokens: 200_000 });
++  expect(handoff.isHandoffDue()).toBe(false);
++  const advisor = new CompactAdvisor({ limits });
++  advisor.observeAssistant({ input_tokens: 200_000 });
++  expect(advisor.reminder()).toBeNull();
++});
+diff --git a/server/src/claude/compactAdvisor.ts b/server/src/claude/compactAdvisor.ts
+index d1e1db7..12bbe48 100644
+--- a/server/src/claude/compactAdvisor.ts
++++ b/server/src/claude/compactAdvisor.ts
+@@ -1,15 +1,13 @@
+ // 主会话动态压缩顾问（纯逻辑，不做 IO）：
+ // 跟踪上下文用量，按阶梯阈值生成提醒文案。
+ 
+-const FIRST_THRESHOLD_PCT = 65;
+-/** 首档上限：大窗口（如 1M）按比例算会到几十万才提醒，封顶到 15 万 */
+-const FIRST_THRESHOLD_MAX = 150_000;
+-const STEP_THRESHOLD_PCT = 13;
+-
+-/** 首档阈值：min(基准的 65%, 15 万) */
+-function firstThreshold(base: number): number {
+-  return Math.min((FIRST_THRESHOLD_PCT / 100) * base, FIRST_THRESHOLD_MAX);
+-}
++import {
++  advisorStepTokens,
++  firstAdvisorThreshold,
++  handoffThreshold,
++  isPositiveTokenCount,
++  type MainCompressionMode,
++} from '../engine/shared/mainCompactPolicy.js';
+ 
+ export interface CompactLimits {
+   autoAt: number | null;
+@@ -19,57 +17,79 @@ export interface CompactLimits {
+ export class CompactAdvisor {
+   private readonly limits: () => CompactLimits | null;
+ 
++  private readonly mode?: () => MainCompressionMode;
++  private handoffDue = false;
+   private _used = 0;
+   private observedWindow = 0;
+   /** 已提醒过的最高档位（-1 表示自上次压缩以来尚未提醒） */
+   private maxReminded = -1;
+ 
+-  constructor(o: { limits: () => CompactLimits | null }) {
++  constructor(o: { limits: () => CompactLimits | null; mode?: () => MainCompressionMode }) {
+     this.limits = o.limits;
++    this.mode = o.mode;
+   }
+ 
+   /** 引擎报告的真实用量与窗口 */
+   observeContext(used: number, window: number): void {
+-    if (!Number.isFinite(used) || used <= 0 || !Number.isFinite(window) || window <= 0) return;
++    if (!isPositiveTokenCount(used) || !isPositiveTokenCount(window)) return;
+     this.observedWindow = window;
+-    this._used = used;
++    this.recordUsed(used);
+   }
+ 
+   /** 记录主线程一条 assistant 消息的 usage */
+-  observeAssistant(usage: Record<string, any>): void {
+-    if (!usage || typeof usage !== 'object') return;
++  observeAssistant(usage: Record<string, any>, options?: { isReplay?: boolean }): void {
++    if (!usage || typeof usage !== 'object' || options?.isReplay || usage.isReplay === true || usage.replay === true) return;
+     const input = toNum(usage.input_tokens);
+     const cacheRead = toNum(usage.cache_read_input_tokens);
+     const cacheCreate = toNum(usage.cache_creation_input_tokens);
+     const output = toNum(usage.output_tokens);
+     const total = input + cacheRead + cacheCreate + output;
+-    if (total <= 0) return;
++    if (!isPositiveTokenCount(total)) return;
++    this.recordUsed(total);
++  }
+ 
+-    this._used = total;
++  private recordUsed(used: number): void {
++    this._used = used;
++    if (this.mode?.() !== 'handoff' || this.handoffDue) return;
++    const lim = this.currentLimits();
++    if (!lim) return;
++    const threshold = handoffThreshold(lim.window, { hostManaged: true, compactAt: lim.autoAt });
++    this.handoffDue = threshold > 0 && used >= threshold;
+   }
+ 
+-  /** 收到压缩边界后重置计数与已提醒档位 */
++  isHandoffDue(): boolean {
++    return this.handoffDue && this.mode?.() === 'handoff';
++  }
++
++  resetHandoffDue(): void {
++    this.handoffDue = false;
++  }
++
++  /** 新段尚未上报窗口时只采用配置，不沿用旧段的实测窗口。 */
+   observeCompact(): void {
+     this._used = 0;
++    this.observedWindow = 0;
+     this.maxReminded = -1;
++    this.resetHandoffDue();
+   }
+ 
+   /**
+-   * 检查是否跨过新的提醒档位（k=0,1,2... 对应 min(0.65 × base, 15 万) + 0.13k × base）。
++   * 检查是否跨过新的提醒档位（首档封顶 15 万，后续步长封顶 2.5 万）。
+    * 若无法取得窗口上限、或未跨过新档位，返回 null。
+    */
+   reminder(): string | null {
++    if (this.mode?.() === 'handoff') return null;
+     const lim = this.currentLimits();
+     if (!lim) return null;
+     const base = lim.autoAt ?? lim.window;
+-    if (base <= 0) return null;
+-
+-    let highest = -1;
+-    for (let k = 0; ; k++) {
+-      const threshold = firstThreshold(base) + (STEP_THRESHOLD_PCT / 100) * base * k;
+-      if (this._used >= threshold) highest = k;
+-      else break;
+-    }
++    const first = firstAdvisorThreshold(base);
++    const step = advisorStepTokens(base);
++    if (step <= 0 || this._used < first) return null;
++
++    // 直接定位跨过的最高档，再按原乘加顺序校正浮点边界。
++    let highest = Math.floor((this._used - first) / step);
++    if (this._used < first + step * highest) highest--;
++    else if (this._used >= first + step * (highest + 1)) highest++;
+     if (highest <= this.maxReminded) return null;
+ 
+     const isFirst = this.maxReminded < 0;
+@@ -101,8 +121,10 @@ export class CompactAdvisor {
+   /** 当前上下文窗口与自动压缩线（可能为 null） */
+   currentLimits(): CompactLimits | null {
+     const lim = this.limits();
+-    if (lim && lim.autoAt !== null) return lim;
+-    return this.observedWindow ? { window: this.observedWindow, autoAt: null } : lim;
++    if (lim && isPositiveTokenCount(lim.window) && isPositiveTokenCount(lim.autoAt)) return lim;
++    if (this.observedWindow) return { window: this.observedWindow, autoAt: null };
++    if (!lim || !isPositiveTokenCount(lim.window) || lim.autoAt !== null) return null;
++    return lim;
+   }
+ 
+   get used(): number {
+@@ -112,5 +134,7 @@ export class CompactAdvisor {
+ }
+ 
+ function toNum(v: unknown): number {
+-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
++  // 缺项或零不计；有损数值使整帧失效，不能仅凭剩余分量锁存交接。
++  if (v == null || v === 0) return 0;
++  return isPositiveTokenCount(v) ? v : NaN;
+ }
+diff --git a/server/src/engine/shared/mainCompactPolicy.test.ts b/server/src/engine/shared/mainCompactPolicy.test.ts
+new file mode 100644
+index 0000000..f84db5a
+--- /dev/null
++++ b/server/src/engine/shared/mainCompactPolicy.test.ts
+@@ -0,0 +1,140 @@
++import { expect, it } from 'vitest';
++import {
++  advisorStepTokens,
++  firstAdvisorThreshold,
++  handoffThreshold,
++  legacyAutoThreshold,
++  PostCompactRearmTracker,
++  resolveHostCompactView,
++} from './mainCompactPolicy.js';
++
++it('主会话按窗口预留，极小窗口回退首档；提醒的首档与步长分别封顶', () => {
++  for (const [window, threshold, first, step] of [
++    [1_000_000, 150_000, 150_000, 25_000],
++    [200_000, 150_000, 130_000, 25_000],
++    [128_000, 103_424, 83_200, 16_640],
++    [32_768, 8_192, 0.65 * 32_768, 0.13 * 32_768],
++    [16_000, 10_400, 10_400, 2_080],
++    [4_096, 0.65 * 4_096, 0.65 * 4_096, 0.13 * 4_096],
++  ]) {
++    expect(handoffThreshold(window)).toBe(threshold);
++    expect(firstAdvisorThreshold(window)).toBe(first);
++    expect(advisorStepTokens(window)).toBe(step);
++  }
++  expect(advisorStepTokens(192_307)).toBe(0.13 * 192_307);
++  expect(advisorStepTokens(192_308)).toBe(25_000);
++});
++
++it('未知或无效窗口不产生有效触发线', () => {
++  for (const window of [0, -1, NaN, Infinity]) {
++    expect(firstAdvisorThreshold(window)).toBe(0);
++    expect(advisorStepTokens(window)).toBe(0);
++    expect(handoffThreshold(window, { hostManaged: false })).toBe(0);
++    expect(handoffThreshold(window)).toBe(0);
++  }
++});
++
++it('进度线与触发线一致，非纳管按窗口九成与原生线九五折取小', () => {
++  const input = { windowTokens: 200_000, autoAt: 100_000 };
++  expect(legacyAutoThreshold(200_000, null)).toBe(180_000);
++  expect(legacyAutoThreshold(200_000, 300_000)).toBe(180_000);
++  expect(resolveHostCompactView(input)).toEqual({ compressionMode: 'auto', hostCompactThreshold: 150_000 });
++  expect(resolveHostCompactView({ ...input, compressionMode: 'handoff' })).toEqual({
++    compressionMode: 'handoff', hostCompactThreshold: 150_000,
++  });
++  const legacy = { compressionMode: 'legacy', hostCompactThreshold: 95_000 };
++  expect(resolveHostCompactView({ ...input, hostManaged: false })).toEqual(legacy);
++  expect(resolveHostCompactView({ ...input, compressionMode: 'legacy' })).toEqual(legacy);
++});
++
++function session() {
++  const tracker = new PostCompactRearmTracker();
++  const observe = (usedTokens: number, flags?: { isReplay?: boolean; isCumulative?: boolean }) =>
++    tracker.observe({ usedTokens, windowTokens: 200_000, threshold: 150_000, ...flags });
++  return { tracker, observe };
++}
++
++it('Pi 压后首个真实水位仍在线上，不连压，涨满 8192 再触发', () => {
++  const { tracker, observe } = session();
++  expect(observe(149_999)).toBe(false);
++  expect(observe(150_000)).toBe(true);
++  tracker.markCompacted();
++  expect(observe(0)).toBe(false);
++  expect(observe(NaN)).toBe(false);
++  expect(observe(10, { isReplay: true })).toBe(false);
++  expect(observe(500_000, { isCumulative: true })).toBe(false);
++  expect(observe(160_000)).toBe(false);
++  expect(observe(168_191)).toBe(false);
++  expect(observe(168_192)).toBe(true);
++});
++
++it('压后首帧或中途跌回线下均解除保护，回放不能解除', () => {
++  const { tracker, observe } = session();
++  tracker.markCompacted();
++  expect(observe(149_999)).toBe(false);
++  expect(observe(150_000)).toBe(true);
++  tracker.markCompacted();
++  expect(observe(150_000)).toBe(false);
++  expect(observe(10, { isReplay: true })).toBe(false);
++  expect(observe(150_001)).toBe(false);
++  expect(observe(149_999)).toBe(false);
++  expect(observe(150_000)).toBe(true);
++});
++
++it('非安全窗口或基准不产生触发线，按比例算出的合法小数线仍可用', () => {
++  const { tracker } = session();
++  for (const bad of [2 ** 53, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, -1, 1.5]) {
++    expect(firstAdvisorThreshold(bad)).toBe(0);
++    expect(advisorStepTokens(bad)).toBe(0);
++    expect(handoffThreshold(bad)).toBe(0);
++    expect(legacyAutoThreshold(bad)).toBe(0);
++    expect(legacyAutoThreshold(200_000, bad)).toBe(180_000);
++    expect(tracker.observe({ usedTokens: 198_000, windowTokens: bad, threshold: 150_000 })).toBe(false);
++  }
++  expect(handoffThreshold(Number.MAX_SAFE_INTEGER)).toBe(150_000);
++  const windowTokens = 4_096;
++  const threshold = handoffThreshold(windowTokens);
++  expect(tracker.observe({ usedTokens: 2_662, windowTokens, threshold })).toBe(false);
++  expect(tracker.observe({ usedTokens: 2_663, windowTokens, threshold })).toBe(true);
++});
++
++it('非安全水位不触发，也不消耗压后首帧或污染已建立的再触发线', () => {
++  const { tracker, observe } = session();
++  const invalid = [2 ** 53, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN, -1, 1.5];
++  for (const bad of invalid) expect(observe(bad)).toBe(false);
++  tracker.markCompacted();
++  for (const bad of invalid) {
++    expect(observe(bad)).toBe(false);
++    expect(tracker.observe({ usedTokens: 1, windowTokens: bad, threshold: 150_000 })).toBe(false);
++  }
++  expect(observe(Number.MAX_SAFE_INTEGER)).toBe(false);
++  expect(observe(Number.MAX_SAFE_INTEGER - 8_191)).toBe(false);
++  expect(observe(198_000)).toBe(false);
++  for (const bad of invalid) expect(observe(bad)).toBe(false);
++  expect(observe(206_191)).toBe(false);
++  expect(observe(206_192)).toBe(true);
++});
++
++it('再触发线恰好为最大安全整数时仍可触发', () => {
++  const { tracker, observe } = session();
++  tracker.markCompacted();
++  expect(observe(Number.MAX_SAFE_INTEGER - 8_192)).toBe(false);
++  expect(observe(Number.MAX_SAFE_INTEGER - 1)).toBe(false);
++  expect(observe(Number.MAX_SAFE_INTEGER)).toBe(true);
++});
++
++it('压后贴近窗口也必须涨满 8192，跌回线下才恢复原触发线', () => {
++  const { tracker, observe } = session();
++  tracker.markCompacted();
++  expect(observe(193_000)).toBe(false);
++  expect(observe(195_904)).toBe(false);
++  expect(observe(149_999)).toBe(false);
++  expect(observe(150_000)).toBe(true);
++  tracker.markCompacted();
++  expect(observe(0.5)).toBe(false);
++  expect(observe(198_000)).toBe(false);
++  expect(observe(198_001)).toBe(false);
++  expect(observe(200_000)).toBe(false);
++  expect(observe(206_191)).toBe(false);
++  expect(observe(206_192)).toBe(true);
++});
+diff --git a/server/src/engine/shared/mainCompactPolicy.ts b/server/src/engine/shared/mainCompactPolicy.ts
+new file mode 100644
+index 0000000..24cf194
+--- /dev/null
++++ b/server/src/engine/shared/mainCompactPolicy.ts
+@@ -0,0 +1,94 @@
++export type MainCompressionMode = 'auto' | 'handoff' | 'legacy';
++
++export const MAIN_HANDOFF_CAP_TOKENS = 150_000;
++export const MAIN_WINDOW_RESERVE_TOKENS = 24_576;
++export const MAIN_MIN_CAP_TOKENS = 8_192;
++export const MAIN_POST_COMPACT_REARM_DELTA = 8_192;
++export const ADVISOR_FIRST_PCT = 65;
++export const ADVISOR_FIRST_MAX_TOKENS = 150_000;
++export const ADVISOR_STEP_PCT = 13;
++export const ADVISOR_STEP_MAX_TOKENS = 25_000;
++
++export function isPositiveTokenCount(value: unknown): value is number {
++  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
++}
++
++export function firstAdvisorThreshold(base: number): number {
++  if (!isPositiveTokenCount(base)) return 0;
++  return Math.min((ADVISOR_FIRST_PCT / 100) * base, ADVISOR_FIRST_MAX_TOKENS);
++}
++
++export function advisorStepTokens(base: number): number {
++  if (!isPositiveTokenCount(base)) return 0;
++  return Math.min((ADVISOR_STEP_PCT / 100) * base, ADVISOR_STEP_MAX_TOKENS);
++}
++
++export function legacyAutoThreshold(windowTokens: number, compactAt?: number | null): number {
++  if (!isPositiveTokenCount(windowTokens)) return 0;
++  const limit = windowTokens * 0.9;
++  return isPositiveTokenCount(compactAt) ? Math.min(limit, compactAt * 0.95) : limit;
++}
++
++export function handoffThreshold(
++  windowTokens: number,
++  options?: { hostManaged?: boolean; compactAt?: number | null },
++): number {
++  if (!isPositiveTokenCount(windowTokens)) return 0;
++  if (options?.hostManaged === false) return legacyAutoThreshold(windowTokens, options.compactAt);
++  const cap = Math.min(MAIN_HANDOFF_CAP_TOKENS, windowTokens - MAIN_WINDOW_RESERVE_TOKENS);
++  return cap < MAIN_MIN_CAP_TOKENS ? firstAdvisorThreshold(windowTokens) : cap;
++}
++
++export function resolveHostCompactView(input: {
++  windowTokens: number;
++  autoAt?: number | null;
++  compressionMode?: MainCompressionMode;
++  hostManaged?: boolean;
++}) {
++  const compressionMode = input.compressionMode ?? (input.hostManaged === false ? 'legacy' : 'auto');
++  const hostCompactThreshold = handoffThreshold(input.windowTokens, {
++    hostManaged: compressionMode !== 'legacy' && input.hostManaged !== false,
++    compactAt: input.autoAt,
++  });
++  return { compressionMode, hostCompactThreshold };
++}
++
++/** 每个主会话独立持有。仅真实上下文帧可消耗压缩后的首次观测。 */
++export class PostCompactRearmTracker {
++  private waiting = false;
++  private rearmAt: number | null = null;
++
++  markCompacted(): void {
++    this.waiting = true;
++    this.rearmAt = null;
++  }
++
++  observe(input: {
++    usedTokens: number;
++    windowTokens: number;
++    threshold: number;
++    isReplay?: boolean;
++    isCumulative?: boolean;
++  }): boolean {
++    const { usedTokens, windowTokens, threshold } = input;
++    if (input.isReplay || input.isCumulative) return false;
++    if (!isPositiveTokenCount(usedTokens) || !isPositiveTokenCount(windowTokens)) return false;
++    // 比例线允许小数，原始水位和窗口只接受安全整数。
++    if (!Number.isFinite(threshold) || threshold <= 0 || threshold > Number.MAX_SAFE_INTEGER) return false;
++
++    if (usedTokens < threshold) {
++      this.waiting = false;
++      this.rearmAt = null;
++      return false;
++    }
++    if (this.waiting) {
++      // 无法安全计算下一条线时，不消耗压后的首次观测。
++      if (usedTokens > Number.MAX_SAFE_INTEGER - MAIN_POST_COMPACT_REARM_DELTA) return false;
++      this.waiting = false;
++      // 即使接近窗口上限也不提前再压，避免常驻上下文导致连续重压。
++      this.rearmAt = usedTokens + MAIN_POST_COMPACT_REARM_DELTA;
++      return false;
++    }
++    return usedTokens >= (this.rearmAt ?? threshold);
++  }
++}

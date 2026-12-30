@@ -1,0 +1,481 @@
+diff --git b/server/src/delegate/record.ts a/server/src/delegate/record.ts
+index 38c3e1c..577e3d8 100644
+--- b/server/src/delegate/record.ts
++++ a/server/src/delegate/record.ts
+@@ -57,16 +57,17 @@ async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (x: T) =>
+   return out;
+ }
+ 
+-async function readDelegateUsagePoints(file: string): Promise<CachePoint[]> {
++async function readDelegateUsagePoints(file: string, until?: number): Promise<CachePoint[]> {
+   let st: fs.Stats;
+   try {
+     st = await fs.promises.stat(file);
+   } catch {
+     return [];
+   }
+-  const hit = delegateUsageFileCache.get(file);
++  const key = until === undefined ? file : `${file}\0${until}`;
++  const hit = delegateUsageFileCache.get(key);
+   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+-    lruSet(delegateUsageFileCache, file, hit, DELEGATE_USAGE_CACHE_MAX);
++    lruSet(delegateUsageFileCache, key, hit, DELEGATE_USAGE_CACHE_MAX);
+     return hit.points;
+   }
+   let raw: string;
+@@ -79,9 +80,9 @@ async function readDelegateUsagePoints(file: string): Promise<CachePoint[]> {
+   for (const line of raw.split('\n')) {
+     if (!line || !line.includes(COSYEE_USAGE_SUBTYPE)) continue;
+     const e = parseLine(line);
+-    if (isCosyeeUsageEvent(e)) pushCachePoint(points, e.point);
++    if (isCosyeeUsageEvent(e) && (until === undefined || (typeof e.point.at === 'number' && e.point.at > 0 && e.point.at <= until))) pushCachePoint(points, e.point);
+   }
+-  lruSet(delegateUsageFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, points }, DELEGATE_USAGE_CACHE_MAX);
++  lruSet(delegateUsageFileCache, key, { mtimeMs: st.mtimeMs, size: st.size, points }, DELEGATE_USAGE_CACHE_MAX);
+   return points;
+ }
+ 
+@@ -420,7 +421,7 @@ export class DelegateRecorder {
+   }
+ 
+   /** 读取一个会话下所有委派落盘文件里的 cosyee_usage，按 point.id 去重合并后返回 */
+-  async listUsage(sessionId: string): Promise<DelegateUsageRecord[]> {
++  async listUsage(sessionId: string, until?: number): Promise<DelegateUsageRecord[]> {
+     if (this.store.deleted(sessionId)) return [];
+     if (!isSafeId(sessionId)) return [];
+     const sessionDir = path.join(this.dir, sessionId);
+@@ -452,7 +453,7 @@ export class DelegateRecorder {
+     }
+ 
+     const records = await mapLimit(toolUseIds, DELEGATE_USAGE_CONCURRENCY, async (toolUseId): Promise<DelegateUsageRecord | null> => {
+-      const points = await readDelegateUsagePoints(path.join(sessionDir, `${toolUseId}.jsonl`));
++      const points = await readDelegateUsagePoints(path.join(sessionDir, `${toolUseId}.jsonl`), until);
+       if (points.length === 0) return null;
+ 
+       const job = jobByTool.get(toolUseId);
+diff --git b/server/src/server.ts a/server/src/server.ts
+index 4d009d0..693bfdf 100644
+--- b/server/src/server.ts
++++ a/server/src/server.ts
+@@ -653,12 +653,19 @@ async function assembleServer(
+     directoryState: () => manager.coordinator.directoryState(),
+     engineOf: (id) => sessionStore.knownEngineId(id),
+     engineUsage: (id) => dual.mainUsage(id),
++    forkHead: id => {
++      const { engine, nativeId } = sessionStore.binding(id);
++      if (!isMainEngineId(engine)) return;
++      return { sessionId: id, seq: 0, engine, native: nativeId ?? id, firstTurn: null, requestId: `fork:${id}` };
++    },
++    segmentPrices: () => pricing.table(),
+     translationsOf: (id) => translationStore.read(id),
+-    translateUsageOf: (id) => translationStore.readUsage(id),
++    translateUsageOf: (id, until) => translationStore.readUsage(id, until),
+     isDeleted: (id) => trash.isDeleted(id),
+     isDraft: (id) => manager.isDraft(id),
+     pinKind: (id) => pins.kind(id),
+     configOf: (id) => sessionStore.configOf(id),
++    forkOf: id => sessionStore.forkOf(id),
+     forkSrcOf: (id) => sessionStore.forkOf(id)?.src ?? null,
+     repliesOf: (id) => replies.get(id),
+     peerOf: (id) => sessionStore.peer(id),
+@@ -668,7 +675,7 @@ async function assembleServer(
+     hiddenOf: (id) => store.getSkillOptSession(id),
+     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
+     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
+-    delegateUsages: (id) => delegateRecord.listUsage(id),
++    delegateUsages: (id, until) => delegateRecord.listUsage(id, until),
+     // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
+     ...summaryAccounts(id => sessionStore.binding(id), {
+       get claude() { return accounts; },
+diff --git b/server/src/session/index.ts a/server/src/session/index.ts
+index 75f6ac6..8e32b1a 100644
+--- b/server/src/session/index.ts
++++ a/server/src/session/index.ts
+@@ -16,7 +16,17 @@ import type { Json } from '../engine/shared/jsonLines.js';
+ import { HttpError } from '../workspaces.js';
+ import { aggregatePoints, mapLimit, readJsonlPoints, type HistoryPageOptions, type HistoryVersionedResult, type Transcripts } from './transcripts.js';
+ 
++import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
++import { segmentUsage } from './segmentUsage.js';
++import { readPurgeIdentity, segmentSources, type Segment } from './segmentSources.js';
++
+ const CONCURRENCY = 16;
++
++async function segmentDiagnostics(file: string, segment: Segment) {
++  const owner = await readPurgeIdentity(file);
++  const expected = ADAPTER_DECLARATIONS[segment.engine].history === 'runtime' ? segment.sessionId : segment.native;
++  return { badLines: owner === null, identityMatches: owner === null ? null : owner === expected };
++}
+ /** 分支链最多往上追几层（防环、防无意义的深链） */
+ const FORK_CHAIN_MAX = 20;
+ 
+@@ -34,18 +44,23 @@ export interface SessionDeps {
+   directoryState(): (id: string) => SessionPhase;
+   engineOf?(id: string): SessionSummary['engine'];
+   engineUsage?(id: string): { version?: string; points: Iterable<CachePoint> } | undefined;
++  segmentDirectory?(id: string): readonly Segment[];
++  forkHead?(id: string): Segment | undefined;
++  segmentUsageData?(id: string): { turns: string[]; runtime: { turnId: string; point: CachePoint }[] };
++  segmentPrices?(): PriceTable;
+   isDeleted?(id: string): boolean;
+   /** 首条消息没发出去、已退回草稿的会话 */
+   isDraft?(id: string): boolean;
+   pinKind?(id: string): PinKind | null;
+   /** 分支会话的来源会话 id（子代理记录留在来源会话下，要顺着它去找）；不是分支返回 null */
++  forkOf?(id: string): { src: string; at: number; until?: number } | undefined;
+   forkSrcOf?(id: string): string | null;
+   /** 委派（Antigravity）的执行过程记录；没有返回 null */
+   delegateEntries?(id: string, toolUseId: string): Promise<Json[] | null>;
+   /** 委派子代理的逐次用量记录（按会话 id 列出）；没有返回空数组 */
+-  delegateUsages?(id: string): Promise<DelegateUsageRecord[]>;
++  delegateUsages?(id: string, until?: number): Promise<DelegateUsageRecord[]>;
+   /** 选中翻译产生的逐次用量（单会话 sidecar，已按 point.id 合并）；没有返回空数组 */
+-  translateUsageOf?(id: string): CachePoint[];
++  translateUsageOf?(id: string, until?: number): CachePoint[];
+   accountBinding?(id: string): { engine: string; accountId?: string };
+   /** 会话实际使用的账号 id（未启用多账号时返回 null / 不提供） */
+   accountOf?(id: string, batch?: AccountBatch): string | null;
+@@ -316,11 +331,43 @@ class SessionReader {
+     });
+   }
+ 
++  private sources(id: string, cwd: string, directory = this.deps.segmentDirectory?.(id) ?? []) {
++    const { transcripts } = this.deps;
++    return segmentSources(directory, cwd, {
++      adapter: engine => ADAPTER_DECLARATIONS[engine],
++      native: (key, dir) => transcripts.locateSegment('native', key, dir),
++      runtime: (key, dir) => transcripts.locateSegment('runtime', key, dir),
++      stat: file => fs.promises.stat(file),
++      parsedHistory: async (file, segment) => {
++        const diagnostics = await segmentDiagnostics(file, segment);
++        // 解析器会跳过坏行；不能把无法核验的坏文件当作空段或身份冲突。
++        if (diagnostics.badLines) throw new Error('分段历史无法核验');
++        if (!diagnostics.identityMatches) throw new Error('分段身份不符');
++        return { ...diagnostics, parsed: await transcripts.parsedHistory(file) };
++      },
++    });
++  }
++
++  private forkChain(id: string) {
++    const chain = new Map<string, number | undefined>([[id, undefined]]);
++    let until = Infinity;
++    for (let i = 0; i < FORK_CHAIN_MAX; i++) {
++      const fork = this.deps.forkOf?.(id);
++      if (!fork?.src || chain.has(fork.src)) break;
++      // 旧分支没有可靠时间时只保留历史查找，不继承未知范围的费用。
++      if (!fork.until || !Number.isFinite(fork.until) || fork.until <= 0) break;
++      until = Math.min(until, fork.until);
++      id = fork.src;
++      chain.set(id, until);
++    }
++    return chain;
++  }
++
+   /**
+    * 会话自身加上它的来源会话（分支链，最多 FORK_CHAIN_MAX 层）。
+    * 分支只复制主记录，分支点之前的子代理记录还在来源会话的目录下。
+    */
+-  private forkChain(id: string): string[] {
++  private historyChain(id: string): string[] {
+     const chain = [id];
+     for (let i = 0; i < FORK_CHAIN_MAX; i++) {
+       const src = this.deps.forkSrcOf?.(chain[chain.length - 1]!);
+@@ -335,7 +382,7 @@ class SessionReader {
+     const loc = await this.locate(id, cwd);
+     if (!loc) throw new HttpError(404, '会话不存在');
+     // 分支会话与来源会话同属一个 projects 子目录，直接在 loc.dir 下按 id 取各自的 subagents
+-    const chain = this.forkChain(id);
++    const chain = this.historyChain(id);
+     // 委派（Antigravity）不是 claude 的子代理，过程由 Cosyee 自己记录
+     for (const sid of chain) {
+       const own = await this.deps.delegateEntries?.(sid, toolUseId);
+@@ -345,28 +392,28 @@ class SessionReader {
+   }
+ 
+   /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
+-  private async collectDelegateUsages(chain: string[]): Promise<DelegateUsageRecord[]> {
++  private async collectDelegateUsages(chain: ReadonlyMap<string, number | undefined>): Promise<DelegateUsageRecord[]> {
+     if (!this.deps.delegateUsages) return [];
+     const out: DelegateUsageRecord[] = [];
+     const seenTools = new Set<string>();
+-    for (const sid of chain) {
+-      const recs = await this.deps.delegateUsages(sid);
++    for (const [sid, until] of chain) {
++      const recs = await this.deps.delegateUsages(sid, until);
+       for (const rec of recs) {
+         if (seenTools.has(rec.toolUseId)) continue;
+         seenTools.add(rec.toolUseId);
+-        out.push(rec);
++        out.push(until === undefined ? rec : { ...rec, agentId: rec.toolUseId });
+       }
+     }
+     return out;
+   }
+ 
+   /** 沿分支链收集选中翻译的用量点（同 point.id 当前会话优先；翻译的点 id 是后端消息 id，跨会话不重复，去重只是保险） */
+-  private collectTranslateUsage(chain: string[]): CachePoint[] {
++  private collectTranslateUsage(chain: ReadonlyMap<string, number | undefined>): CachePoint[] {
+     if (!this.deps.translateUsageOf) return [];
+     const out: CachePoint[] = [];
+     const seen = new Set<string>();
+-    for (const sid of chain) {
+-      for (const p of this.deps.translateUsageOf(sid)) {
++    for (const [sid, until] of chain) {
++      for (const p of this.deps.translateUsageOf(sid, until)) {
+         if (seen.has(p.id)) continue;
+         seen.add(p.id);
+         out.push(p);
+@@ -377,6 +424,32 @@ class SessionReader {
+ 
+   /** 会话完整 token 用量统计：主会话扫完整 jsonl（跳过 isSidechain），子代理复用原生 + 委派记录 */
+   async usage(id: string, cwd: string): Promise<SessionUsage> {
++    const sources = this.sources(id, cwd);
++    if (sources.length) {
++      const { transcripts, segmentUsageData, segmentPrices } = this.deps;
++      if (!segmentUsageData || !segmentPrices) throw new Error('分段用量服务不可用');
++      const table = segmentPrices();
++      const chain = this.forkChain(id);
++      const { main, subs } = await segmentUsage(sources, async () => {
++        const nativeSubs: CachePoint[] = [];
++        const seen = new Set<string>();
++        for (const source of sources) {
++          if (source.root !== 'native' || !source.id) continue;
++          const loc = await source.locate();
++          if (loc.status !== 'located' || seen.has(loc.key)) continue;
++          if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
++          seen.add(loc.key);
++          const agents = await transcripts.collectNativeSubagents({ file: loc.file, dir: path.dirname(loc.file) }, new Map([[source.id, undefined]]));
++          const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId }) => readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)));
++          for (const list of lists) for (const point of list) nativeSubs.push(point);
++        }
++        return { ...segmentUsageData(id), nativeSubs, delegates: await this.collectDelegateUsages(chain), translations: this.collectTranslateUsage(chain) };
++      }, {
++        aggregatePoints, prices: () => table, pricePoints: (points, prices) => transcripts.pricePoints(points, prices),
++        readJsonlPoints: async (file, options, segment) => ({ ...await segmentDiagnostics(file, segment), points: await readJsonlPoints(file, options) }),
++      }, async () => { throw new Error('分段目录为空'); });
++      return { main, subs, at: Date.now() };
++    }
+     const loc = await this.locate(id, cwd);
+     if (!loc) throw new HttpError(404, '会话不存在');
+     const chain = this.forkChain(id);
+@@ -386,8 +459,8 @@ class SessionReader {
+       this.deps.transcripts.collectNativeSubagents(loc, chain),
+       this.collectDelegateUsages(chain),
+     ]);
+-    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
+-      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)).catch(() => [] as CachePoint[]),
++    const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId, until }) =>
++      readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }).catch(() => [] as CachePoint[]),
+     );
+     const subPoints: CachePoint[] = [];
+     for (const pts of nativePointLists) subPoints.push(...pts);
+@@ -409,12 +482,12 @@ class SessionReader {
+ 
+     // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
+     const nativeTargets = await this.deps.transcripts.collectNativeSubagents(loc, chain);
+-    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId }) => {
++    const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, until }) => {
+       let meta: Json = {};
+       try {
+         meta = JSON.parse(await fs.promises.readFile(path.join(subDir, `agent-${agentId}.meta.json`), 'utf8')) as Json;
+       } catch { /* 没有 meta（老会话）或坏文件 */ }
+-      return this.deps.transcripts.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table);
++      return this.deps.transcripts.costOfAgent(path.join(subDir, `agent-${agentId}.jsonl`), agentId, meta, table, until);
+     });
+ 
+     // 2) 委派子代理（~/.cosyee/delegates/<sid>/<toolUseId>.jsonl 里的 cosyee_usage），沿分支链去重
+@@ -456,7 +529,7 @@ class SessionReader {
+       });
+     }
+ 
+-    return [...nativeCosts, ...delegateCosts, ...translateCosts];
++    return [...nativeCosts.filter((c, i) => nativeTargets[i]!.until === undefined || c.points?.length), ...delegateCosts, ...translateCosts];
+   }
+ 
+ }
+diff --git b/server/src/session/segmentSources.ts a/server/src/session/segmentSources.ts
+index 46ae070..8ca068e 100644
+--- b/server/src/session/segmentSources.ts
++++ a/server/src/session/segmentSources.ts
+@@ -10,7 +10,7 @@ import type { BindingSegment } from './bindingSegments.js';
+ import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
+ 
+ export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
+-  Pick<SwitchIntent, 'descriptionId'>;
++  Pick<SwitchIntent, 'descriptionId'> & Partial<Pick<BindingSegment, 'endedAt'>>;
+ 
+ export interface ReadDiagnostics {
+   badLines: boolean;
+diff --git b/server/src/session/segmentUsage.ts a/server/src/session/segmentUsage.ts
+index f10dc91..81cc5a6 100644
+--- b/server/src/session/segmentUsage.ts
++++ a/server/src/session/segmentUsage.ts
+@@ -1,6 +1,5 @@
+ import type { CachePoint, EngineUsage, PriceTable } from '@cosyee/shared';
+ import type { DelegateUsageRecord } from '../delegate/record.js';
+-import type { DualApplication } from '../engine/host/application.js';
+ import { isAnonymousPoint, type aggregatePoints, type readJsonlPoints, type Transcripts } from './transcripts.js';
+ import type { ReadDiagnostics, Segment, segmentSources } from './segmentSources.js';
+ 
+@@ -13,7 +12,7 @@ interface UsageData {
+   delegates: Iterable<Pick<DelegateUsageRecord, 'points'>>;
+   translations: Iterable<CachePoint>;
+   nativeSubs: Iterable<CachePoint>;
+-  context?: NonNullable<ReturnType<DualApplication['savedContext']>> & { seq: number };
++  context?: { used: number; window: number; seq: number };
+ }
+ interface Ports {
+   readJsonlPoints(file: string, opts: Parameters<typeof readJsonlPoints>[1], segment: Segment):
+diff --git b/server/src/session/store.ts a/server/src/session/store.ts
+index c3a6e3a..70ad275 100644
+--- b/server/src/session/store.ts
++++ a/server/src/session/store.ts
+@@ -48,6 +48,7 @@ export interface SessionBindingInput {
+ export type OriginKind = 'plan' | 'handoff' | 'send';
+ 
+ export interface ForkRecord {
++  until?: number;
+   cwd: string;
+   src: string;
+   at: number;
+@@ -793,8 +794,10 @@ export class SessionStore {
+     return f ? { ...f } : undefined;
+   }
+ 
+-  setFork(id: string, cwd: string, src: string): void {
+-    this.state.state.forks[id] = { cwd, src, at: this.now() };
++  setFork(id: string, cwd: string, src: string, until?: number): void {
++    const prior = this.forkOf(id);
++    if (prior?.src === src) return;
++    this.state.state.forks[id] = { cwd, src, at: this.now(), until };
+     this.state.save();
+   }
+ 
+diff --git b/server/src/session/transcripts.ts a/server/src/session/transcripts.ts
+index 9cfe3ad..8799cc0 100644
+--- b/server/src/session/transcripts.ts
++++ a/server/src/session/transcripts.ts
+@@ -90,7 +90,7 @@ const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
+ const anonymousPoints = new WeakSet<CachePoint>();
+ export function isAnonymousPoint(point: CachePoint) { return anonymousPoints.has(point); }
+ 
+-interface PointOptions { skipSidechain?: boolean; skipProjection?: boolean }
++interface PointOptions { until?: number; skipSidechain?: boolean; skipProjection?: boolean }
+ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
+   const points: CachePoint[] = [];
+   const byId = new Map<string, number>();
+@@ -110,8 +110,9 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
+ 
+       const hasUsage = !!msg.usage && typeof msg.usage === 'object';
+       const rawId = typeof msg.id === 'string' && msg.id ? msg.id : '';
++      const at = parseTimestamp(e.timestamp);
++      if (opts.until !== undefined && (!at || at <= 0 || at > opts.until)) continue;
+       if (hasUsage) {
+-        const at = parseTimestamp(e.timestamp);
+         const target = rawId ? msg : { ...msg, id: `#${anon++}` };
+         const pt = cachePointOf(target, 0, at);
+         if (pt) {
+@@ -181,7 +182,7 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
+  */
+ export async function readJsonlPoints(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
+   const st = await fs.promises.stat(file);
+-  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}`;
++  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}:${opts.until ?? ''}`;
+   const hit = jsonlPointsCache.get(cacheKey);
+   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+     jsonlPointsCache.delete(cacheKey);
+@@ -677,6 +678,17 @@ export class Transcripts {
+   }
+ 
+   /** 找会话文件：先按 cwd 编码找，找不到则扫描 projects 下所有目录。 */
++  async locateSegment(root: 'native' | 'runtime', id: string, cwd?: string): Promise<LocatedSession | null> {
++    if (!isSafeId(id)) return null;
++    const base = root === 'native' ? projectsDir() : path.join(cosyeeHome(), 'engine-projects');
++    const dir = cwd && await this.projectDir(cwd, base);
++    if (dir) {
++      const file = path.join(dir, id + '.jsonl');
++      if (await exists(file)) return { dir, file };
++    }
++    return locateInRoot(base, id);
++  }
++
+   async locate(id: string, cwd?: string): Promise<LocatedSession | null> {
+     if (!isSafeId(id)) return null;
+     const claude = projectsDir();
+@@ -1395,10 +1407,10 @@ export class Transcripts {
+   }
+ 
+   /** 收集分支链上所有原生子代理文件（按 agentId 去重，当前会话优先） */
+-  async collectNativeSubagents(loc: LocatedSession, chain: string[]): Promise<{ subDir: string; agentId: string }[]> {
+-    const targets: { subDir: string; agentId: string }[] = [];
++  async collectNativeSubagents(loc: LocatedSession, chain: ReadonlyMap<string, number | undefined>) {
++    const targets: { subDir: string; agentId: string; until?: number }[] = [];
+     const seenAgents = new Set<string>();
+-    for (const sid of chain) {
++    for (const [sid, until] of chain) {
+       const subDir = path.join(loc.dir, sid, 'subagents');
+       let names: string[] = [];
+       try {
+@@ -1411,7 +1423,7 @@ export class Transcripts {
+       for (const agentId of ids) {
+         if (seenAgents.has(agentId)) continue;
+         seenAgents.add(agentId);
+-        targets.push({ subDir, agentId });
++        targets.push({ subDir, agentId, until });
+       }
+     }
+     return targets;
+@@ -1496,8 +1508,8 @@ export class Transcripts {
+     return { cost, uncached, unpriced, models: [...models].sort(), credits: Math.round(credits * 1e4) / 1e4, creditPoints };
+   }
+ 
+-  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable): Promise<SubagentCost> {
+-    const points = await readJsonlPoints(file);
++  async costOfAgent(file: string, agentId: string, meta: Json, table: PriceTable, until?: number): Promise<SubagentCost> {
++    const points = await readJsonlPoints(file, { until });
+     const { cost, uncached, unpriced, models } = this.pricePoints(points, table);
+     return {
+       agentId,
+diff --git b/server/src/translate/store.ts a/server/src/translate/store.ts
+index e3bb670..8d287cc 100644
+--- b/server/src/translate/store.ts
++++ a/server/src/translate/store.ts
+@@ -97,7 +97,7 @@ export class TranslationStore {
+   }
+ 
+   /** 读取会话的全部翻译用量点（同 id 合并，输出取较大值） */
+-  readUsage(sessionId: string): CachePoint[] {
++  readUsage(sessionId: string, until?: number): CachePoint[] {
+     if (!isSafeId(sessionId)) return [];
+     let raw: string;
+     try {
+@@ -113,6 +113,7 @@ export class TranslationStore {
+         if (!p || typeof p !== 'object' || Array.isArray(p)) continue;
+         const o = p as CachePoint;
+         if (typeof o.id !== 'string' || !o.id) continue;
++        if (until !== undefined && !(typeof o.at === 'number' && o.at > 0 && o.at <= until)) continue;
+         pushCachePoint(points, o);
+       } catch { /* 跳过坏行 */ }
+     }
+diff --git b/server/src/workspaces.ts a/server/src/workspaces.ts
+index 12280ee..112d19b 100644
+--- b/server/src/workspaces.ts
++++ a/server/src/workspaces.ts
+@@ -80,7 +80,7 @@ export interface PersistedState {
+    * 分支（fork）出来的会话 → 它的来源会话：新会话 id -> { cwd, src, at }。
+    * 分支只复制主记录，子代理记录仍在来源会话的 <src>/subagents/ 下，打开分支点之前的子代理面板要顺着这条链去找。
+    */
+-  forks: Record<string, { cwd: string; src: string; at: number }>;
++  forks: Record<string, { cwd: string; src: string; at: number; until?: number }>;
+   /** 按会话记录的回复关系：sessionId -> (回复消息 id -> 被回复的原文列表) */
+   replies?: Record<string, ReplyMap>;
+   /** 被关闭的内置工具名（全局）：启动会话时经 --settings permissions.deny 下发，运行中经 apply_flag_settings */
+@@ -985,7 +985,7 @@ export function sanitize(raw: unknown, fields?: AccountFields): PersistedState {
+   }
+   for (const [id, e] of entries(o.forks)) {
+     if (!isSafeId(id) || !isSafeId(e.src) || e.src === id) continue;
+-    s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0) };
++    s.forks[id] = { cwd: e.cwd as string, src: e.src, at: num(e.at, 0), ...(typeof e.until === 'number' ? { until: e.until } : {}) };
+   }
+   if (o.plans && typeof o.plans === 'object' && !Array.isArray(o.plans)) {
+     for (const [sid, v] of Object.entries(o.plans as Record<string, unknown>)) {

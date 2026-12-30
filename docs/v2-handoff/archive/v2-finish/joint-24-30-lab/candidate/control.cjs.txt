@@ -1,0 +1,19 @@
+'use strict';
+// Supplement only: reuse the frozen loader and helpers up to (not including) stream().
+const fs=require('node:fs'), file=require.resolve('../fixtures/check.cjs');
+const text=fs.readFileSync(file,'utf8');
+require('node:assert/strict').equal(require('node:crypto').createHash('sha256').update(text).digest('hex'),'e52fc29545f9712c1e5b79dc8d29325b1c9666761132918905d10d0607db08df');
+const pre=text.slice(0,text.indexOf('async function stream()'));
+const controls=async function(){
+ const s4=jointArgs.includes('--s4');
+ const ids=()=>session.view.conv.turns.map(t=>t.userId);
+ const snapshot=()=>({ids:ids(),more:session.view.hasMore,start:session.view.startLine,notes:session.view.delegateNotes.map(n=>n.n.toolUseId)});
+ try {
+ open('control');status('running');await respond([start(3)],2);event(note('A'));event(result);status('running');await older(page(2),1);await older(page(1,'A'),0);verify('A');session.reconnect();await respond(page(3),2);console.log('changed head',snapshot());
+ if(s4){assert.deepEqual(ids(),['u3']);assert.equal(session.view.hasMore,true);await older(page(2),1);await older(page(1,'A'),0);verify('A');console.log('reloaded prefix',snapshot());}
+ else {verify('A');session.reconnect();const req=session.requests.shift();session.reply(req,page(4),3);await tick();assert.equal(session.requests.length,1);assert.equal(session.requests[0].record.kind,'refill');assert.equal(session.requests[0].record.params.turns,2);await respond([...page(3),...page(4)],2);assert.deepEqual(ids(),['u1','u2','u3','u4']);verify('A');console.log('refill confirmed',snapshot());}
+ } catch(e) { console.error(e); process.exitCode=1; } finally { session.close(); }
+ open('recovery');await respond(page(3),2);const job=session.hook.loadOlder();const old=session.requests.shift();assert.equal(old.record.kind,'older');old.reject({status:409});await tick();assert.equal(session.requests[0].record.kind,'recovery');assert.equal(session.requests[0].record.params.bypassPrefetch,true);await respond(page(3),2);assert.equal(await job,false);assert.deepEqual(ids(),['u3']);await older(page(2),1);assert.deepEqual(ids(),['u2','u3']);console.log('recovery + retry',snapshot());session.close();
+ open('cache-control');await respond(page(3),2);const first=session.view.conv;assert.equal(C.getHistory('test','cache-control').conv,first);session.close();open('cache-control');assert.equal(session.view.conv,first);session.unchanged(session.requests.shift());await tick();session.settled();assert.equal(session.view.conv,first);console.log('unchanged identity OK');session.close();
+};
+new Function('require',pre+'\n('+controls.toString()+')().catch(e=>{console.error(e);process.exitCode=1})')(require('node:module').createRequire(file));

@@ -1,0 +1,109 @@
+'use strict';
+// Run only in the same isolated loader as regression.cjs, with <copy> --cross-first --s4.
+const fs=require('node:fs'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+const file=require.resolve('../fixtures/check.cjs');
+const src=fs.readFileSync(file,'utf8');
+const sha=x=>crypto.createHash('sha256').update(x).digest('hex');
+assert.equal(sha(src),'192ab63e59d5b344f4c3156bb58651884b88477bbfa0255d5e7a20fbbf599d97');
+assert.equal(sha(fs.readFileSync(require.resolve('../fixtures/paging.cjs'))),'217f2a8b9a2123a9698188302f0c213c57b44a537a789d0a9e98f8415918cc17');
+assert.equal(sha(fs.readFileSync(require.resolve('../fixtures/cases.cjs'))),'fba191d598e59b427d70f07707f5ee4b661b52ba238c56aa92eaf763104d2b97');
+assert.deepEqual(process.argv.slice(3),['--cross-first','--s4']);
+async function counterexamples(){
+  const {stride,hash,validate,version}=require('./paging.cjs');
+  const failures=[], realNow=Date.now, sec=t=>t==null?null:(t-T)/1000;
+  const clock=s=>{Date.now=()=>T+s*1000;};
+  function read(state){
+    const {turns,book}=state.conv,run=turns[0].subagents[0];
+    return {notes:state.delegateNotes.map(n=>[n.n.toolUseId,sec(n.at),n.ownerId,n.ownerIndex,sec(n.pauseAt)]),
+      job:[run?.status,sec(run?.turn.endedAt)],main:turns.slice(2).map(t=>[t.userId,t.status,sec(t.endedAt)]),
+      pending:book.pending,wait:sec(book.waitingPauseAt)};
+  }
+  for(const kind of ['D1','D2','D3-text','D3-empty'])for(const cache of [false,true]){
+    const id=`s4-${kind}-${cache?'idle':'running'}`,early=kind==='D1',rollback=kind==='D2',text=kind==='D3-text';
+    const first=early?30:32,pause=early?null:31;
+    clock(early?30:31);open(id);status('running');
+    try{
+      await respond([start(3)],2);
+      if(early){event(note('A',30));clock(31);}
+      event(result);status('running');
+      if(!early){clock(32);event(note('A',32));status('running');}
+      // D2 must first claim u4 on disk: a WS-only u4 is retained as a live tail.
+      await older(page(2),1);await older(page(1,'A'),0);
+      const original=read(session.view);
+      assert.deepEqual(original.job,['done',first]);assert.deepEqual(original.notes,[['A',first,'u3',2,pause]]);
+      if(!early)assert.deepEqual([original.pending,original.wait],[true,31]);
+      const directory=session.log.at(-1).params.directory;
+      assert.equal(directory,hash(['segment-directory-4',[id,null,'located','fixture']]));
+      const owner=[start(3),at(duration,31)];
+      if(early)owner.push(note('A',44));
+      if(kind.startsWith('D3')){
+        const message=assistant('resume',{type:'text',text:'continued'});
+        if(!text)message.message.content=[];
+        owner.push(at(message,33),at(duration,35),at(user('[Request interrupted by user]'),36));
+      }
+      const pages=[page(1,'A'),page(2),owner];
+      pages.push([at(start(4),46),at(duration,49)]);
+      if(kind.startsWith('D3')){
+        // Separate complete-history control; never feed its note to the subscription.
+        const full=R.fromHistory([...pages[0],...pages[1],...owner.slice(0,2),note('A',32),...owner.slice(2),...pages[3]],{running:true});
+        const t=full.turns[2];console.log(id,'full',t.status,sec(t.endedAt));
+        assert.deepEqual([t.status,sec(t.endedAt)],text?['done',35]:['interrupted',36]);
+      }
+      async function fetchWindow(final){
+        const totalEntries=pages.flat().length,totalTurns=pages.length;
+        clock(50);session.reconnect();status('running');
+        let cursor,headVersion;
+        for(let i=totalTurns-1;i>=0;i--){
+          const job=cursor?session.hook.loadOlder():null;
+          assert.equal(session.requests.length,1);
+          const req=session.requests.shift(),q=req.record.params;
+          assert.equal(req.record.kind,cursor?'older':'head');assert.equal(req.record.aborted,false);
+          assert.equal(q.before,cursor);assert.equal(q.turns,1);assert.equal(q.directory,cursor?directory:undefined);
+          assert.equal(q.bypassPrefetch,undefined);assert.equal(q.since,undefined);
+          const entries=pages[i],startLine=stride+1+pages.slice(0,i).flat().length,endLine=startLine+entries.length-1;
+          if(cursor)assert.equal(endLine+1,cursor);
+          const range={startLine,endLine,startTurn:i,endTurn:i+1,totalEntries,totalTurns};
+          const v=version(directory,pages,q);if(!cursor)headVersion=v;
+          req.resolve(validate({entries,range,hasMore:i>0,version:v},q,i+1));
+          await tick();session.settled();if(job)assert.equal(await job,true);
+          assert.ok(!session.view.loadError);assert.equal(session.view.hasMore,i>0);
+          assert.deepEqual(session.view.conv.turns.map(t=>t.userId),pages.slice(i).map(p=>p[0].uuid));
+          if(!cursor){
+            assert.deepEqual(session.view.delegateNotes,[]);
+            if(cache&&final){clock(55);status('idle');}
+          }
+          cursor=startLine;
+        }
+        return headVersion;
+      }
+      if(rollback){
+        await fetchWindow(false);
+        const four=read(session.view);console.log(id,'u4',JSON.stringify(four));
+        assert.deepEqual(four.job,['done',32]);assert.deepEqual(four.notes,original.notes);
+        assert.deepEqual(four.main.at(-1),['u4','done',49]);assert.equal(four.pending,false);
+        pages.pop();
+      }
+      const headVersion=await fetchWindow(true);
+      const got=read(session.view),entry=C.getHistory('test',id);
+      const cached=entry&&read(entry);
+      console.log(id,JSON.stringify({got,cached,before:entry?.conv.cachedBeforePause?.has('A')}));
+      const expected={notes:[['A',first,'u3',2,pause]],job:['done',first],main:[],pending:false,wait:null};
+      if(rollback){
+        expected.main.push(['u3',cache?'done':'running',cache?55:null]);
+        if(!cache){expected.pending=true;expected.wait=31;}
+      }else{
+        expected.main.push(['u3',kind==='D3-empty'?'interrupted':'done',early?31:text?35:36],['u4','done',49]);
+      }
+      if(!cache)assert.equal(entry,undefined);
+      if(cache){
+        assert.equal(entry?.version,headVersion);assert.equal(entry.hasMore,false);
+        assert.equal(entry.startLine,stride+1);assert.deepEqual(cached,got);
+        assert.deepEqual({cached,before:!!entry.conv.cachedBeforePause?.has('A')},{cached:expected,before:!rollback});
+      }else assert.deepEqual(got,expected);
+    }catch(e){failures.push(id);console.error(id,e.message,e.stack.split('\n').find(x=>x.includes('at counterexamples')));}
+    finally{session.close();Date.now=realNow;}
+  }
+  console.log('D1-D3 failures',failures);assert.deepEqual(failures,[]);
+}
+const pre=src.slice(0,src.indexOf('async function stream()'));
+new Function('require',pre+'\n('+counterexamples.toString()+')().catch(e=>{console.error(e);process.exitCode=1})')(require('node:module').createRequire(file));

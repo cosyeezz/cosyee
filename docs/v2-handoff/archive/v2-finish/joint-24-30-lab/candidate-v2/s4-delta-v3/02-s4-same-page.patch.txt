@@ -1,0 +1,229 @@
+diff --git a/web/src/app/useSessionStream.ts b/web/src/app/useSessionStream.ts
+--- a/web/src/app/useSessionStream.ts
++++ b/web/src/app/useSessionStream.ts
+@@ -745,13 +745,19 @@
+           let confirmed: Set<string>;
+           const diskNotes = cur.delegateNotes.filter(note => ownsNote(authoritative, note));
+           let staged: ReturnType<typeof plan> | undefined;
++          let winners: PendingNotes | undefined;
+           const older = prependHistory(authoritative, r.entries, startTurn, diskNotes, olderNotes, r.peerMsgIds, cross, isRunning(), (turns, notes, resumed) => {
+             const ids = pageIds(turns, r.range);
+             if (!ids || authoritative.turns.some(t => t.userId && ids.has(t.userId))) throw new Error('历史轮次无效');
+             confirmed = ids;
+             if (!pendingNotes.size || !turns.length) return;
+             staged = plan(pendingNotes, turns, startTurn, authoritative, appendTail(disk, tail.filter(t => !t.userId || !ids.has(t.userId)), cur.conv), cur.delegateNotes, notes, resumed);
+-            if (staged.restored.size) return restore(authoritative, diskNotes, staged.restored);
++            if (!staged.restored.size) return;
++            for (const { n } of notes) {
++              const first = staged.restored.get(n.toolUseId);
++              if (first) (winners ??= new Map()).set(n.toolUseId, first);
++            }
++            return { ...restore(authoritative, diskNotes, staged.restored), winners };
+           }, { trackCalls: !!directory });
+           const remaining = (t: StreamTurn) => !t.userId || !confirmed.has(t.userId);
+           const live = tail.filter(remaining);
+@@ -759,7 +765,8 @@
+           const reuse = display === authoritative && diskNotes.length === cur.delegateNotes.length;
+           const overlay = !reuse && staged?.restored.size ? restore(display, cur.delegateNotes, staged.restored) : undefined;
+           const merged = reuse ? older : prependHistory(overlay?.conv ?? display, r.entries, startTurn,
+-            overlay?.notes ?? cur.delegateNotes, undefined, r.peerMsgIds, cross, isRunning());
++            overlay?.notes ?? cur.delegateNotes, undefined, r.peerMsgIds, cross, isRunning(), undefined,
++            winners ? { trackCalls: false, displayWinners: winners } : undefined);
+           rememberBeforePause();
+           if (staged) {
+             pendingNotes = staged.remaining;
+diff --git a/web/src/core/reducer.ts b/web/src/core/reducer.ts
+--- a/web/src/core/reducer.ts
++++ b/web/src/core/reducer.ts
+@@ -81,9 +81,9 @@
+   crossSegment = false,
+   running?: boolean,
+   validatePage?: Parameters<typeof prependFromHistory>[8],
+-  options?: { trackCalls: boolean },
++  options?: { trackCalls: boolean; displayWinners?: Parameters<typeof prependFromHistory>[10] },
+ ): ConvState {
+-  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds, crossSegment, running, validatePage, options?.trackCalls);
++  return prependFromHistory(conv, olderEntries, startTurn, newerNotes, notesOut, peerMsgIds, crossSegment, running, validatePage, options?.trackCalls, options?.displayWinners);
+ }
+ 
+ /**
+diff --git a/web/src/core/reducer/history.ts b/web/src/core/reducer/history.ts
+--- a/web/src/core/reducer/history.ts
++++ b/web/src/core/reducer/history.ts
+@@ -60,6 +60,9 @@
+   if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq < 2 ** 21) return seq;
+ }
+ 
++type Winner = { note: DelegateNoteAt; owner: number; before: boolean };
++type Winners = ReadonlyMap<string, Winner>;
++
+ interface Ctx {
+   turns: Turn[];
+   cur: Draft | null;
+@@ -79,6 +82,8 @@
+   /** 本页出现的委派完成 / 停止通知（按出现顺序）；分页时供更早一页落定其中的委派 */
+   notes: DelegateNoteAt[];
+   notified: Set<string>;
++  winners?: Winners;
++  byOwner?: Map<number, Winner[]>;
+   noteTurn?: Draft['book']['historyNoteTurn'];
+   /** 已按最终边界归类的通知数，每条首次通知只在所属轮收起时处理一次。 */
+   classified?: number;
+@@ -113,8 +118,8 @@
+ }
+ 
+ /** 落定本页里对应的委派，并记下通知：委派调用可能在更早、尚未加载的一页（分页 / 中途 compact） */
+-function noteDelegate(ctx: Ctx, n: DelegateNotification, at: number): void {
+-  if (ctx.notified.has(n.toolUseId)) return;
++function noteDelegate(ctx: Ctx, n: DelegateNotification, at: number, verified = false): void {
++  if (ctx.notified.has(n.toolUseId) || (!verified && ctx.winners?.has(n.toolUseId))) return;
+   ctx.notified.add(n.toolUseId);
+   const late = ctx.cur?.book.historyWait ?? ctx.cur?.book.historyTerminal?.late;
+   settleFromNotification(ctx.cur ? [...ctx.turns, ctx.cur.turn] : ctx.turns, n, at);
+@@ -130,6 +135,23 @@
+   ctx.notes.push(note);
+ }
+ 
++// 仅在验真后重建的私有页中使用；同轮按原暂结分类插入，无暂结时在收轮前补齐。
++function applyWinners(ctx: Ctx, before?: boolean, ended?: number): void {
++  const group = ctx.byOwner?.get(ctx.turnOffset + ctx.turns.length);
++  if (!group) return;
++  for (const item of group) {
++    if (ended != null) {
++      // 续答可能使原迟到通知早于最终边界，但不能提前至它自己的暂结之前。
++      const pause = item.note.pauseAt;
++      if (pause != null && ended < pause) continue;
++      if (before !== (item.before && pause !== ended)) continue;
++    }
++    const { n, at, ownerId } = item.note;
++    if (!ownerId || ownerId !== ctx.cur?.turn.userId) throw new Error('首次通知所属轮失配');
++    noteDelegate(ctx, n, at, true);
++  }
++}
++
+ /** user 条目的文字：字符串，或 text 块拼接；含 tool_result 的返回 null */
+ function userText(content: unknown): string | null {
+   if (typeof content === 'string') return content;
+@@ -181,6 +203,7 @@
+ function closeCur(ctx: Ctx, running: boolean): void {
+   const cur = ctx.cur;
+   if (!cur) return;
++  if (ctx.byOwner) applyWinners(ctx);
+   // 实质续轮会废弃旧暂结。只看最终边界，并在非运行态释放 historyWait 前记下位置。
+   if (ctx.turnOffset && !ctx.sub) {
+     const boundary = cur.book.historyWait ?? cur.book.historyTerminal?.late;
+@@ -341,6 +364,7 @@
+   nextPage?: ConvState,
+   resumedOut?: Map<number, Set<number>>,
+   trackCalls = false,
++  winners?: Winners,
+ ): Ctx {
+   const hasServerMeta = !sub && Boolean(serverMeta && (serverMeta.cache?.length || serverMeta.compactions?.length));
+   const initialMeta: SessionMeta = hasServerMeta
+@@ -351,6 +375,15 @@
+     : {};
+   const peerSet = !sub && peerMsgIds && peerMsgIds.length > 0 ? new Set(peerMsgIds) : null;
+   const ctx: Ctx = { turns: [], cur: null, last: null, meta: initialMeta, sub, cmd: null, turnOffset, serverMeta: hasServerMeta, notes: [], notified: new Set(), earlier: new Map(), backgroundIds: new Set(), peerMsgIds: peerSet };
++  if (winners?.size) {
++    ctx.winners = winners;
++    ctx.byOwner = new Map();
++    for (const item of winners.values()) {
++      const group = ctx.byOwner.get(item.owner) ?? [];
++      group.push(item);
++      ctx.byOwner.set(item.owner, group);
++    }
++  }
+   let last = 0;
+   // 跨段页已逐段裁过分支；即便从零开始且没有全量元数据，也不能把各段当作同一棵树。
+   const source = sub || crossSegment || turnOffset > 0 || hasServerMeta ? entries : activeBranch(entries);
+@@ -366,6 +399,14 @@
+       }
+       continue;
+     }
++    // 败选的独立通知连 lastTs 和缺省时间也不能推进。混合工具结果仍按原规则处理其它块。
++    if (winners && (raw.type === 'user' || raw.type === 'attachment')) {
++      const text = raw.type === 'user' ? userText(isObj(raw.message) ? raw.message.content : undefined)
++        : isObj(raw.attachment) && raw.attachment.type === 'queued_command' && raw.attachment.mode === 'prompt'
++          ? str(raw.attachment.prompt) : null;
++      const note = text?.includes('delegate-notification') && parseDelegateNotification(text);
++      if (note && winners.has(note.toolUseId)) continue;
++    }
+     const at = entryTime(raw, last);
+     last = at;
+     if (!sub && raw.isSidechain === true) continue; // 主会话文件里的子代理内容不展示（走 subagent 接口）
+@@ -530,11 +571,13 @@
+         const dur = typeof raw.durationMs === 'number' ? raw.durationMs : 0;
+         const ended = typeof raw.timestamp === 'string' && Number.isFinite(Date.parse(raw.timestamp)) ? at : ctx.cur.turn.startedAt + dur;
+         // CLI 回合结束时仍有后台委派，可能只是进入等待。先保留结束时间，避免重开旧轮或已空闲的会话。
++        if (ctx.byOwner) applyWinners(ctx, true, ended);
+         if (!sub) trackBackground(ctx, ctx.cur.turn);
+         ctx.cur.book.pending = ctx.backgroundIds.size > 0;
+         ctx.beforeCount = ctx.notes.length;
+         if (!sub && turnOffset > 0) ctx.cur.book.historyWait = new Set();
+         finishTurn(ctx.cur.turn, 'done', ended);
++        if (ctx.byOwner) applyWinners(ctx, false, ended);
+         break;
+       }
+       default:
+@@ -552,6 +595,9 @@
+     ctx.cur.book.lastTs = Math.max(ctx.cur.book.lastTs, nextStart);
+   }
+   closeCur(ctx, running);
++  if (winners) for (const id of winners.keys()) {
++    if (!ctx.notified.has(id)) throw new Error('首次通知未落定');
++  }
+   return ctx;
+ }
+ 
+@@ -621,15 +667,25 @@
+   peerMsgIds?: readonly string[],
+   crossSegment = false,
+   running = !!(conv.book?.historyWait || conv.book?.pending),
+-  validatePage?: (turns: Turn[], notes: readonly DelegateNoteAt[], resumed?: Map<number, Set<number>>) => void | { conv: ConvState; notes: DelegateNoteAt[] },
++  validatePage?: (turns: Turn[], notes: readonly DelegateNoteAt[], resumed?: Map<number, Set<number>>) => void | { conv: ConvState; notes: DelegateNoteAt[]; winners?: Winners },
+   trackCalls = false,
++  displayWinners?: Winners,
+ ): ConvState {
+   const offset = startTurn > 0 ? startTurn : 0;
+   const resumed = trackCalls && offset ? new Map<number, Set<number>>() : undefined;
+-  const older = processEntries(olderEntries, false, false, offset, undefined, peerMsgIds, crossSegment, conv, resumed, trackCalls);
++  const parse = (winners?: Winners) => processEntries(olderEntries, false, false, offset, undefined, peerMsgIds, crossSegment,
++    conv, winners ? undefined : resumed, trackCalls, winners);
++  let older = parse(displayWinners);
+   const checked = validatePage?.(older.turns, older.notes, resumed);
+-  if (checked && typeof checked === 'object') { conv = checked.conv; newerNotes = checked.notes; }
+-  if (notesOut) notesOut.push(...older.notes);
++  if (checked) {
++    // 原页已经落定过败选通知，不可就地改时间或仅移除 notified。展示侧只共享裁决。
++    if (checked.winners?.size) older = parse(checked.winners);
++    conv = checked.conv;
++    newerNotes = checked.notes;
++  }
++  if (notesOut) for (const x of older.notes) {
++    if (!older.winners?.has(x.n.toolUseId)) notesOut.push(x);
++  }
+   const meta = prependNotices(conv.meta, older.meta);
+   if (meta !== conv.meta) conv = { ...conv, meta };
+   // 纯断点页仅推进物理游标，不耗尽尚未加载的轮次。
+diff --git a/docs/hello/sessions/history-paging.md b/docs/hello/sessions/history-paging.md
+--- a/docs/hello/sessions/history-paging.md
++++ b/docs/hello/sessions/history-paging.md
+@@ -50,6 +50,7 @@
+ 
+ - 首页仍只接受新正文，不为通知保留前缀或补发请求。与上面“同页直接续用”不同，已在旧权威前缀见到唯一后台调用、并能核对首次实时通知所在轮时，当前订阅可暂存待核证据；它不进入通知列表、去重、等待或历史缓存。
+ - 重取先验目录、范围、轮次与 UUID，再核调用和通知的绝对轮序、区间内每轮用户 UUID，以及唯一后台委派的编号、助手消息 ID、时间和输入。证据不足或冲突不续用。按所属轮和时间区分更早的通知与较晚的重复，不能只看页序。权威与展示各自在计时合并前恢复首次时间和暂结分类，两次成功后再提交。零轮断点和失败请求不消费证据；换目录、订阅结束、失配或真实耗尽时释放。
++- 同一旧页包含调用和重复通知时，只有身份与路径已验真且首次通知胜出的冲突才重建该页。权威与展示共享裁决、不共享解析草稿；按所属轮及暂结前后应用首次结果，败选通知不落定、不推进时钟，裁决项不再作为普通旧页通知输出。两侧成功后才提交首次通知和缓存分类。真正更早的历史通知仍优先。
+ - 暂结分类针对通知所属轮的原边界，不能把相对更晚末轮的分类套回去。重取后仅正文或工具续答可越过该边界，空助手不算。idle 时只在权威尾轮与展示的 UUID、暂结时刻一致时同步待核终态，不用展示副本写缓存。
+ - 同批调用按绝对轮序共享区间 UUID，不保存旧轮或 HTTP 页。历史证据不按运行中任务数、路径总长度或输入字符数截断。JSON 对象忽略键序，数组保序。仅权威 HTTP 解析登记调用来源，可信的轮克隆与委派不可变更新显式传递；单凭展示对象、编号或普通展开不授信，缺消息 ID、时间或可比输入不猜测相同。
+ 
+diff --git a/docs/hello/sessions/index.md b/docs/hello/sessions/index.md
+--- a/docs/hello/sessions/index.md
++++ b/docs/hello/sessions/index.md
+@@ -1,6 +1,6 @@
+ - 头像/状态点/交接按提醒次数去重未读/立绘/沙漏、停止记录归属、到点重试、压缩遇忙与重试中断 → status-dots.md
+ - 加载/会话列表热查/扫描缓存/心跳/交接等待与重连/Mermaid → stream-load.md
+-- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录/页面摘要、跨代翻页拒绝、HistoryRange 轮跨度与 UUID 校验、磁盘缓存与实时回答隔离、分片接管保旧页、混合重发按时序归槽、同窗短重发保末轮及工具回填索引、工具结果按 JSON 内容判等、真实更新与工具替换、等待快照按连接隔离、会话终态顺序、残缺首页跨代缓冲隔离、旧端同版补拉与 unchanged 元数据按需提交、纯文本与未确认尾轮、开轮行号递增、旧页认领去重与跳轮拒绝、自身段主用量、连续页计时、首完归属与重连等待、s4 同目录换摘要重取时的委派来源、共享 UUID 路径与所属轮暂结复核 → history-paging.md
++- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录/页面摘要、跨代翻页拒绝、HistoryRange 轮跨度与 UUID 校验、磁盘缓存与实时回答隔离、分片接管保旧页、混合重发按时序归槽、同窗短重发保末轮及工具回填索引、工具结果按 JSON 内容判等、真实更新与工具替换、等待快照按连接隔离、会话终态顺序、残缺首页跨代缓冲隔离、旧端同版补拉与 unchanged 元数据按需提交、纯文本与未确认尾轮、开轮行号递增、旧页认领去重与跳轮拒绝、自身段主用量、连续页计时、首完归属与重连等待、s4 同目录换摘要重取时的委派来源、共享 UUID 路径、同页首次裁决与所属轮暂结复核 → history-paging.md
+ - 会话列表摘要/按条推送与目录失效/置顶与阶段共享数据、活动/纪要面板、按编号读取详情、主轮与委派独立计时 → activity.md
+ - 系统提示 → system-prompt.md
+ - 翻译、七后端文本待命槽、短文本超时 → translate.md

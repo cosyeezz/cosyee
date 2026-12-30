@@ -1,0 +1,107 @@
+import { afterEach, expect, it, vi } from 'vitest';
+import { DelegateJobs } from '../delegate/jobs.js';
+import type { DelegateCtx } from '../delegate/jobTypes.js';
+import type { Assignment } from './assignments.js';
+import { authorizeAssignment, type AssignmentAuthority } from './assignmentAuthority.js';
+import type { HubTask } from './contract.js';
+import type { SessionProof } from './ownerIdentity.js';
+
+const cid = 'dlg_' + 'a'.repeat(24);
+const owner = 'architect';
+const task: HubTask = { id: 1, revision: 4, requirement: 1, contract: 1, phase: 'build', original: '需求',
+  owners: { analyst: 'analyst', architect: owner }, workspaceId: 'w', decisions: [], updatedAt: 1, submission: 0 };
+let jobs: DelegateJobs;
+afterEach(async () => { jobs.abortAll(); await jobs.flushPersist(); jobs.forget(); });
+
+function fixture(restart = false) {
+  const run = vi.fn(async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 'saved', toolCalls: 0 }));
+  const cwd = '/cosyee-synthetic-worktree';
+  const ctx: DelegateCtx = { cwd, agents: { cwd, configDir: cwd, disabled: [] },
+    backend: { id: 'claude', label: 'fake', available: () => true, models: vi.fn(), run } };
+  const original: SessionProof = { kind: 'owner', sessionId: owner, generation: Symbol(), role: 'architect',
+    taskId: 1, revision: 4, workspaceId: 'w', authorizedMain: true };
+  const parent = new Map<string, 'read' | 'write'>([['r', 'write']]);
+  const child = new Map(parent);
+  const effective = new Map(parent);
+  const bind = vi.fn((_a: Assignment): 'created' | 'existing' => 'created');
+  const checkResume = vi.fn((_a: Assignment) => {});
+  let originalId = restart ? cid : '';
+  const host: AssignmentAuthority = {
+    ledger: { bind, checkResume }, store: { bySession: () => task }, workspaces: { workspaceAllowed: () => true },
+    proofs: () => ({ original, current: original }),
+    authorization: (_, instance, a) => {
+      if (instance !== jobs || a.kind === 'ordinaryOnly') return;
+      if (a.kind === 'bind') originalId = a.conversationId;
+      return { assignment: { taskId: 1, revision: 4, ownerId: owner, requirement: 1, contract: 1,
+        conversationId: originalId, scope: ['r'] }, parent, child, effective, enforced: true };
+    },
+  };
+  const saveId = vi.fn(async () => {});
+  jobs = new DelegateJobs({ sessionId: owner, git: async () => { throw new Error('disabled'); },
+    assignmentGate: a => authorizeAssignment(host, owner, jobs, a),
+    ids: { saveId, readId: async () => restart ? { backend: 'claude', agent: 'implement', cwd, createdAt: 1, sessionId: 'saved' } : null },
+    ...(restart ? { resolveResumeCtx: async () => ctx, persist: { save: async () => {}, load: () => ({
+      jobs: [{ conversationId: cid, toolUseId: 'old', description: '任务', agent: 'implement', startedAt: 1,
+        background: true, state: 'paused' as const, prompt: '原任务', cwd }], pendingNotifications: [],
+    }) } } : {}),
+  });
+  const start = (agent = 'implement') => jobs.callTool('delegate', {
+    agent, prompt: '任务', description: '任务', run_in_background: false,
+  }, ctx, 'tool', new AbortController().signal);
+  return { host, bind, checkResume, run, start, parent, child, effective, saveId, ctx,
+    replaceId: () => { originalId = 'dlg_' + 'b'.repeat(24); } };
+}
+
+it('分号后先登记；启动和后端执行复核同一编号', async () => {
+  const h = fixture();
+  expect((await h.start()).isError).toBeUndefined();
+  const id = jobs.list()[0]!.conversationId;
+  expect(id).toMatch(/^dlg_/);
+  expect(h.bind).toHaveBeenCalledWith(expect.objectContaining({ conversationId: id }));
+  expect(h.checkResume).toHaveBeenCalledWith(expect.objectContaining({ conversationId: id }));
+  expect(h.bind.mock.invocationCallOrder[0]!).toBeLessThan(h.checkResume.mock.invocationCallOrder[0]!);
+  expect(h.checkResume.mock.invocationCallOrder[0]!).toBeLessThan(h.run.mock.invocationCallOrder[0]!);
+});
+
+it.each(['parent', 'child', 'extra', 'readonly', 'existing', 'unknown'] as const)('%s 拒绝且不启动', async reason => {
+  const h = fixture();
+  if (reason === 'parent' || reason === 'child') h[reason].set('r', 'read');
+  if (reason === 'extra') h.effective.set('outside', 'read');
+  if (reason === 'existing') h.bind.mockReturnValue('existing');
+  if (reason === 'unknown') h.host.proofs = () => undefined;
+  expect((await h.start(reason === 'readonly' ? 'research' : 'implement')).isError).toBe(true);
+  expect(h.saveId).not.toHaveBeenCalled();
+  expect(jobs.list()).toEqual([]);
+  expect(h.run).not.toHaveBeenCalled();
+});
+
+it.each(['revoked', 'wrongId', 'ok'] as const)('恢复 %s 不重新登记', async state => {
+  const h = fixture(true);
+  if (state === 'revoked') h.checkResume.mockImplementation(() => { throw new Error('revoked'); });
+  if (state === 'wrongId') h.replaceId();
+  await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe(state === 'ok' ? 'done' : 'error'));
+  expect(h.bind).not.toHaveBeenCalled();
+  if (state !== 'wrongId') expect(h.checkResume).toHaveBeenCalledWith(expect.objectContaining({ conversationId: cid }));
+  expect(h.run).toHaveBeenCalledTimes(state === 'ok' ? 1 : 0);
+});
+
+it('登记后、后端发送前撤权，不尝试执行或回退', async () => {
+  const h = fixture();
+  const result = h.start();
+  h.child.clear();
+  await result;
+  expect(h.bind).toHaveBeenCalledOnce();
+  expect(h.run).not.toHaveBeenCalled();
+});
+
+it('同代普通证明且库确认无归属才沿用普通委派', async () => {
+  const h = fixture();
+  const ordinary = { kind: 'ordinary', sessionId: owner, generation: Symbol() } as const;
+  h.host.proofs = () => ({ original: ordinary, current: ordinary });
+  expect((await h.start()).isError).toBe(true);
+  h.host.store = { bySession: () => undefined };
+  expect((await h.start()).isError).toBeUndefined();
+  expect(h.run).toHaveBeenCalledOnce();
+  expect(h.bind).not.toHaveBeenCalled();
+  expect(h.checkResume).not.toHaveBeenCalled();
+});

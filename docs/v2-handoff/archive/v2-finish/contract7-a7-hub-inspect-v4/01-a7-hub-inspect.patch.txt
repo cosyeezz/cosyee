@@ -1,0 +1,652 @@
+diff --git a/docs/hello/hub/assignmentPort.md b/docs/hello/hub/assignmentPort.md
+index df90b5f..e8269b2 100644
+--- a/docs/hello/hub/assignmentPort.md
++++ b/docs/hello/hub/assignmentPort.md
+@@ -14,6 +14,8 @@ paths:
+ - `onFinish` 和重启补投从原 `pendingNotifications()` 取原对象，交 `HubAssignments.notify(ownerId, n)`，同一通知不能再走普通投递、移交或签收路径。
+ - `inspect` 须按原父、委派、许可版本、范围、状态和 resultId 核实同义受理。仅证明未受理、无在途且独占投递时返回 absent，才允许 `submit` 幂等提交原引用；提交前由宿主再次确认原实例。返回或抛错均复查，未知保留待投。通知正文不作为证明，签收不是验收。
+ 
++- 旧 `inspect(parent, result)` 仍只返回字符串。直接装配端口或运行时的四态宿主另提供 `inspectDelivery(parent, result)`（现有 assembly 不透传此可选入口），必须从持久信箱和目标段消费记录查得完整 `AssignmentReceipt`，不能回显调用参数。`mailboxAccepted` 和 `segmentConfirmed` 只推进账本，`notify` 返回 false 保留待投，由 Outbox 核对 `jobs.assignment.inspect` 同代同段后签收。宿主证据标识不得含 U+FFFD、孤立代理码元或控制字符。持久证据损坏时不得用终证覆盖，也不能降级到旧字符串 accepted 签收。不能把旧字符串 accepted 用于四态通道。宿主须先提供受理证据、确认落库后再提供相同目标与受理时间的终证；恢复时也不能直接跳级。只有严格的 `{ status: 'absent' }` 才允许结构化通道提交。
++
+ ## 踩坑
+ 
+ - `claude/manager.ts` 中 `peekJobs` 可转 `jobsFor` 创建实例，`DelegateJobs` 构造时调用 `resume.restore()`。不能用于只读查询。
+diff --git a/docs/hello/hub/assignments.md b/docs/hello/hub/assignments.md
+index 0741a2c..2cf2a25 100644
+--- a/docs/hello/hub/assignments.md
++++ b/docs/hello/hub/assignments.md
+@@ -2,6 +2,9 @@
+ paths:
+   - server/src/hub/assignments.ts
+   - server/src/hub/assignments.test.ts
++  - server/src/hub/assignmentRuntime.ts
++  - server/src/hub/assignmentDelivery.ts
++  - server/src/hub/assignmentInspect.test.ts
+ ---
+ 
+ ## 概要
+@@ -10,7 +13,12 @@ paths:
+ 
+ - 宿主在原 `DelegateJobs` 分配 `conversationId` 后、实际启动前调用 `bind`。只有 `created` 表示首次登记；`existing` 不得重派。登记后崩溃而原委派未落盘，保持未知。`lookup` 仅查受管理的原父实例，不能创建会话。`permits` 从宿主实际调用身份和资源登记核对原工作树、父子许可交集和只读限制；scope 是稳定精确资源编号集合，不是自然语言需求、请求路径或可直接执行的权限。
+ - 重启先恢复原实例的登记和待投通知，`reconcile(ownerId, after)` 按原架构师分页（每页最多 100，下一页传末条 conversationId），只对照原 `list()`，不重跑。宿主须在恢复执行、续聊或追加的实际执行点调用 `checkResume`，异步等待后重查。复用 `canImplement`，同时严格绑定任务 revision、需求、契约、原范围；未查证或换版不放行，不给原编号自动续权。不能只在工具入口检查。
+-- `onFinish` 或重启后 `pendingNotifications()` 中的原通知对象交 `notify(ownerId, n)`。宿主 `notifyParent` 按原父、委派编号和 resultId 幂等接收带原版本的结果引用，仅明确受理后对原实例签收。未查证保留待投。迟到结果不代表当前许可、接线或验收。
++- `onFinish` 或重启后 `pendingNotifications()` 中的原通知对象交 `notify(ownerId, n)`。宿主 `notifyParent` 按原父、委派编号和 resultId 幂等接收带原版本的结果引用，仅旧协议在明确受理后对原实例签收；结构化通知返回 false，留给 Outbox 核对终证后签收。未查证保留待投。迟到结果不代表当前许可、接线或验收。
++
++- `HubAssignments.inspect`、运行时与 `jobs.assignment.inspect` 只查原父、实例、conversationId（assignmentId）、后端号（childSessionId）和 resultId，另可传 `expected: { turnId, segmentId, generation }`。错主或无委派为 absent，缺证、撤权、旧行、目标失配及关库为 unknown。只读查询不恢复、不开轮。`hub_assignment_results.delivery` 按结果存受理及落轮证据，旧行留空；原受理时间与目标不得改绑。字符串 accepted 只兼容旧协议，不生成段证。
++
++- 结构化账本严格按 `pending (delivery IS NULL) → mailboxAccepted → segmentConfirmed` 推进。运行时不代补受理；宿主首次投递和恢复都要先通知并查证已落库的受理，再通知终证。即使终证自带 acceptedAt 也不能跳级。五项身份、outcome、turnId、segmentId、generation 和 acceptedAt 必须与原受理完全一致。重复通知不重写，终证不能回退或改绑。
++- 查询、expected 与证据仅接受普通对象的白名单自有数据属性。自有 `__proto__`、`constructor`、`prototype`、未知键、Symbol、访问器、代理或异常原型均无效（编号值不受此键名限制）。delivery 非空时只认严格 UTF-8 的 SQLite TEXT；只允许单个扁平 JSON 对象，重复键（含同值、转义别名）、嵌套及尾随垃圾一律拒绝。标识禁用替换字符、孤立代理码元和控制字符。无论是否传 expected，损坏 JSON 或无效证据只查得 unknown，通知不覆盖坏行、不签收。无 instanceId 的历史委派也不能凭旧 accepted 签收已有非 NULL delivery 的结果；SQL NULL 仍兼容旧路径。关库后账本 inspect 返回 unknown，notify 返回 false，异步受理期间关库也保留待投。
+ 
+ ## 踩坑
+ 
+diff --git a/server/src/hub/assignmentDelivery.ts b/server/src/hub/assignmentDelivery.ts
+new file mode 100644
+index 0000000..3a43139
+--- /dev/null
++++ b/server/src/hub/assignmentDelivery.ts
+@@ -0,0 +1,100 @@
++import { types } from 'node:util';
++import type { DelegateNotification } from '@cosyee/shared';
++
++export interface AssignmentTarget {
++  readonly turnId: string;
++  readonly segmentId: string;
++  readonly generation: number;
++}
++
++/** assignmentId 是登记的 conversationId；childSessionId 是实际启动后的后端号。 */
++export interface AssignmentQuery {
++  readonly assignmentId: string;
++  readonly parentSessionId: string;
++  readonly childSessionId: string;
++  readonly instanceId: string;
++  readonly resultId: string;
++  readonly expected?: AssignmentTarget;
++}
++
++/** 只能由宿主查持久信箱/落轮记录产生，不接受调用者提供的目标作为证据。 */
++export interface AssignmentReceipt extends AssignmentTarget, Omit<AssignmentQuery, 'expected'> {
++  readonly status: 'mailboxAccepted' | 'segmentConfirmed';
++  readonly acceptedAt: number;
++  readonly outcome: DelegateNotification['status'];
++}
++export type AssignmentInspection = AssignmentReceipt | { readonly status: 'unknown' | 'absent' };
++
++const identity = ['assignmentId', 'parentSessionId', 'childSessionId', 'instanceId', 'resultId'] as const;
++const text = (value: unknown) => typeof value === 'string' && !!value.trim()
++  && !/[\p{Cc}\p{Cs}\uFFFD]/u.test(value);
++const targetKeys = ['turnId', 'segmentId', 'generation'];
++const queryKeys = [...identity, 'expected'];
++const receiptKeys = [...identity, ...targetKeys, 'status', 'acceptedAt', 'outcome'];
++
++const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
++
++export function parseDelivery(raw: unknown) {
++  if (!(raw instanceof Uint8Array)) return;
++  try {
++    const json = utf8.decode(raw);
++    // 证据只能是扁平对象。跳过字符串内的转义与标点，禁止任何嵌套（即使随后被同名键覆盖）。
++    // 每个成员恰有一个冒号；receipt 要求白名单键全且仅有，因此重复键（含转义别名）必使计数不符。
++    let quoted = false, objects = 0, members = 0;
++    for (let i = 0; i < json.length; i++) {
++      const c = json[i];
++      if (quoted && c === '\\') i++;
++      else if (c === '"') quoted = !quoted;
++      else if (!quoted) {
++        if (c === '[' || (c === '{' && ++objects > 1)) return;
++        if (c === ':' && ++members > receiptKeys.length) return;
++      }
++    }
++    if (members === receiptKeys.length) return receipt(JSON.parse(json));
++  } catch { return; }
++}
++
++// 必须在展开、取值或探测状态之前检查原对象，包括不可枚举键。
++function plain(value: unknown, keys: readonly string[]) {
++  if (typeof value !== 'object' || value === null || types.isProxy(value) || Array.isArray(value)
++    || Object.getPrototypeOf(value) !== Object.prototype) return false;
++  return Reflect.ownKeys(value).every(k => typeof k === 'string' && keys.includes(k)
++    && Object.hasOwn(Object.getOwnPropertyDescriptor(value, k)!, 'value'));
++}
++export function isAbsent(value: unknown) {
++  return plain(value, ['status']) && Object.getOwnPropertyDescriptor(value, 'status')?.value === 'absent';
++}
++function validIdentity(q: AssignmentQuery) {
++  return identity.every(k => Object.hasOwn(q, k) && text(q[k]));
++}
++function target(t: AssignmentTarget) {
++  return !!t && Object.hasOwn(t, 'turnId') && text(t.turnId) && Object.hasOwn(t, 'segmentId') && text(t.segmentId)
++    && Object.hasOwn(t, 'generation') && Number.isSafeInteger(t.generation) && t.generation >= 0;
++}
++export function snapshot(input: AssignmentQuery) {
++  if (!validQuery(input)) return;
++  const { assignmentId, parentSessionId, childSessionId, instanceId, resultId, expected } = input;
++  const q: AssignmentQuery = { assignmentId, parentSessionId, childSessionId, instanceId, resultId };
++  if (!expected) return q;
++  const { turnId, segmentId, generation } = expected;
++  return { ...q, expected: { turnId, segmentId, generation } };
++}
++function validQuery(q: AssignmentQuery) {
++  return plain(q, queryKeys) && validIdentity(q) && (!('expected' in q)
++    || (Object.hasOwn(q, 'expected') && !!q.expected && plain(q.expected, targetKeys) && target(q.expected)));
++}
++export function matches(q: AssignmentQuery, r: AssignmentReceipt) {
++  return identity.every(k => q[k] === r[k]) && (!q.expected || (q.expected.turnId === r.turnId
++    && q.expected.segmentId === r.segmentId && q.expected.generation === r.generation));
++}
++export function receipt(value: unknown): AssignmentReceipt | undefined {
++  if (!plain(value, receiptKeys)) return;
++  const r = value as AssignmentReceipt;
++  if (!validIdentity(r) || !target(r) || !Object.hasOwn(r, 'acceptedAt') || !Number.isSafeInteger(r.acceptedAt) || r.acceptedAt < 1
++    || !Object.hasOwn(r, 'outcome') || !['done', 'error', 'stopped'].includes(r.outcome)
++    || !Object.hasOwn(r, 'status') || !['mailboxAccepted', 'segmentConfirmed'].includes(r.status)) return;
++  const { assignmentId, parentSessionId, childSessionId, instanceId, resultId, status, outcome,
++    acceptedAt, turnId, segmentId, generation } = r;
++  return Object.freeze({ assignmentId, parentSessionId, childSessionId, instanceId, resultId, status, outcome,
++    acceptedAt, turnId, segmentId, generation });
++}
+diff --git a/server/src/hub/assignmentInspect.test.ts b/server/src/hub/assignmentInspect.test.ts
+new file mode 100644
+index 0000000..acd07b4
+--- /dev/null
++++ b/server/src/hub/assignmentInspect.test.ts
+@@ -0,0 +1,216 @@
++import { mkdtempSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { DatabaseSync } from 'node:sqlite';
++import { expect, it } from 'vitest';
++import type { DelegateNotification } from '@cosyee/shared';
++import type { DelegateJobs } from '../delegate/jobs.js';
++import { HubStore } from './store.js';
++import { HubAssignments } from './assignments.js';
++import { createAssignmentPort, type AssignmentHost } from './assignmentPort.js';
++import type { AssignmentInspection, AssignmentReceipt } from './assignmentDelivery.js';
++import type { AssignmentAuthority } from './assignmentRuntime.js';
++
++it('旧结果原位升级；仅同父、同实例、同后端及同目标的持久终证可重开查证', async () => {
++  const dir = mkdtempSync(join(tmpdir(), 'cosyee-inspect-'));
++  const file = join(dir, 'hub.sqlite');
++  const store = new HubStore(file);
++  let ledger: HubAssignments | undefined;
++  try {
++    const initial = store.create({ id: 'create', fingerprint: 'fp', actor: { role: 'user' }, at: 1 }, 'w', '修复');
++    const task = store.commit({ id: 'build', fingerprint: 'build', actor: { role: 'user' }, at: 2 }, initial.revision,
++      { type: 'fixture' }, { task: { ...initial, revision: initial.revision + 1, phase: 'build', requirement: 1,
++        baseline: { goal: '修复', criteria: ['验证'], scope: ['模块'], rationale: '接口', simpleFix: true,
++          singleModule: true, unchangedContract: true } }, notices: [] });
++    const owner = task.owners.architect;
++    const q = { assignmentId: '__proto__', childSessionId: 'backend', parentSessionId: owner,
++      instanceId: 'run', resultId: 'constructor' };
++    const n: DelegateNotification = { conversationId: q.assignmentId, resultId: q.resultId, status: 'done',
++      description: '', result: '', toolUseId: 'tool' };
++    const jobs = { pendingNotifications: () => [{ n }], hasPendingNotification: (v: unknown) => v === n } as unknown as DelegateJobs;
++    let permitted = true, ack = 0, submitted = 0, live = 'run';
++    const target = { turnId: 'turn', segmentId: 'seg', generation: 2 };
++    const accepted: AssignmentReceipt = { ...q, ...target, acceptedAt: 101, outcome: 'done', status: 'mailboxAccepted' };
++    const confirmed: AssignmentReceipt = { ...accepted, status: 'segmentConfirmed' };
++    const legacy: AssignmentAuthority['inspect'] = () => 'unknown';
++    const inspect: AssignmentHost['inspect'] = (parent, result): 'accepted' | 'absent' | 'unknown' => legacy(parent, result);
++    let evidence: AssignmentInspection = { status: 'unknown' };
++    const port = createAssignmentPort({ current: () => ({ jobs, taskId: task.id, sessionId: owner, instanceId: live }),
++      permits: () => permitted, inspect, inspectDelivery: () => evidence, submit: async () => { submitted++; }, ack: () => { ack++; } });
++    const open = () => new HubAssignments(file, store, port);
++    ledger = open();
++    expect(ledger.inspect(q)).toEqual({ status: 'absent' });
++    ledger.bind({ conversationId: q.assignmentId, instanceId: q.instanceId, ownerId: owner, taskId: task.id,
++      revision: task.revision, requirement: 1, contract: 0, requestId: 'request', readOnly: true, scope: ['one'] });
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    ledger.recordStart(q.assignmentId, q.childSessionId);
++    ledger.recordResult(q.assignmentId, q.resultId);
++    ledger.close();
++    const old = new DatabaseSync(file);
++    try { old.exec('ALTER TABLE hub_assignment_results DROP COLUMN delivery'); } finally { old.close(); }
++    ledger = open();
++    const send = async (value: AssignmentInspection) => {
++      evidence = value;
++      expect(await ledger!.notify(owner, n)).toBe(false);
++    };
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    for (const invalid of [{ parentSessionId: 'other' }, { childSessionId: 'other' }, { instanceId: 'other' },
++      { resultId: 'other' }, { generation: -1 }, { outcome: 'error' as const }]) await send({ ...confirmed, ...invalid });
++    await send(Object.create(confirmed));
++    await send(confirmed);
++    const raw = new DatabaseSync(file);
++    try {
++      expect(raw.prepare('SELECT delivery FROM hub_assignment_results WHERE result=?').get(q.resultId)?.delivery).toBeNull();
++    } finally { raw.close(); }
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    await send(accepted);
++    await send(accepted);
++    ledger.close();
++    ledger = open();
++    expect(ledger.inspect({ ...q, expected: target })).toEqual(accepted);
++    const keys = ['__proto__', 'constructor', 'prototype', 'extra'];
++    let touched = 0;
++    const getter = () => { touched++; return 'segmentConfirmed'; };
++    for (const key of [...keys, Symbol('extra')]) {
++      await send({ ...confirmed, [key]: {} });
++      await send({ status: 'absent', [key]: {} });
++      expect(ledger.inspect({ ...q, [key]: {} })).toEqual({ status: 'unknown' });
++      expect(ledger.inspect({ ...q, expected: { ...target, [key]: {} } })).toEqual({ status: 'unknown' });
++    }
++    await send(Object.defineProperty({ ...confirmed }, 'extra', { value: 1 }));
++    await send(Object.defineProperty({ ...confirmed }, 'status', { get: getter }));
++    await send(new Proxy(confirmed, { get() { touched++; return undefined; } }));
++    expect(ledger.inspect(Object.defineProperty({ ...q }, 'resultId', { get: getter }))).toEqual({ status: 'unknown' });
++    expect(ledger.inspect(new Proxy(q, {}))).toEqual({ status: 'unknown' });
++    expect(touched).toBe(0);
++    expect(submitted).toBe(0);
++    expect(ledger.inspect(q)).toEqual(accepted);
++    await send({ ...confirmed, turnId: 'other' });
++    await send({ ...confirmed, generation: 3 });
++    await send({ ...confirmed, segmentId: 'other' });
++    await send({ ...confirmed, acceptedAt: 102 });
++    expect(ledger.inspect(q)).toEqual(accepted);
++    permitted = false;
++    await send(confirmed);
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    permitted = true;
++    expect(ledger.inspect(q)).toEqual(accepted);
++    await send(confirmed);
++    await send(confirmed);
++    await send(accepted);
++    await send('accepted' as unknown as AssignmentInspection);
++    expect(ack).toBe(0);
++    expect(ledger.inspect({ ...q, expected: target })).toEqual(confirmed);
++    ledger.close();
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    ledger = open();
++    expect(ledger.inspect(q)).toEqual(confirmed);
++    for (const diff of [{ parentSessionId: 'other' }, { childSessionId: 'other' }, { instanceId: 'other' },
++      { assignmentId: "' OR 1=1--" }]) expect(ledger.inspect({ ...q, ...diff })).toEqual({ status: 'absent' });
++    for (const diff of [{ generation: 3 }, { segmentId: 'other' }, { turnId: 'other' }]) {
++      expect(ledger.inspect({ ...q, expected: { ...target, ...diff } })).toEqual({ status: 'unknown' });
++    }
++    expect(ledger.inspect(Object.create(q))).toEqual({ status: 'unknown' });
++    const corrupt = (id: typeof q) => [accepted, confirmed].flatMap(state => {
++      const proof = { ...state, ...id };
++      const json = JSON.stringify(proof);
++      const prepend = (fields: string) => `{${fields},${json.slice(1)}`;
++      const bytes = Buffer.from(json);
++      const invalid = Buffer.from(bytes);
++      invalid[invalid.indexOf('seg"')] = 0xff;
++      const rows: (string | Buffer)[] = [
++        ...(state === accepted ? ['{', '{}', 'null', '[]', '[1]', '"accepted"', '']
++          : ['true', '0', `[${json}]`, ' ', '\ufeff' + json, json.slice(0, -1) + ',}', json + '/*comment*/']),
++        ...keys.map(key => JSON.stringify({ ...proof, [key]: {} })),
++        prepend('"generation":2'), prepend('"generation":99,"status":"future"'),
++        prepend('"\\u0073tatus":"future"'), prepend('"segmentId":{"x":0,"x":1}'),
++        prepend('"instanceId":[{"x":1,"x":1}]'), json + '!', json + '\0', json + '{}',
++        ...['\uFFFD', '\0', '\n', '\u001f', '\u007f', '\u0085', '\ud800'].map(c => JSON.stringify({ ...proof, segmentId: 'seg' + c })),
++        invalid, bytes];
++      return rows.map(value => ({ value, blob: value === bytes }));
++    });
++    const corruptWriter = (db: DatabaseSync) => {
++      const write = db.prepare('UPDATE hub_assignment_results SET delivery=? WHERE result=?');
++      const text = db.prepare('UPDATE hub_assignment_results SET delivery=CAST(? AS TEXT) WHERE result=?');
++      const read = db.prepare('SELECT typeof(delivery) AS kind, hex(delivery) AS bytes FROM hub_assignment_results WHERE result=?');
++      return (id: string, value: string | Buffer, blob: boolean) => {
++        (blob ? write : text).run(value, id);
++        return () => expect({ ...read.get(id) }).toEqual({ kind: blob ? 'blob' : 'text', bytes: Buffer.from(value).toString('hex').toUpperCase() });
++      };
++    };
++    const db = new DatabaseSync(file);
++    try {
++      const write = db.prepare('UPDATE hub_assignment_results SET delivery=? WHERE result=?');
++      const put = corruptWriter(db);
++      const valid = { ...confirmed, segmentId: '段😀:\\"{[}' };
++      write.run(' ' + JSON.stringify(valid, null, 2) + '\n', q.resultId);
++      expect(ledger.inspect(q)).toEqual(valid);
++      const rows = corrupt(q);
++      expect(rows).toHaveLength(56);
++      for (const { value, blob } of rows) {
++        const unchanged = put(q.resultId, value, blob);
++        expect(ledger.inspect({ ...q, expected: target })).toEqual({ status: 'unknown' });
++        expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++        await send(accepted);
++        await send(confirmed);
++        unchanged();
++        expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++      }
++      expect(ack).toBe(0);
++      write.run(JSON.stringify(confirmed), q.resultId);
++    } finally { db.close(); }
++    expect(ledger.inspect(q)).toEqual(confirmed);
++    live = 'replacement';
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    live = 'run';
++    evidence = confirmed;
++    const inFlight = ledger.notify(owner, n);
++    ledger.close();
++    expect(await inFlight).toBe(false);
++    expect(await ledger.notify(owner, n)).toBe(false);
++    expect(ledger.inspect(q)).toEqual({ status: 'unknown' });
++    ledger = undefined;
++
++    // 历史委派没有 instanceId，旧协议只有在 delivery 仍为 SQL NULL 时才能签收。
++    const historical = { ...q, assignmentId: 'old', resultId: 'old-result' };
++    const notice = { ...n, conversationId: historical.assignmentId, resultId: historical.resultId };
++    let pending = true, inspected = 0;
++    const oldJobs = { pendingNotifications: () => pending ? [{ n: notice }] : [],
++      hasPendingNotification: (v: unknown) => pending && v === notice,
++      ackNotification: () => { pending = false; } } as unknown as DelegateJobs;
++    const oldPort = createAssignmentPort({ current: () => ({ jobs: oldJobs, taskId: task.id, sessionId: owner }),
++      permits: () => true, inspect: () => { inspected++; return 'accepted'; }, submit: async () => {} });
++    ledger = new HubAssignments(file, store, oldPort);
++    ledger.bind({ conversationId: historical.assignmentId, ownerId: owner, taskId: task.id,
++      revision: task.revision, requirement: 1, contract: 0, scope: ['one'] });
++    ledger.recordStart(historical.assignmentId, historical.childSessionId);
++    ledger.recordResult(historical.assignmentId, historical.resultId);
++    const legacyDb = new DatabaseSync(file);
++    try {
++      const write = legacyDb.prepare('UPDATE hub_assignment_results SET delivery=? WHERE result=?');
++      const put = corruptWriter(legacyDb);
++      const rows = corrupt(historical);
++      expect(rows).toHaveLength(56);
++      for (const { value, blob } of rows) {
++        const unchanged = put(historical.resultId, value, blob);
++        const before = inspected;
++        expect(await ledger.notify(owner, notice)).toBe(false);
++        expect(inspected).toBe(before + 1);
++        expect(pending).toBe(true);
++        expect(ledger.inspect(historical)).toEqual({ status: 'unknown' });
++        unchanged();
++      }
++      write.run(null, historical.resultId);
++      expect(await ledger.notify(owner, notice)).toBe(true);
++      expect(pending).toBe(false);
++    } finally { legacyDb.close(); }
++    pending = true;
++    const oldFlight = ledger.notify(owner, notice);
++    ledger.close();
++    expect(await oldFlight).toBe(false);
++    expect(await ledger.notify(owner, notice)).toBe(false);
++    expect(ledger.inspect(historical)).toEqual({ status: 'unknown' });
++    expect(pending).toBe(true);
++    ledger = undefined;
++  } finally { ledger?.close(); store.close(); rmSync(dir, { recursive: true, force: true }); }
++});
+diff --git a/server/src/hub/assignmentPort.ts b/server/src/hub/assignmentPort.ts
+index 2720dc2..99e4654 100644
+--- a/server/src/hub/assignmentPort.ts
++++ b/server/src/hub/assignmentPort.ts
+@@ -1,6 +1,7 @@
+ import type { DelegateNotification } from '@cosyee/shared';
+ import type { DelegateJobs } from '../delegate/jobs.js';
+ import type { Assignment, AssignmentPort } from './assignments.js';
++import { isAbsent, receipt, type AssignmentInspection } from './assignmentDelivery.js';
+ import type { HubTask } from './contract.js';
+ 
+ /** 管理器证明原父归属后返回已有实例。不得通过 peekJobs/jobsFor 加载或恢复。 */
+@@ -24,6 +25,8 @@ export interface AssignmentHost {
+   permits(parent: AssignmentParent, task: HubTask, assignment: Assignment): boolean;
+   /** 必须核对完整结果引用；absent 还要求独占投递、无在途且确定未受理。 */
+   inspect(parent: AssignmentParent, result: AssignmentResult): 'accepted' | 'absent' | 'unknown';
++  /** 配置后仅使用持久四态证据，不回退到旧签收协议。 */
++  inspectDelivery?(parent: AssignmentParent, result: AssignmentResult): AssignmentInspection;
+   /** 只向仍登记的原父按 resultId 幂等提交引用；不启动会话、不签收委派。 */
+   submit(parent: AssignmentParent, result: AssignmentResult): Promise<void>;
+ }
+@@ -119,13 +122,17 @@ export function createAssignmentPort(host?: AssignmentHost): AssignmentPort {
+         if (!pending() || sending.has(n)) return 'unknown';
+         sending.add(n);
+         try {
+-          let receipt = host.inspect(parent, result);
+-          if (receipt === 'absent' && pending()) {
++          const structured = host.inspectDelivery;
++          const inspect = () => structured ? structured.call(host, parent, result) : host.inspect(parent, result);
++          let evidence = inspect();
++          if ((structured ? isAbsent(evidence) : evidence === 'absent') && pending()) {
+             try { await host.submit(parent, result); } catch { /* 可能已经受理，仍须查原号。 */ }
+             if (!pending()) return 'unknown';
+-            receipt = host.inspect(parent, result);
++            evidence = inspect();
+           }
+-          if (receipt !== 'accepted' || !pending() || uniqueNotice(jobs, resultId) !== n) return 'unknown';
++          if (!pending() || uniqueNotice(jobs, resultId) !== n) return 'unknown';
++          if (structured) return receipt(evidence) ?? 'unknown';
++          if (evidence !== 'accepted') return 'unknown';
+           accepted.set(n, { jobs, result });
+           return 'accepted';
+         } finally { sending.delete(n); }
+diff --git a/server/src/hub/assignmentRuntime.ts b/server/src/hub/assignmentRuntime.ts
+index 580d6a9..ecc7c26 100644
+--- a/server/src/hub/assignmentRuntime.ts
++++ b/server/src/hub/assignmentRuntime.ts
+@@ -4,6 +4,7 @@ import type { DelegateJobs } from '../delegate/jobs.js';
+ import type { DelegateCtx } from '../delegate/jobTypes.js';
+ import type { CosyeeToolCall, CosyeeToolResult } from '../engine/contract.js';
+ import { createAssignmentPort, type AssignmentHost, type AssignmentParent } from './assignmentPort.js';
++import { snapshot, type AssignmentInspection, type AssignmentQuery } from './assignmentDelivery.js';
+ import { HubAssignments, type Assignment } from './assignments.js';
+ import { HubError, type TaskStore } from './contract.js';
+ import { HubExecutionGate, type ExecutionHost } from './executionGate.js';
+@@ -31,7 +32,7 @@ export interface AssignmentAttempt {
+   agent?: string;
+   readOnly?: boolean;
+ }
+-export interface AssignmentAuthority extends Pick<AssignmentHost, 'inspect' | 'submit' | 'permits'> {
++export interface AssignmentAuthority extends Pick<AssignmentHost, 'inspect' | 'inspectDelivery' | 'submit' | 'permits'> {
+   execution: ExecutionHost;
+   /** 只取在册的原表；不得创建、恢复或重绑。 */
+   current(ownerId: string): DelegateJobs | undefined;
+@@ -47,6 +48,7 @@ export interface JobAuthority {
+   restore(id: string, ctx: DelegateCtx, cwd: string, backend: string, accountId: string | undefined, agent: string, session: string): DelegateCtx | undefined;
+   started(id: string, session: string): void;
+   result(id: string, result: string): void;
++  inspect(query: AssignmentQuery): AssignmentInspection;
+   notify(n: DelegateNotification): Promise<boolean>;
+ }
+ 
+@@ -75,6 +77,7 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
+   }
+   const ledger = new HubAssignments(path, store, createAssignmentPort({ current,
+     permits: (...args) => host.permits(...args), inspect: (...args) => host.inspect(...args),
++    inspectDelivery: host.inspectDelivery?.bind(host),
+     ack(parent, result, notice) {
+       if (canAck(parent, result)) receipts.get(parent)?.(notice);
+     },
+@@ -83,6 +86,21 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
+       return host.submit(parent, result);
+     },
+   }));
++  function inspect(input: AssignmentQuery): AssignmentInspection {
++    try {
++      const q = snapshot(input);
++      if (!q) return { status: 'unknown' };
++      const proof = ledger.inspect(q);
++      if (!('resultId' in proof)) return proof;
++      const p = current(q.parentSessionId);
++      const task = p && store.get(p.taskId);
++      const cwd = task && workspaces.registeredTree(task)?.path;
++      if (!p || p.instanceId !== q.instanceId || !cwd || !p.jobs.assignment?.check({
++        step: 'notify', conversationId: q.assignmentId, cwd,
++      }) || current(q.parentSessionId) !== p) return { status: 'unknown' };
++      return proof;
++    } catch { return { status: 'unknown' }; }
++  }
+   function attach(ownerId: string, taskId: number, revision: number, run: AssignmentRun) {
+     const jobs = host.current(ownerId);
+     if (!jobs || !run.live() || !run.instanceId) return;
+@@ -121,6 +139,7 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
+               || (input.session || undefined) !== ledger.started(conversationId)) return false;
+           }
+           if (old.instanceId !== p.instanceId) {
++            if (step === 'notify') return false;
+             const tree = workspaces.registeredTree(task);
+             if (!tree || cwd !== tree.path || !recover) return false;
+             ledger.checkResume(a, () => recover(task, tree) && live());
+@@ -140,6 +159,14 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
+       result(id, result) {
+         if (live() && ledger.recorded(id)?.instanceId === run.instanceId) ledger.recordResult(id, result);
+       },
++      inspect(input) {
++        try {
++          const q = snapshot(input);
++          if (!q) return { status: 'unknown' };
++          if (q.parentSessionId !== ownerId || q.instanceId !== p.instanceId) return { status: 'absent' };
++          return live() ? inspect(q) : { status: 'unknown' };
++        } catch { return { status: 'unknown' }; }
++      },
+       async notify(n) {
+         try {
+           if (!live() || !n.resultId || ledger.conversationFor(n.resultId) !== n.conversationId) return false;
+@@ -180,6 +207,6 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
+       }
+     };
+   }
+-  return { attach, reconcile: ledger.reconcile.bind(ledger), close() { closed = true; ledger.close(); } };
++  return { attach, inspect, reconcile: ledger.reconcile.bind(ledger), close() { closed = true; ledger.close(); } };
+ }
+ export type AssignmentDispatch = NonNullable<ReturnType<ReturnType<typeof createAssignmentRuntime>['attach']>>;
+diff --git a/server/src/hub/assignments.ts b/server/src/hub/assignments.ts
+index ed46a3c..7e733d7 100644
+--- a/server/src/hub/assignments.ts
++++ b/server/src/hub/assignments.ts
+@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
+ import type { DelegateJobInfo, DelegateJobState, DelegateNotification } from '@cosyee/shared';
+ import type { DelegateJobs } from '../delegate/jobs.js';
+ import { HubError, type HubTask, type TaskStore } from './contract.js';
++import { matches, parseDelivery, receipt, snapshot, type AssignmentInspection, type AssignmentQuery, type AssignmentReceipt } from './assignmentDelivery.js';
+ import { canImplement } from './rules.js';
+ 
+ /** 兼容尚未写 controlled_owners 的旧委派。只在正式任务库装配前使用，不创建或迁移库。 */
+@@ -53,7 +54,7 @@ export interface AssignmentPort {
+   /** 在执行点核验实际调用者、原工作树及全部资源的当前父子许可。 */
+   permits(task: HubTask, assignment: Assignment, expected: OriginalJobs): boolean;
+   /** 按原 resultId 幂等受理结果引用，未知不能签收。 */
+-  notifyParent(assignment: Assignment, resultId: string, status: DelegateNotification['status']): Promise<'accepted' | 'unknown'>;
++  notifyParent(assignment: Assignment, resultId: string, status: DelegateNotification['status']): Promise<'accepted' | 'unknown' | AssignmentReceipt>;
+ }
+ 
+ function id(value: string) { return typeof value === 'string' && value.trim() !== '' && !value.includes('\0'); }
+@@ -70,7 +71,7 @@ function normalized(a: Assignment): Assignment {
+     revision: a.revision, requirement: a.requirement, contract: a.contract, scope: Object.freeze([...a.scope].sort()) });
+ }
+ 
+-/** 只记归属。与 HubStore 共用同一个文件，不写任务阶段、验收、信件或委派执行状态。 */
++/** 只记归属和通知终证。与 HubStore 共用同一个文件，不写任务阶段、验收、信件或委派执行状态。 */
+ export class HubAssignments {
+   private readonly db: DatabaseSync;
+ 
+@@ -95,6 +96,9 @@ export class HubAssignments {
+         CREATE TABLE IF NOT EXISTS hub_assignment_results (
+           result TEXT PRIMARY KEY NOT NULL, conversation TEXT NOT NULL REFERENCES hub_assignments(conversation)
+         );`);
++      if (!this.db.prepare('PRAGMA table_info(hub_assignment_results)').all().some(c => c.name === 'delivery')) {
++        this.db.exec('ALTER TABLE hub_assignment_results ADD COLUMN delivery TEXT');
++      }
+     } catch (error) { this.close(); throw error; }
+   }
+ 
+@@ -164,7 +168,7 @@ export class HubAssignments {
+   }
+ 
+   recordResult(conversation: string, result: string) {
+-    this.db.prepare('INSERT INTO hub_assignment_results VALUES(?,?)').run(result, conversation);
++    this.db.prepare('INSERT INTO hub_assignment_results(result,conversation) VALUES(?,?)').run(result, conversation);
+   }
+ 
+   conversationFor(result: string) {
+@@ -172,6 +176,36 @@ export class HubAssignments {
+     return row && String(row.conversation);
+   }
+ 
++  /** 只读，不接管实例，不以签收或待投队列为空推断消费。 */
++  inspect(input: AssignmentQuery): AssignmentInspection {
++    try {
++      const q = snapshot(input);
++      if (!q) return { status: 'unknown' };
++      const a = this.read(q.assignmentId);
++      if (!a || a.ownerId !== q.parentSessionId || a.conversationId !== q.assignmentId
++        || (a.instanceId && a.instanceId !== q.instanceId)) return { status: 'absent' };
++      const child = this.started(q.assignmentId), conversation = this.conversationFor(q.resultId);
++      if ((child && child !== q.childSessionId) || (conversation && conversation !== q.assignmentId)) return { status: 'absent' };
++      const jobs = this.original(a.ownerId);
++      if (!a.instanceId || !child || !conversation || !jobs) return { status: 'unknown' };
++      this.check(a, jobs);
++      const row = this.delivery(a, q.resultId, child);
++      const proof = parseDelivery(row?.delivery);
++      return proof && matches(q, proof) ? proof : { status: 'unknown' };
++    } catch { return { status: 'unknown' }; }
++  }
++
++  private delivery(a: Assignment, result: string, child: string) {
++    // 仅 TEXT 取原字节严格解码；非文本坏行不能与尚未受理的 SQL NULL 混淆。
++    return this.db.prepare(`SELECT CASE typeof(r.delivery) WHEN 'text' THEN CAST(r.delivery AS BLOB)
++      WHEN 'null' THEN NULL ELSE 0 END AS delivery FROM hub_assignment_results r
++      JOIN hub_assignments a USING(conversation) JOIN hub_assignment_starts s USING(conversation)
++      JOIN hub_owners o ON o.session=a.owner AND o.task=a.task AND o.role='architect'
++      WHERE r.result=? AND r.conversation=? AND s.session=? AND a.owner=? AND a.task=? AND a.revision=?
++      AND json_extract(a.body,'$.instanceId')=? AND a.revision=(SELECT MAX(revision) FROM hub_journal WHERE task=a.task)`)
++      .get(result, a.conversationId, child, a.ownerId, a.taskId, a.revision, a.instanceId!);
++  }
++
+   /** 重启后按原父逐页对账。查不到不是未启动；即使过期也保留原归属。 */
+   reconcile(ownerId: string, after = '') {
+     if (!id(ownerId)) throw new HubError(403, '缺少原负责人');
+@@ -223,23 +257,60 @@ export class HubAssignments {
+     }
+   }
+ 
++  // 所有宿主回调已结束。锁内只读同库归属和旧证，受理号、目标及首次受理时间不可替换。
++  private persist(a: Assignment, proof: AssignmentReceipt) {
++    this.db.exec('BEGIN IMMEDIATE');
++    try {
++      const row = this.delivery(a, proof.resultId, proof.childSessionId);
++      if (!row) return;
++      // NULL 只能先落受理；终证必须承接原受理。坏行、重放和倒退均不写。
++      if (row.delivery === null) {
++        if (proof.status !== 'mailboxAccepted') return;
++      } else {
++        const old = parseDelivery(row.delivery);
++        if (!old || old.status !== 'mailboxAccepted' || proof.status !== 'segmentConfirmed'
++          || !isDeepStrictEqual({ ...old, status: proof.status }, proof)) return;
++      }
++      this.db.prepare('UPDATE hub_assignment_results SET delivery=? WHERE result=? AND conversation=?')
++        .run(JSON.stringify(proof), proof.resultId, a.conversationId);
++      this.db.exec('COMMIT');
++    } finally { if (this.db.isTransaction) this.db.exec('ROLLBACK'); }
++  }
++
+   /** 迟到结果仍归原父，携带原版本，不授予续跑权。只签收原实例中确实待投的通知对象。 */
+   async notify(ownerId: string, notice: DelegateNotification): Promise<boolean> {
+     const { conversationId, resultId, status } = notice;
+     if (!id(ownerId) || !id(conversationId) || !resultId || !id(resultId)) return false;
+-    const a = this.read(conversationId);
+-    if (!a || a.ownerId !== ownerId || this.tasks.get(a.taskId)?.owners.architect !== ownerId) return false;
++    let a: Assignment | undefined;
++    try {
++      a = this.read(conversationId);
++      if (!a || a.ownerId !== ownerId || this.tasks.get(a.taskId)?.owners.architect !== ownerId) return false;
++    } catch { return false; }
+     const jobs = this.original(ownerId);
+     if (!jobs?.hasPendingNotification(notice)) return false;
+     if (a.instanceId) {
+       try { this.check(a, jobs); } catch { return false; }
+     }
+-    if (await this.port.notifyParent(a, resultId, status) !== 'accepted') return false;
++    const response = await this.port.notifyParent(a, resultId, status);
++    if (response === 'unknown') return false;
++    const proof = response !== 'accepted' ? receipt(response) : undefined;
+     if (a.instanceId) {
+       try { this.check(a, jobs); } catch { return false; }
+     }
+     if (this.original(ownerId) !== jobs || !jobs.hasPendingNotification(notice) || notice.resultId !== resultId
+       || notice.conversationId !== conversationId || notice.status !== status) return false;
++    if (response !== 'accepted') {
++      if (proof && proof.assignmentId === conversationId && proof.resultId === resultId && proof.outcome === status
++        && proof.parentSessionId === ownerId && proof.instanceId === a.instanceId) {
++        try { this.persist(a, proof); } catch { return false; }
++      }
++      // 四态协议由 Outbox 核对目标后独占签收；包括落轮终证也不在这里提前移除。
++      return false;
++    }
++    // 异步受理期间可能已关库。历史无实例记录也不能绕过已有证据或坏行。
++    try {
++      if (this.db.prepare('SELECT 1 FROM hub_assignment_results WHERE result=? AND delivery IS NOT NULL').get(resultId)) return false;
++    } catch { return false; }
+     return jobs.ackNotification(notice) === true;
+   }
+ }

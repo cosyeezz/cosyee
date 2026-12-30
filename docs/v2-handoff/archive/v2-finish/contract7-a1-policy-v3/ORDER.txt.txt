@@ -1,0 +1,8 @@
+01-main-compact-policy.patch
+
+A1 v3 完整替代 v1/v2，不叠加。任选尚无 A1 的独立快照应用一次：Hub 80bfb4c0、Hub + F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v2/step1-from-hub.patch、B14 07742261。无需 B14 变体。
+补丁 SHA-256 69e186edde8ab8d7eff846da69c4e11c048751d05851554460aff369f984319c
+Step-1 v2 SHA-256 de08867bbd825157edb1a53bce62b7929d02f7692d0759d615c38e99fed9169a
+离线复检：node F:/cosyee-arch-work/tools/v2-finish/contract7-a1-policy-v3/check.cjs
+原始窗口、基准和水位为正安全整数，比例线保留小数。markCompacted() 后首帧在线上且能安全加 8192 时才建立再触发线，不按窗口截断；跌回线下即恢复原线。缺失或零用量分量不计，非法分量或不安全总量忽略整帧。observeCompact() 清除旧段动态窗口、用量、交接和提醒档位。
+仅策略与顾问。B1/B8 接线及 docs/hello 同步留待总装；范围外 server/src/compactAdvisor.test.ts:111-124 仍按 967k 基准旧步长断言，总装需另行授权改测 174999/175000 和对应文案。

@@ -1,0 +1,409 @@
+// node check.cjs — independent offline snapshots; compiler workers never write emit files.
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const { createRequire, registerHooks } = require('node:module');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+const cp = require('node:child_process');
+const patchName = '01-b6-delegate-compact.patch';
+const scope = ['docs/hello/delegate/compact.md','docs/hello/delegate/index.md',
+  ...['accounts/pi-env','engine/shared/compact','engine/adapters/dsh/profile','engine/host/claudeDelegateProtocol',
+  ...['job','jobTypes','compact','compact.test','turn','updates','updates.test','compactBackoff'].map(x=>'delegate/'+x)].map(x=>'server/src/'+x+'.ts')].sort();
+function copy(src,dst) {
+  fs.mkdirSync(dst);
+  for(const d of fs.readdirSync(src,{withFileTypes:true})) {
+    if(['.git','node_modules'].includes(d.name) || d.isSymbolicLink()) continue;
+    const a=path.join(src,d.name), b=path.join(dst,d.name);
+    if(d.isDirectory()) copy(a,b); else if(d.isFile()) fs.copyFileSync(a,b);
+  }
+}
+function clean(dir,links) {
+  for(const link of links.reverse()) { assert(fs.lstatSync(link).isSymbolicLink()); fs.unlinkSync(link); }
+  let left=0;
+  function walk(p) {
+    const s=fs.lstatSync(p);
+    if(s.isSymbolicLink()) left++;
+    else if(s.isDirectory()) for(const n of fs.readdirSync(p)) walk(path.join(p,n));
+  }
+  walk(dir); assert.equal(left,0); fs.rmSync(dir,{recursive:true,maxRetries:4});
+  console.log('removed',dir,'links=',links.length,'remaining=',left);
+}
+function deps(dir,links) {
+  function link(src,dst) { fs.symlinkSync(src,dst,'junction'); links.push(dst); }
+  for(const sub of ['node_modules','server/node_modules']) {
+    const src=path.join('F:/Cosyee-engine-next',sub), dst=path.join(dir,sub);
+    fs.mkdirSync(path.join(dst,'@cosyee'),{recursive:true});
+    link(path.join(dir,'shared'),path.join(dst,'@cosyee/shared'));
+    for(const d of fs.readdirSync(src,{withFileTypes:true})) {
+      if(d.name.startsWith('.') || d.name==='@cosyee' || !d.isDirectory()) continue;
+      link(path.join(src,d.name),path.join(dst,d.name));
+    }
+  }
+}
+function snapshot(dir,base,pkg) {
+  const b14=base==='b14';
+  copy('F:/cosyee-arch-wt/cosyee-'+(b14?'b14':'hub')+'-v2',dir);
+  function git(...args) {
+    const r=cp.spawnSync('git',['-c','core.autocrlf=false','-c','core.safecrlf=false',...args],{cwd:dir,encoding:'utf8',env:{...process.env,LC_ALL:'C'},maxBuffer:32<<20});
+    assert.equal(r.status,0,r.stderr); assert.doesNotMatch(r.stderr,/offset|fuzz|warning:/i); return r.stdout;
+  }
+  git('init','-q');
+  function apply(file,...extra) {
+    git('apply','--verbose','--check','--whitespace=error',...extra,file);
+    git('apply','--verbose','--whitespace=error',...extra,file);
+  }
+  if(!b14) {
+    const p=`F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-${base}/step1-from-hub.patch`;
+    assert.equal(require('node:crypto').hash('sha256',fs.readFileSync(p)),base==='v7'?'58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5':'1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf');
+    const opaque='server/src/notes/prompts.ts';
+    apply(p,'--exclude='+opaque);
+    fs.copyFileSync('F:/cosyee-arch-wt/cosyee-b6-entry/'+opaque,path.join(dir,opaque));
+  }
+  git('add','-f','--',...scope.filter(f=>!f.endsWith('/compactBackoff.ts')));
+  const patch=path.join(pkg,b14?'b14':'',patchName);
+  assert.deepEqual([...fs.readFileSync(patch,'utf8').matchAll(/^diff --git a\/(\S+) b\/\1$/gm)].map(m=>m[1]).sort(),scope);
+  apply(patch); git('add','-N','--','server/src/delegate/compactBackoff.ts');
+  assert.equal(git('diff','--check'),''); assert.deepEqual(git('diff','--name-only').trim().split(/\r?\n/).sort(),scope);
+  console.log(base,'zero offset, diff --check PASS',git('diff','--shortstat').trim());
+  return git('diff').split('\n').filter(l=>/^[+-]/.test(l)).join('\n');
+}
+if(process.argv[2]!=='--worker') {
+  assert.equal(process.argv.length,2);
+  function fingerprint(root) {
+    const h=require('node:crypto').createHash('sha256');
+    function walk(p) {
+      const s=fs.lstatSync(p); h.update(p);
+      if(s.isSymbolicLink()) h.update(fs.readlinkSync(p));
+      else if(s.isDirectory()) {
+        for(const f of fs.readdirSync(p)) if(!['.git','node_modules'].includes(f)) walk(path.join(p,f));
+      } else if(p.replaceAll('\\','/').endsWith('/notes/prompts.ts')) h.update(`${s.size}:${s.mtimeMs}`);
+      else h.update(fs.readFileSync(p));
+    }
+    walk(root); return h.digest('hex');
+  }
+  const inputs=['F:/Cosyee-engine-next',...['hub-v2','b14-v2','b6-entry'].map(x=>'F:/cosyee-arch-wt/cosyee-'+x),__dirname.replace(/-v7$/,'-v6'),__dirname.replace(/-v7$/,'-v5')];
+  const before=inputs.map(fingerprint);
+  let changes;
+  for(const base of ['v7','v6','b14']) {
+    const tmp=fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-71b6v7-'), links=[], dir=path.join(tmp,base);
+    try {
+      const result=snapshot(dir,base,__dirname); changes??=result; assert.equal(result,changes);
+      console.log('net +/- SHA256', require('node:crypto').hash('sha256',result));
+      {
+        deps(dir,links);
+        cp.execFileSync(process.execPath,['--max-old-space-size=6144',__filename,'--worker',dir,base==='b14'?'1827':'1954'],{cwd:dir,stdio:'inherit'});
+      }
+    } finally { clean(tmp,links); }
+  }
+  assert.deepEqual(inputs.map(fingerprint),before);
+  console.log('identical +/- PASS; zero drift',before); return;
+}
+const root = fs.realpathSync(process.argv[3]), abs = file => path.join(root, file);
+process.chdir(root);
+const ts = createRequire(abs('server/package.json'))('typescript');
+const shared = abs('shared/src/index.ts');
+const source = name => pathToFileURL(abs('server/src/' + name + '.ts')).href;
+registerHooks({
+  resolve(id, context, next) {
+    if (id === '@cosyee/shared') return { shortCircuit: true, url: pathToFileURL(shared).href };
+    if (id.startsWith('.') && id.endsWith('.js') && context.parentURL?.endsWith('.ts')) {
+      const url = new URL(id.slice(0, -3) + '.ts', context.parentURL);
+      if (fs.existsSync(url)) return { shortCircuit: true, url: url.href };
+    }
+    return next(id, context);
+  },
+  load(url, context, next) {
+    if (!url.endsWith('.ts')) return next(url, context);
+    if (url.endsWith('/notes/prompts.ts')) return {shortCircuit:true,format:'module',source:`export const RECORD_NOTE_TOOL='disabled';`};
+    const source = ts.transpileModule(fs.readFileSync(fileURLToPath(url), 'utf8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+    }).outputText;
+    return { shortCircuit: true, format: 'module', source };
+  },
+});
+function typecheck() {
+  const config = abs('server/tsconfig.json');
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, { strict: true, noEmit: true }, {
+    ...ts.sys, onUnRecoverableConfigFileDiagnostic(d) { throw Error(String(d.code)); },
+  });
+  const resolved = ts.resolveModuleName('@cosyee/shared', abs('server/src/delegate/job.ts'), parsed.options, ts.sys).resolvedModule;
+  assert.equal(fs.realpathSync(resolved.resolvedFileName), shared);
+  for (const dir of ['node_modules', 'server/node_modules']) {
+    assert.equal(fs.realpathSync(abs(dir + '/@cosyee/shared/src/index.ts')), shared);
+  }
+  assert(parsed.options.strict && parsed.options.noEmit);
+  assert(parsed.fileNames.some(f => f.endsWith('/server/src/notes/prompts.ts')));
+  const program = ts.createProgram(parsed.fileNames, parsed.options);
+  const host = parsed.fileNames.filter(f => f.includes('/engine-host/')).length;
+  assert.equal(host,9); assert(program.getSourceFile(shared));
+  const ds = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
+  console.log(root, 'shared=', shared, 'strict noEmit roots=', parsed.fileNames.length, 'engine-host=', host, 'diagnostics=', ds.length);
+  for (const d of ds.slice(0, 10)) console.log(d.file?.fileName, d.code, d.file?.fileName.endsWith('/notes/prompts.ts') ? '' : ts.flattenDiagnosticMessageText(d.messageText, ' '));
+  assert.equal(ds.length, 0);
+  assert.equal(parsed.fileNames.length, Number(process.argv[4]));
+}
+async function architecture() {
+  const { scanArchitecture } = await import(source('architecture/scanner'));
+  const result = scanArchitecture(root);
+  const files = new Set(['accounts/pi-env','engine/shared/compact','engine/adapters/dsh/profile','engine/host/claudeDelegateProtocol',
+    ...['job','jobTypes','compact','turn','updates','compactBackoff'].map(x => 'delegate/' + x)].map(x => 'server/src/' + x + '.ts'));
+  for (const key of ['r1','r4','r4l','r6']) {
+    const hits = result[key].filter(x => files.has(x.from ?? x.file ?? x));
+    console.log(key, hits.length);
+    assert.deepEqual(hits, []);
+  }
+}
+async function check() {
+  delete process.env.COSYEE_DELEGATE_COMPACT_TOKENS;
+  const c = await import(source('engine/shared/compact'));
+  const { observeCompactTokens } = await import(source('delegate/compactBackoff'));
+  for(const raw of ['1000.00000000000001','1e4','0x400','+1000','-1000','1000.0','1E4','0b10000000000','1000x',' 12345 ','1000\n',' 01000 ','190000abc','1e5','0x10'])
+    assert.equal(c.delegateCompactTokens({COSYEE_DELEGATE_COMPACT_TOKENS:raw}),190000);
+  assert.equal(c.delegateCompactTokens({COSYEE_DELEGATE_COMPACT_TOKENS:'01000'}),1000);
+  console.log('spaces/newline/non-decimal -> 190000 PASS');
+  for(const w of [0,-1,NaN,Infinity,-Infinity,64000.5,2**53,Number.MAX_VALUE,'200000',null,undefined]) {
+    const state={};
+    assert.equal(observeCompactTokens(state,40000,64000),true);
+    assert.equal(c.delegateAutoCompactTokens(w),190000);
+    assert.equal(observeCompactTokens(state,40000,w),false);
+    assert.equal(observeCompactTokens(state,189999,w),false);
+    assert.equal(observeCompactTokens(state,190000,w),true);
+  }
+  console.log('decimal env and 11 stateful invalid windows: PASS');
+  const dsh = await import(source('engine/adapters/dsh/profile'));
+  const pi = await import(source('accounts/pi-env'));
+  const claude = await import(source('engine/host/claudeDelegateProtocol'));
+  const dir = fs.mkdtempSync(abs('pi-check-'));
+  try {
+    for (const n of [999, 1000, 30000, 64000.5, 2 ** 53, Number.MAX_VALUE, Infinity, NaN]) {
+      assert.equal(c.delegateCompactTokens({ COSYEE_DELEGATE_COMPACT_TOKENS: String(n) }, 64000),
+        Number.isSafeInteger(n) && n >= 1000 ? Math.min(n, 39424) : 39424);
+    }
+    for (const w of [32768, 64000, 65536, 128000, 131072, 200000, 1000000, 64000.5, 2 ** 53, Number.MAX_VALUE, 0, -1, NaN, Infinity, null, undefined]) {
+      const valid = Number.isSafeInteger(w) && w > 0;
+      const auto = valid ? Math.min(190000, Math.max(32768, w - 24576)) : 190000;
+      const native = valid ? Math.min(Math.max(190000, Math.floor(w * .9)), Math.max(32768, w - 16384)) : 190000;
+      assert.equal(c.delegateAutoCompactTokens(w), auto);
+      assert.equal(c.delegateCompactTokens({}, w), auto);
+      assert.equal(c.nativeCompactTokens(w), native);
+      if (!valid) assert.deepEqual(dsh.dshNativeCompactRatios(w), dsh.dshNativeCompactRatios(dsh.DSH_CONTEXT_WINDOW));
+      const ratio = dsh.dshNativeCompactRatios(w).thresholdRatio;
+      assert.equal(ratio, valid ? Math.min(.95, Math.floor(native / w * 1e6) / 1e6) : .9);
+      pi.ensurePiCompactionSettings(dir, [{provider:'p', id:'id', contextWindow:w}]);
+      const reserve = JSON.parse(fs.readFileSync(path.join(dir,'settings.json'))).compaction.modelOverrides?.['p/id']?.reserveTokens;
+      assert.equal(reserve, valid && w > native ? w - native : undefined);
+      console.log('window/auto/native/dsh/pi', w, auto, native, ratio, reserve);
+    }
+  } finally { fs.rmSync(dir, { recursive:true }); }
+  assert.equal(claude.claudeNativeCompactWindow('claude-sonnet-4-5[1m]'), 933000);
+  assert.equal(claude.claudeNativeCompactWindow('claude-sonnet-4-5'), null);
+  assert.equal(claude.claudeNativeCompactWindow(null), null);
+  const { DelegateFinish } = await import(source('delegate/finish'));
+  const { JobTable, newGen, resetRun, clearRun } = await import(source('delegate/job'));
+  const { RunAttempt } = await import(source('delegate/attempt'));
+  const { RunUpdates } = await import(source('delegate/updates'));
+  const { beginCompact, completeCompactAttempt } = await import(source('delegate/compact'));
+  const runner = { id:'fake', available:()=>true, compact:async()=>({ok:true}) };
+  const ctx = { backend:runner, cwd:root }, noop = ()=>{}, events = [];
+  const job = new JobTable(noop).create(ctx, 'tu','task','dlg_x',{name:'test'},()=>10,()=>null);
+  job.gen.activeRunner = runner;
+  job.state = 'running';
+  const item = { job, gen:job.gen, now:()=>10, options:{}, toolUseId:'tu', live:()=>true, emit:e=>events.push(...e), markRunning:noop };
+  const done = { runner, backendId:'fake', accountId:'a', sessionId:'s', effort:null };
+  const host = {ctx, cwd:root, changed:noop, draining:()=>false, closing:()=>false, longContextTokens:Infinity, warnTokens:Infinity,
+    routing:{checkUse:noop,checkResumeAccount:noop}, persistence:{getId:()=>({...done, backend:'fake'}),schedulePersist:noop}};
+  const updates = new RunUpdates(host);
+  let seq=0;
+  function run(phase) {
+    const tried = new RunAttempt(runner,'a','s'); job.cur = tried.ctl;
+    const cb = updates.callbacks({...item,compactPhase:phase, compactFiredThisItem:false},tried,noop,noop);
+    return (input,extra={})=>cb.onUsage({id:String(++seq),turn:0,input,create:0,read:0,rate:0,...extra},200000);
+  }
+  async function settle(ok, failures, after) {
+    const plan = beginCompact(item,done,host); await plan.pending;
+    assert(plan.finish({result:{ok, after}}));
+    assert(!plan.finish({error:Error('duplicate')}));
+    assert(!completeCompactAttempt(item, job.compactAttempt, {ok:false}));
+    assert.equal(job.compactFailures, failures); assert.equal(job.compactDisabled, failures===3);
+  }
+  function scenario() {
+    const j=new JobTable(noop).create(ctx,'tu','task','dlg_test',{name:'test'},()=>10,()=>null);
+    j.gen.activeRunner=runner; j.state='running';
+    const i={...item,job:j,gen:j.gen,emit:noop};
+    function start(phase) {
+      const a=new RunAttempt(runner,'a','s'); j.cur=a.ctl;
+      const cb=updates.callbacks({...i,gen:j.gen,compactPhase:phase,compactFiredThisItem:false},a,noop,noop);
+      const send=(input,turn,id,at,win=null)=>cb.onUsage({input,turn,id,at,read:0,create:0,rate:0},win);
+      send.context=(contextTokens,turn,id,win=null)=>cb.onUsage({input:0,turn,id,contextTokens,read:0,create:0,rate:0},win);
+      send.model=model=>cb.onModel({model}); return send;
+    }
+    return {j,start,finish:(after,ok=true)=>assert(completeCompactAttempt(i,++j.compactAttempt,{ok,after}))};
+  }
+  for(const id of [undefined,'']) {
+    const label=JSON.stringify(id)??'undefined';
+    for(const [name,turn,after,points] of [
+      ['fixed0',0,200000,[[0,200001],[0,230001]]],
+      ['skip',8,200000,[[10,230000]]],
+      ['advance',8,200000,[[9,195000],[10,225000]]],
+      ['failure',8,undefined,[[10,200000],[10,230000]]],
+      ['armed',8,1,[[10,210000]]],
+    ]) {
+      const {j,start,finish}=scenario(); start()(200000,turn,id); assert(j.cur.signal.aborted);
+      finish(after,name!=='failure'); const use=start('resume');
+      for(const [t,n] of points) { assert(!j.cur.signal.aborted); use(n,t,id); }
+      assert(j.cur.signal.aborted,name); console.log('F1',label,name,JSON.stringify(points),'trigger PASS');
+    }
+    {
+      const {j,start,finish}=scenario();
+      for(let k=0;k<4;k++){start()(200000,0,'zero'+k);assert(j.cur.signal.aborted);finish(1);}
+      start('resume')(200010,1,id);assert(j.cur.signal.aborted);console.log('F1',label,'4x0 -> 1:200010 PASS');
+    }
+    {
+      const {j,start,finish}=scenario(); start()(200000,8,id); assert(j.cur.signal.aborted);
+      const hand=start('handoff'); for(const n of [1,200000]) hand(n,9,id);
+      assert.equal(j.compactTurn,8);assert.equal(j.compactMinimum,undefined);finish(200000);
+      const use=start('resume'); for(const n of [1,200000]) {use(n,9,id);assert(j.compactAwaitDrop);assert.equal(j.compactMinimum,200000);assert.equal(j.compactTurn,8);assert(!j.cur.signal.aborted);}
+      hand(230000,10,id);use(230000,10,id);assert(j.cur.signal.aborted);
+      console.log('F2',label,'9:[1,200000] replay ignored; turn=8 min=200000 awaitDrop=true; stale handoff ignored PASS');
+    }
+    for(const t of [0,9]) {
+      const {j,start,finish}=scenario();start()(200000,t?8:0,id);assert(j.cur.signal.aborted);finish(t?200000:1);
+      const use=start('resume'),high=t?201000:200000;use(high,t,id);assert(!j.cur.signal.aborted);
+      assert.equal(j.compactAwaitDrop,!!t);use(1,t,id);assert(!j.compactAwaitDrop);assert.equal(j.compactMinimum,undefined);
+      use(high,t,id);assert(j.cur.signal.aborted);console.log('F3',label,t,high,'-> 1 ->',high,'PASS');
+    }
+  }
+  for (const id of [undefined,'']) for (const t of [0,8]) for (const mode of ['lower','newTurn','growth','saturated','failure']) {
+    const {j,start,finish}=scenario(); start()(200000,t,id); assert(j.cur.signal.aborted); finish(195000);
+    const first=start('resume'); first(100000,t,id); first(120000,t,id);
+    if(mode==='saturated') for(let k=1;k<=900;k++) first(120000+k,t,id);
+    first(200000,t,id); assert(j.cur.signal.aborted); finish(195000,mode!=='failure');
+    const next=start('resume'); if(mode==='failure') next(195000,t,id);
+    for (const n of [100000,120000,100000,...(mode==='saturated'?[120899,120900]:[]),224999]) {
+      next(n,t,id); assert(j.compactAwaitDrop); assert.equal(j.compactMinimum,195000); assert(!j.cur.signal.aborted);
+    }
+    if(mode==='growth') next(225000,t,id);
+    else {
+      const turn=mode==='newTurn'?t+1:t;
+      next(mode==='newTurn'?100000:99999,turn,id); assert(!j.compactAwaitDrop); next(200000,turn,id);
+    }
+    assert(j.cur.signal.aborted); assert(j.compactAnonymous.get(t).points.size<=512);
+    finish(195000); const again=start('resume'); again(100000,t,id); again(120000,t,id); assert(j.compactAwaitDrop);
+  }
+  {
+    const {j,start,finish}=scenario(); const send=start();
+    for(let t=0;t<700;t++)send(100000,t,'');
+    assert.equal(j.compactAnonymous.size,512);send(200000,699,'');finish(195000);
+    const next=start('resume');next(100000,0,'');assert(j.compactAwaitDrop);next(100000,700,'');assert(!j.compactAwaitDrop);
+  }
+  console.log('F5 multi-low replay: 20 cases + turn cap PASS');
+  for(const n of [NaN,-1,0,0.5,2**53,Infinity,undefined]) for(const id of ['invalid','',undefined]) {
+    const {j,start,finish}=scenario(); start()(200000,9,'trigger'); finish(195000);
+    const use=start('resume'), epoch=j.compactTurnEpoch;
+    use.context(n,99,id,64000);
+    assert.equal(j.compactTurnEpoch,epoch); assert.equal(j.compactTurn,9); assert.equal(j.compactSeen.size,1);
+    assert.equal(j.compactAnonymous.size,0); assert.equal(j.compactMinimum,195000); assert(j.compactAwaitDrop);
+    use(100000,1,id); assert(!j.compactAwaitDrop); assert(!j.cur.signal.aborted); use(195000,1,'high'); assert(j.cur.signal.aborted);
+  }
+  for(const mode of ['invalidTokens','replay','fresh']) {
+    const {j,start}=scenario();const use=start();use(1,1,'win',undefined,64000);
+    if(mode==='invalidTokens')use.context(0.5,99,'bad',0);else use(2,1,mode==='fresh'?'new':'win',undefined,0);
+    use(40000,1,'trigger');assert.equal(j.cur.signal.aborted,mode!=='fresh');
+  }
+  console.log('v7 F1 invalid watermark x21, fresh-only invalid window x3 PASS');
+  for(const id of [undefined,'']) for(const replay of [100000,200000]) {
+    const {j,start,finish}=scenario();start()(200000,9,id);finish(200000);
+    const first=start('resume');first(100000,9,id);assert(!j.compactAwaitDrop);
+    first(120000,9,id);first(100000,9,id);assert.equal(j.compactRearmed.last,120000);first(120000,9,id);assert.equal(j.compactRearmed.last,120000);
+    const epoch=j.compactTurnEpoch, next=start('resume');next(replay,9,id);assert.equal(j.compactTurnEpoch,epoch);assert(!j.cur.signal.aborted);
+    next(195000,1,id);assert(j.cur.signal.aborted);
+  }
+  for(const id of [undefined,'']) {
+    const {j,start,finish}=scenario();start()(200000,9,id);finish(200000);start('resume')(100000,9,id);
+    const next=start('resume');next(100000,9,id);next(195000,1,id);assert(j.cur.signal.aborted);
+  }
+  console.log('v7 F2 epoch-bound strict growth + exact 9 -> 1 replay PASS');
+  const fin=new DelegateFinish({}, {...host,routing:{...host.routing,releaseAfterGrace:noop},now:()=>10,orphans:{prepare:noop},drainControl:{settled:noop}});
+  for(const state of ['done','error','stopped','paused','reset']) {
+    const {j,start,finish}=scenario();const old=start();old(100000,9,'record');old(200000,9,'');start('handoff')(1,9,'');finish(195000);
+    function retained(){assert(j.compactSeen.size && j.compactHandoff.size && j.compactAnonymous.size);assert(j.compactAwaitDrop);assert.equal(j.compactMinimum,195000);}
+    function cleared(){assert.equal(j.compactSeen.size+j.compactHandoff.size+j.compactAnonymous.size,0);assert(!j.compactAwaitDrop);assert.equal(j.compactMinimum,undefined);assert.equal(j.compactBoundary,undefined);assert.equal(j.compactRearmed,undefined);assert.equal(j.compactFailures,0);assert(!j.compactDisabled);}
+    retained();const same=start('resume');same(200000,9,'');retained();assert(!j.cur.signal.aborted);
+    if(state==='paused'){j.state='paused';clearRun(j);retained();}
+    else if(state!=='reset'){fin.endGen(j,j.gen,{state,response:'ok',conv:null});cleared();}
+    resetRun(j,newGen(),ctx,()=>11,{background:false,fromRestart:state==='paused'});j.gen.activeRunner=runner;
+    if(state==='paused'){retained();continue;}
+    cleared();const use=start();same(100000,99,'late');use(200000,9,'');assert(j.cur.signal.aborted);
+  }
+  console.log('v7 F3 DelegateFinish.endGen done/error/stopped, new gen, pause/restart, reset PASS');
+  const doc=fs.readFileSync(abs('docs/hello/delegate/compact.md'),'utf8');
+  for(const term of ['dshNativeCompactRatios(dshEffectiveContextWindow({ baseUrl }))','DSH_DEFAULT_CONTEXT_WINDOW','Math.floor(win * 0.9)','resolveContextWindow({ model }).tokens']) {
+    assert(doc.includes(term));assert(fs.readFileSync(abs('server/src/engine/adapters/'+(term.startsWith('dsh')||term.startsWith('DSH')?'dsh/profile':'codex/driver')+'.ts'),'utf8').includes(term));
+  }
+  assert(!doc.includes('按 `nativeCompactTokens(window)` 下发'));
+  console.log('F4 DSH effective window / Codex floor(win*0.9) source+docs PASS');
+  for(const id of [undefined,'']) for(const proof of ['turn','at']) {
+    const {j,start,finish}=scenario(); const before=start(); before(1,2,id); before(190000,2,id); assert(j.cur.signal.aborted);
+    start('handoff')(1,99,'handoff'); assert.equal(j.compactTurn,2); assert(j.compactSeen.has('handoff'));
+    finish(); const use=start('resume'); before(1,4,id,11);
+    for(const at of [undefined,9,10,10.5,Infinity,2**53]) use(1,2,id,at);
+    assert(j.compactAwaitDrop); assert.equal(j.compactMinimum,undefined);
+    const turn=proof==='turn'?3:2, at=proof==='turn'?undefined:11;
+    use(1,turn,id,at); assert(!j.compactAwaitDrop); use(190000,turn,id,at); assert(j.cur.signal.aborted);
+    assert.equal(j.compactSeen.size,1);
+    finish(); const again=start('resume'); again(200000,4,id); again(229999,4,id); assert(!j.cur.signal.aborted);
+    again(230000,4,id); assert(j.cur.signal.aborted);
+  }
+  {
+    const {j,start,finish}=scenario(); start()(190000,80,'high'); finish();
+    start('handoff')(1,99,'handoff'); assert.equal(j.compactTurn,80); assert(j.compactAwaitDrop);
+    const resume=start('resume'); resume(1,3,'low'); assert(!j.compactAwaitDrop); assert.equal(j.compactTurn,3);
+    resume(190000,2,'old'); assert(!j.cur.signal.aborted);
+  }
+  for(const id of [undefined,'']) {
+    const {j,start,finish}=scenario(); start()(200000,8,'first'); assert(j.cur.signal.aborted); finish(200000);
+    const old=start('resume'); old(195000,9,id); old(225000,9,id); assert(j.cur.signal.aborted); finish(200000);
+    const reset=start('resume'); reset(195000,1,'low'); reset(225000,1,'high'); assert(j.cur.signal.aborted); finish(200000);
+    assert.equal(j.compactBoundary,10); assert.equal(j.compactTurn,1); assert.equal(j.compactTurnEpoch,3);
+    const live=start('resume');
+    for(const send of [old,reset,live]) { send(195000,9,id); send(225000,9,id); }
+    assert(!j.cur.signal.aborted); assert.equal(j.compactMinimum,200000); assert(j.compactAwaitDrop);
+    live(195000,2,id); live(225000,2,id); assert(j.cur.signal.aborted);
+    console.log('8 -> 9 -> reset 1 -> replay 9 fired=false; real 2 fired=true');
+  }
+  {
+    const {j,start,finish}=scenario(); start()(200000,8,'first'); start('handoff')(1,99,'h'); finish(200000);
+    start('resume')(1,99,'h'); assert(j.compactAwaitDrop); assert.equal(j.compactMinimum,200000); assert.equal(j.compactTurn,8);
+    console.log('handoff h replay awaitDrop=true minimum=200000');
+  }
+  for(const mode of ['retain','switch','roundtrip','invalid','attempt']) {
+    const {j,start}=scenario(); let send=start(); send.model('a'); send(1,1,'one',undefined,64000);
+    if(mode==='roundtrip') { send.model('b'); send.model('a'); }
+    if(mode==='retain') send.model('a'); if(mode==='switch') send.model('b'); if(mode==='attempt') send=start();
+    send(40000,2,'two',undefined,mode==='invalid'?0:null); assert.equal(j.cur.signal.aborted,mode==='retain');
+  }
+  console.log('A(64k) -> B -> A(40k) fired=false');
+  console.log('anonymous replay, turn/time proofs, retry, handoff 99, controller reset, model windows: PASS');
+  const initial=run(); initial(0,{id:'before',contextTokens:1}); initial(175423,{id:'before-input'}); assert(!job.cur.signal.aborted); initial(175424); assert(job.cur.signal.aborted);
+  await settle(true,0); run('handoff')(1); const use=run('resume'); use(200000); use(180000);
+  initial(1); for(const n of [0,-1,NaN,1.25])use(n);
+  use(0,{id:'context',contextTokens:185000}); use(0,{id:'context',contextTokens:1}); use(NaN,{read:1});
+  for(const extra of [{id:'before-input'},{at:9},{allocated:true},{replay:true}]) use(1,extra);
+  assert.equal(job.compactMinimum,180000); use(209999); assert(!job.cur.signal.aborted); use(210000); assert(job.cur.signal.aborted);
+  await settle(false,1); const retry=run(); retry(200000); retry(200000); assert(!job.cur.signal.aborted);
+  const next=run('resume');
+  const ctxOnly=(id,contextTokens,turn=2)=>next(0,{id,contextTokens,turn});
+  for(let i=0;i<140;i++)ctxOnly('new-'+i,200000);
+  retry(0,{id:'late',turn:3,contextTokens:1});
+  ctxOnly('stale-turn',1,1); ctxOnly('before',1);
+  assert.equal(job.compactAwaitDrop,true); assert.equal(job.compactMinimum,200000);
+  ctxOnly('high-again',200000); assert(!job.cur.signal.aborted);
+  ctxOnly('fresh-low',175423); assert.equal(job.compactAwaitDrop,false); assert.equal(job.compactMinimum,undefined);
+  ctxOnly('armed',175424); assert(job.cur.signal.aborted);
+  console.log('140 context-only points, no-at replay, old attempt/turn, new low rearm: PASS');
+  await settle(false,2); await settle(true,0,180000); assert.equal(job.compactMinimum,180000);
+  assert(!completeCompactAttempt(item,2,{ok:false})); assert.equal(job.compactFailures,0);
+  for(const n of [1,2,3])await settle(false,n);
+  run()(500000,{turn:3}); assert(!job.cur.signal.aborted);
+  const warnings=events.filter(e=>e.subtype==='cosyee_delegate_warn'); assert.equal(warnings.length,1); assert.match(warnings[0].message,/连续失败 3 次/);
+  console.log('Claude, usage, min+30000, replay, drop, duplicate, 2/reset/3, one warning: PASS');
+}
+(async()=>{await check();typecheck();await architecture()})().catch(e=>{console.error(e); process.exitCode=1});

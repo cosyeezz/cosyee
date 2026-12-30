@@ -1,0 +1,1836 @@
+diff --git a/docs/hello/accounts/engine.md b/docs/hello/accounts/engine.md
+index 2cc7e9720b392fdf0fb62723b2fa6e6f5af6f593..12a2bc21be4b7f2904e40f73292e6a60dbe30a5f 100644
+--- a/docs/hello/accounts/engine.md
++++ b/docs/hello/accounts/engine.md
+@@ -27,7 +27,7 @@ paths:
+ 
+ 以下路径相对 server/src，前端从仓库根目录起算。
+ 
+-- Agy、Pi 主会话各用本引擎的账号池。`server.ts` 的 `engineAccount` 仅在未指定 id 时取 `activeId()`，指定后须由 `accountFor` 解析到同一账号。摘要由 `accountMissingOf` 在缺少绑定账号 id 或无法解析时标记 `accountMissing`。引擎和账号一起存入 [SessionEngines](../engine/binding.md)。
++- Agy、Pi 主会话各用本引擎的账号池。`server.ts` 的 `engineAccount` 仅在未指定 id 时取 `activeId()`，指定后须由 `accountFor` 解析到同一账号。[SessionStore](../engine/binding.md) 保存引擎和账号绑定。目录摘要 `summaryAccounts` 不调用运行选号：独立目录缺账号时返回空并标记 `accountMissing`，账号已删除则保留原 id 并标记缺失。Kiro CLI 虽与 Claude 共享账号族，也不能借用 Claude 活动账号。
+ - `GET /api/engines` 支持 `account` 和 `refresh=1`。指定一个 `engine` 时 `Manager.engineList(account, refresh, engine)` 只加载该引擎，重复或非法值返回 400。旧 URL 省略 `engine` 仍返回 Claude、Agy、Codex、Pi 四项。主界面非 Claude 模型菜单展开时按目标加载，复用引擎、账号和 `modelKey` 匹配的缓存。新会话发送前还没有模型表时先加载，等用户确认后再发。`server.ts` 的 `agyModels`（`server.ts:1226`）经新引擎 `engineModels('agy', ...)`（虚拟机账号走 `vmAgyModels`）获取完整模型 id，思考强度另选四档。Pi 与 Agy 的账号和模型表不混用。
+ - `piModels` 用账号 provider 拼接模型值，保留模型顺序与动态 efforts（off→none），透传 defaultEffort、effortDescriptions、unsupportedEfforts；不支持可选档位时不补四档。模型探测由 `engine/adapters/pi/probe.ts` 与 `GenericDelegateBackend` 执行，解析不到模型即抛错，只缓存非空目录。
+ - Pi 模型范围管理、主会话（含全部引擎）和委派的 Pi 强刷只接受无 Agent 令牌的界面会话。模型管理与能力同步在异步返回后、重读账号前复核账号根和目录真实路径；凭据、模型、能力快照和备份拒绝符号链接及多硬链接。强刷 RPC 另在创建 sessions 前、能力同步和模型/档位请求返回后检查 sessions、settings.json 和账号目录，再读能力或写压缩配置。此检查不代表旧账号所有读写入口都已加固。
+diff --git a/docs/hello/accounts/index.md b/docs/hello/accounts/index.md
+index cdf3e75725eed212374337c449335f77a3b89bd0..e613d2a308ce876607665c81284140cc1b698551 100644
+--- a/docs/hello/accounts/index.md
++++ b/docs/hello/accounts/index.md
+@@ -1,5 +1,5 @@
+-- 可信界面与新会话默认账号、换号绑定写入方、受理与准备时账号代次、开轮前排空与中断续接 → session-switch.md
+-- 引擎/草稿默认值/强度/Pi 自定义接口客体验证、按位置管理模型与停机保留、强刷门禁 → engine.md
++- 可信界面与新会话默认账号、换号绑定写入方、accountMissing 未绑定账号与单账号仅切换、受理与准备时账号代次、开轮前排空与中断续接 → session-switch.md
++- 引擎/目录摘要 accountMissing 与独立账号/草稿默认值/强度/Pi 自定义接口客体验证、按位置管理模型与停机保留、强刷门禁 → engine.md
+ - 额度圆环、轮末刷新、压缩快照与旧绑定、切回与续跑失败暂扣/本机轮末通知、额度未知、无百分比拒绝、迟到事件与周期容差、完整采集推荐期限、无采样绑定、退出、原址凭据改写与停止建议复核、隔离绑定并发核验与批次获选复核、停止记录异步补发与自动切换前复核、Claude 公开身份缓存与轮末补采、按会话引擎筛选换号建议与 Pi 提供方/Claude 与 Codex 绑定后恢复探测、共享补采与独立取消/虚拟机额度共用 20 秒与跨进程取消、Agy 与 Codex 驱动无额度缓存/Codex 分位置采集、完整回读、局部推送与失败退避、停机保留/DeepSeek 钱包凭据核对与 CodeBuddy 侧栏免本机安装/CodeBuddy 模型回填与积分独立采集、签到每日基线与旧文件、客体余额、测试连接、探测与签到、换位置或换代后的签到复核、本机网关限制 → quota.md
+ - 协调器交接入口与计划卡核验、绑定和会话间受理、跨机来源与自动置顶通知/模型强度默认值/暂扣与叠加原因/纪要复制与回退/安全点/到点自动换号与目标引擎默认配置、异步后占用复核与保留排期/整理轮末条正文提取、写库失败解扣与残留整理接管、程序新建与断电恢复、受理后补来源与缺失配置、最终确认事务复核与空原件保留说明、目标隔离与双损坏限制、缺目录补确认、登记失败重试与按插入顺序取最近交接结果、冷恢复与重试终态广播、知道了清错与历史补确认隔离、未读落盘后异步记提醒且不推进版本、阶段保护、作废清正文与永久删除、登记和确认落盘后通知、未受理不续投、中断提示清除与复用说明 → handoff.md
+ - MCP → mcp-sync.md
+diff --git a/docs/hello/accounts/session-switch.md b/docs/hello/accounts/session-switch.md
+index d10cd7156d8aea4f5f4a729819c1628ef51d08d3..f8057a6ffe4303d2899ec4f03a1150ef5059c0db 100644
+--- a/docs/hello/accounts/session-switch.md
++++ b/docs/hello/accounts/session-switch.md
+@@ -51,7 +51,7 @@ paths:
+ - stop 记录：`retryCancel` 重建 `StopInfo` 时保留 `suggest / account / resetsAt`，换号弹框仍能默认选中建议账号。
+ - 已删接口 / 类型：`/api/accounts/switch`、`/api/accounts/mode`、`/api/accounts/auto-switch`、`/api/accounts/force-switch`、`/api/sessions/:id/account/unpin`；shared 的 `AccountMode`、`AccountList.mode / autoSwitch`、`SessionSummary.accountPin`、`accountSwitching.mode`；switchLog 与 by-account 的 switch 不再带 `mode` / `auto`。
+ - 侧栏规则：顶层、置顶和嵌套行按各自的 `engine ?? config?.engine ?? 'claude'` 查账号。该引擎未停用账号至少两个，或会话 `accountMissing` 且至少还有一个未停用账号时，显示账号副标题和「切换账号」。正常单账号会话隐藏两者，仍可交接，悬浮卡仍显示账号名。列表未就绪或加载失败时暂不显示行账号和相关菜单。
+-- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark；会话 `accountMissing` 时即使单账号也显示）、会话行菜单「切换账号」（直接开框，无子面板；显示条件见侧栏规则）。打开 `accountMissing` 会话时 `useSessionAccount` 每次打开最多自动弹一次 `SwitchAccountDialog`（`from` 为原 id，显示「已移除的账号」）；用户关闭不选时，`Composer` `beforeSend` 在清空输入框前拦下发送并再次弹出该对话框，选完账号绑定后恢复正常。[额度提示条](handoff.md)的「切换账号执行」用 `StopInfo.suggest` 显示建议并预选账号。「压缩后继续执行」在卡内选其它账号的模型，临时换号期间隐藏普通换号提示条和强制切换按钮。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。顶部「{fromCaption，默认当前会话} {账号} → {目标}」。账号行用 `AccountAvailRow`（`accountAvail.ts`）：任一额度窗口用尽即「已用尽 · {最晚重置时间}恢复」（如 5h 余 100% 但本周用尽），瓶颈窗口余 <20% 为「偏低」，否则「可用 · 余 N%」，下一行各窗口剩余迷你条；`recommendAccount` 给非当前、可用、瓶颈剩余最多的账号标「推荐」。额度取[共享快照](account-snapshot.md)，按本地时钟更新倒计时，已过重置点的窗口不参与推荐。初开和切账号都不探测登录、额度或模型。展开模型下拉才经 `onNeedModels` 按目标加载，可复用缓存和合法默认值，旧弹框、旧身份的回包不能覆盖新选择。非 Claude 模型表尚未加载时可只改绑账号，不带原账号的模型和强度。已确认模型表为空时不能提交。模型 / 思考程度用项目 `Select`（Radix，弹层挂 body，对话框是 kit `Dialog`，Esc 忽略 `defaultPrevented`）。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
++- 前端入口统一用 `SwitchAccountDialog`：标题栏账号常显按钮（`SessionHeader` AccountMark；会话 `accountMissing` 时即使单账号也显示）、会话行菜单「切换账号」（直接开框，无子面板；显示条件见侧栏规则）。打开 `accountMissing` 会话时 `useSessionAccount` 每次打开最多自动弹一次 `SwitchAccountDialog`（有原 id 时保留它，移除后显示「已移除的账号」；缺绑定且标记 `accountMissing` 时 `from` 为空，标题和原账号均显示「未绑定账号」，唯一可用的活动账号也可点「仅切换」。没有缺失标记的 Claude 会话仍可跟随默认账号）；用户关闭不选时，`Composer` `beforeSend` 在清空输入框前拦下发送并再次弹出该对话框，选完账号绑定后恢复正常。[额度提示条](handoff.md)的「切换账号执行」用 `StopInfo.suggest` 显示建议并预选账号。「压缩后继续执行」在卡内选其它账号的模型，临时换号期间隐藏普通换号提示条和强制切换按钮。会话模式下列表首项是当前账号（标「当前」），下方选模型 / 思考程度（默认 `memory[账号]` → `defaults` → 首项），按钮 [取消][仅切换][立即执行]：仅切换 = 不带 run；立即执行只在 `stopped`（有 stop 记录且没在执行）时出现，`run:true`；当前账号且模型未改时仅切换置灰。顶部「{fromCaption，默认当前会话} {账号} → {目标}」。账号行用 `AccountAvailRow`（`accountAvail.ts`）：任一额度窗口用尽即「已用尽 · {最晚重置时间}恢复」（如 5h 余 100% 但本周用尽），瓶颈窗口余 <20% 为「偏低」，否则「可用 · 余 N%」，下一行各窗口剩余迷你条；`recommendAccount` 给非当前、可用、瓶颈剩余最多的账号标「推荐」。额度取[共享快照](account-snapshot.md)，按本地时钟更新倒计时，已过重置点的窗口不参与推荐。初开和切账号都不探测登录、额度或模型。展开模型下拉才经 `onNeedModels` 按目标加载，可复用缓存和合法默认值，旧弹框、旧身份的回包不能覆盖新选择。非 Claude 模型表尚未加载时可只改绑账号，不带原账号的模型和强度。已确认模型表为空时不能提交。模型 / 思考程度用项目 `Select`（Radix，弹层挂 body，对话框是 kit `Dialog`，Esc 忽略 `defaultPrevented`）。计划审批卡与新会话底栏 `DraftAccountPicker` 用 `pickOnly`（只选账号）；底栏仍由 `useDraftModelMemory` 按账号恢复模型 / 强度（`accountConfigs`、`lastDraftAccount`）。账户菜单不再提供换号、模式与自动换号开关。
+ 
+ ## 踩坑
+ 
+diff --git a/docs/hello/engine/binding.md b/docs/hello/engine/binding.md
+index 4b8edb0908eff97d8b57248602e7bbbc2faf94d3..caf99ddce93b63a17a463f44af8310608b26af7d 100644
+--- a/docs/hello/engine/binding.md
++++ b/docs/hello/engine/binding.md
+@@ -10,6 +10,7 @@ paths:
+   - server/src/session/coordinator/handoffStore.ts
+   - server/src/session/store.ts
+   - server/src/session/store.test.ts
++  - server/src/session/summaryAccounts.ts
+   - server/src/server.ts
+   - server/src/engine/validate.ts
+   - server/src/claude/manager.ts
+@@ -42,6 +43,9 @@ paths:
+ - 正常服务把 [DualApplication](local-dual.md) 传给 Manager。Claude 仍经 `createRunner` 做账号准备，Claude 和 Codex 在 `buildRunner` 中创建新版会话外观，复用原 hooks 和账号租约。`onNativeId` 经 `SessionStore.bind` 更新绑定，Agy 保存原生 sessionId，Codex 保存 thread.id，Pi 保存会话文件路径，初始指向数据目录的 `pi-sessions/<id>.jsonl`。
+ - [额度压缩](../accounts/quota.md)按快照恢复原来的 accountId，包括原本省略的情况。反向迁移成功时保留最新 nativeId。Agy 复制会话数据库，Codex 复制 rollout，Pi 沿用会话文件。
+ 
++- 目录摘要 `summaryAccounts` 只在 `directory: 'bound'` 且没有显式账号时查询 Claude 当前身份。其他已登记引擎缺号返回 `null` 并标记缺失，删号保留原 id；未知引擎不猜账号。网页遇到 `accountMissing` 且无账号时显示「未绑定账号」，活动账号只能作为[换号目标](../accounts/session-switch.md)。
++- 换号断电重启时，`Manager.recoverOperations` 按引擎库实际账号与意图的来源、目标比对，按适配器目录恢复正式绑定，保留原生编号。Agy 不属于 `isAcpEngine`，不能用 ACP 名单筛选恢复对象。仅命中目标才补目标配置；第三个账号不覆盖，绑定失败保留意图。`finishSwitchIntent` 等待落盘后还要核对引擎库账号、意图阶段和原 `from/target`，且没有活跃换号操作才能结清；即使重选同一目标，旧回执也不能删除新操作的意图。
++
+ ## 踩坑
+ 
+ - 草稿退回、改绑和删除都查任意回合，包括已结束回合；不能用仅查未结束回合的 firstTurn 判断是否有历史。查库失败保留原绑定，旧实例尚未退出时拒绝改绑，退出后才在事务中复查回合及待发消息再清理。退回标记仅在内存中，重启后不据此放开已有绑定。
+diff --git a/docs/hello/engine/index.md b/docs/hello/engine/index.md
+index 708209f963f2cfa97d9d611845fbe7b8e67c1c8a..4abd58666a810ac71c45e1563074bba955cf654b 100644
+--- a/docs/hello/engine/index.md
++++ b/docs/hello/engine/index.md
+@@ -1,5 +1,5 @@
+ - 主会话引擎接入、引擎名单、MainEngine、EngineCaps、kit、原生目录与工具过滤、Agy 路径、TodoWrite、MCP 命名、并行工具补参、命令/续读摘要与历史 → kit.md
+-- 引擎绑定、同号换引擎预检与消息携带、交接记录与恢复裁定（待接线）：等用户、等信箱或补确认、草稿改绑与已结束回合保护、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
++- 引擎绑定、summaryAccounts 目录摘要缺号、Agy 换号断电恢复与迟到回执的意图核对、同号换引擎预检与消息携带、交接记录与恢复裁定（待接线）：等用户、等信箱或补确认、草稿改绑与已结束回合保护、nativeId、未知引擎配置旁路、session-engines.json、配置校验与恢复 → binding.md
+ - Agy 四档强度、ACP、工具管理与封禁、hook fail-closed、模型未就绪重试、计划权限与压缩、engine-v2 自定义 Agent 白名单、自动压缩观测、回退检测、elicitation 映射 → agy.md
+ - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
+ - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
+@@ -8,7 +8,7 @@
+ - Windows 私有命名管道 → private-pipe.md
+ - 网络出口、登录浏览器身份、Codex 虚拟机出口与授权回传、DeepSeek 登录端口 1455 与占用提示、directOnly、Namespace 绑定、拓扑预览与应用、只读降级与残留绑定、解绑排空、订阅节点、虚拟机停机确认（会话数未知）与空闲策略、后台沙箱 vmFetch、VmPolicyForm、kiro.rs 手动启停 → topology.md
+ - 虚拟机技能接口授权与回环、外部 MCP 可达性诊断、虚拟机命令行安装、DeepSeek dshGuest 与主会话沙箱资源、CodeBuddy 客体安装描述与多挂载隔离根、accountVmIO 统一后台 vmFetch 与 vmProbe、旧版更新与回退、MAIN_ENGINES.vm、supportsVm、Codex、CodeBuddy 与 Pi 跨位置委派、Pi 原生会话头、客体分支来源与隔离出口（开发副本） → vm-delegates.md
+-- 开轮批次与已消费插话的编号边界、禁止插话分叉与回退、合并组跨插话的分支边界、旧混合轮还原、插话投影与轮末损坏隔离、轮末归属合并、waitForTurn 等结果、冷开尾轮校验与用量恢复、回退纠正快照、协调器四类外部入口与异步后重放核对、信箱唯一投递关口、配置逐字段回执、恢复接管前的占用、重试投递前复核、进程替换等待防空转、回退意图与旧消息编号名单、换号强制排空归属与复验失败清理、跨账号即时等待通知与同账号绑定不显示等待、同账号换号唤醒、轮末事件尾部保留、压缩窗口与设置回读、模型别名、同毫秒配置与受理顺序、Claude 控制请求和超强模式 ultracode、主会话监控与暂停、多重占用与单改配置准入、原生压缩期间的插话与清除进度唤醒换号、换号终态与配置回滚、换号加载、排空许可与断电恢复绑定和模型、七引擎委派、Pi 取消与续接关闭、模型探测正常关闭与父进程先退时的整树清理、分支续接来源身份、历史投影、压缩重启与 Agy 轮换核对、宿主工具与旧卡重启答复、信箱暂扣与立即发送、断电补绑定、委派通知受理与实例复验、持久计划暂停与压缩门禁、隔离交接收尾、重启卡片与整理轮重验、旧 replies 表、Windows 试用环境过滤、纪要消费、只读订阅与一次性冷恢复许可、空队列待接管流程扣、交接受理证据、持久字段与回执校验、未决组缺零号扫描、位置和投递类型、来源及插话回合校验、关闭后分支恢复保护、旧发送和信箱原件全配置字段校验、迁移回滚与会话隔离、环境故障同宿主重试防重复接管与后台失败提示、普通压缩查历史模型前后复核、独立待办首次执行复核、双扣退避、取消与迟到收尾核对绑定代次和完整记录、延期续接许可按尝试结清、带回写失败沿用本次落盘原件、准入退避与空压缩轮断电唤醒、无会话行首条恢复、重启与环境双扣、结清后由宿主决定续投、旧队列与中断续接顺序、首条工具配置、绑定冲突原件重发、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用选号与命令行位置检查、合成虚拟机夹具、实际模型与代次缓存、自动化归属与通知、负责人启动待命与原信核对 → local-dual.md
++- 适配器目录与身份准入、afterRun 轮后刷新、开轮批次与已消费插话的编号边界、禁止插话分叉与回退、合并组跨插话的分支边界、旧混合轮还原、插话投影与轮末损坏隔离、轮末归属合并、waitForTurn 等结果、冷开尾轮校验与用量恢复、回退纠正快照、协调器四类外部入口与异步后重放核对、信箱唯一投递关口、配置逐字段回执、恢复接管前的占用、重试投递前复核、进程替换等待防空转、回退意图与旧消息编号名单、换号强制排空归属与复验失败清理、跨账号即时等待通知与同账号绑定不显示等待、同账号换号唤醒、轮末事件尾部保留、压缩窗口与设置回读、模型别名、同毫秒配置与受理顺序、Claude 控制请求和超强模式 ultracode、主会话监控与暂停、多重占用与单改配置准入、原生压缩期间的插话与清除进度唤醒换号、换号终态与配置回滚、换号加载、排空许可与断电恢复绑定和模型、七引擎委派、Pi 取消与续接关闭、模型探测正常关闭与父进程先退时的整树清理、分支续接来源身份、历史投影、压缩重启与 Agy 轮换核对、宿主工具与旧卡重启答复、信箱暂扣与立即发送、断电补绑定、委派通知受理与实例复验、持久计划暂停与压缩门禁、隔离交接收尾、重启卡片与整理轮重验、旧 replies 表、Windows 试用环境过滤、纪要消费、只读订阅与一次性冷恢复许可、空队列待接管流程扣、交接受理证据、持久字段与回执校验、未决组缺零号扫描、位置和投递类型、来源及插话回合校验、关闭后分支恢复保护、旧发送和信箱原件全配置字段校验、迁移回滚与会话隔离、环境故障同宿主重试防重复接管与后台失败提示、普通压缩查历史模型前后复核、独立待办首次执行复核、双扣退避、取消与迟到收尾核对绑定代次和完整记录、延期续接许可按尝试结清、带回写失败沿用本次落盘原件、准入退避与空压缩轮断电唤醒、无会话行首条恢复、重启与环境双扣、结清后由宿主决定续投、旧队列与中断续接顺序、首条工具配置、绑定冲突原件重发、引擎 HTTP、功能开关、账号占用与进程退出、一次性调用选号与命令行位置检查、合成虚拟机夹具、实际模型与代次缓存、自动化归属与通知、负责人启动待命与原信核对 → local-dual.md
+ - 能力目录、回退与分叉、注册通道、启动技能、隔离关键词、四态、搜索与授权 → capabilities.md
+ - Skill 加载、同步与项目移除 → skills.md
+ - Usage 计量、Pi 用量去重、旧账后台自动迁入、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
+diff --git a/docs/hello/engine/local-dual.md b/docs/hello/engine/local-dual.md
+index 11ac0a5e4f69a590ce6109449f3cbc2adf19cc29..a693cc8adf0cf802dc17aa75d680e2a99a78bbe9 100644
+--- a/docs/hello/engine/local-dual.md
++++ b/docs/hello/engine/local-dual.md
+@@ -56,6 +56,7 @@ paths:
+ - 主会话支持 Claude、Codex、Pi、Agy。`assemble.ts` 直接注册四个新增适配器；`bindLocalDelegates.ts` 按本机后端表替换七家委派，账号刷新失败不退回旧池。CodeBuddy、DSH、Kiro CLI 不新增主会话。Kiro 本机端点每次按账号取，不能把隔离位置的账号回落到本机。
+ - 全局通知 `createGlobalNotifier` 只订阅注册中心，不接收适配器列表，不重复订阅账号变化。假引擎的模式映射仅由 `engine/testing/specFixture.ts` 在测试侧安装，生产没有假引擎登记入口。
+ - 会话属性统一由 `engine/spec.ts` 的 `buildSessionSpec` 按七引擎四模式映射为 `SessionSpec`，由 `Session` 持有快照随配置/换号/父身份更新；运行层、资源层、`usageLedger.ts` 与七引擎适配器均只读 `SessionSpec`（`DriverStart.spec` 必填，已去掉 `kind`/`unattended`/`ephemeral`），不再按 `kind` 判断主会话或子代理（仅 `claude/history.ts` 保留旧持久化历史目录回退）。认领与 SQLite 恢复均透传 `ephemeral`/`unattended`/`resources`，确保恢复前后属性一致。
++- `adapters/declarations.ts` 分别登记本机默认身份、Kiro 身份要求、委派模型缓存和账号目录，不能从共享账号族推断。`host.accountCapabilities` 要求 Pi 校验账号绑定与代次；`syncOnAccountIdle` 只在 Claude 进程退出时同步。`host.afterRun` 按实际账号刷新 Agy 额度、DeepSeek 余额和 Kiro 余额（Claude 先判 Kiro 身份）。
+ - `adapters/declarations.ts` 的 `host` 声明委派取消、看门狗初始路径和压缩时限。共享池只查活租约，不回放缓存。首包默认 120 秒，Claude 从进度档 10 分钟开始，Pi 无输出 15 分钟；有工具运行改为 30 分钟，待答与压缩暂停。委派压缩另计 Claude 10 分钟、其余 5 分钟，不据此推断主会话压缩重启。
+ - Pi 模型探测只有完整取得列表且 RPC 均正常时才先关闭标准输入，150 毫秒内无信号、退出码为零才算自然退出。启动失败、通信中断、取消或可选思考档位查询失败（即使元数据可补全）都直接停树。Windows 从启动时用 Job 托管，父进程先退也回收独立子进程；POSIX 在根退出时清理原进程组，不覆盖另建会话的后代。取消续接计时包含 `ctx.spawn()`，只扣除其返回至假 CLI 首行的时间。
+ - 委派取消先释放忙碌状态，不代表消息已撤回；续接等旧绑定关闭与只读还原，停服限时等待迟到绑定。`openSignal` 的异步上下文在 `LocalEngine.open` 第一行同步读出后立即 `withoutOpenSignal` 退出，内部等账号闸门和探测模型改由显式传参，避免懒建的虚拟机连接或探测池进程继承已取消信号；定时任务 `fitEffort` 另显式传信号；同驱动同账号最后一个等待者取消才中止探测（Codex 探测进程启动后取消不中止本次查询，查完回池最多留 10 分钟），不把信号绑到会话进程。Pi 在宿主显式传 `fastCancel: true` 关闭时等 500ms 的 `abort` 应答；超时先结束输入、断开工具管道并等退出，再由原关闭流程兜底（已移除 `piCancelClose` 异步上下文）。Codex 按 `spec.launch.fastCancel` 经 `abortCodexDelegate` 急停：无回合号时等 500ms 宽限期，期内拿到照常 `turn/interrupt`；到期独占进程先 `stdin.end()` 等退出 250ms 再 `rpc.stop()`（`release` 等退出后才结算 `closing`），共享进程立刻退役 worker、摘除监听并中止本次 `turn/start`（其他租户归还后旧进程才退出），主会话仍等 5 秒应答、10 秒中断看门狗且不走该分支。
+diff --git a/server/src/accounts/dsh-placement.test.ts b/server/src/accounts/dsh-placement.test.ts
+index 1b26bba2784640a364e6f81ffa2612037fe73b42..89c12ee2fc81dcd03a5483181e75132048b63d6d 100644
+--- a/server/src/accounts/dsh-placement.test.ts
++++ b/server/src/accounts/dsh-placement.test.ts
+@@ -129,6 +129,20 @@ it('直接探测有官方密钥的虚拟机目录，缺少客体请求时不调
+   expect(result).toEqual({ kind: 'error' });
+ });
+ 
++it('虚拟机账号目录越出 Dsh 根时，即使凭据有效也不发客体或宿主请求', async () => {
++  const { store, tmp, key } = await fixture();
++  const vmFetch = vi.fn(async () => Response.json({ balance_infos: [] }));
++  const fetch = vi.fn<DshFetch>(async () => Response.json({ balance_infos: [] }));
++  const acc = new DshAccounts({ store, vmRunning: () => true, vmFetch, fetch });
++  onTestFinished(() => acc.dispose());
++  const row = store.accountDb.get(key)!;
++  vi.spyOn(store.accountDb, 'get').mockReturnValueOnce({ ...row, dir: path.join(tmp, 'local001') });
++  const result = await acc.refreshSnapshot(key.id, row.generation, new AbortController().signal);
++  expect(vmFetch).not.toHaveBeenCalled();
++  expect(fetch).not.toHaveBeenCalled();
++  expect(result).toBe(false);
++});
++
+ it.each(['guest001', 'local001'])('列表与账本只读账号库，列表和轮末共用采集入口：%s', async id => {
+   const { store } = await fixture();
+   const key = { family: 'dsh', id } as const;
+diff --git a/server/src/architecture/exceptions.json b/server/src/architecture/exceptions.json
+index 2d06d95f15f5db0289951a6a82042fb507dd19ed..d41feae0bd5bbdd1b9b8d1881eda1fd977869141 100644
+--- a/server/src/architecture/exceptions.json
++++ b/server/src/architecture/exceptions.json
+@@ -30,7 +30,7 @@
+     },
+     {
+       "file": "server/src/claude/manager.ts",
+-      "count": 83,
++      "count": 6,
+       "reason": "服务端模块按引擎名分支，改查引擎能力声明后清除"
+     },
+     {
+@@ -100,7 +100,7 @@
+     },
+     {
+       "file": "server/src/server.ts",
+-      "count": 72,
++      "count": 10,
+       "reason": "路由与服务编排按引擎名分支，协调器与能力注册表接管后清除"
+     },
+     {
+diff --git a/server/src/claude/manager.ts b/server/src/claude/manager.ts
+index 77489ef016ac7d1e94801113ee5934773aeb6676..4fdc814532c2a4781f6baaf94dcb9901d2d79b2a 100644
+--- a/server/src/claude/manager.ts
++++ b/server/src/claude/manager.ts
+@@ -26,7 +26,9 @@ import {
+ } from '../capabilities/skillMode.js';
+ import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
+ import { Handoff, activeDelegates, type ActiveHandoff, type HandoffOptions, type HandoffPorts } from '../session/coordinator/handoff.js';
+-import { isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
++import { ADAPTER_DECLARATIONS, hostPolicy, requiresKiroIdentity, separateAccount } from '../engine/adapters/declarations.js';
++import { resolvesBy } from '../engine/host/ledgerAccountKind.js';
++import { MAIN_ENGINES, engineTools, mainModelPolicy, isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
+ import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
+ import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
+ import { skillDescription as effectiveDescription } from '../evolve/structure.js';
+@@ -588,11 +590,11 @@ function canRequest(r: V2MainEngine, subtype: string): boolean {
+ function toolNamesOf(list: unknown, engine?: string): string[] {
+   const out: string[] = [];
+   const seen = new Set<string>();
+-  const isNonClaude = !!engine && engine !== 'claude';
++  const hosted = !!engine && engineTools(engine).route !== 'sdk';
+   for (const x of Array.isArray(list) ? list : []) {
+     if (typeof x !== 'string' || !x) continue;
+-    const name = isNonClaude ? canonicalCosyeeToolName(x) : x;
+-    if (isNonClaude && isHostBlockedTool(name, engine)) continue;
++    const name = hosted ? canonicalCosyeeToolName(x) : x;
++    if (hosted && isHostBlockedTool(name, engine)) continue;
+     if (TOOL_NAME_RE.test(name) && !seen.has(name)) {
+       seen.add(name);
+       out.push(name);
+@@ -782,7 +784,7 @@ export class Manager {
+       created: (id, cwd) => this.onSessionCreated?.(id, cwd),
+       sendInternal: (...params) => this.sendInternal(...params),
+       get accounts() { return !!host.accounts; },
+-      needsModels: (engine, account) => engine !== 'claude' && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
++      needsModels: (engine, account) => separateAccount(engine) && this.engineAccount?.(engine, account)?.id === account && this.hasModelLoader(engine),
+       loadModels: (account, engine) => this.engineList(account, false, engine),
+       modelError: key => this.modelLists.get(key)?.length ? undefined : this.modelBlocks.get(key) ?? '模型不可用',
+     };
+@@ -1138,7 +1140,7 @@ export class Manager {
+           this.switches.notePicked(id, config);
+           this.sessionStore.setConfig(id, config);
+           const runner = this.runners.get(id);
+-          if (runner && hasAccountCatalog(runner.engine)) this.dual.refreshToolPermissions(runner);
++          if (runner && engineTools(runner.engine).route === 'sdk') this.dual.refreshToolPermissions(runner);
+           this.broadcast({ t: 'session.config', sessionId: id, config, revision, account: runner?.accountId ?? undefined });
+         },
+         tools: async (id, tools, project) => {
+@@ -2178,15 +2180,15 @@ export class Manager {
+     id: string,
+   ) {
+     if (!c.model?.trim()) return { ok: false, error: '模型不可用', code: 400 } as const;
+-    if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, c.account)) {
++    if (separateAccount(engine) && this.engineLoggedIn && !this.engineLoggedIn(engine, c.account)) {
+       return { ok: false, error: ACCOUNT_UNAVAILABLE, code: 409 } as const;
+     }
+     return this.validateEngineChoice(engine, c.account, c.model, id, c.effort);
+   }
+ 
+   private hasModelLoader(engine: Exclude<EngineId, 'claude'>): boolean {
+-    return !!(engine === 'pi' ? this.piModels : engine === 'agy' ? this.agyModels
+-      : engine === 'codex' ? this.codexModels : this.acpModels);
++    if (isAcpEngine(engine)) return !!this.acpModels;
++    return !!this[`${engine}Models`];
+   }
+ 
+   /** CodeBuddy、DSH 只用模型列出的档位，不支持就跟随模型默认；Kiro 没有档位 */
+@@ -2198,10 +2200,10 @@ export class Manager {
+ 
+   /** 已缓存的 Pi 模型元数据；没有加载模型表时返回 undefined（只做语法校验，不假造档位） */
+   private engineModelMeta(engine: EngineId, accountId: string | undefined, model: string): EngineConfigModel | undefined {
+-    if (engine !== 'pi') return undefined;
+-    const id = accountId ?? this.engineAccount?.('pi', accountId)?.id;
++    if (hasAccountCatalog(engine) || mainModelPolicy(engine).mode !== 'dynamic') return undefined;
++    const id = accountId ?? this.engineAccount?.(engine, accountId)?.id;
+     if (!id) return undefined;
+-    return findEngineConfigModel(this.modelLists.get('pi:' + id), model);
++    return findEngineConfigModel(this.modelLists.get(engine + ':' + id), model);
+   }
+ 
+   private validateEngineChoice(
+@@ -2212,7 +2214,7 @@ export class Manager {
+     effort?: Effort,
+     effortModel?: string,
+   ): { ok: true } | { ok: false; error: string; code: 400 | 404 | 409 | 410 } {
+-    if (engine !== 'claude') {
++    if (!hasAccountCatalog(engine)) {
+       if (this.engineAccount?.(engine, target)?.id !== target) return { ok: false, error: '账号不存在', code: 404 };
+       const models = this.modelLists.get(engine + ':' + target);
+       if (model && models && !models.some(m => m.id === model)) return { ok: false, error: '模型不可用', code: 400 };
+@@ -2260,14 +2262,14 @@ export class Manager {
+   /** 某账号下的默认模型 / 思考程度：accountConfigs[账号] → defaults → 第一个可用模型（与 alignConfigToAccount 同一套） */
+   defaultConfigForAccount(id: string, accountId: string): SessionConfig {
+     const engine = this.engineIdOf(id);
+-    if (engine !== 'claude') {
++    if (!hasAccountCatalog(engine)) {
+       const models = this.modelLists.get(engine + ':' + accountId) ?? [];
+       const remembered = this.engineDefaults?.(engine, accountId) ?? null;
+       if (models.length) {
+         const match = remembered ? models.find(m => m.id === remembered.model) : undefined;
+         const model = match ?? models[0]!;
+         const meta = match ? findEngineConfigModel(models, model.id) : model;
+-        const effort = engine === 'pi'
++        const effort = mainModelPolicy(engine).mode === 'dynamic'
+           ? pickPiEffort(meta, remembered && match ? remembered.effort : undefined)
+           : isAcpEngine(engine) ? this.acpEffort(engine, accountId, model.id, match ? remembered?.effort : undefined)
+             : (remembered?.effort ?? 'medium');
+@@ -2390,7 +2392,7 @@ export class Manager {
+   private async accountIssue(id: string): Promise<{ message: string; setup: SetupIssue } | undefined> {
+     try {
+       const type = this.engineIdOf(id);
+-      const accountId = type === 'claude' ? this.accounts?.boundAccount?.(id) : this.knownBinding(id)?.accountId;
++      const accountId = separateAccount(type) ? this.knownBinding(id)?.accountId : this.accounts?.boundAccount?.(id);
+       await this.dual.local.registry.checkAccount(type, accountId ?? undefined);
+     } catch (e) {
+       const setup = setupIssueOf(e);
+@@ -2463,7 +2465,7 @@ export class Manager {
+     const id = msg.sessionId;
+     const cwd = normalizeDir(msg.cwd);
+     this.requireSessionBinding(id);
+-    const newClaude = fresh && this.engineIdOf(id) === 'claude';
++    const newClaude = fresh && hasAccountCatalog(this.engineIdOf(id));
+     const config = newClaude ? this.newSessionConfig(id, { account: msg.account, config: msg.config! })
+       : fresh ? msg.config : this.sessionConfigOf(id);
+ 
+@@ -2515,6 +2517,7 @@ export class Manager {
+ 
+   /** 先对齐执行账号和模型，不在受理前写默认值。 */
+   private newSessionConfig(id: string, msg: { account?: string; config: SessionConfig }) {
++    if (!hasAccountCatalog(this.engineIdOf(id))) return msg.config;
+     // 新会话指定了执行账号：先校验再绑定；草稿已有探测进程时，投递前按账号不符重建（见 sendInternal 的 accountMismatch）。
+     // 校验不过直接报错，不发消息
+     if (typeof msg.account === 'string' && msg.account) {
+@@ -2952,25 +2955,15 @@ export class Manager {
+ 
+   /** 计算指定后端账号的计费类型（账本用） */
+   private resolveLedgerAccountKind(backend: LedgerBackend, accountId: string, claudeDir?: string | null): LedgerAccountKind {
+-    if (backend === 'agy' || backend === 'codebuddy') return 'subscription';
+-    // DeepSeek 只有按量计费（开放平台账号余额 / API Key）
+-    if (backend === 'dsh') return 'api';
+-    // Kiro CLI 用的就是 Kiro 账号：按 Kiro 月额度计
+-    if (backend === 'kirocli') return 'kiro';
+-    if (backend === 'pi') {
++    if (resolvesBy(backend, 'account')) {
++      const fallback = ADAPTER_DECLARATIONS[backend].text.fallbackKind;
+       try {
+-        return this.piAccountKind?.(accountId) ?? 'api';
++        return this[`${backend}AccountKind`]?.(accountId) ?? fallback;
+       } catch {
+-        return 'api';
+-      }
+-    }
+-    if (backend === 'codex') {
+-      try {
+-        return this.codexAccountKind?.(accountId) ?? 'subscription';
+-      } catch {
+-        return 'subscription';
++        return fallback;
+       }
+     }
++    if (!resolvesBy(backend, 'directory')) return MAIN_ENGINES[backend].ledger.billing;
+     try {
+       if (this.accounts?.isKiro) {
+         if (this.accounts.isKiro(accountId)) return 'kiro';
+@@ -3091,7 +3084,7 @@ export class Manager {
+     // 子会话由 DelegateJobs 用原绑定在实际续接时检查，避免重复读记录。
+     if (this.missingClaudeBinding(sessionId)) return null;
+     const resolved = this.sessionAccount(sessionId);
+-    if (!resolved && (this.accounts || this.engineIdOf(sessionId) !== 'claude')) return null;
++    if (!resolved && (this.accounts || separateAccount(this.engineIdOf(sessionId)))) return null;
+     const account = resolved ?? { id: DEFAULT_ID, dir: null };
+     const deps = this.routeDeps();
+     const cfg = this.profileOf(sessionId).subagents;
+@@ -3291,18 +3284,18 @@ export class Manager {
+   }
+ 
+   private deliveryAccount(id: string, engine: EngineId) {
+-    return this.sessionAccount(id)?.id ?? (engine === 'claude' ? DEFAULT_ID : undefined);
++    return this.sessionAccount(id)?.id ?? (separateAccount(engine) ? undefined : DEFAULT_ID);
+   }
+ 
+   private bindDeliveryAccount(id: string, engine: EngineId, accountId: string) {
+     // 发送回调可能已切换绑定，旧实例不能覆盖新选择。
+-    if (engine !== 'claude' || !this.accounts || this.accounts.boundAccount?.(id)) return;
++    if (separateAccount(engine) || !this.accounts || this.accounts.boundAccount?.(id)) return;
+     this.sessionStore.bind(id, { engine, accountId });
+   }
+ 
+   // 只在运行入口拦截。摘要、历史和手动换号仍可使用原绑定。
+   private missingClaudeBinding(id: string, runningId?: string | null): boolean {
+-    if (this.engineIdOf(id) !== 'claude' || !this.accounts) return false;
++    if (separateAccount(this.engineIdOf(id)) || !this.accounts) return false;
+     const state = this.accounts.sessionAccountState?.(id);
+     if (state?.missing) return true;
+     const bound = this.accounts.boundAccount?.(id);
+@@ -3317,22 +3310,23 @@ export class Manager {
+ 
+   /** 定时任务只占用本次实际执行的账号。null 表示拒绝，undefined 留给未指定账号的后端或旧调用方。 */
+   acquireAgentAccount(backend: DelegateBackendId, requested?: string, sessionId?: string): (ScheduledAccount & AccountUseLease) | null | undefined {
+-    if (!this.useAccount && (backend !== 'claude' || !this.accounts)) return;
+     const family = familyForBackend(backend);
+     if (!family) return null;
++    const separate = separateAccount(backend);
++    if (!this.useAccount && (separate || !this.accounts)) return;
+     let lease: AccountUseLease | undefined;
+     try {
+       let bound: string | null = null;
+       let accountId = requested;
+-      if (backend === 'claude') {
+-        if (!sessionId || !this.accounts || this.engineIdOf(sessionId) !== 'claude' ||
++      if (!separate) {
++        if (!sessionId || !this.accounts || this.engineIdOf(sessionId) !== backend ||
+             this.activeAccountSwitches.has(sessionId) || this.isQuotaCompactActive(sessionId)) return null;
+         bound = this.accounts.boundAccount?.(sessionId) ?? null;
+         if (bound && requested && bound !== requested) return null;
+         accountId = bound || requested || this.resolveClaudeAccount(sessionId)?.id;
+         if (!accountId) return null;
+         const runner = this.runners.get(sessionId);
+-        if (runner && (runner.engine !== 'claude' || runner.accountId !== accountId)) return null;
++        if (runner && (runner.engine !== backend || runner.accountId !== accountId)) return null;
+         if (runner) this.checkRunnerAccount(sessionId, runner);
+         else if (bound) this.requireSessionBinding(sessionId, accountId);
+       }
+@@ -3342,8 +3336,8 @@ export class Manager {
+         if (!acquired) return null;
+         lease = acquired;
+       }
+-      if (backend === 'kirocli' && !this.accounts?.isKiro?.(accountId)) throw new Error(ACCOUNT_UNAVAILABLE);
+-      if (backend === 'claude' && (this.accounts?.validateTarget?.(accountId)?.ok === false ||
++      if (requiresKiroIdentity(backend) && !this.accounts?.isKiro?.(accountId)) throw new Error(ACCOUNT_UNAVAILABLE);
++      if (!separate && (this.accounts?.validateTarget?.(accountId)?.ok === false ||
+           (bound && sessionId && this.resolveClaudeAccount(sessionId)?.id !== accountId))) throw new Error(ACCOUNT_UNAVAILABLE);
+       return { accountId, bound, generation: lease?.generation, release: () => lease?.release() };
+     } catch {
+@@ -3366,11 +3360,11 @@ export class Manager {
+ 
+   private sessionAccount(id: string) {
+     const b = this.knownBinding(id);
+-    return b && b.engine !== 'claude' ? this.engineAccount?.(b.engine, b.accountId) : this.resolveClaudeAccount(id);
++    return b && separateAccount(b.engine) ? this.engineAccount?.(b.engine, b.accountId) : this.resolveClaudeAccount(id);
+   }
+ 
+   async validateEngineModels(engine: EngineId, choices: { account?: string; model: string; effort?: Effort }[]) {
+-    if (engine === 'claude') return;
++    if (hasAccountCatalog(engine)) return;
+     for (const id of new Set(choices.map(c => c.account))) {
+       const account = this.engineAccount?.(engine, id);
+       if (!account || (id && id !== account.id)) throw new HttpError(400, '账号不存在');
+@@ -3689,12 +3683,12 @@ export class Manager {
+       if (this.dual.hasOwner(id)) throw new Error('旧会话尚未退出，暂时无法更换引擎');
+     }
+     const requestedAccount = draft ? accountId ?? (changingEngine ? undefined : old?.accountId) : old?.accountId;
+-    const account = engine === 'claude' ? null : this.engineAccount?.(engine, requestedAccount);
++    const account = separateAccount(engine) ? this.engineAccount?.(engine, requestedAccount) : null;
+     validateEngineConfig(engine, config, account ? this.modelLists.get(engine + ':' + account.id) : undefined);
+     if (draft) {
+-      if (engine === 'claude') {
++      if (!separateAccount(engine)) {
+         if (changingEngine) this.sessionStore.unbind(id, 'engine');
+-        if (!isExisting) this.sessionStore.bind(id, { engine: 'claude' });
++        if (!isExisting) this.sessionStore.bind(id, { engine });
+       } else {
+         if ((requestedAccount && requestedAccount !== account?.id) ||
+             (!changingEngine && old?.accountId && old.accountId !== account?.id && (old.nativeId || this.profiles.isBound(id)))) {
+@@ -3713,8 +3707,8 @@ export class Manager {
+     }
+     const binding = this.knownBinding(id, cwd);
+     const engine = binding.engine;
+-    if (engine === 'claude') return this.createRunner(id, cwd, isNew, config, probe);
+-    if (engine === 'pi' && !binding?.accountId) throw new EngineUnavailableError('Pi 会话缺少账号绑定');
++    if (!separateAccount(engine)) return this.createRunner(id, cwd, isNew, config, probe);
++    if (hostPolicy(engine).accountCapabilities && !binding?.accountId) throw new EngineUnavailableError('Pi 会话缺少账号绑定');
+     const account = this.engineAccount?.(engine, binding?.accountId);
+     if (!account || (binding?.accountId && binding.accountId !== account.id)) throw new EngineUnavailableError('引擎账号不可用');
+     if (!account.dir) throw new EngineUnavailableError('账号目录不可用');
+@@ -3768,7 +3762,7 @@ export class Manager {
+     const held = this.runnerUses.get(runner);
+     const binding = this.knownBinding(id);
+     if (!held || runner.exited || !runner.accountId || runner.engine !== (binding?.engine ?? 'claude') ||
+-        (runner.engine !== 'claude' && binding?.accountId && binding.accountId !== runner.accountId)) {
++        (separateAccount(runner.engine) && binding?.accountId && binding.accountId !== runner.accountId)) {
+       throw new HttpError(409, ACCOUNT_UNAVAILABLE);
+     }
+     const current = this.acquireRunnerUse(runner.engine, runner.accountId);
+@@ -3923,7 +3917,7 @@ export class Manager {
+     const capabilities = init.capabilities ?? this.openCapabilities(id, cwd, account, () => holder.owner);
+     if (!capabilities) return factory(init);
+     try {
+-      if (this.engineIdOf(id) === 'pi' && capabilities.binding.generation === undefined) {
++      if (hostPolicy(this.engineIdOf(id)).accountCapabilities && capabilities.binding.generation === undefined) {
+         throw new HttpError(409, 'Pi 账号代次不可用');
+       }
+       holder.owner = factory({ ...init, capabilities, hooks: {
+@@ -3941,14 +3935,19 @@ export class Manager {
+   }
+ 
+   /** Pi 直接使用账号目录：登录、目录、绑定和当前进程任一变化都立即失效。 */
+-  private assertPiBinding(id: string, initial: string, dir: string, runner?: V2MainEngine): void {
++  private runnerToolState(engine: EngineId, runner: V2MainEngine) {
++    const route = engineTools(engine).route;
++    return route === 'native' ? runner.toolState : route === 'sdk' ? this.dual.toolState(runner) : undefined;
++  }
++
++  private assertCapabilityBinding(engine: Exclude<EngineId, 'claude'>, id: string, initial: string, dir: string, runner?: V2MainEngine): void {
+     const binding = this.knownBinding(id);
+-    const live = this.engineAccount?.('pi', initial);
++    const live = this.engineAccount?.(engine, initial);
+     const change = this.activeAccountSwitches.get(id);
+-    if (this.engineLoggedIn?.('pi', initial) !== true ||
++    if (this.engineLoggedIn?.(engine, initial) !== true ||
+         (change && (change.stage !== 'switching' || change.cancelled || change.to !== initial || change.from === initial)) ||
+-        binding?.engine !== 'pi' || binding.accountId !== initial || live?.id !== initial || live.dir !== dir ||
+-        (runner && (!runner.alive || runner.engine !== 'pi' || runner.sessionId !== id ||
++        binding?.engine !== engine || binding.accountId !== initial || live?.id !== initial || live.dir !== dir ||
++        (runner && (!runner.alive || runner.engine !== engine || runner.sessionId !== id ||
+           runner.accountId !== initial || this.runners.get(id) !== runner))) {
+       throw new HttpError(409, 'Pi 能力目录所属会话或账号已变化');
+     }
+@@ -3959,23 +3958,24 @@ export class Manager {
+     const service = this.capabilities;
+     const engine = this.engineIdOf(id);
+     if (!service) return;
+-    if (engine === 'pi' && (!account?.id || !account.dir || !path.isAbsolute(account.dir) || !path.isAbsolute(cwd))) {
++    const accountCapabilities = separateAccount(engine) && hostPolicy(engine).accountCapabilities;
++    if (accountCapabilities && (!account?.id || !account.dir || !path.isAbsolute(account.dir) || !path.isAbsolute(cwd))) {
+       throw new HttpError(409, 'Pi 能力目录缺少账号或项目绑定');
+     }
+     const initial = account?.id ?? DEFAULT_ID;
+     const project = path.resolve(cwd);
+     const current = () => {
+       const runner = getRunner?.();
+-      if (engine === 'pi') this.assertPiBinding(id, initial, account!.dir!, runner);
++      if (accountCapabilities) this.assertCapabilityBinding(engine, id, initial, account!.dir!, runner);
+       const live = this.runners.get(id);
+       if (this.shuttingDown || (runner && live && runner !== live) ||
+           (runner && path.resolve(runner.cwd) !== project) || engine !== this.engineIdOf(id)) {
+         throw new HttpError(409, '能力目录所属会话已变化');
+       }
+-      const bound = engine === 'claude' ? this.accounts?.boundAccount?.(id) : this.knownBinding(id)?.accountId;
++      const separate = separateAccount(engine);
++      const bound = separate ? this.knownBinding(id)?.accountId : this.accounts?.boundAccount?.(id);
+       if ((bound && bound !== initial) || (runner?.accountId && runner.accountId !== initial) ||
+-          (engine === 'claude' && this.missingClaudeBinding(id, initial)) ||
+-          (engine !== 'claude' && this.engineAccount?.(engine, initial)?.id !== initial)) {
++          (separate ? this.engineAccount?.(engine, initial)?.id !== initial : this.missingClaudeBinding(id, initial))) {
+         throw new HttpError(409, '能力目录所属账号已变化');
+       }
+       return {session:id, engine, account:initial, project, environment:'local'};
+@@ -4003,7 +4003,7 @@ export class Manager {
+       status: () => {
+         const r = getRunner?.();
+         if (!r || !r.alive || r !== this.runners.get(id)) return;
+-        return engine === 'pi' ? r.toolState : engine === 'claude' ? this.dual.toolState(r) : undefined;
++        return this.runnerToolState(engine, r);
+       },
+     });
+     return session;
+@@ -4051,7 +4051,7 @@ export class Manager {
+     const publishMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
+       // 驱动可以自行进入或退出计划模式，同样需要立即撤销在途写入的许可。
+       capabilities?.refresh();
+-      if (runner.engine === 'claude') this.dual.refreshToolPermissions(runner);
++      if (engineTools(runner.engine).route === 'sdk') this.dual.refreshToolPermissions(runner);
+       this.emit(id, { t: 'mode', sessionId: id, permissionMode });
+     };
+     const applyMode = (permissionMode: NonNullable<SessionConfig['permissionMode']>) => {
+@@ -4150,7 +4150,7 @@ export class Manager {
+               this.initTools.set(id, list);
+               capabilities?.initObserved('tool',list);
+               this.initToolsMeta.set(id, { engine: eng, model });
+-              if (eng === 'claude') this.tools?.setKnown?.(list);
++              if (engineTools(eng).route === 'sdk') this.tools?.setKnown?.(list);
+             }
+           }
+           // 一条完整的 assistant / user(tool_result) 消息落地后，上下文用量就变了：节流刷新，让右侧面板实时更新
+@@ -4286,7 +4286,7 @@ export class Manager {
+           if (other && other !== runner) {
+             // 不丢弃待送达通知：若新进程已活着就顺手送达，否则继续保留在 pending
+             if (other?.alive) void this.flushPending(id, { allowSpawn: false });
+-            if (runner.engine === 'claude') this.noteAccountProcessesGone(runner.accountId);
++            if (hostPolicy(runner.engine).syncOnAccountIdle) this.noteAccountProcessesGone(runner.accountId);
+             return;
+           }
+           abortSessionSecretWaiters(id);
+@@ -4299,7 +4299,7 @@ export class Manager {
+           if (other === runner && capabilities && this.hasSubscribers(id)) this.restoreIdleSkillContext(id);
+           this.handoffs.handoffTurnEnded(id, runner);
+           this.quotaCompacts.get(id)?.settle?.('压缩进程已退出');
+-          if (runner.engine === 'claude') this.noteAccountProcessesGone(runner.accountId);
++          if (hostPolicy(runner.engine).syncOnAccountIdle) this.noteAccountProcessesGone(runner.accountId);
+           // 进程退出后 Claude 后台子代理不再存活，清掉；delegate 由 Cosyee 托管，保留其状态
+           const hadWaiting = this.waitingOf.delete(id);
+           const hadPersistent = this.persistentOf.delete(id);
+@@ -4590,7 +4590,7 @@ export class Manager {
+     const model = r?.config?.model ?? this.sessionStore.configOf(sessionId)?.model ?? '';
+     const cached = this.cachedInitTools(sessionId, engine, model);
+     const boot = r?.bootTools;
+-    if (engine === 'claude') {
++    if (engineTools(engine).route === 'sdk') {
+       const list = cached ?? this.tools?.known?.();
+       if (!list?.length && !boot?.length) return undefined;
+       return new Set([...(list ?? []), ...(boot ?? [])]);
+@@ -4614,7 +4614,7 @@ export class Manager {
+       tools.push(DELEGATE_TOOL_NAME);
+     }
+     const list = [...tools];
+-    if (engine === 'claude' && !list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
++    if (engineTools(engine).route === 'sdk' && !list.includes('WebSearch') && this.isCodeBuddySession(sessionId)) list.push('WebSearch');
+     return list;
+   }
+ 
+@@ -4677,6 +4677,7 @@ export class Manager {
+     const engine = r.engine ?? this.engineIdOf(r.sessionId);
+     const model = r.config?.model ?? this.sessionStore.configOf(r.sessionId)?.model ?? '';
+     const cachedRaw = this.knownContext(r.sessionId, engine);
++    const sdkTools = engineTools(engine).route === 'sdk';
+     const [raw, settings, mcp, init, sessionToolLoad] = await Promise.all([
+       canRequest(r, 'get_context_usage')
+         ? r.request('get_context_usage').catch((e) => { if ('totalTokens' in cachedRaw) return cachedRaw; throw e; })
+@@ -4684,7 +4685,7 @@ export class Manager {
+       canRequest(r, 'get_settings') ? r.request('get_settings', background ? { background } : undefined).catch(() => null) : Promise.resolve(null),
+       canRequest(r, 'mcp_status') ? r.request('mcp_status').catch(() => null) : Promise.resolve(null),
+       initInfoOf(r),
+-      engine === 'claude' ? this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null) : null,
++      sdkTools ? this.toolLoadCache.readSession(r.cwd, r.sessionId).catch(() => null) : null,
+     ]);
+     if (sessionToolLoad?.seenDelta) {
+       const observed = [...sessionToolLoad.deferred].filter((n) => TOOL_NAME_RE.test(n)).sort();
+@@ -4704,7 +4705,7 @@ export class Manager {
+     const newSkills = this.skills ? this.newSkillNames(r.sessionId, r.cwd, this.skills.get(), disk ?? []) : null;
+     const bundledHidden = [...UNUSABLE_BUNDLED_SKILLS].filter((u) => !(disk ?? []).some((d) => d.name === u));
+     const observedTools = init?.tools?.length ? init.tools : this.cachedInitTools(r.sessionId, engine, model);
+-    const resolvedTools = engine === 'claude'
++    const resolvedTools = sdkTools
+       ? (this.initTools.get(r.sessionId) ?? this.tools?.known?.() ?? null)
+       : this.resolveEngineTools(engine, model, observedTools, r.bootTools);
+     const knownSet = resolvedTools ? new Set(resolvedTools) : undefined;
+@@ -4732,14 +4733,14 @@ export class Manager {
+       agentDescriptions: desc.agents,
+       engine, exposure: r.toolExposure,
+       sessionToolLoad,
+-      cachedDeferredTools: engine === 'claude' ? this.tools?.knownDeferred?.() ?? null : null,
++      cachedDeferredTools: sdkTools ? this.tools?.knownDeferred?.() ?? null : null,
+       liveDisabled,
+       resetPending: r.resetPending === true,
+       learnedToolTokens: this.learnedToolTokens.get(r.sessionId) ?? null,
+     });
+     if (r.bootTools?.length) usage.bootTools = [...r.bootTools];
+     if (r.runningTools?.length) usage.runningTools = [...r.runningTools];
+-    usage.toolTokensKnown = engine === 'claude';
++    usage.toolTokensKnown = sdkTools;
+     usage.toolCatalog = buildToolCatalog({
+       engine,
+       model,
+@@ -4748,8 +4749,7 @@ export class Manager {
+       bootTools: r.bootTools,
+       liveDisabled: liveDisabled ?? [],
+     });
+-    const toolState = engine === 'pi' ? r.toolState
+-      : engine === 'claude' ? this.dual.toolState(r) : undefined;
++    const toolState = this.runnerToolState(engine, r);
+     if (toolState) presentHostTools(usage, toolState);
+     if (usage.mcpTools.length > 0) {
+       let learned = this.learnedToolTokens.get(r.sessionId);
+@@ -4939,7 +4939,7 @@ export class Manager {
+       throw new HttpError(409, '会话已开始，请用「切换账号」');
+     }
+     const binding = this.knownBinding(id);
+-    if (binding && binding.engine !== 'claude') {
++    if (binding && separateAccount(binding.engine)) {
+       if (binding.nativeId) throw new HttpError(409, '会话已开始，请用「切换账号」');
+       const next = this.engineAccount?.(binding.engine, account ?? undefined);
+       if (!next) throw new HttpError(400, '引擎账号不可用');
+@@ -5031,7 +5031,8 @@ export class Manager {
+     const observedTools = this.cachedInitTools(id, engine, model);
+     // Claude drafts have no init event. Use the same last known inventory as
+     // an idle Claude session without leaking that inventory into other engines.
+-    const knownClaude = engine === 'claude' ? observedTools ?? this.tools?.known?.() : null;
++    const sdkTools = engineTools(engine).route === 'sdk';
++    const knownClaude = sdkTools ? observedTools ?? this.tools?.known?.() : null;
+     const resolvedTools = knownClaude?.length ? [...knownClaude] : this.resolveEngineTools(engine, model, observedTools);
+     const knownSet = new Set(resolvedTools);
+     const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
+@@ -5052,7 +5053,7 @@ export class Manager {
+       idleCompact: this.idleCompactSettings(),
+       skillDescriptions: skillsDesc,
+       agentDescriptions: agentsDesc,
+-      cachedDeferredTools: engine === 'claude' ? this.tools?.knownDeferred?.() ?? null : null,
++      cachedDeferredTools: sdkTools ? this.tools?.knownDeferred?.() ?? null : null,
+     });
+     this.filterUnobservedSkills(id, cwd, usage);
+     this.projectSkillPolicies(usage, policies);
+@@ -5083,7 +5084,7 @@ export class Manager {
+     const engine = unbound
+       ? (this.sessionStore.knownEngineId(id) ?? 'claude')
+       : this.engineIdOf(id, knownCwd);
+-    if (engine !== 'claude' || unbound || this.dual.local.mailbox.hasOutstanding(id)) {
++    if (separateAccount(engine) || unbound || this.dual.local.mailbox.hasOutstanding(id)) {
+       const existing = this.runners.get(id);
+       if (existing?.alive) return this.fetchContext(existing, false);
+       const cwd = cwdHint ? normalizeDir(cwdHint) : (this.cwdOf.get(id) ?? (await this.sessions.findCwd(id)));
+@@ -5525,7 +5526,7 @@ export class Manager {
+           }
+           // 配置快照已提交。在等待驱动确认前通知原调用，恢复开关不能让旧结果重新获准。
+           this.capabilities?.get(r.sessionId)?.refresh();
+-          if (r.engine === 'claude') this.dual.refreshToolPermissions(r);
++          if (engineTools(r.engine).route === 'sdk') this.dual.refreshToolPermissions(r);
+           await r.liveApply(nextDeny, newId, receipt);
+         }));
+       }
+@@ -5958,7 +5959,7 @@ export class Manager {
+    */
+   async fork(id: string, cwd: string, targetId?: string): Promise<{ sessionId: string }> {
+     // Claude 只复制本地记录，源会话在做什么都不受影响。
+-    if (this.engineIdOf(id, normalizeDir(cwd)) !== 'claude') return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
++    if (separateAccount(this.engineIdOf(id, normalizeDir(cwd)))) return this.exclusive(id, '分支', () => this.forkSession(id, cwd, targetId));
+     const done = this.trackSessionWork(id);
+     try { return await this.forkSession(id, cwd, targetId); }
+     finally { done(); }
+@@ -5972,14 +5973,14 @@ export class Manager {
+     catch { throw new HttpError(409, '来源纪要受限或不可读，未创建分支；原件已保留'); }
+     // 分支沿用来源会话的账号：消息段的提示词缓存按组织隔离，换了账号首轮会把整段历史重写一遍
+     const binding = this.knownBinding(id, dir);
+-    const srcAccountId = binding.engine !== 'claude'
++    const srcAccountId = separateAccount(binding.engine)
+       ? this.runners.get(id)?.accountId ?? this.sessionAccount(id)?.id ?? null
+       : this.claudeForkAccountId(id);
+     let nativeId: string | undefined;
+     let branchId: string | undefined;
+     let temporary: V2MainEngine | undefined;
+     // 之前没补完的分支留给下次启动，本次失败只撤掉自己新建的。
+-    const unfinished = new Set(binding && binding.engine !== 'claude'
++    const unfinished = new Set(binding && separateAccount(binding.engine)
+       ? this.dual.pendingForks(id).map(({ session }) => session) : []);
+     const releaseUnusedSource = async () => {
+       // A second request can adopt or replace the source during either fork.
+@@ -5989,10 +5990,11 @@ export class Manager {
+         await this.awaitRunnerExit(id);
+       }
+     };
+-    if (binding && binding.engine !== 'claude') {
++    if (binding && separateAccount(binding.engine)) {
+       // 先拒绝，不为它启动进程
+-      if (isAcpEngine(binding.engine)) throw new HttpError(400, '不支持分支');
+-      if (binding.engine === 'agy' && targetId) throw new HttpError(400, 'agy 只支持整会话分支');
++      const scope = ADAPTER_DECLARATIONS[binding.engine].forkScope;
++      if (!scope) throw new HttpError(400, '不支持分支');
++      if (scope === 'whole' && targetId) throw new HttpError(400, `${binding.engine} 只支持整会话分支`);
+       if (!binding.nativeId || !await this.sessions.locate(id, dir)) throw new HttpError(404, '会话不存在');
+       const existing = this.runners.get(id);
+       const config = existing?.config ?? this.sessionStore.configOf(id);
+@@ -6022,7 +6024,7 @@ export class Manager {
+       throw error;
+     }
+     if (nativeId && binding) this.bindFork(id, res.sessionId, { ...binding, nativeId });
+-    else if (!binding || binding.engine === 'claude') {
++    else if (!binding || !separateAccount(binding.engine)) {
+       // Claude 通过本地历史分支，没有额外的 nativeId。查看上下文时也应沿用来源会话的模型和模式。
+       this.bindFork(id, res.sessionId);
+     }
+@@ -6336,9 +6338,9 @@ export class Manager {
+     for (const { session: id, data } of recovery.recoveryIntents<ForkIntent>('fork')) {
+       try { recovery.takeOperation('fork', id, () => {
+         const row = store.get(id);
+-        if (!row || row.account.type === 'claude') return;
++        if (!row || !isMainEngineId(row.account.type) || !separateAccount(row.account.type)) return;
+         // 历史文件可能已经可见，先绑好引擎，否则会被当成 Claude 会话打开。
+-        this.bindFork(data.from, id, { engine: row.account.type as EngineId, accountId: row.account.accountId, nativeId: data.nativeId });
++        this.bindFork(data.from, id, { engine: row.account.type, accountId: row.account.accountId, nativeId: data.nativeId });
+         return this.recoverFork(id, data);
+       }); } catch (error) { recovery.isolate(id, error, () => this.dots.markUnread(id)); }
+     }
+@@ -6590,7 +6592,7 @@ export class Manager {
+       validateEngineConfig(engine, { model: target.model, effort: defaultMainEffort(engine) });
+       const valid = this.validateEngineChoice(engine, target.account, target.model, id);
+       if (!valid.ok) return valid.error;
+-      if (engine !== 'claude' && this.engineLoggedIn && !this.engineLoggedIn(engine, target.account)) return '压缩账号已停用或未登录';
++      if (separateAccount(engine) && this.engineLoggedIn && !this.engineLoggedIn(engine, target.account)) return '压缩账号已停用或未登录';
+     } catch (e) {
+       return e instanceof Error ? e.message : String(e);
+     }
+@@ -6618,7 +6620,7 @@ export class Manager {
+       phase: 'switching-out',
+       target: { account: target.account, model: target.model },
+       originalAccount: this.sessionAccount(id)!.id,
+-      originalBinding: binding && binding.engine !== 'claude'
++      originalBinding: binding && separateAccount(binding.engine)
+         ? { kind: 'engine', binding }
+         : { kind: 'claude', boundAccount: this.accounts?.boundAccount?.(id) ?? null },
+       originalConfig: { ...config },
+@@ -6641,7 +6643,7 @@ export class Manager {
+       if (!cwd) throw new Error('找不到会话的工作目录');
+       this.cwdOf.set(id, cwd);
+       const engine = this.engineIdOf(id);
+-      if (engine !== 'claude' && !this.modelLists.get(engine + ':' + target.account)?.length) {
++      if (!hasAccountCatalog(engine) && !this.modelLists.get(engine + ':' + target.account)?.length) {
+         await this.validateEngineModels(engine, [target]);
+       }
+       if (runtime.cancelled) throw new Error(runtime.cancelled);
+@@ -6781,7 +6783,7 @@ export class Manager {
+       const error = this.checkCompactTarget(id, compact);
+       if (error) return { ok: false, error, code: 400 };
+       const engine = this.engineIdOf(id);
+-      if (engine !== 'claude' && !this.modelLists.get(engine + ':' + compact.account)?.length) {
++      if (!hasAccountCatalog(engine) && !this.modelLists.get(engine + ':' + compact.account)?.length) {
+         return { ok: false, error: this.modelBlocks.get(engine + ':' + compact.account) ?? '压缩账号模型列表不可用', code: 400 };
+       }
+       this.stops!.replaceIfCurrent(id, info, { ...rest, onReset: action, onResetCompact: compact });
+@@ -6813,8 +6815,8 @@ export class Manager {
+     const base = opts.base ?? this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
+     if (!base) return null;
+     const engine = this.engineIdOf(id);
+-    if (engine !== 'claude') {
+-      if (engine !== 'pi' && !isAcpEngine(engine)) return base;
++    if (!hasAccountCatalog(engine)) {
++      if (mainModelPolicy(engine).mode !== 'dynamic' && !isAcpEngine(engine)) return base;
+       const models = this.modelLists.get(engine + ':' + accountId) ?? [];
+       // 模型目录为空/未加载时不猜测模型或档位（不假造四档），保持原配置
+       if (!models.length) return base;
+@@ -6829,7 +6831,7 @@ export class Manager {
+         meta = findEngineConfigModel(models, model) ?? picked;
+         if (rememberedModel && remembered) preferredEffort = remembered.effort;
+       }
+-      const effort = engine === 'pi' ? pickPiEffort(meta, preferredEffort) : this.acpEffort(engine, accountId, model, preferredEffort);
++      const effort = isAcpEngine(engine) ? this.acpEffort(engine, accountId, model, preferredEffort) : pickPiEffort(meta, preferredEffort);
+       if (model === base.model && effort === base.effort) return base;
+       const next: SessionConfig = { ...base, model, effort };
+       this.sessionStore.setConfig(id, next);
+@@ -6861,9 +6863,9 @@ export class Manager {
+     const base = this.sessionStore.configOf(id) ?? this.runners.get(id)?.config ?? null;
+     const engine = this.engineIdOf(id);
+     const requested = effort ?? base?.effort ?? defaultMainEffort(engine);
+-    const nextEffort = engine === 'claude'
++    const nextEffort = hasAccountCatalog(engine)
+       ? clampEffort(requested, effortsFor(model, this.alignAccountOf(accountId, this.targetDirOf(id, accountId)).cliModels))
+-      : engine === 'pi'
++      : mainModelPolicy(engine).mode === 'dynamic'
+         ? pickPiEffort(this.engineModelMeta(engine, accountId, model), requested)
+         : isAcpEngine(engine) ? this.acpEffort(engine, accountId, model, requested) : requested;
+     if (base && base.model === model && base.effort === nextEffort) return base;
+@@ -6905,7 +6907,7 @@ export class Manager {
+   /** 发送前按「实际会用的账号」对齐配置；旧账号的进程还在跑时（消息直接进它的 stdin）不动 */
+   private alignedForSend(id: string, config: SessionConfig): SessionConfig {
+     const engine = this.engineIdOf(id);
+-    if (engine !== 'claude' && engine !== 'pi' && !isAcpEngine(engine)) return config;
++    if (!hasAccountCatalog(engine) && mainModelPolicy(engine).mode !== 'dynamic' && !isAcpEngine(engine)) return config;
+     const res = this.sessionAccount(id);
+     if (!res) return config;
+     const existing = this.runners.get(id);
+diff --git a/server/src/engine/adapters/capabilities.test.ts b/server/src/engine/adapters/capabilities.test.ts
+index 469c60105cc00c8eaffc03a9bc01b9c925298b4f..e5589ba68edd3a72668adc80dd00e83d982b0866 100644
+--- a/server/src/engine/adapters/capabilities.test.ts
++++ b/server/src/engine/adapters/capabilities.test.ts
+@@ -5,12 +5,35 @@ import { fileURLToPath } from 'node:url';
+ import { expect, it } from 'vitest';
+ import type { EngineAdapter, GuestInstall } from '../contract.js';
+ import { MAIN_ENGINE_IDS } from '@cosyee/shared';
+-import { ADAPTER_DECLARATIONS } from './declarations.js';
++import { ADAPTER_DECLARATIONS, hasDelegateModelCache, hasLocalAccount, hostPolicy, requiresKiroIdentity, separateAccount } from './declarations.js';
+ import { ACP_ENGINES, isAcpEngine, mainCaps, type EngineId } from '../types.js';
+ 
+ const install: GuestInstall = { kind: 'npm', package: 'fixture', bin: 'fixture', version: '1' };
+ const adaptersDir = path.dirname(fileURLToPath(import.meta.url));
+ 
++it('七引擎目录、默认身份、缓存和能力绑定分别按准入声明，不按共享账号族猜测', () => {
++  expect(MAIN_ENGINE_IDS.filter(engine => !separateAccount(engine))).toEqual(['claude']);
++  expect(MAIN_ENGINE_IDS.filter(hasLocalAccount)).toEqual(['claude', 'codex']);
++  expect(MAIN_ENGINE_IDS.filter(requiresKiroIdentity)).toEqual(['kirocli']);
++  expect(MAIN_ENGINE_IDS.filter(hasDelegateModelCache)).toEqual(['claude', 'agy', 'codebuddy']);
++  expect(MAIN_ENGINE_IDS.filter(engine => hostPolicy(engine).accountCapabilities)).toEqual(['pi']);
++  expect(MAIN_ENGINE_IDS.filter(engine => hostPolicy(engine).syncOnAccountIdle)).toEqual(['claude']);
++  expect(MAIN_ENGINE_IDS.filter(engine => ADAPTER_DECLARATIONS[engine].forkScope === 'whole')).toEqual(['agy']);
++});
++
++it('回合结束只刷新实际账号，Claude 仅 Kiro 身份轮询，Kiro CLI 直接轮询', () => {
++  const events: string[] = [];
++  const services = {
++    liveQuota: (id: string) => events.push(`live:${id}`),
++    balance: (id: string) => events.push(`balance:${id}`),
++    isKiro: (id: string) => id === 'shared',
++    kiroBalance: (id: string) => events.push(`kiro:${id}`),
++  };
++  for (const engine of MAIN_ENGINE_IDS) hostPolicy(engine).afterRun?.(`${engine}-id`, services);
++  hostPolicy('claude').afterRun?.('shared', services);
++  expect(events).toEqual(['live:agy-id', 'balance:dsh-id', 'kiro:kirocli-id', 'kiro:shared']);
++});
++
+ /** 兼容 HostOptions、ClaudeOptions 与 ACP AdapterOptions 的最小测试替身，不启动真实 CLI。 */
+ function fixtureOptions() {
+   const accounts = Object.assign(async () => [], {
+diff --git a/server/src/engine/adapters/declarations.ts b/server/src/engine/adapters/declarations.ts
+index ba4664cd6cecbb780e5fdd1f224ebcbb27f2b8d7..d8164e8cce50bb5adc9c69153c35717fbe5dac9e 100644
+--- a/server/src/engine/adapters/declarations.ts
++++ b/server/src/engine/adapters/declarations.ts
+@@ -26,6 +26,15 @@ const acp = ['compact', 'ask', 'plan', 'effort', 'login', 'background'] as const
+ interface HostPolicy {
+   spawn?: 'sdk' | 'app-server' | 'rpc' | 'acp';
+   autoTurnExitPlan?: boolean;
++  /** 依赖账号隔离目录和代次的原生能力清单，不允许无绑定启动。 */
++  accountCapabilities?: boolean;
++  syncOnAccountIdle?: boolean;
++  afterRun?(id: string, services: {
++    liveQuota(id: string): void;
++    balance(id: string): void;
++    isKiro(id: string): boolean;
++    kiroBalance(id: string): void;
++  }): void;
+   quotaSuffix?(retryAt: number | null, now: number, duration: (ms: number) => string): string;
+   // 共享池只允许查询当前租约，取消也必须交给持有该租约的驱动。
+   cancel: 'normal' | 'pool' | 'fast';
+@@ -65,6 +74,10 @@ interface Declaration {
+   host: HostPolicy;
+   history: 'native' | 'runtime';
+   directory: 'bound' | 'directory' | 'site';
++  /** 是否接受本机默认身份；与未登记时可否隐式走宿主不同。 */
++  localAccount?: true;
++  delegateModelCache?: true;
++  requiresKiroIdentity?: true;
+   storage: typeof claudeStorage | typeof codexStorage | typeof piStorage | { kind: 'session' | 'acp' };
+   text: {
+     slot: 'single' | 'reusable';
+@@ -117,8 +130,9 @@ const declarations = {
+   claude: {
+     cli: { bin: 'claude', files: (s, env) => single(s.findClaude(env)), executable: true,
+       windows: { name: '@anthropic-ai/claude-code', entry: 'cli.js' } },
+-    directory: 'bound', storage: claudeStorage, history: 'native',
+-    host: { ...ordinary, spawn: 'sdk', autoTurnExitPlan: true, watchdog: 'progress', compactTimeoutMs: 600_000,
++    directory: 'bound', localAccount: true, delegateModelCache: true, storage: claudeStorage, history: 'native',
++    host: { ...ordinary, spawn: 'sdk', autoTurnExitPlan: true, syncOnAccountIdle: true,
++      afterRun(id, s) { if (s.isKiro(id)) s.kiroBalance(id); }, watchdog: 'progress', compactTimeoutMs: 600_000,
+       compactRestart: { product: 'Claude Code', ignoreAwaited: true }, compactByHook: true,
+       quotaSuffix: retryAt => retryAt !== null ? `usage limit reached|${Math.round(retryAt)}` : 'usage limit reached' },
+     text: { slot: 'single', lowest: 'low', fallbackKind: 'subscription', shortEffort: 'standard' },
+@@ -143,8 +157,8 @@ const declarations = {
+         const value = (name: string) => args[args.indexOf(name) + 1] ?? '';
+         return args.includes('--gemini-dir') ? path.join(value('--gemini-dir'), value('--app-data-dir')) : undefined;
+       } },
+-    directory: 'site', storage: { kind: 'session' }, history: 'runtime',
+-    host: { ...ordinary, spawn: 'acp', configureBeforeLoad: true,
++    directory: 'site', delegateModelCache: true, storage: { kind: 'session' }, history: 'runtime',
++    host: { ...ordinary, spawn: 'acp', configureBeforeLoad: true, afterRun: (id, s) => s.liveQuota(id),
+       compactRestart: { product: 'Agy' }, rotationCompleted: agyRotationCompleted,
+       quotaSuffix(retryAt, now, duration) {
+         return retryAt !== null ? `额度已用完，约 ${duration(retryAt - now)} 后重置` : '额度已用完';
+@@ -167,7 +181,7 @@ const declarations = {
+         const info = s.resolveCodexInfo(env);
+         return info ? [info.execPath, info.rawPath] : [];
+       } },
+-    directory: 'directory', storage: codexStorage, history: 'runtime',
++    directory: 'directory', localAccount: true, storage: codexStorage, history: 'runtime',
+     host: { ...ordinary, spawn: 'app-server', cancel: 'pool',
+       appendImages(text, content) {
+         for (const [, path] of text.matchAll(/@"([^"\r\n]+\.(?:png|jpe?g|gif|webp))"/gi)) content.push({ type: 'image', path });
+@@ -192,7 +206,7 @@ const declarations = {
+         return info ? [info.cliJs ?? info.rawPath, ...info.pkgRoot ? [path.join(info.pkgRoot, 'package.json')] : []] : [];
+       } },
+     directory: 'site', storage: piStorage, history: 'runtime',
+-    host: { ...ordinary, spawn: 'rpc', cancel: 'fast', watchdog: 'quiet' },
++    host: { ...ordinary, spawn: 'rpc', accountCapabilities: true, cancel: 'fast', watchdog: 'quiet' },
+     text: { slot: 'single', lowest: 'none', fallbackKind: 'api', warmSettingsModel: true },
+     policy: {
+       catalog: piCatalog, prompt: { prefix: '', injectMemory: true }, skillDirectory: 'Pi',
+@@ -209,7 +223,7 @@ const declarations = {
+         const info = s.resolveCodeBuddyInfo(env);
+         return info ? [info.execPath, info.rawPath, manifest(info.execPath)] : [];
+       } },
+-    directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
++    directory: 'site', delegateModelCache: true, storage: { kind: 'acp' }, history: 'runtime',
+     host: { ...ordinary, spawn: 'acp' },
+     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'subscription' },
+     policy: {
+@@ -236,7 +250,7 @@ const declarations = {
+         return info ? [info.binJs, manifest(info.binJs)] : [];
+       } },
+     directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
+-    host: { ...ordinary, spawn: 'acp', compactRestart: { product: 'DeepSeek Harness' }, compactWithoutFocus: true },
++    host: { ...ordinary, spawn: 'acp', afterRun: (id, s) => s.balance(id), compactRestart: { product: 'DeepSeek Harness' }, compactWithoutFocus: true },
+     text: { slot: 'reusable', lowest: 'none', fallbackKind: 'api' },
+     policy: { differences: {}, limitation: '只支持插件粒度，不把插件编号冒充工具名' },
+     optional: acp, compact: 'native', controls: standardControls, triggerWindowSources: standardWindows,
+@@ -244,8 +258,8 @@ const declarations = {
+   kirocli: {
+     cli: { bin: 'kiro-cli', files: (s, env) => single(s.resolveKiroCli(env)), executable: true,
+       isolatedHome: (_, env) => env?.KIRO_HOME },
+-    directory: 'site', storage: { kind: 'acp' }, history: 'runtime',
+-    host: { ...ordinary, spawn: 'acp' },
++    directory: 'site', requiresKiroIdentity: true, storage: { kind: 'acp' }, history: 'runtime',
++    host: { ...ordinary, spawn: 'acp', afterRun: (id, s) => s.kiroBalance(id) },
+     text: { slot: 'reusable', fallbackKind: 'kiro' },
+     policy: {
+       prompt: { omitSkills: true },
+@@ -262,6 +276,26 @@ export const ADAPTER_DECLARATIONS: {
+   [K in MainEngineId]: Declaration & { policy: typeof declarations[K]['policy'] }
+ } = declarations;
+ 
++type SeparateAccount = { [K in MainEngineId]: typeof declarations[K]['directory'] extends 'bound' ? never : K }[MainEngineId];
++
++export function separateAccount(engine: MainEngineId): engine is SeparateAccount {
++  return ADAPTER_DECLARATIONS[engine].directory !== 'bound';
++}
++
++type WithDeclaration<K extends keyof Declaration> = { [E in MainEngineId]: K extends keyof typeof declarations[E] ? E : never }[MainEngineId];
++
++export function hasLocalAccount(engine: MainEngineId): engine is WithDeclaration<'localAccount'> {
++  return ADAPTER_DECLARATIONS[engine].localAccount === true;
++}
++
++export function hasDelegateModelCache(engine: MainEngineId): engine is WithDeclaration<'delegateModelCache'> {
++  return ADAPTER_DECLARATIONS[engine].delegateModelCache === true;
++}
++
++export function requiresKiroIdentity(engine: MainEngineId): engine is WithDeclaration<'requiresKiroIdentity'> {
++  return ADAPTER_DECLARATIONS[engine].requiresKiroIdentity === true;
++}
++
+ export function cliFor(engine: string) {
+   return isMainEngineId(engine) ? ADAPTER_DECLARATIONS[engine].cli : undefined;
+ }
+diff --git a/server/src/engine/host/ledgerAccountKind.ts b/server/src/engine/host/ledgerAccountKind.ts
+index c2d3d8d8623e75086b85e893ef0562eae78ab1c0..1467508314eb81b6d073106dc8ae21e9cb2100a4 100644
+--- a/server/src/engine/host/ledgerAccountKind.ts
++++ b/server/src/engine/host/ledgerAccountKind.ts
+@@ -6,7 +6,7 @@ interface KeyedAccounts { accountFor(id: string): unknown; accountKind(id: strin
+ 
+ type Billing = typeof MAIN_ENGINES[MainEngineId]['ledger']['billing'];
+ type EnginesWith<B extends Billing> = { [K in MainEngineId]: typeof MAIN_ENGINES[K]['ledger']['billing'] extends B ? K : never }[MainEngineId];
+-function resolvesBy<B extends Billing>(engine: MainEngineId, billing: B): engine is EnginesWith<B> {
++export function resolvesBy<B extends Billing>(engine: MainEngineId, billing: B): engine is EnginesWith<B> {
+   return MAIN_ENGINES[engine].ledger.billing === billing;
+ }
+ 
+diff --git a/server/src/server.ts b/server/src/server.ts
+index 0123376579d361ba559504f16d6adced2e1a72a5..424cc66327dbd2335f77ac8f9ac5d796105e19b7 100644
+--- a/server/src/server.ts
++++ b/server/src/server.ts
+@@ -13,7 +13,7 @@ import { HubError } from './hub/contract.js';
+ import { DualApplication } from './engine/host/application.js';
+ import { configuredClaudeAccount, createDefaultInventory } from './engine/host/defaultInventory.js';
+ import type { UsageLedgerOptions } from './engine/host/usageLedger.js';
+-import { ledgerAccountKind } from './engine/host/ledgerAccountKind.js';
++import { ledgerAccountKind, resolvesBy } from './engine/host/ledgerAccountKind.js';
+ import type { RegistryOptions } from './engine/runtime/index.js';
+ import { bootFeatures, featureApi } from './features.js';
+ import { ApplicationPlugins } from './engine/host/applicationPlugins.js';
+@@ -159,6 +159,8 @@ import { setDelegatePluginDir } from './delegate/agentResolution.js';
+ import { TAILSCALE_MODE, connectionAllowed, isLoopbackAddr, listenAddress, originAllowed, requestAuthorized } from './security.js';
+ import { createSessions, type Sessions } from './session/index.js';
+ import { summaryAccounts } from './session/summaryAccounts.js';
++import { MAIN_ENGINES } from '@cosyee/shared';
++import { hasDelegateModelCache, hasLocalAccount, hostPolicy, requiresKiroIdentity } from './engine/adapters/declarations.js';
+ import { Transcripts } from './session/transcripts.js';
+ import { createEngineTextFactory } from './translate/engineText.js';
+ import { createAuxiliaryUsageRecorder, runAuxiliaryText } from './translate/auxiliaryText.js';
+@@ -528,15 +530,15 @@ async function assembleServer(
+   let runtimeSources: Record<AccountFamily, { isLoggingIn(id: string): boolean }> | undefined;
+   const executionTarget = (backend: AccountFamily | 'kirocli', id: string) => {
+     if (!accountsOpen() || !runtimeSources || !isSafeId(id) || id.length > 64) return;
+-    if (id === DEFAULT_ID && backend !== 'claude' && backend !== 'codex') return;
+-    const family = backend === 'kirocli' ? 'claude' : backend;
++    if (id === DEFAULT_ID && !hasLocalAccount(backend)) return;
++    const family = MAIN_ENGINES[backend].family;
+     const key = { family, id };
+     try {
+       assertAccountAvailable(accountDb, key);
+       const row = accountDb.get(key);
+       if (!row || row.family !== family || row.id !== id || row.removedAt !== null || (row.disabled !== false && !isTesting(backend, id)) ||
+           row.hiddenIdentity !== undefined || (id !== DEFAULT_ID && !row.dir) ||
+-          (backend === 'kirocli' && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
++          (requiresKiroIdentity(backend) && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
+           row.generation < 1 || runtimeSources[family].isLoggingIn(id) || !accountsOpen()) return;
+       return row;
+     } catch { return; }
+@@ -645,6 +647,22 @@ async function assembleServer(
+   };
+   // 选中翻译：译文按会话存 sidecar（~/.cosyee/translations/<id>.json）
+   const translationStore = new TranslationStore(dots.stateDir);
++  // 启动时账号池尚未全部就绪，摘要和运行准入都从同一登记表取当前实例。
++  const sessionSources = {
++    get claude() { return accounts; },
++    get agy() { return agyAccounts; },
++    get codex() { return codexAccounts; },
++    get pi() { return piAccounts; },
++    get codebuddy() { return codebuddyAccounts; },
++    get dsh() { return dshAccounts; },
++    kirocli: kirocliAccounts,
++  };
++  const afterRun = {
++    liveQuota(id: string) { void agyAccounts?.refreshFromLiveProc(id); },
++    balance(id: string) { dshAccounts?.refreshAfterRun(id); },
++    isKiro: (id: string) => !!accounts?.isKiro(id),
++    kiroBalance(id: string) { onKiroTurnEnd(id); },
++  };
+   const sessions = createSessions({
+     transcripts, dots, pins, trash,
+     hasLiveRunner: id => manager.hasLiveRunner(id),
+@@ -673,16 +691,7 @@ async function assembleServer(
+     peerMsgIdsOf: (id) => [...collabDb.listInTurnMsgIdsBySession(id), ...collabDb.listLocalTurnMsgIdsBySession(id)],
+     delegateEntries: (id, toolUseId) => delegateRecord.read(id, toolUseId),
+     delegateUsages: (id) => delegateRecord.listUsage(id),
+-    // 会话实际账号 id（有绑定且账号已移除时保留原绑定 id 并标 accountMissing；未知引擎不落回 Claude 账号）
+-    ...summaryAccounts(id => sessionStore.binding(id), {
+-      get claude() { return accounts; },
+-      get agy() { return agyAccounts; },
+-      get codex() { return codexAccounts; },
+-      get pi() { return piAccounts; },
+-      get codebuddy() { return codebuddyAccounts; },
+-      get dsh() { return dshAccounts; },
+-      kirocli: kirocliAccounts,
+-    }),
++    ...summaryAccounts(id => sessionStore.binding(id), sessionSources),
+     accountSwitchingOf: (id) => manager.pendingAccountSwitch(id),
+     planOf: (id) => {
+       const list = sessionEntry(store.state.plans, id);
+@@ -917,76 +926,66 @@ async function assembleServer(
+     unavailableReason: (id: DelegateBackendId) => publicAccounts && accountsOpen()
+       ? publicAccounts().some(a => a.backend === id) ? undefined : environment[id].unavailableReason : '账号状态暂不可用',
+   });
+-  const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
+-    if (!routesReady() || !accounts) return [];
+-    const out: SubagentAccountOption[] = [];
+-    if (group === 'claude' || group === 'api' || group === 'kiro') {
+-      for (const a of accounts.list().list) {
++  // 按组和全量查询共用同一来源，各池保留自己的登录判据与标签字段。
++  const delegateSources: Record<DelegateBackendId, (out: SubagentAccountOption[], group?: DelegateAccountGroup) => void> = {
++    claude(out, group) {
++      for (const a of accounts!.list().list) {
+         if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
+         if (!canRun('claude', a.id)) continue;
+         const e = a as { api?: unknown; kiro?: unknown };
+         const g: DelegateAccountGroup = e.kiro ? 'kiro' : e.api ? 'api' : 'claude';
+-        if (g === group) {
++        if (!group || g === group) {
+           out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: g });
+         }
+       }
+-      return out;
+-    }
+-    if (group === 'agy') {
++    },
++    agy(out) {
+       for (const a of agyAccounts?.list({ probe: false }).list ?? []) {
+         if (a.loggedIn === false || a.disabled) continue;
+         out.push({ backend: 'agy', id: a.id, label: a.label || a.email || a.id, group: 'agy' });
+       }
+-      return out;
+-    }
+-    if (group === 'codex') {
++    },
++    codex(out) {
+       for (const a of codexAccounts?.list({ probe: false }).list ?? []) {
+         if (a.loggedIn === false || a.disabled) continue;
+         out.push({ backend: 'codex', id: a.id, label: a.label || a.email || (a.isDefault ? '默认账号' : a.id), group: 'codex' });
+       }
+-      return out;
+-    }
+-    if (group === 'codebuddy') {
++    },
++    codebuddy(out) {
+       for (const a of codebuddyAccounts?.list({ probe: false }).list ?? []) {
+         if (a.loggedIn === false || a.disabled) continue;
+         out.push({ backend: 'codebuddy', id: a.id, label: a.label || a.nickname || a.id, group: 'codebuddy' });
+       }
+-      return out;
+-    }
+-    if (group === 'dsh') {
++    },
++    dsh(out) {
+       for (const a of dshAccounts?.list({ probe: false }).list ?? []) {
+         if (a.loggedIn === false || a.disabled) continue;
+         out.push({ backend: 'dsh', id: a.id, label: a.label || a.email || (a.authMode === 'apiKey' ? (a.baseUrl ? `API Key · ${a.baseUrl}` : 'API Key') : a.id), group: 'dsh' });
+       }
+-      return out;
+-    }
+-    if (group === 'pi') {
++    },
++    pi(out) {
+       for (const a of piAccounts?.list().list ?? []) {
+         if (!a.loggedIn || a.disabled) continue;
+         out.push({ backend: 'pi', id: a.id, label: a.label || a.email || a.providerName || a.id, group: 'pi', subscription: a.authType === 'oauth' });
+       }
+-      return out;
+-    }
+-    if (group === 'kirocli') {
+-      for (const a of accounts.listKiroAccounts()) {
++    },
++    kirocli(out) {
++      for (const a of accounts!.listKiroAccounts()) {
+         if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
+         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
+       }
+-    }
++    },
++  };
++  const delegateAccountsForGroup = (group: DelegateAccountGroup): SubagentAccountOption[] => {
++    if (!routesReady() || !accounts) return [];
++    const out: SubagentAccountOption[] = [];
++    delegateSources[backendForGroup(group)]?.(out, group);
+     return out;
+   };
+   const delegateAccounts = (): SubagentAccountOption[] => {
+     if (!routesReady() || !accounts) return [];
+     const out: SubagentAccountOption[] = [];
+-    for (const a of accounts.list().list) {
+-      if (!a.loggedIn || store.isAccountDisabled('claude', a.id)) continue;
+-      if (!canRun('claude', a.id)) continue;
+-      const e = a as { api?: unknown; kiro?: unknown };
+-      out.push({ backend: 'claude', id: a.id, label: a.label || a.name || (a.isDefault ? '默认账号' : a.id), group: e.kiro ? 'kiro' : e.api ? 'api' : 'claude' });
+-    }
+-    for (const g of ['agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli'] as const) {
+-      out.push(...delegateAccountsForGroup(g));
+-    }
++    for (const backend of DELEGATE_BACKEND_IDS) delegateSources[backend](out);
+     return out;
+   };
+   // 本实例持有的回调不能在交接期间借用另一个宿主的进程默认路线。
+@@ -1005,13 +1004,19 @@ async function assembleServer(
+   const translateCandidates = (r: { group: DelegateAccountGroup; model: string | null }) =>
+     runnable(backendForGroup(r.group), accountCandidates(r.group, { model: r.model, deps: routeDeps }));
+   const textAccountKind: NonNullable<TranslateServiceOptions['accountKind']> = (backend, id) =>
+-    backend === 'codex' ? codexAccounts?.accountKind(id) : backend === 'pi' ? piAccounts?.accountKind(id) : undefined;
++    resolvesBy(backend, 'account') ? sessionSources[backend]?.accountKind(id) : undefined;
++  const textCli: Partial<Record<DelegateBackendId, () => boolean>> = {
++    codex: () => !!resolveCodexInfo(), pi: () => !!resolvePiInfo(),
++  };
++  const loginCli: Partial<Record<DelegateBackendId, () => boolean>> = {
++    ...textCli, claude: () => !!(opts.claudePath !== undefined ? opts.claudePath : findClaude()),
++  };
+   /** 翻译、标题、邮件等文本任务。指定 pin 时只用这个账号 */
+   const textFactory = (pin?: string) => createEngineTextFactory({
+     registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
+     executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+     // Claude 由 Runtime 按实际账号检查 CLI。
+-    cliInstalled: b => b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
++    cliInstalled: b => isMainEngineId(b) ? textCli[b]?.() : undefined,
+     accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+   }, pin);
+   const claudeText = { candidates: translateCandidates,
+@@ -1143,7 +1148,7 @@ async function assembleServer(
+     return { accounts, codexAccounts, toolResults,
+       executionHost: identity.executionHost, isHubProtected: identity.isHubProtected,
+       ownsHubRegistry: registry => hub?.ownsRegistry(registry) === true,
+-      onProcessesIdle: ref => { if (ref.type === 'claude') accounts?.onProcessesIdle(ref.accountId); },
++      onProcessesIdle: ref => { if (hostPolicy(ref.type).syncOnAccountIdle) accounts?.onProcessesIdle(ref.accountId); },
+       acquireSessionUse: ref => {
+         const family = familyForBackend(ref.type);
+         return family ? useAccount({ family, id: ref.accountId }) : null;
+@@ -1164,11 +1169,7 @@ async function assembleServer(
+         engineUsage?.(id, event);
+         if (event.kind === 'turn.end' && accountsOpen()) {
+           const acc = dual.record(id)?.account;
+-          if (acc?.type === 'agy') void agyAccounts?.refreshFromLiveProc(acc.accountId);
+-          else if (acc?.type === 'dsh') dshAccounts?.refreshAfterRun(acc.accountId);
+-          else if (acc?.type === 'kirocli' || (acc?.type === 'claude' && accounts?.isKiro(acc.accountId))) {
+-            onKiroTurnEnd(acc.accountId);
+-          }
++          if (acc) hostPolicy(acc.type).afterRun?.(acc.accountId, afterRun);
+         }
+       }, routing: placement.routing, piAdapter: localPi?.piAdapter ?? placement.piAdapter,
+       watchClaudeAccounts(cb) { claudeListeners.add(cb); return () => { claudeListeners.delete(cb); }; },
+@@ -1247,20 +1248,18 @@ async function assembleServer(
+     sessionStore,
+     engineAccount: (engine, id) => {
+       if (!accountsOpen()) return null;
+-      if (engine === 'kirocli') return (id === undefined ? kirocliAccounts.activeAccount() : kirocliAccounts.accountFor(id)) ?? null;
+-      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts
+-        : engine === 'codebuddy' ? codebuddyAccounts : engine === 'dsh' ? dshAccounts : piAccounts;
++      if (requiresKiroIdentity(engine)) return (id === undefined ? kirocliAccounts.activeAccount() : kirocliAccounts.accountFor(id)) ?? null;
++      const source = sessionSources[engine];
+       const target = id === undefined ? source?.activeId() : id;
+       if (!target || !source || store.isAccountDisabled(engine, target) || source.isLoggingIn(target) ||
+-          (target === DEFAULT_ID && (engine !== 'codex' || store.getHiddenLocalAccount('codex') !== null))) return null;
++          (target === DEFAULT_ID && (!hasLocalAccount(engine) || store.getHiddenLocalAccount(engine) !== null))) return null;
+       const account = source.accountFor(target);
+       return account?.id === target ? account : null;
+     },
+     engineLoggedIn: (engine, id) => {
+       // 停用的账号没有执行目标；状态未知不算已登录
+-      if (engine === 'kirocli') return !!kiroTarget(id) && kirocliAccounts.check(id).usable === true;
+-      const source = engine === 'agy' ? agyAccounts : engine === 'codex' ? codexAccounts
+-        : engine === 'codebuddy' ? codebuddyAccounts : engine === 'dsh' ? dshAccounts : piAccounts;
++      if (requiresKiroIdentity(engine)) return !!kiroTarget(id) && kirocliAccounts.check(id).usable === true;
++      const source = sessionSources[engine];
+       return !store.isAccountDisabled(engine, id) && source?.loggedIn(id) === true;
+     },
+     acpModels: engineModels,
+@@ -1340,7 +1339,7 @@ async function assembleServer(
+     subagentStateAccounts,
+     subagentConfigDir,
+     subagentCachedModels: (backend, id) => {
+-      if (!accountsOpen() || (backend !== 'claude' && backend !== 'agy' && backend !== 'codebuddy')) return null;
++      if (!accountsOpen() || !hasDelegateModelCache(backend)) return null;
+       const source = publicModelSource?.({ family: backend, id });
+       if (!source || source.row.id !== id || source.row.family !== backend) return null;
+       if (source.row.family === 'claude') {
+@@ -1612,7 +1611,7 @@ async function assembleServer(
+   const modelProbes = new CliModelProbes();
+   const modelsDisk = new CliModelsDisk(opts.cliModels === false ? null : path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'cli-models.json'));
+   const resetProviders = ({ family, id }: AccountKey) => {
+-    if (family !== 'claude') return;
++    if (!hasAccountCatalog(family)) return;
+     const models = modelLists.get(id);
+     if (models) models.reset();
+     else modelsDisk.set(id, null);
+@@ -1670,13 +1669,28 @@ async function assembleServer(
+   const dualBusy = (type: string, id?: string) => dual.opened?.busy(type, id) ?? 0;
+   const dualStop = (type: string, id: string, force?: boolean) =>
+     !dual.opened || (force ? (dual.opened.reset(type, id), true) : dual.opened.stop(type, id));
+-  const claudeDelegates = (id?: string) =>
+-    Math.max(delegateBackends.claude.runningCount(id), dualBusy('claude', id)) + dualBusy('kirocli', id);
+-  const familyDelegates = (family: AccountFamily, id?: string) => family === 'claude' ? claudeDelegates(id) : dualBusy(family, id);
++  // 共享账号按族统计；Claude 委派与运行时有重叠，Pi 的账号进程则独立计数。
++  const processOwners: Partial<Record<AccountFamily, { delegated?(id?: string): number; extra?(id: string): number }>> = {
++    claude: { delegated: id => delegateBackends.claude.runningCount(id) },
++    pi: { extra: id => piAccounts?.running(id) ?? 0 },
++  };
++  const familyDelegates = (family: AccountFamily, id?: string) => {
++    let count = 0;
++    for (const backend of DELEGATE_BACKEND_IDS) {
++      if (MAIN_ENGINES[backend].family !== family) continue;
++      const busy = dualBusy(backend, id);
++      count += backend === family ? Math.max(busy, processOwners[family]?.delegated?.(id) ?? 0) : busy;
++    }
++    return count;
++  };
+   const mainCount = (family: AccountFamily, id?: string, idle = false) => {
+-    // Kiro 账号归在 Claude 家族
+-    if (idle && id !== undefined) return manager.processCount(id, family) + (family === 'claude' ? manager.processCount(id, 'kirocli') : 0);
+     let count = 0;
++    if (idle && id !== undefined) {
++      for (const backend of DELEGATE_BACKEND_IDS) {
++        if (MAIN_ENGINES[backend].family === family) count += manager.processCount(id, backend);
++      }
++      return count;
++    }
+     for (const session of manager.listActiveSessions()) {
+       if (!session.running) continue;
+       const engine = 'engine' in session ? session.engine : sessionStore.knownEngineId(session.id);
+@@ -1686,21 +1700,22 @@ async function assembleServer(
+     return count;
+   };
+   const running = ({ family, id }: AccountKey) => {
+-    const main = mainCount(family, id);
+-    if (family === 'pi') return main + (piAccounts?.running(id) ?? 0) + dualBusy('pi', id);
+-    return main + familyDelegates(family, id);
++    return mainCount(family, id) + (processOwners[family]?.extra?.(id) ?? 0) + familyDelegates(family, id);
+   };
+   // 经理自己核对登录、测试和 operation 租约（含自身登录豁免）。这里只看外部进程。
+   const occupied = ({ family, id }: AccountKey) => {
+     if (!id) return false;
+     if (mainCount(family, id, true)) return true;
+-    if (dualRunning(family, id) > 0 || (family === 'claude' && dualRunning('kirocli', id) > 0)) return true;
+-    if (family === 'pi') return !!piAccounts?.running(id);
++    for (const backend of DELEGATE_BACKEND_IDS) {
++      if (MAIN_ENGINES[backend].family === family && dualRunning(backend, id) > 0) return true;
++    }
++    const extra = processOwners[family]?.extra;
++    if (extra) return extra(id) > 0;
+     return familyDelegates(family, id) > 0;
+   };
+   const externalOccupancy = (family: AccountFamily) => ({ occupied: (id: string) => occupied({ family, id }) });
+   const claudeRunning = (id?: string) => id === undefined
+-    ? mainCount('claude') + claudeDelegates()
++    ? mainCount('claude') + familyDelegates('claude')
+     : running({ family: 'claude', id });
+   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
+   const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, flowId, page }) => {
+@@ -1723,8 +1738,7 @@ async function assembleServer(
+       cwd: translateCwd,
+       candidates: () => [accountId],
+       executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
+-      cliInstalled: b => b === 'claude' ? !!(opts.claudePath !== undefined ? opts.claudePath : findClaude())
+-          : b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
++      cliInstalled: b => isMainEngineId(b) ? loginCli[b]?.() : undefined,
+       accountKind: (b, id) => isDelegateBackendId(b) ? textAccountKind(b, id) : undefined,
+     }),
+   };
+@@ -2078,7 +2092,7 @@ async function assembleServer(
+         store: dual.local.store, manager,
+         backendFor: id => delegateBackends[id],
+       }), { toolkitCommand: scheduleCommand }),
+-      defaultModel: (backend, account) => backend === 'claude'
++      defaultModel: (backend, account) => isMainEngineId(backend) && hasAccountCatalog(backend)
+         ? manager.defaultConfigForAccount(randomUUID(), account ?? accounts?.activeId() ?? DEFAULT_ID).model : undefined,
+       generation: (backend, account) => executionGeneration(backend as DelegateBackendId, account),
+       directoryReady: (backend, account, reuse) => {
+@@ -2196,17 +2210,40 @@ async function assembleServer(
+     const state = environment.codex;
+     state.unavailableReason = state.installed ? codexReason(state.version) : missing.codex;
+   };
++  // 版本失效、文件变动和组件更新共用登记；只撤销当前 CLI 对应的证据。
++  const resetCodexProtocol = () => dual.opened?.clearCodexIncompatible();
++  const resetDshNode = () => { dshNodeReason = null; };
++  const cliHooks: Record<DelegateBackendId, {
++    reason?(version: string | null): string | undefined;
++    fileChanged?(): void;
++    beforeUpdateSync?(): void;
++    keepBackend?: boolean;
++    installed(): boolean;
++    missing?(): void;
++    updated?(): void;
++    files?(): string[];
++    trustPath?: boolean;
++  }> = {
++    agy: { installed: () => sources.agy.installed() },
++    claude: { trustPath: true, keepBackend: true, installed: () => !!(opts.claudePath ?? findClaude()),
++      files: () => opts.claudePath ? [opts.claudePath] : cliFiles('claude') },
++    codex: { installed: () => sources.codex.installed(), reason: codexReason, fileChanged: resetCodexProtocol, beforeUpdateSync: resetCodexProtocol, updated: notifyCodexChanged },
++    dsh: { installed: () => sources.dsh.installed(), reason: () => dshNodeReason ?? undefined, fileChanged: resetDshNode, missing: resetDshNode, updated: notifyDshChanged },
++    codebuddy: { installed: () => sources.codebuddy.installed(), updated: notifyCodeBuddyChanged },
++    pi: { installed: () => sources.pi.installed(), updated: notifyPiChanged },
++    kirocli: { installed: () => kirocliCli.installed(), updated: notifyKirocliChanged },
++  };
+   const applyCli = (id: DelegateBackendId, installed: boolean, version: string | null, error?: string) => {
+     if (!accountsOpen()) return;
+     const previous = environment[id];
+-    if (id === 'dsh' && !installed) dshNodeReason = null;
+-    const unavailableReason = error ?? (!installed ? missing[id] : id === 'codex' ? codexReason(version)
+-      : id === 'dsh' ? dshNodeReason ?? undefined : undefined);
++    if (!installed) cliHooks[id]?.missing?.();
++    const unavailableReason = error ?? (!installed ? missing[id] : cliHooks[id]?.reason?.(version));
+     if (previous.installed === installed && previous.version === version && previous.unavailableReason === unavailableReason) return;
+     environment[id] = { installed, version, unavailableReason };
+     if (previous.installed !== installed) {
+-      if (id === 'kirocli') notifyProjection?.([], 'all');
+-      else notifyProjection?.([id]);
++      const family = MAIN_ENGINES[id].family;
++      if (family !== id) notifyProjection?.([], 'all');
++      else notifyProjection?.([family]);
+     }
+     notifySubagentAccounts();
+   };
+@@ -2215,8 +2252,7 @@ async function assembleServer(
+     if (!accountsOpen() || syncingCli.has(id)) return;
+     syncingCli.add(id);
+     try {
+-      const installed = id === 'claude' ? !!(opts.claudePath ?? findClaude())
+-        : id === 'kirocli' ? kirocliCli.installed() : sources[id].installed();
++      const installed = cliHooks[id].installed();
+       // 更新成功后旧版本不再可信，等待下一次组件探测；普通 CLI 通知保留当代版本。
+       applyCli(id, installed, installed && !updated ? environment[id].version : null);
+     } catch {
+@@ -2228,12 +2264,9 @@ async function assembleServer(
+   // CLI 可能在应用外被安装、卸载或换了版本：查询时核对文件，变了就作废旧版本和旧的不可用原因
+   const cliWatch = new CliFileWatch(id => {
+     if (!accountsOpen()) return;
+-    if (id === 'codex') {
+-      dual.opened?.clearCodexIncompatible();
+-    }
+-    if (id === 'dsh') dshNodeReason = null;
++    cliHooks[id]?.fileChanged?.();
+     syncCli?.(id, true);
+-  }, id => id === 'claude' && opts.claudePath ? [opts.claudePath] : cliFiles(id));
++  }, id => cliHooks[id]?.files?.() ?? cliFiles(id));
+   for (const id of DELEGATE_BACKEND_IDS) {
+     cliWatch.accept(id);
+     syncCli(id);
+@@ -2311,7 +2344,7 @@ async function assembleServer(
+     dir: dataHome(),
+     prices: () => pricing.table(),
+     accountInfo: (backend, accountId) => {
+-      const family = backend === 'kirocli' ? 'claude' : backend;
++      const family = MAIN_ENGINES[backend].family;
+       const name = accountSnapshots.ledgerName({ family, id: accountId });
+       return name ? { name } : null;
+     },
+@@ -2481,18 +2514,17 @@ async function assembleServer(
+       const cached = components.peekInfo(id);
+       if (!cached || cached.installed !== info.installed || cached.version !== info.version) return;
+       // Claude 适配器以读到版本号判安装，读版本失败不能推翻明确的路径证据。
+-      const installed = info.installed || (id === 'claude' && environment.claude.installed);
++      const installed = info.installed || (!!cliHooks[id]?.trustPath && environment[id].installed);
+       cliWatch.accept(id);
+       applyCli(id, installed, info.installed ? info.version : null);
+     },
+     onUpdated: (id) => {
+       if (isDelegateBackendId(id)) {
+         if (!accountsOpen()) return;
+-        if (id !== 'claude') retireBackend(id);
+-        if (id === 'codex') {
+-          dual.opened?.clearCodexIncompatible();
+-        }
++        if (!cliHooks[id]?.keepBackend) retireBackend(id);
++        cliHooks[id]?.beforeUpdateSync?.();
+         syncCli?.(id, true);
++        cliHooks[id]?.updated?.();
+       }
+       if (id === 'gh') {
+         mainPlugins.invalidate();
+@@ -2505,26 +2537,6 @@ async function assembleServer(
+         }
+         return;
+       }
+-      if (id === 'codex') {
+-        notifyCodexChanged();
+-        return;
+-      }
+-      if (id === 'codebuddy') {
+-        notifyCodeBuddyChanged();
+-        return;
+-      }
+-      if (id === 'dsh') {
+-        notifyDshChanged();
+-        return;
+-      }
+-      if (id === 'pi') {
+-        notifyPiChanged();
+-        return;
+-      }
+-      if (id === 'kirocli') {
+-        notifyKirocliChanged();
+-        return;
+-      }
+     },
+     adapters: [
+       createClaudeAdapter({ claudePath: opts.claudePath, running: () => manager.runningCount() }),
+diff --git a/server/src/session/coordinator/switchAccount.ts b/server/src/session/coordinator/switchAccount.ts
+index fb1903b5f27c30f8041b375b9e317a5e74cbcb8f..330b87ed9be3e32e41532c83d506c27913a4341e 100644
+--- a/server/src/session/coordinator/switchAccount.ts
++++ b/server/src/session/coordinator/switchAccount.ts
+@@ -5,7 +5,7 @@ import type { AccountSwitchLog } from '../../accounts/switchLog.js';
+ import type { DualApplication } from '../../engine/host/application.js';
+ import type { V2MainEngine } from '../../engine/host/mainEngine.js';
+ import type { RecordData } from '../../engine/runtime/store.js';
+-import { ADAPTER_DECLARATIONS, storageFor } from '../../engine/adapters/declarations.js';
++import { separateAccount, storageFor } from '../../engine/adapters/declarations.js';
+ import type { EngineId } from '../../engine/types.js';
+ import { migrateSession as migrateCodexSession } from '../../engine/host/migrateCodex.js';
+ import type { StopStore } from '../../stops.js';
+@@ -30,9 +30,7 @@ export type SwitchAccountResult = { ok: true } | { ok: false; error: string; cod
+ 
+ export const ACCOUNT_UNAVAILABLE = '会话账号不可用，请重新选择账号';
+ 
+-export function separateAccount(engine: EngineId): engine is Exclude<EngineId, 'claude'> {
+-  return ADAPTER_DECLARATIONS[engine].directory !== 'bound';
+-}
++export { separateAccount };
+ 
+ export interface SwitchPorts {
+   coordinator: ReturnType<typeof createCoordinator>;
+@@ -97,21 +95,23 @@ export class SwitchAccount {
+         if (config && accountId === data.target && data.model) {
+           sessionStore.setConfig(id, { ...config, model: data.model, effort: data.effort ?? config.effort });
+         }
+-        const task = this.finishSwitchIntent(id, accountId);
++        const task = this.finishSwitchIntent(id, accountId, data);
+         coordinator.takeFlow(id, 'switch');
+         return task;
+       }); } catch (error) { coordinator.recovery.isolate(id, error, () => this.p.dots.markUnread(id)); }
+     }
+   }
+ 
+-  private finishSwitchIntent(id: string, account: string) {
++  private finishSwitchIntent(id: string, account: string, recovered?: { from: string; target: string }) {
+     const store = this.p.dual.local.store;
+     // 绑定异步写入，等待期间可能已有下一次切换。
+-    const intent = store.intents('switch', id)[0];
++    const intent = store.intents<{ from: string; target: string }>('switch', id)[0];
+     if (!intent) return;
+     return Promise.resolve(this.p.sessionStore.idle() ?? this.p.store?.idle()).then(() => {
+-      if (this.p.shuttingDown || store.get(id)?.account.accountId !== account) return;
+-      if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');
++      if (this.p.shuttingDown || (recovered && this.active.has(id)) || store.get(id)?.account.accountId !== account) return;
++      const current = store.intents<{ from: string; target: string }>('switch', id)[0];
++      const { from, target } = recovered ?? intent.data;
++      if (current?.step === intent.step && current.data.from === from && current.data.target === target) store.finishIntent(id, 'switch');
+     }).catch(error => this.p.coordinator.recovery.backgroundFailure(id, error));
+   }
+   /** 加载期暂存引擎配置，成功后写入并广播一次，失败丢弃。 */
+diff --git a/server/src/session/store.test.ts b/server/src/session/store.test.ts
+index 2568afa60c178dc770ed8feb4b561abab8664dd2..6467e061d65f3e95173d1cdf0b6877299fa83ef0 100644
+--- a/server/src/session/store.test.ts
++++ b/server/src/session/store.test.ts
+@@ -19,6 +19,7 @@ import { DotState } from '../state.js';
+ import { testSessionPorts, testSessions } from './sessionFixture.js';
+ import { StopStore } from '../stops.js';
+ import { Manager } from '../claude/manager.js';
++import { summaryAccounts } from './summaryAccounts.js';
+ import { testDual } from '../engine/testing/testDual.js';
+ 
+ const ALL_SEVEN_ENGINES: readonly EngineId[] = ['claude', 'agy', 'codex', 'pi', 'codebuddy', 'dsh', 'kirocli'];
+@@ -1032,6 +1033,123 @@ describe('SessionStore', () => {
+     await dual.dispose();
+   });
+ 
++  it('目录摘要只允许绑定目录回退当前账号，独立目录缺号或删号不串族', () => {
++    const dir = makeTempDir();
++    const sessions = new SessionStore({ state: openState(path.join(dir, 'state.json')), enginesFile: path.join(dir, 'engines.json') });
++    const sessionAccountState = vi.fn(() => ({ id: 'active', missing: false }));
++    const pool = { sessionAccountState, accountFor: (key: string) => key === 'ok' ? { id: key } : null };
++    const view = summaryAccounts(id => sessions.binding(id), {
++      claude: { activeId: () => sessionAccountState().id, sessionAccountState }, agy: pool, codex: pool, pi: pool, dsh: pool, codebuddy: pool, kirocli: pool,
++    });
++    for (const engine of ALL_SEVEN_ENGINES) {
++      if (engine === 'claude') continue;
++      sessions.bind(engine, { engine });
++      expect([view.accountOf(engine), view.accountMissingOf(engine)]).toEqual([null, true]);
++      for (const accountId of ['gone', 'ok']) {
++        sessions.bind(engine, { engine, accountId });
++        expect([view.accountOf(engine), view.accountMissingOf(engine)]).toEqual([accountId, accountId === 'gone']);
++      }
++    }
++    expect(sessionAccountState).not.toHaveBeenCalled();
++    expect([view.accountOf('legacy'), view.accountMissingOf('legacy')]).toEqual(['active', false]);
++  });
++
++  it.each(['agy', 'pi'] as const)('%s 换号恢复迟到的落盘回执不能清除新换号意图', async engine => {
++    const dir = makeTempDir();
++    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++    const state = openState(path.join(dir, 'state.json'));
++    const sessionStore = new SessionStore({ state, enginesFile: path.join(dir, 'engines.json') });
++    const dual = testDual({ database: path.join(dir, 'engine.db') });
++    const journal = dual.local.store;
++    const dots = new DotState(state);
++    sessionStore.bind(id, { engine, accountId: 'source' });
++    journal.save({ sessionId: id, kind: 'chat', cwd: dir, model: 'old',
++      account: { machine: 'local', type: engine, accountId: 'source' }, createdAt: 1, lastActiveAt: 1, revision: 1 });
++    const manager = new Manager({ dual, dots, ...testSessionPorts(dots), store: state, sessionStore, deferRecover: true,
++      engineAccount: (_, key) => key ? { id: key, dir } : null, useAccount: () => ({ release() {} }) });
++    manager['cwdOf'].set(id, dir);
++    const recover = () => {
++      journal.intent(id, 'switch', 'drain', { from: 'source', target: 'target' });
++      let resume!: () => void;
++      const pending = new Promise<void>(resolve => { resume = resolve; });
++      vi.spyOn(sessionStore, 'idle').mockReturnValueOnce(pending);
++      manager['recoverOperations']();
++      return async () => { resume(); await pending; };
++    };
++    try {
++      for (const target of ['next', 'target']) {
++        const resume = recover();
++        let release!: () => void;
++        const drain = new Promise<'cancelled'>(resolve => { release = () => resolve('cancelled'); });
++        vi.spyOn(manager.coordinator, 'drainSession').mockReturnValueOnce(drain);
++        const switching = manager.switchSessionAccount(id, target);
++        try {
++          await Promise.resolve();
++          const held = journal.intents('switch', id);
++          expect(manager.coordinator.drainSession).toHaveBeenCalledWith(id, expect.objectContaining({ reason: 'account' }));
++          expect(held).toMatchObject([{ step: 'drain', data: { from: 'source', target } }]);
++          await resume();
++          expect(journal.intents('switch', id)).toEqual(held);
++        } finally {
++          release();
++          await switching;
++        }
++      }
++      // 即使没有活跃流程，也不能按同一阶段结清已被替换的意图。
++      const resume = recover();
++      journal.intent(id, 'switch', 'drain', { from: 'source', target: 'other' });
++      await resume();
++      expect(journal.intents('switch', id)).toMatchObject([{ data: { target: 'other' } }]);
++    } finally {
++      await manager.shutdown();
++      await dual.dispose();
++    }
++  });
++
++  it.each(['source', 'target', 'third', 'failed'])('Agy 换号断电重启，按运行库恢复正式绑定、原生编号及目标配置：%s', async phase => {
++    const dir = makeTempDir();
++    const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
++    const database = path.join(dir, 'engine.db');
++    const enginesFile = path.join(dir, 'session-engines.json');
++    const file = path.join(dir, 'state.json');
++    const first = new SessionStore({ state: openState(file), enginesFile });
++    const before = testDual({ database });
++    const nativeId = 'agy-native';
++    const original = { engine: 'agy', model: 'old', effort: 'low' } as const;
++    const target = { engine: 'agy', model: 'new', effort: 'high' } as const;
++    const formal = phase === 'third' ? 'third' : phase === 'source' ? 'target' : 'source';
++    first.bind(id, { engine: 'agy', accountId: formal, nativeId });
++    first.setConfig(id, original);
++    before.local.store.intent(id, 'switch', 'copied', { from: 'source', target: 'target', model: target.model, effort: target.effort });
++    before.local.store.save({ sessionId: id, kind: 'chat', cwd: dir, model: original.model,
++      account: { machine: 'local', type: 'agy', accountId: phase === 'failed' ? 'target' : phase },
++      native: { kind: 'session', id: nativeId }, createdAt: 1, lastActiveAt: 1, revision: 1 });
++    await first.idle();
++    await before.dispose();
++
++    const state = openState(file);
++    const sessionStore = new SessionStore({ state, enginesFile });
++    const dual = testDual({ database });
++    const dots = new DotState(state);
++    const manager = new Manager({ dual, dots, ...testSessionPorts(dots), store: state, sessionStore, deferRecover: true });
++    try {
++      expect(sessionStore.binding(id).accountId).toBe(formal);
++      const bind = vi.spyOn(sessionStore, 'bind');
++      if (phase === 'failed') bind.mockImplementationOnce(() => { throw new Error('模拟写入失败'); });
++      manager['recoverOperations']();
++      await sessionStore.idle();
++      if (phase === 'third') expect(bind).not.toHaveBeenCalled();
++      else expect(bind).toHaveBeenCalledOnce();
++      expect(dual.local.store.intents('switch', id)).toHaveLength(phase === 'failed' || phase === 'third' ? 1 : 0);
++      const reopened = new SessionStore({ state: openState(file), enginesFile });
++      expect(reopened.binding(id)).toMatchObject({ engine: 'agy', nativeId, accountId: phase === 'failed' ? formal : phase });
++      expect(reopened.configOf(id)).toEqual(phase === 'target' ? target : original);
++    } finally {
++      await manager.shutdown();
++      await dual.dispose();
++    }
++  });
++
+   it('Item 3: switch and fork recovery only reuse a stored config that belongs to the bound engine', async () => {
+     const dir = makeTempDir();
+     const [same, stale, child] = ['3', '4', '5'].map((c) => `${c.repeat(8)}-${c.repeat(4)}-4${c.repeat(3)}-8${c.repeat(3)}-${c.repeat(12)}`) as [string, string, string];
+diff --git a/server/src/session/summaryAccounts.test.ts b/server/src/session/summaryAccounts.test.ts
+index d409f8b392d0d4c0663ff358bf8ea71ad8e2fc50..da392853bc605911cbbaabf3a5be44e0cd13a5c1 100644
+--- a/server/src/session/summaryAccounts.test.ts
++++ b/server/src/session/summaryAccounts.test.ts
+@@ -56,7 +56,7 @@ it.each(['shared', undefined])('同批置顶占位按引擎隔离账号 %s 的
+   vi.spyOn(sessions, 'locate').mockResolvedValue(null);
+   const rows = await sessions.pins();
+   expect(rows.map(r => [r.id, r.account, r.accountMissing])).toEqual([
+-    ['claude', accountId ?? 'default', undefined], ['pi', accountId ?? 'default', true], ['pi-copy', accountId ?? 'default', true],
++    ['claude', accountId ?? 'default', undefined], ['pi', accountId, true], ['pi-copy', accountId, true],
+   ]);
+   expect(check).toHaveBeenCalledTimes(2);
+ });
+diff --git a/server/src/session/summaryAccounts.ts b/server/src/session/summaryAccounts.ts
+index 5d60a368440fa5a97720c2f60bbf40d4f417f2ed..fd8ec18897d70b0de0abe2248a194add0bdb45a5 100644
+--- a/server/src/session/summaryAccounts.ts
++++ b/server/src/session/summaryAccounts.ts
+@@ -1,4 +1,5 @@
+ import { isMainEngineId, type MainEngineId } from '@cosyee/shared';
++import { separateAccount } from '../engine/adapters/declarations.js';
+ import type { AccountBatch } from './index.js';
+ 
+ type Sources = {
+@@ -18,7 +19,8 @@ export function summaryAccounts(accountBinding: (id: string) => { engine: string
+     accountBinding,
+     accountOf(id: string, batch?: AccountBatch) {
+       const b = accountBinding(id);
+-      if (b.accountId || !isMainEngineId(b.engine)) return b.accountId ?? null;
++      if (!isMainEngineId(b.engine) || separateAccount(b.engine)) return b.accountId || null;
++      if (b.accountId) return b.accountId;
+       if (!batch) return sources.claude?.activeId() ?? null;
+       if (batch.active === undefined) batch.active = sources.claude?.activeId() ?? null;
+       return batch.active;
+diff --git a/web/src/app/useSessionAccount.test.tsx b/web/src/app/useSessionAccount.test.tsx
+index 42dedfdc9ade44b119a8f29dee6ec68194d59d93..73026ce6548c11137ed4e749b2f946aa18f9d650 100644
+--- a/web/src/app/useSessionAccount.test.tsx
++++ b/web/src/app/useSessionAccount.test.tsx
+@@ -44,6 +44,39 @@ const sampleSession = (over: Partial<SessionSummary>): SessionSummary => ({
+   ...over,
+ });
+ 
++it('Agy 缺绑定不借用活动账号，唯一目标也可仅切换', async () => {
++  const accounts = sampleAccounts([{ id: 'work', name: 'Work', active: true }]);
++  const current = sampleSession({ engine: 'agy', accountMissing: true });
++  const change = vi.spyOn(api, 'switchSessionAccount').mockResolvedValue({ ok: true });
++  render({ engine: 'agy', accounts, engineAccounts: { agy: accounts }, current, view: null, running: false,
++    pricing: emptyPricing, findSession: () => current });
++  await flush();
++  expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('未绑定账号');
++  const only = document.querySelector<HTMLButtonElement>('[role="dialog"] [role="radio"]')!;
++  expect(only.textContent).toContain('Work');
++  act(() => only.click());
++  const submit = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '仅切换')!;
++  expect(submit.disabled).toBe(false);
++  expect(document.querySelector('.cz-swacct__from')?.textContent).toBe('未绑定账号');
++  await act(async () => submit.click());
++  expect(change).toHaveBeenCalledWith(current.id, expect.objectContaining({ account: 'work', run: false }));
++});
++
++it('Claude 未标缺失时仍显示活动账号，原账号不变禁用仅切换，另选则可提交', async () => {
++  const accounts = sampleAccounts([{ id: 'work', name: 'Work' }, { id: 'other', name: 'Other' }]);
++  const current = sampleSession({ engine: 'claude' });
++  render({ accounts, current, view: null, running: false, pricing: emptyPricing, findSession: () => current });
++  await flush();
++  expect(host!.querySelector('[data-testid="header-mark"]')?.textContent).toBe('Work');
++  expect(document.querySelector('[role="dialog"]')).toBeNull();
++  act(() => latestApi!.headerMark!.onOpen());
++  expect(document.querySelector('.cz-swacct__from')?.textContent).toBe('Work');
++  const submit = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '仅切换')!;
++  expect(submit.disabled).toBe(true);
++  act(() => document.querySelectorAll<HTMLButtonElement>('[role="dialog"] [role="radio"]')[1]!.click());
++  expect(submit.disabled).toBe(false);
++});
++
+ const common = (id: string, label = id) => ({
+   id, label, plan: null, active: false, isDefault: false, disabled: false, delegateDefault: false,
+   place: 'host' as const, unifiedQuota: { family: 'claude' as const, windows: [], sampledAt: null, unavailableReason: 'no_data' as const },
+diff --git a/web/src/app/useSessionAccount.tsx b/web/src/app/useSessionAccount.tsx
+index eb37d25d7a8f84020952a91514b4c3144edd097d..96f92ef06725e9aca6616f996faab90de4e6aae9 100644
+--- a/web/src/app/useSessionAccount.tsx
++++ b/web/src/app/useSessionAccount.tsx
+@@ -128,6 +128,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+   // 打开绑定了已移除账号的会话时自动弹一次切换框（每次打开该会话最多一次）
+   const promptedSessionRef = useRef<string | null>(null);
+   const currentId = current?.id ?? null;
++  const curAccount = current ? current.account ?? (current.accountMissing ? null : activeId) : null;
+   const currentAccountMissing = !!current?.accountMissing || !!(current?.account && list && !selectable.some(a => a.id === current.account));
+   useEffect(() => {
+     if (!currentId || !currentAccountMissing) {
+@@ -157,12 +158,13 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+   const [handoff, setHandoff] = useState<{ sessionId: string; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
+   const openHandoff = useCallback((s: SessionSummary, mode: 'run' | 'settings' = 'run') => {
+     const epoch = identityEpoch.current;
++    if (s.accountMissing && !s.account) return openDialog(s, null);
+     const sessionId = s.id;
+     setHandoff({ sessionId, pref: null, mode });
+     void loadPrefs().then((p) => {
+       if (epoch === identityEpoch.current) setHandoff((h) => (h && h.sessionId === sessionId ? { ...h, pref: p } : h));
+     });
+-  }, [loadPrefs]);
++  }, [loadPrefs, openDialog]);
+   const multi = !!list && selectable.length >= 2;
+   const rowMenus = useMemo(() => {
+     const menus = new Map<EngineId, { normal: RowAccountMenu; missing: RowAccountMenu; enabled: Set<string> }>();
+@@ -210,13 +212,12 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+ 
+   const headerMark = useMemo<HeaderAccountMark | null>(() => {
+     if (!current || (!multi && !currentAccountMissing)) return null;
+-    const acct = current.account ?? activeId;
+     return {
+-      label: acct ? labelOf(acct) : '',
++      label: curAccount ? labelOf(curAccount) : currentAccountMissing ? '未绑定账号' : '',
+       switching: pendingTo ? labelOf(pendingTo) : null,
+       onOpen: () => openDialog(current, null),
+     };
+-  }, [current, currentAccountMissing, multi, activeId, labelOf, pendingTo, openDialog]);
++  }, [current, currentAccountMissing, multi, curAccount, labelOf, pendingTo, openDialog]);
+ 
+   // 失败提示可关闭：按错误内容记住已关闭的那一条
+   const [dismissed, setDismissed] = useState<string | null>(null);
+@@ -263,7 +264,6 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+     notice = transferring || !notice ? handoffNotice : <>{handoffNotice}{notice}</>;
+   }
+ 
+-  const curAccount = current ? current.account ?? activeId ?? null : null;
+   const onHandoff = useMemo(() => (current && list ? () => openHandoff(current) : undefined), [current, list, openHandoff]);
+ 
+   // 停止提示只读交接设置，说明文字和压缩选项复用已有映射和列表，不启动模型探测。
+@@ -479,7 +479,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+   }, [current, list, stop, actionable, suggestAccount, multi, openDialog, openHandoff, engine, sources, resetChoices, loadPrefs, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
+ 
+   // 会话账号没选网络时，停止提示里可以直接去选
+-  const networkAccount = current ? current.account ?? activeId : null;
++  const networkAccount = curAccount;
+   const chooseNetwork = useCallback(
+     () => openNetworkPanel(networkAccount ? { type: engine, accountId: networkAccount } : undefined),
+     [engine, networkAccount],
+@@ -572,7 +572,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+     const s = dialogSession;
+     const isCurrent = s.id === curId;
+     const candidates = dialogAccounts?.list ?? [];
+-    const from = s.account ?? candidates.find((a) => a.active)?.id ?? null;
++    const from = s.account ?? (s.accountMissing ? null : candidates.find((a) => a.active)?.id ?? null);
+     const ctx = isCurrent ? contextTokens ?? null : null;
+     const sRunning = isCurrent ? running : !!s.running;
+     // 会话有停止记录（额度 / 出错停下）且当前没在执行：允许「立即执行」
+@@ -580,6 +580,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+     dialogNode = (
+       <SwitchAccountDialog
+         from={from ? { id: from, label: fromLabel(s, from, dialogAccounts) } : null}
++        unbound={!!s.accountMissing && !from}
+         targets={candidates.filter((a) => !a.disabled)
+           .sort((a, b) => Number(b.id === from) - Number(a.id === from))
+           .map((a) => {
+@@ -642,7 +643,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
+     const s = handoffSession;
+     const isCurrent = s.id === curId;
+     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
+-    const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
++    const from = s.account ?? (s.accountMissing ? null : choices.find(a => a.active)?.id ?? choices[0]?.id ?? null);
+     if (from) {
+       // 侧栏其它会话没有订阅明细，不借用当前会话的委派人数。
+       const source = isCurrent ? live : null;
+diff --git a/web/src/ui/header/SwitchAccountDialog.tsx b/web/src/ui/header/SwitchAccountDialog.tsx
+index f0cd14bc4b824a3cc5e137f1c7618d37f4c29950..dd8a48af5acda843cfca67ecf4a4fa579a29dca3 100644
+--- a/web/src/ui/header/SwitchAccountDialog.tsx
++++ b/web/src/ui/header/SwitchAccountDialog.tsx
+@@ -45,6 +45,8 @@ export interface SwitchAccountTarget {
+ 
+ export interface SwitchAccountDialogProps {
+   from: { id: string; label: string } | null;
++  /** 明确缺绑定，不同于沿用默认账号。 */
++  unbound?: boolean;
+   /** 顶部 from 前的说明，默认「当前会话」（新会话底栏传「不选时用」） */
+   fromCaption?: string;
+   /** 可选的账号；会话切换框里含会话当前的账号（current），排第一 */
+@@ -135,6 +137,7 @@ export function lowestWindow(quota: AvailQuota | null | undefined, now = Date.no
+ export function SwitchAccountDialog({
+   from,
+   fromCaption = '当前会话',
++  unbound = false,
+   targets,
+   initial,
+   pickOnly = false,
+@@ -247,7 +250,7 @@ export function SwitchAccountDialog({
+     >
+       <div className="cz-swacct__route">
+         <span className="cz-swacct__cap">{fromCaption}</span>
+-        <span className="cz-swacct__from">{from?.label ?? '默认账号'}</span>
++        <span className="cz-swacct__from">{from?.label ?? (unbound ? '未绑定账号' : '默认账号')}</span>
+         <Icon name="arrow-right" size={14} className="cz-swacct__arrow" />
+         <span className={`cz-swacct__to${target ? '' : ' is-empty'}`}>{target?.label ?? '选择账号'}</span>
+       </div>

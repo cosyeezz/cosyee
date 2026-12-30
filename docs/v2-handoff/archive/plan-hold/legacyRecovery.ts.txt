@@ -1,0 +1,51 @@
+// 只接收迁移清单中具体旧候选的权威快照；不得从会话偏好或最近一条计划构造。
+export type Target = { sessionId: string } & (
+  | { turnId: string; recoveryId?: string }
+  | { turnId?: undefined; recoveryId: string }
+);
+
+type Proof = Target & (
+  | { kind: 'request'; request: 'plan' | 'ordinary'; promptId: string }
+  | { kind: 'tool'; toolUseId: string }
+);
+
+export interface Evidence {
+  // 只接受已核归属的请求或调用，缺失不是普通请求的证明。
+  proof?: Proof;
+  plan?: { sessionId: string; promptId: string; status: string; toolUseId?: string };
+  // 由同一快照按 (sessionId, turnId) 读取，不接受会话历史拼接。
+  turnFrames(sessionId: string, turnId: string): Iterable<unknown>;
+}
+
+function hasExit(frames: Iterable<unknown>) {
+  for (const raw of frames) {
+    const frame = raw as { type?: unknown; message?: { content?: unknown } } | null;
+    const blocks = frame?.message?.content;
+    if (frame?.type === 'assistant' && Array.isArray(blocks) && blocks.some(block =>
+      block?.type === 'tool_use' && block.name === 'ExitPlanMode')) return true;
+  }
+  return false;
+}
+
+export function classify(target: Target, evidence: Evidence) {
+  const { sessionId, turnId, recoveryId } = target;
+  const { proof, plan } = evidence;
+  if (turnId && hasExit(evidence.turnFrames(sessionId, turnId))) return 'plan-hold';
+  if (!proof || proof.sessionId !== sessionId || proof.turnId !== turnId || proof.recoveryId !== recoveryId ||
+      !(turnId || recoveryId)) return 'review';
+  const pending = plan?.sessionId === sessionId && plan.status === 'pending' ? plan : undefined;
+  if (proof.kind === 'tool') {
+    return proof.toolUseId && proof.toolUseId === pending?.toolUseId ? 'plan-hold' : 'review';
+  }
+  if (!proof.promptId) return 'review';
+  if (proof.request === 'plan' || proof.promptId === pending?.promptId) return 'plan-hold';
+  return proof.request === 'ordinary' ? 'allow' : 'review';
+}
+
+// 快照由迁移方提供；current 在换绑、候选替换、证据版本变化时必须失效。
+export interface LegacyRecovery {
+  target: Target;
+  evidence: Evidence;
+  current(): boolean;
+  parkIfCurrent(reason: 'plan-hold' | 'review'): void;
+}

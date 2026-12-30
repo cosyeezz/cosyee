@@ -1,0 +1,71 @@
+'use strict';
+// Use regression's pinned loader only, not its scenario loop.
+const fs=require('node:fs'),crypto=require('node:crypto'),assert=require('node:assert/strict');
+const base=fs.readFileSync(require.resolve('./regression.cjs'),'utf8');
+assert.equal(crypto.createHash('sha256').update(base).digest('hex'),'490a2ca2fb8eac6c74bf966e5b4635fd6e014b1a3acb8d3640cdf89827d6af45');
+async function tests(){
+  const failures=[];
+  for(const [mode,count,length] of [['129',129,3],['65x128',65,128],['8193',1,3],['keys',1,3],['array-change',1,3],['changed-tail',1,3],['D8',1,3],['D8-replaced',1,3]]){
+    const id='scale-'+mode, ids=Array.from({length:count},(_,i)=>`A${i}`),copy=mode.startsWith('D8');
+    const stamp=length*10, valid=!['array-change','changed-tail','D8-replaced'].includes(mode);
+    function calls(second){
+      const entries=[start(1)];
+      for(const key of ids){
+        const msg=at(call(key),9),block=msg.message.content[0];
+        if(mode==='8193'||mode==='changed-tail')block.input.prompt='x'.repeat(8192)+(second&&!valid?'y':'x');
+        if(mode==='keys'||mode==='array-change')block.input=second?{nested:{b:1,a:2},parts:valid?[1,2]:[2,1],prompt:'work'}:{prompt:'work',parts:[1,2],nested:{a:2,b:1}};
+        if(second&&mode==='D8-replaced')msg.message.id='replaced';
+        entries.push(msg,at(receipt(key),9.5));
+      }
+      return [...entries,at(duration,10)];
+    }
+    const old=calls(false),latest=calls(true),now=Date.now;
+    const inspect=(conv,expected)=>{
+      const jobs=conv.turns[0].subagents;assert.equal(jobs.length,count);
+      assert.deepEqual(jobs.map(j=>j.toolUseId),ids);
+      for(const j of jobs){assert.equal(j.status,expected?'done':'running',j.toolUseId);assert.equal(j.turn.endedAt,expected?T+stamp*1000:undefined,j.toolUseId);}
+    };
+    const readPrefix=async entries=>{
+      for(let n=length-1;n>0;n--){
+        const req=session.log.length;await older(n===1?entries:page(n),n-1);
+        assert.equal(session.log[req].kind,'older');assert.equal(session.log[req].params.turns,1);
+        assert.equal(session.log[req].params.directory,require('./paging.cjs').hash(['segment-directory-4',[id,null,'located','fixture']]));
+      }
+      assert.equal(session.view.hasMore,false);assert.equal(session.view.conv.turns.length,length);
+    };
+    try{
+      Date.now=()=>T+(stamp+1)*1000;
+      session=paging.open(id,[old.length,2]);session.hook=useSessionStream(id,'test',false);status('running');
+      await respond([start(length)],length-1);
+      if(copy){await readPrefix(old);inspect(session.view.conv,false);}
+      const saved=session.view.conv;
+      for(const key of ids)event(note(key,stamp));
+      event(result);status('running');
+      if(copy){
+        inspect(saved,false);inspect(session.view.conv,true);
+        session.reconnect();await respond([start(length)],length-1);
+        assert.equal(session.view.conv.turns.length,length);assert.equal(session.view.hasMore,false);
+        inspect(saved,false);
+      }else await readPrefix(old);
+      inspect(session.view.conv,true);assert.equal(session.view.delegateNotes.length,count);
+      const prior=session.view.conv;
+      session.reconnect();await respond([start(length),at(duration,stamp+1)],length-1);
+      assert.deepEqual(session.view.conv.turns.map(t=>t.userId),['u'+length]);
+      assert.equal(session.view.delegateNotes.length,0);assert.equal(C.getHistory('test',id),undefined);
+      status('idle');await readPrefix(latest);
+      inspect(prior,true);inspect(session.view.conv,valid);
+      const cached=C.getHistory('test',id);assert.ok(cached);inspect(cached.conv,valid);
+      for(const view of [session.view,cached]){
+        assert.equal(view.delegateNotes.length,valid?count:0);
+        for(const x of view.delegateNotes){assert.equal(x.at,T+stamp*1000);assert.equal(x.ownerIndex,length-1);assert.equal(x.ownerId,'u'+length);}
+        assert.equal(view.conv.book.pending,false);assert.equal(view.conv.turns.at(-1).status,'done');
+      }
+      console.log(mode,'OK');
+    }catch(e){failures.push(mode);console.error(mode,e.message.slice(0,300),e.stack.split('\n').find(l=>l.includes('at tests')));}
+    finally{session.close();Date.now=now;}
+  }
+  assert.deepEqual(failures,[]);
+}
+const pre=new Function('require',base.slice(0,base.indexOf('async function scenarios()'))+'\nreturn pre;')(require);
+const local=require('node:module').createRequire(require.resolve('../fixtures/check.cjs'));
+new Function('require',pre+'\n('+tests.toString()+')().catch(e=>{console.error(e);process.exitCode=1})')(local);

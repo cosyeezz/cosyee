@@ -1,0 +1,34 @@
+'use strict';
+const fs=require('node:fs'),a=require('node:assert/strict'),crypto=require('node:crypto');
+const base=__dirname.replaceAll('\\','/'),sha=b=>crypto.createHash('sha256').update(b).digest('hex');
+if(process.argv[2]!=='child'){
+ const old=base+'/probe.cjs';let p='F:';for(const n of old.slice(3).split('/')){p+='/'+n;a(!fs.lstatSync(p).isSymbolicLink())}
+ const src=fs.readFileSync(old,'utf8');a.equal(sha(src),'95f681e4f9d48d664e7165dce56f68f34e34f5b72c0fd5688fd6e466cb357b92');
+ const body=src.slice(0,src.indexOf('\n}else{\n const root=process.argv[3]')).replaceAll('probe.cjs','between.cjs').replace("'--trace']","'--trace',mode]").replace("stdio:'inherit'","encoding:'utf8'").replace("console.log('child',z.status,z.error);","save(z,dir,mode);console.log('child',z.status,z.error);")+'\n}';
+ function save(z,dir,mode){const text=z.stdout+'\n'+z.stderr+'\nexit '+z.status+'\n';const file=dir+'-'+mode+'.txt';fs.writeFileSync(file,text,{flag:'wx'});console.log(file,text);if(z.status!==0&&!text.includes('DIAGNOSTIC COMPLETE'))throw Error('incomplete run')}
+ const run=new Function('require','__dirname','mode','save',body);let failed=false;for(const mode of ['original','overlap']){run(require,__dirname,mode,save);failed ||= process.exitCode!==0}if(failed)process.exitCode=1;
+}else{
+ const root=process.argv[3],mode=process.argv[6];a.equal(root,base);a(['original','overlap'].includes(mode));process.argv.splice(2,1);
+ const lines=fs.readFileSync(root+'/check.cjs','utf8').split(/\r?\n/);const failures=[];let completed=false,accepted=0;
+ const out=(stage,data)=>console.log(stage,JSON.stringify(data));globalThis.observe=(stage,extra,live,notes)=>{const encode=x=>[x.n.toolUseId,x.at,x.ownerIndex,x.ownerId];if(stage==='accepted')accepted++;out(stage,{...extra,live:[...live].map(encode),notes:notes.map(encode)})};
+ function instrument(file,text){if(!file.endsWith('useSessionStream.ts'))return text;
+ const l=text.split(/\r?\n/);const add=(n,key,stage,fields)=>{a(l[n-1].includes(key),l[n-1]);l[n-1]+=` if(loadSeq===2||'${stage}'==='remember') globalThis.observe('${stage}',{loadSeq,${fields}},liveNotes,cur.delegateNotes);`};
+ add(490,'...cur.delegateNotes','remember','ownsDisplay:ownsNote(cur.conv,note),ownsDisk:ownsNote(authoritative,note)');
+ for(const n of [1083,1092])add(n,'parseHead(r, isRunning())','parsed'+n,'range:r.range,version:r.version,entries:r.entries.map(x=>[x.uuid??x.subtype,x.timestamp])');
+ add(1138,'const samePage','decision','confirmed,canKeep,samePage,keptTurns:keptTurns?.length??null,diskEnd,pageStart,offset:authoritative.turnOffset,anchor:anchor.turns.map(t=>t.userId),prior:prior.turns.map(t=>t.userId),next:next.turns.map(t=>t.userId),notesInHTTP:notes.length,ownership:[...liveNotes].map(x=>[ownsNote(anchor,x),ownsNote(next,x)])');
+ a(l[1141].includes('if (!samePage) liveNotes.clear();'));l[1141]=l[1141].replace('liveNotes.clear();',"{ liveNotes.clear();if(loadSeq===2)globalThis.observe('clear1142',{},liveNotes,cur.delegateNotes); }");
+ add(1160,'cur.delegateNotes =','reset1160','');add(1247,'replaced = true','accepted','replaced,diskEnd,historyVersion,ids:authoritative.turns.map(t=>t.userId)');return l.join('\n')}
+ function check(tag,fn){try{fn();console.log(tag,'PASS')}catch(e){failures.push(e);console.log(tag,'FAIL',e.stack)}}
+ function show(stage,s){const {turns,book}=s.view.conv;out(stage,{notes:s.view.delegateNotes.map(x=>[x.n.toolUseId,x.at]),turns:turns.map(t=>[t.userId,t.status,t.endedAt]),job:turns[0].subagents.map(x=>[x.toolUseId,x.status,x.turn?.endedAt]),pending:book?.pending,hasMore:s.view.hasMore,startLine:s.view.startLine})}
+ const code=lines.map((s,i)=>{const n=i+1;return n<=14||n>=39&&n<=66||n>=69&&n<=77||n>=120&&n<=139||n>=200&&n<=207||n>=218&&n<=225?s:''});
+ const patch=(n,k,v)=>{a(code[n-1].includes(k),code[n-1]);code[n-1]=code[n-1].replace(k,v)};
+ patch(53,"fs.readFileSync(p, 'utf8')","instrument(p,fs.readFileSync(p, 'utf8'))");patch(57,'return local(name);',"throw Error('missing isolated dependency '+name);");patch(133,'refill(page);',"refill(i=>{assert.equal(i,3);return [start(3),at(duration,21)]});");
+ code[203]="check('terminal',()=>{"+code[203]+"});";
+ code[198]='(async()=>{const cache=false,repeat=false,middle=false;';code[220]+="show('pre',session);";
+ if(mode==='overlap')code[222]='await respond([start(4),at(duration,42)],3);';
+ code[223]="show('reconnected',session);check('first',()=>{"+code[223]+"});";
+ patch(225,'end(42,22);',"show('paged',session);check('end',()=>{end(42,22);});");
+ code[225]="}finally{Date.now=realNow;}if(failures.length)process.exitCode=1;console.log('DIAGNOSTIC COMPLETE',mode,'accepted',acceptedCount(),'failed',failures.length);done()})().catch(e=>{console.error(e);process.exitCode=2});";
+ const original=lines.slice(217,225).join('\n');for(const s of original.match(/assert\.[^;]+;|end\(42,22\);/g))a(code.join('\n').includes(s));
+ process.on('beforeExit',()=>{if(!completed)process.exitCode=2});const deps={require,instrument,check,show,failures,acceptedCount:()=>accepted,mode,done:()=>{completed=true}};require('node:vm').compileFunction(code.join('\n'),Object.keys(deps),{filename:root+'/check.cjs'})(...Object.values(deps));
+}

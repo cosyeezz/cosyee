@@ -1,0 +1,20 @@
+Batch 1 / I — arch-b9-11e (ledger order 72ffd4f5 -> 1d2d6ecd -> dca7776e)
+Use only a disposable ordinary-file copy, never a sealed worktree.
+Hub 80bfb4c068032b61216842b8ba8eed2979897beb; initial git tree 4067be40bbb023f4685492552cb745aa0951e139
+1. ../step1-b6-into-hub-v6/step1-from-hub.patch
+   SHA-256 1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf
+   tree 4cc3a1feab3877df7464a62524e616a1793308ac
+2. 01-b9-11e-on-step1.patch
+   SHA-256 7184647b494d8d875d09d6bddf8e7c78ca54e3e1cdcdebd3b118fe5207618d64
+   tree 96f9e07a232b287b450a747ddecf0dc552743e01
+
+Verify on this Windows host with Node 24 and local dependencies (no install):
+node --max-old-space-size=6144 F:/cosyee-arch-work/tools/cross-merge/batch1-i-b9-11e/check.cjs
+The default command builds a disposable Git repository, checks hashes and trees, probes Hub/v5/v6, runs in-process checks on v6, detaches junctions, removes the copy and rechecks source fingerprints. No Vitest, server or listener. --build regenerates the patch and JSON from the original snapshots only, not required to verify.
+Equivalent Git checks inside the disposable copy (core.autocrlf=false, empty template, git add -f . before mounting dependencies), once per patch:
+git apply --verbose --index --whitespace=error --check <absolute-patch>
+git apply --verbose --index --whitespace=error <absolute-patch>
+Reject offset/fuzz in both stderr streams. git diff --check and git diff --cached --check <previous-tree> must be empty. Compare git write-tree at each step.
+
+Compatibility only: Hub without Step 1 rejected (server/src/server.ts:673). v5 SHA-256 953aa70927163e11e13d9fcc461f7c899f9cb96b19364feaeeb6a4cfe8a79a6b tree 58380e9a292d5a877a1bdadbd9e26ebdd4f5c982 accepts I -> ab84295e7c794e5e543220c0ac5e58b89cbd1e2c. Do not stack v5 and v6 full patches.
+19 input paths, 18 changed on Left (snapshot reasons already equivalent), plus two target-only adaptations: switch recovery moved to coordinator/switchAccount.ts; summaryAccounts.test.ts retains the batch checks with unbound Pi now absent. 20 output paths. R4 counts recomputed on target. See manifest.json for base reconstruction, exclusions and per-side SHA-256; overlap-notes.json for G/I line ownership. Apply I before regenerating G index contexts.

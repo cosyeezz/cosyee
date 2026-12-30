@@ -1,0 +1,39 @@
+'use strict';
+const lines=require('node:fs').readFileSync(__dirname+'/check.cjs','utf8').split(/\r?\n/);
+const pre=lines.filter((_,i)=>i<14||i>=38&&i<66||i>=68&&i<77||i>=119&&i<144).join('\n');
+async function probe(){
+ const {stride,hash,version,validate}=require('./paging.cjs'),orig=Date.now,clock=t=>Date.now=()=>T+t*1000,sec=t=>t==null?null:(t-T)/1000;
+ const signals=new WeakMap(),history=mocks['../core/api'].api.history;
+ mocks['../core/api'].api.history=(...args)=>{const promise=history(...args);signals.set(session.requests.at(-1),args[2].signal);return promise};
+ const helper=src('core/reducer/s4Notes'),origPlan=helper.plan;let observed;
+ helper.plan=(...args)=>{const p=origPlan(...args);observed={input:args[0].size,older:args[6].map(x=>sec(x.at)),restored:sec(p.restored.get('A')?.note.at)};return p};
+ const read=x=>{if(!x)return null;const t=x.conv.turns,r=t[0].subagents[0];return {notes:x.delegateNotes.map(n=>[n.n.toolUseId,sec(n.at),n.ownerIndex,n.ownerId]),job:[r?.status,sec(r?.turn.endedAt)],main:t.filter(t=>['u3','u4'].includes(t.userId)).map(t=>[t.userId,t.status,sec(t.endedAt)]),pending:x.conv.book.pending}};
+ const errors=[];function check(label,got,want){try{assert.deepStrictEqual(got,want)}catch(e){errors.push(label);console.error(label,e.message)}}
+ try{for(const variant of ['split','all','omit','reopen','old-close','old-generation','old-head'])for(const idle of [false,true]){
+ const id='independent-'+variant+'-'+idle,dir=hash(['segment-directory-4',[id,null,'located','fixture']]);const cache=()=>C.getHistory('test',id);const pages=[page(1,'A'),page(2),[start(3),at(duration,31),...(variant==='omit'?[]:[note('A',44)])],[at(start(4),46),at(duration,49)]];
+ const line=i=>stride+1+pages.slice(0,i).flat().length;let headV;
+ function take(i,j,all=false){const job=i===3?null:all?session.hook.loadAllOlder():session.hook.loadOlder();assert.equal(session.requests.length,1,id);const req=session.requests.shift(),{record:r}=req,q=r.params;
+ assert.equal(r.aborted,false);assert.equal(q.turns,all?'all':1);assert.equal(q.directory,job?dir:undefined);assert.equal(q.before,job?line(j):undefined);assert.equal(q.locate,undefined);if(job){assert.equal(r.kind,'older');assert.equal(q.since,undefined)}else{assert(['head','validate','recovery'].includes(r.kind));if(q.since)assert.equal(q.since,headV)}
+ const entries=pages.slice(i,j).flat(),range={startTurn:i,endTurn:j,startLine:line(i),endLine:line(j)-1,totalEntries:pages.flat().length,totalTurns:4};const v=version(dir,pages,q);if(!job)headV=v;const body=validate({entries,range,version:v,hasMore:i>0},q,j);return {req,job,body,signal:signals.get(req),i}}
+ async function deliver(o){assert.equal(o.signal.aborted,false);o.req.resolve(o.body);await tick();if(o.job)assert.equal(await o.job,true);session.settled();assert.ok(!session.view.loadError);assert.deepEqual(session.view.conv.turns.map(t=>t.userId),pages.slice(o.i).map(p=>p[0].uuid));assert.equal(session.view.hasMore,o.i>0);assert.equal(session.view.startLine,line(o.i))}
+ async function stale(o){const v=session.view,c=cache(),total=session.log.length;assert.equal(o.signal.aborted,true);o.req.resolve(o.body);await tick();if(o.job)assert.equal(await o.job,false);assert.equal(session.view,v);assert.equal(cache(),c);assert.equal(session.log.length,total);assert.equal(session.requests.length,0);console.log('stale ignored',id,o.req.record.kind,'aborted',o.signal.aborted)}
+ clock(30);open(id);status('running');try{
+ await respond([start(3)],2);event(note('A',30));clock(31);event(result);status('running');await older(page(2),1);await older(page(1,'A'),0);verify('A');const initial=read(session.view);assert.deepEqual(initial.notes,[['A',30,2,'u3']]);assert.deepEqual(initial.job,['done',30]);
+ clock(50);session.reconnect();status('running');let late;
+ if(variant==='old-head'){late=take(3,4);session.close();open(id);status('running')}
+ await deliver(take(3,4));assert.deepEqual(session.view.delegateNotes,[]);if(idle){clock(55);status('idle')}
+ const prior=cache(),snapshot=JSON.stringify(read(prior));if(prior){assert.deepEqual(prior.delegateNotes,[]);assert(!prior.conv.cachedLiveNotes?.size)}
+ if(variant==='old-close'||variant==='old-generation')late=take(0,3,true);
+ if(['reopen','old-close','old-generation'].includes(variant)){
+ if(variant==='old-generation'){session.reconnect()}else{session.close();open(id)}status(idle?'idle':'running');await deliver(take(3,4));assert.deepEqual(session.view.delegateNotes,[])}
+ if(late)await stale(late);
+ observed=null;if(variant==='split'){for(let i=2;i>=0;i--)await deliver(take(i,i+1))}else await deliver(take(0,3,true));
+ const got=read(session.view),c=cache(),saved=read(c);assert.equal(JSON.stringify(read(prior)),snapshot);const fromDisk=['reopen','old-close','old-head'].includes(variant);const expected=fromDisk?44:30;
+ const want={notes:[['A',expected,2,'u3']],job:['done',expected],main:[['u3','done',31],['u4','done',49]],pending:false};
+ console.log(id,JSON.stringify({observed,got,saved,before:c?.conv.cachedBeforePause?.has('A'),live:c?.conv.cachedLiveNotes&&Array.from(c.conv.cachedLiveNotes,x=>sec(x.at))}));check(id+' display',got,want);
+ if(!idle)assert.equal(c,undefined);else{assert(c);assert.equal(c.version,headV);assert.equal(c.hasMore,false);assert.equal(c.startLine,line(0));check(id+' cache',saved,want);check(id+' before',!!c.conv.cachedBeforePause?.has('A'),true);session.close();open(id);assert.equal(session.view.conv,c.conv);assert.equal(session.requests.length,1);const req=session.requests.shift();assert.equal(req.record.params.since,c.version);req.resolve({unchanged:true,version:c.version});await tick();session.settled();assert.equal(session.view.conv,c.conv);check(id+' unchanged',read(session.view),want)}
+ }finally{session.close()}
+ }}finally{Date.now=orig}
+ console.log('D1 complete',JSON.stringify(errors));if(errors.length)process.exitCode=1;
+}
+new Function('require',pre+'\n('+probe.toString()+')().catch(e=>{console.error(e);process.exitCode=2})')(require);

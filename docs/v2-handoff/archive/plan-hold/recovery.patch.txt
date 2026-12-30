@@ -1,0 +1,34 @@
+--- a/server/src/session/coordinator/recovery.ts
++++ b/server/src/session/coordinator/recovery.ts
+@@ -1,3 +1,4 @@
++import { classify, type LegacyRecovery } from './legacyRecovery.js';
+ import type { SessionConfig } from '@cosyee/shared';
+ import { accountKey } from '../../engine/runtime/common.js';
+ import type { MainBinding } from '../../engine/host/localTypes.js';
+@@ -14,3 +15,5 @@
+ export interface RecoveryPorts {
++  // 非旧候选也要绑定版本；无法读取或定位时不得签发通行凭证。
++  legacyRecovery(id: string, turnId: string | undefined, reason: ResumeReason): LegacyRecovery | { kind: 'nonlegacy'; current(): boolean };
+   dual: DualApplication;
+   dots: DotState;
+@@ -255,6 +258,19 @@
+     const turnId = store.inflightTurnId(id);
++    const legacy = p.legacyRecovery(id, turnId, reason);
++    if ('target' in legacy) {
++      const { target, evidence } = legacy;
++      if (!legacy.current() || target.sessionId !== id || target.turnId !== turnId ||
++          !(turnId || target.recoveryId)) return false;
++      let decision: ReturnType<typeof classify>;
++      try { decision = classify(target, evidence); } catch { decision = 'review'; }
++      if (decision !== 'allow') {
++        legacy.parkIfCurrent(decision);
++        return false;
++      }
++    }
+     const same = this.identity(id);
+     let owner = p.runners.get(id);
+-    const valid = () => current() && same(owner) && turnId === store.inflightTurnId(id) && !mailbox.hasBlockedDelivery(id);
++    const valid = () => current() && same(owner) && turnId === store.inflightTurnId(id) && !mailbox.hasBlockedDelivery(id)
++      && legacy.current();
+     let cwd = hint ?? p.cwdOf.get(id) ?? existing?.cwd;
+     if (!cwd && p.sessions?.findCwd) {

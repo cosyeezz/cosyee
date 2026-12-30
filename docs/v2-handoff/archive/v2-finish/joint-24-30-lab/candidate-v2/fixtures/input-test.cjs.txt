@@ -1,0 +1,131 @@
+'use strict';
+// Node built-ins and fixture data only. Never import check.cjs or a product module.
+const assert = require('node:assert/strict');
+const fs = require('node:fs'), path = require('node:path'), crypto = require('node:crypto');
+const {transport,validate,directoryOf,crosses,stride} = require('./paging.cjs');
+const {plans,branches,boundaries,bindPrepend} = require('./cases.cjs');
+const sha = x=>crypto.createHash('sha256').update(x).digest('hex');
+const source = fs.readFileSync(path.resolve(__dirname,'../../../timing-30-v18/check.cjs'));
+assert.equal(sha(source),'e4eba85ad04c759c5984eb73b3513561acf9118b74da8c4bd35159e114507f42');
+const joint = fs.readFileSync(path.join(__dirname,'check.cjs'),'utf8');
+const suffixes = x=>x.toString().split(/\r?\n/).filter(l=>l.includes('assert.')).map(l=>l.slice(l.indexOf('assert.')));
+const original = suffixes(source);
+assert.deepEqual(suffixes(joint),original);
+// Also compare every source line outside the explicitly enumerated seam, in order.
+const lines = source.toString().split(/\r?\n/), adapted = joint.split(/\r?\n/);
+let pos=0;
+const seams=[2,37,84,104,106,114,120,496];
+lines.forEach((line,i)=>{
+  if(seams.includes(i+1)) return;
+  const at=adapted.indexOf(line,pos);assert.ok(at>=pos,`v18 line ${i+1}`);pos=at+1;
+});
+console.log('v18 assertion suffix lines / calls / SHA256',original.length,original.join('\n').match(/assert\./g).length,sha(original.join('\n')));
+const gap = plans[0].pages[1];
+assert.equal(gap.response.hasMore,true);
+assert.equal(gap.response.range.startTurn,gap.response.range.endTurn);
+assert.equal(gap.response.entries[0].subtype,'segment_unavailable');
+for(const {pages} of plans){
+  const all = pages.flatMap(p=>p.response.entries);
+  const ids = pages.flatMap(p=>p.ids);
+  assert.equal(new Set(ids).size,ids.length);
+  for(const [i,{request,response:p,ids:expected}] of pages.entries()){
+    assert.equal(p.range.totalEntries,all.length);assert.equal(p.range.totalTurns,ids.length);
+    assert.equal(p.hasMore,i+1<pages.length);
+    assert.deepEqual(p.entries.filter(e=>e.uuid).map(e=>e.uuid),expected);
+    assert.equal(request.before,pages[i-1]?.response.range.startLine);
+    validate(p,request,pages[i-1]?.response.range.startTurn);
+  }
+}
+assert.deepEqual(plans.map(p=>p.pages.map(x=>x.crossSegment)),[[false,false,false],[false,false],[false,false,false],[false,true]]);
+assert.ok(plans[2].pages.every(p=>!p.response.entries.some(e=>e.subtype==='turn_duration')));
+assert.equal(branches.length,4);assert.equal(boundaries.length,8);
+assert.throws(()=>bindPrepend(()=>{},[]));
+for(const flag of ['--cross-first','--running-first']) {
+  const spy=bindPrepend((...args)=>args,[flag]);
+  const row=boundaries.find(x=>x.running&&!x.crossSegment);
+  const args=spy(row.nextPage,row.entries,0,[],[],undefined,row);
+  assert.equal(args[0],row.nextPage);assert.deepEqual(args.slice(6),flag==='--cross-first'?[false,true]:[true,false]);
+}
+const bad = (f,boundary=1)=>{
+  const {response,request}=structuredClone(gap);f(response,request);assert.throws(()=>validate(response,request,boundary));
+};
+bad(p=>p.version='v');bad(p=>delete p.range.totalTurns);bad(p=>p.range.startLine=stride);
+bad((p,q)=>q.before=p.range.endLine);bad((p,q)=>q.directory='X'.repeat(43));bad(()=>{},0);
+bad(p=>p.range.endTurn++);bad(p=>p.range.totalEntries=0);bad(p=>p.entries=[]);
+const prompt = uuid=>({type:'user',uuid}), extra={type:'user',message:{content:'notification'}};
+async function selfTest(s4){
+  const trace=[];
+  const lab=transport({s4,trace:r=>trace.push(r)}), id='reference18-both';
+  const s=lab.open(id);
+  const get = (params,entries,offset)=>{
+    const p=s.history(id,'test',{turns:10,...params});
+    s.reply(s.requests.shift(),entries,offset);s.settled();return p;
+  };
+  const head=await get({},[prompt('c'),extra,prompt('d')],2);
+  const directory=directoryOf(head.version);
+  assert.equal(!!directory,s4);assert.equal(crosses(head.range),false);
+  assert.equal(head.range.totalTurns,4);assert.equal(head.range.totalEntries,10);
+  const mid=await get({before:head.range.startLine,directory},[prompt('b'),extra,extra],1);
+  assert.equal(mid.version!==head.version,s4);
+  const refreshed=await get({},head.entries,2);assert.equal(refreshed.version,head.version);
+  const first=await get({before:mid.range.startLine,directory},[prompt('a'),extra,extra,extra],0);
+  assert.equal(first.range.endLine+1,mid.range.startLine);assert.equal(first.range.totalEntries,10);
+  const reopened=lab.open(id), cached=reopened.history(id,'test',{turns:10,since:head.version});
+  reopened.unchanged(reopened.requests.shift());assert.deepEqual(await cached,{unchanged:true,version:head.version});reopened.settled();
+  const older=reopened.history(id,'test',{turns:10,before:mid.range.startLine,directory});
+  reopened.reply(reopened.requests.shift(),first.entries,0);assert.deepEqual(await older,first);reopened.settled();
+  const signal = new AbortController().signal;
+  const attempt=s.history(id,'test',{turns:10,before:head.range.startLine,directory,signal,locate:'u1'});
+  s.requests.shift().reject(Object.assign(Error('stale'),{status:409}));await assert.rejects(attempt,{status:409});
+  const recovery=s.history(id,'test',{turns:10,bypassPrefetch:true,signal});
+  assert.throws(()=>s.settled(),/unexpected follow-up/);
+  s.reply(s.requests.shift(),head.entries,2);await recovery;s.settled();
+  assert.deepEqual(trace.map(r=>r.kind),['head','older','head','older','validate','older','older','recovery']);
+  assert.equal(trace.at(-2).params.locate,'u1');assert.equal(trace.at(-1).aborted,false);
+  console.log(s4?'s4':'numeric', 'synthetic inputs, validation and recovery capture OK');
+}
+async function overlapTest(){
+  const id='overlap', page=i=>[prompt('u'+i),{type:'system',subtype:'turn_duration'}];
+  function setup(last,cache=false,s4=false){
+    const lab=transport({s4});let s=lab.open(id);
+    const ask=params=>s.history(id,'test',{signal:new AbortController().signal,...params});
+    const initial=ask({turns:1});
+    s.reply(s.requests.shift(),[prompt('u3')],2);s.settled();
+    return initial.then(old=>{
+      if(cache)s=lab.open(id);
+      const head=ask(cache?{turns:1,since:old.version}:{turns:1});
+      const refill=s.reply(s.requests.shift(),page(last),last-1);
+      return {s,ask,head,refill};
+    });
+  }
+  for(const last of [4,5])for(const cache of [false,true]){
+    const {s,ask,head,refill}=await setup(last,cache);
+    const pending=ask({turns:last-2,before:undefined,since:undefined});refill(page);s.settled();
+    const expanded=await pending, latest=await head;
+    assert.deepEqual(expanded.entries,Array.from({length:last-2},(_,i)=>page(i+3)).flat());
+    assert.equal(expanded.version,latest.version);
+    assert.deepEqual(expanded.range,{startLine:7,endLine:6+2*(last-2),startTurn:2,endTurn:last,totalEntries:6+2*(last-2),totalTurns:last});
+    assert.equal(expanded.hasMore,true);
+    assert.equal(s.log.at(-1).after,s.log.at(-2).seq);
+    assert.equal(s.log.at(-2).kind,cache?'validate':'head');
+    ask({turns:last-2});assert.throws(()=>s.settled(),/unexpected follow-up/);
+  }
+  for(const params of [{turns:1},{turns:3},{turns:2,before:7},{turns:2,since:'6.1.2'},
+    {turns:2,directory:'x'},{turns:2,bypassPrefetch:true},{turns:2,signal:AbortSignal.abort()}]){
+    const {s,ask,refill}=await setup(4);ask(params);
+    assert.throws(()=>refill(page));assert.equal(s.requests.length,1);
+  }
+  {
+    const {s,ask,refill}=await setup(4);
+    assert.throws(()=>refill(page),/expected one numeric overlap request/);
+    ask({turns:2});s.requests[0].record.after++;
+    assert.throws(()=>refill(page));
+    ask({turns:2});assert.throws(()=>refill(page),/expected one numeric overlap request/);
+  }
+  for(const [last,s4] of [[3,false],[4,true]]){
+    const {s,ask,refill}=await setup(last,false,s4);assert.equal(refill,undefined);
+    ask({turns:2});assert.throws(()=>s.settled(),/unexpected follow-up/);
+  }
+  console.log('numeric overlap, cache, malformed refill and s4 isolation OK');
+}
+selfTest(false).then(()=>selfTest(true)).then(overlapTest).catch(e=>{console.error(e);process.exitCode=1;});

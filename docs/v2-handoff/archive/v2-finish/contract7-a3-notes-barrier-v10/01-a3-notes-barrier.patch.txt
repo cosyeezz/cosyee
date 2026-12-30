@@ -1,0 +1,1116 @@
+diff --git a/server/src/session/coordinator/notesFork.ts b/server/src/session/coordinator/notesFork.ts
+index 8e3d785..a3e90f8 100644
+--- a/server/src/session/coordinator/notesFork.ts
++++ b/server/src/session/coordinator/notesFork.ts
+@@ -1,5 +1,7 @@
+ import { contextFork, type ContextForkPort, type ContextForkResult, type ContextForkSource } from '../../engine/runtime/contextFork.js';
+ 
++import { scheduleNotes, validTokens, type NotesObservation } from './notesSchedule.js';
++
+ // 与 L3 publish 的结构契约对齐，不加载原件服务。
+ interface NotesRequest {
+   readonly sessionId: string;
+@@ -34,12 +36,16 @@ type Result = 'skipped' | 'restricted' | 'committed' | 'aborted' | 'unknown';
+ 
+ export interface NotesForkIO {
+   /** L3 按原件合并有效增量，复核读取权限、能力和预算后固定同点材料。无策略不触发。 */
+-  prepare(sessionId: string, signal: AbortSignal): Promise<Prepared | 'skipped' | 'restricted'>;
++  prepare(sessionId: string, signal: AbortSignal, reason?: 'scheduled' | 'transition'): Promise<Prepared | 'skipped' | 'restricted'>;
+   /** 同步核实 S1、原业务轮、绑定段及代次、快照与任务、权限、预算和独立身份。 */
+   guard(job: Prepared): boolean;
+   /** 持久 CAS：原件无未决、身份未用且水位仍有效才登记。旧在途/回执不明绝不返回 registered。 */
+   register(source: ContextForkSource): Promise<'registered' | 'pending' | 'unknown'>;
+   runtime?: ContextForkPort;
++  /** 接入时按当前绑定读取同点快照。未接入的旧宿主仍由 prepare 决定是否触发。 */
++  observe?(sessionId: string): NotesObservation;
++  /** 同步 CAS：事务内核对已提交登记与当前会话绑定；不接受无身份的写入。 */
++  saveWatermark?(source: ContextForkSource, tokens: number): boolean;
+   /** 仅 L3 能解析候选、校验范围和引用；发布事务内再次调用 guard。 */
+   parse(text: string): NotesCandidate | null;
+   commitCandidate(snapshot: NotesSnapshot, candidate: NotesCandidate, guard: NotesGuard): Promise<NotesOutcome>;
+@@ -55,15 +61,49 @@ function matches(source: ContextForkSource, request: NotesRequest) {
+     && source.attemptId === request.attemptId;
+ }
+ 
+-async function attempt(io: NotesForkIO, sessionId: string, signal: AbortSignal): Promise<Result> {
++interface Level { segmentId: string; generation: number; baseline: number }
++
++function sameBinding(a: NotesObservation | Level, b: ContextForkSource | NotesObservation) {
++  return a.segmentId === b.segmentId && a.generation === b.generation;
++}
++
++function available(io: NotesForkIO) {
+   const runtime = io.runtime;
+   if (!runtime || typeof runtime.onUsage !== 'function' || typeof runtime.acquire !== 'function'
+     || typeof runtime.authorize !== 'function' || typeof io.reconcile !== 'function'
+-    || typeof io.parse !== 'function' || typeof io.commitCandidate !== 'function') return 'restricted';
++    || typeof io.parse !== 'function' || typeof io.commitCandidate !== 'function'
++    || typeof io.guard !== 'function' || typeof io.register !== 'function' || typeof io.prepare !== 'function') return false;
++  return true;
++}
++
++function decisionFor(sample: NotesObservation, prior?: Level) {
++  return scheduleNotes(sample, prior && sameBinding(prior, sample) ? prior.baseline : undefined);
++}
++
++interface Ownership { background: boolean; registering: boolean }
++
++async function attempt(io: NotesForkIO, sessionId: string, signal: AbortSignal,
++  levels: Map<string, Level>, transition: boolean | 'retry', current: () => boolean, owner: Ownership): Promise<Result> {
++  const runtime = io.runtime;
++  if (!runtime || !available(io)) return 'restricted';
++  let sample: NotesObservation | undefined;
++  let level: Level | undefined;
++  let verified: (() => boolean) | undefined;
+   let attempted: Receipt | undefined;
+   let ownsRegistration = false;
+   try {
+-    const next = await io.prepare(sessionId, signal);
++    if (io.observe) {
++      sample = { ...io.observe(sessionId) };
++      const decision = decisionFor(sample, levels.get(sessionId));
++      level = { segmentId: sample.segmentId, generation: sample.generation, baseline: decision.baseline };
++      if (!current()) return 'aborted';
++      levels.set(sessionId, level);
++      // 后台 skipped 后强制补发也要按本轮水位重定所有权；普通屏障不凭空获得后台需求。
++      if (!transition || transition === 'retry') owner.background = decision.due;
++      if (!transition && !decision.due) return 'skipped';
++    }
++    const next = transition || sample ? await io.prepare(sessionId, signal, transition ? 'transition' : 'scheduled')
++      : await io.prepare(sessionId, signal);
+     if (next === 'skipped' || next === 'restricted') return next;
+     const { snapshot, tail, timeoutMs } = next;
+     const { turnId, segmentId, generation, contextRef, requestId, attemptId } = next.source;
+@@ -72,11 +112,15 @@ async function attempt(io: NotesForkIO, sessionId: string, signal: AbortSignal):
+     const guard: NotesGuard = request => !signal.aborted && matches(source, request)
+       && matches(source, snapshot.request) && io.guard(job) === true;
+     if (signal.aborted) return 'aborted';
++    if (sample && !sameBinding(sample, source)) return 'restricted';
++    verified = () => guard(snapshot.request);
+     if (next.source.sessionId !== sessionId || ![turnId, segmentId, requestId, attemptId, contextRef, tail]
+       .every(value => typeof value === 'string' && value.trim().length > 0)
+       || requestId === attemptId || !Number.isSafeInteger(generation) || generation < 0
+       || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647
+       || !guard(snapshot.request)) return 'restricted';
++    if (signal.aborted) return 'aborted';
++    owner.registering = true;
+     attempted = { source };
+     const registered = await io.register(source);
+     if (registered === 'registered') {
+@@ -110,6 +154,14 @@ async function attempt(io: NotesForkIO, sessionId: string, signal: AbortSignal):
+     const settled = await io.reconcile(sessionId, attempted);
+     if (!ownsRegistration || !attempted || attempted.execution === 'unknown') return 'unknown';
+     if (settled === 'committed' && attempted.execution !== 'ok') return 'unknown';
++    if (settled === 'committed' && level && sample && validTokens(sample.tokens)) {
++      try {
++        if (levels.get(sessionId) === level && verified?.() && io.observe && sameBinding(level, io.observe(sessionId))
++          && current() && (!io.saveWatermark || io.saveWatermark(attempted.source, sample.tokens)) && current()) {
++          level.baseline = sample.tokens;
++        }
++      } catch { /* 水位保守不推进，不改变已经对账的发布结果。 */ }
++    }
+     if (settled === 'aborted' && attempted?.execution === 'restricted') return 'restricted';
+     return settled === 'committed' || settled === 'aborted' ? settled : 'unknown';
+   } catch {
+@@ -119,34 +171,120 @@ async function attempt(io: NotesForkIO, sessionId: string, signal: AbortSignal):
+ 
+ /** 独立入口，不注册到主轮命令、接手、压缩或模型工具。跨进程互斥由持久登记保证。 */
+ export function createNotesFork(io: NotesForkIO) {
+-  const active = new Map<string, { controller: AbortController; dirty: boolean; done: Promise<Result> }>();
+-  function signal(sessionId: string): Promise<Result> {
++  const levels = new Map<string, Level>();
++  const failures = new Map<string, { count: number; until: number }>();
++  const active = new Map<string, Ownership & {
++    controller: AbortController; dirty: boolean; settling: boolean; done: Promise<Result>; finish(result: Result): void;
++    waiters: Set<(result: Result) => void>; cancelled: boolean;
++  }>();
++  const backoff = (id: string) => (failures.get(id)?.until ?? 0) > Date.now();
++  function failed(id: string) {
++    const count = Math.min(6, (failures.get(id)?.count ?? 0) + 1);
++    failures.set(id, { count, until: Date.now() + 1_000 * 2 ** (count - 1) });
++  }
++  function start(sessionId: string, transition: boolean | 'retry'): Promise<Result> {
+     if (!sessionId.trim()) return Promise.resolve('restricted');
+     const current = active.get(sessionId);
+     if (current) {
+-      current.dirty = true;
++      if (transition) current.settling = true;
++      else {
++        current.dirty = true;
++        // 脏标记只要求完成后重查。屏障在途时，只有确认达线的信号才接管。
++        if (!current.background && io.observe) {
++          try {
++            if (decisionFor(io.observe(sessionId), levels.get(sessionId)).due) current.background = true;
++          } catch { /* 无法确认时仍保留重查。 */ }
++        }
++      }
+       return current.done;
+     }
++    if ((transition || io.observe) && backoff(sessionId)) return Promise.resolve('skipped');
+     const controller = new AbortController();
+-    const done = Promise.resolve().then(async () => {
++    let resolve!: (result: Result) => void;
++    const done = new Promise<Result>(accept => { resolve = accept; });
++    const waiters = new Set<(result: Result) => void>();
++    function finish(result: Result) {
++      resolve(result);
++      for (const notify of waiters) {
++        try { notify(result); } catch { /* 单个订阅方不能阻断其他等待者。 */ }
++      }
++      waiters.clear();
++    }
++    const entry = { controller, dirty: false, settling: false, done, finish,
++      background: !transition, registering: false, waiters, cancelled: false };
++    active.set(sessionId, entry);
++    const owns = () => active.get(sessionId) === entry;
++    void Promise.resolve().then(async () => {
++      let result: Result = 'unknown';
+       try {
+-        let result: Result;
+         let committed = false;
+         do {
+           entry.dirty = false;
+-          if (controller.signal.aborted) return 'aborted' as const;
+-          result = await attempt(io, sessionId, controller.signal);
+-          if (result === 'committed') committed = true;
++          if (controller.signal.aborted) { result = 'aborted'; break; }
++          if (transition) entry.settling = false;
++          entry.registering = false;
++          result = await attempt(io, sessionId, controller.signal, levels, transition, owns, entry);
++          if (!owns()) return;
++          // 屏障可能与尚未判断阈值的后台信号同拍。仅在未开叉时补一次强制准备。
++          transition = result === 'skipped' && !transition && !committed && entry.settling ? 'retry' : false;
++          if (result === 'committed') {
++            committed = true;
++            if (!controller.signal.aborted) failures.delete(sessionId);
++          } else if (result !== 'skipped' && !controller.signal.aborted) failed(sessionId);
+           // 只在安全完成后让 L3 重查未覆盖增量。失败、取消或不明不自动重试。
+-        } while (entry.dirty && !controller.signal.aborted && (result === 'committed' || result === 'skipped'));
+-        return committed && result === 'skipped' ? 'committed' : result;
++        } while ((transition || entry.dirty) && !controller.signal.aborted && (result === 'committed' || result === 'skipped'));
++        if (committed && result === 'skipped') result = 'committed';
++      } catch {
++        result = 'unknown';
+       } finally {
+-        active.delete(sessionId);
++        if (owns()) {
++          active.delete(sessionId);
++          finish(result);
++        }
+       }
+     });
+-    const entry = { controller, dirty: false, done };
+-    active.set(sessionId, entry);
+     return done;
+   }
+-  return { signal, cancel(sessionId: string) { active.get(sessionId)?.controller.abort(); } };
++  function detach(id: string, result: Result) {
++    const entry = active.get(id);
++    if (!entry) return;
++    // 先分离再通知：abort 和等待结束回调都可能同步重入同一会话。
++    active.delete(id);
++    entry.controller.abort();
++    entry.finish(result);
++  }
++  return {
++    signal: (id: string) => start(id, false),
++    joinOrStart: (id: string) => start(id, true),
++    available: (id: string) => !!id.trim() && available(io),
++    backoff,
++    subscribe(id: string, finish: (result: Result) => void) {
++      const done = start(id, true);
++      const entry = active.get(id);
++      if (!entry) {
++        done.then(finish, () => finish('unknown'));
++        return;
++      }
++      entry.waiters.add(finish);
++      // 只释放本次任务的订阅；后台信号有独立所有权，混合取消不算全员超时。
++      return (timeout: boolean) => {
++        if (!entry.waiters.delete(finish) || active.get(id) !== entry) return;
++        if (!timeout) entry.cancelled = true;
++        if (entry.waiters.size) return;
++        entry.settling = false;
++        if (entry.background) return;
++        if (!entry.cancelled) failed(id);
++        detach(id, 'aborted');
++      };
++    },
++    cancel(id: string) {
++      // 已开始持久登记时不能推断撤销成功，仍由原任务对账。
++      detach(id, active.get(id)?.registering ? 'unknown' : 'aborted');
++    },
++    forget(id: string) {
++      levels.delete(id);
++      failures.delete(id);
++      detach(id, 'aborted');
++    },
++  };
+ }
+diff --git a/server/src/session/coordinator/notesForkRegistry.ts b/server/src/session/coordinator/notesForkRegistry.ts
+index 22b153b..1e69fe9 100644
+--- a/server/src/session/coordinator/notesForkRegistry.ts
++++ b/server/src/session/coordinator/notesForkRegistry.ts
+@@ -16,9 +16,11 @@ export interface ForkRegistryPorts {
+   execution(source: Source): Proof<Execution>;
+   publication(source: Source): Proof<{ status: 'committed' | 'aborted' }>;
+   meter(source: Source): Proof<Meter>;
++  /** 同一事务中以当前绑定和代次为条件更新，过期或重复的提交返回 false。 */
++  saveWatermark?(source: Source, tokens: number): boolean;
+ }
+ 
+-type Registry = Pick<NotesForkIO, 'register' | 'reconcile'> & {
++type Registry = Pick<NotesForkIO, 'register' | 'reconcile' | 'saveWatermark'> & {
+   /** 仅供计量核对原身份；不能据此授权发送或认定结算。 */
+   lookup(requestId: string): Source | undefined;
+ };
+@@ -74,6 +76,19 @@ export function createNotesForkRegistry(db: DatabaseSync, durable: Durable,
+       AND session_id=? AND turn_id=? AND segment_id=? AND generation=? AND context_ref=? AND request_id=? AND attempt_id=?`);
+     const values = (s: Source) => [s.sessionId, s.turnId, s.segmentId, s.generation, s.contextRef, s.requestId, s.attemptId];
+     return {
++      ...(ports.saveWatermark && {
++        saveWatermark(raw: Source, tokens: number) {
++          if (!Number.isSafeInteger(tokens) || tokens <= 0) return false;
++          try {
++            const source = freeze(raw);
++            return durable(() => {
++              const row = byId.get(source.requestId);
++              return row?.state === 'committed' && same(source, freeze(row as Source))
++                && proof.guard(source) === true && ports.saveWatermark?.(source, tokens) === true;
++            });
++          } catch { return false; }
++        },
++      }),
+       lookup(requestId) {
+         if (!id(requestId)) return;
+         const row = byId.get(requestId);
+diff --git a/server/src/session/coordinator/notesSchedule.test.ts b/server/src/session/coordinator/notesSchedule.test.ts
+new file mode 100644
+index 0000000..ef8ae6e
+--- /dev/null
++++ b/server/src/session/coordinator/notesSchedule.test.ts
+@@ -0,0 +1,169 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { appendBullets, parseNotes } from '../../notes/markdown.js';
++import { countChars, notesInterval, parseNotesCharsEnv, pendingText, scheduleNotes } from './notesSchedule.js';
++
++const sample = { segmentId: 'B', generation: 1, raw: '', initial: 100_000 };
++
++test('interval clamps and rounds up; token equality triggers', () => {
++  assert.deepEqual([1, 150_000, 150_001, 500_000].map(notesInterval), [40_000, 60_000, 60_001, 80_000]);
++  assert.equal(scheduleNotes({ ...sample, tokens: 159_999 }).due, false);
++  assert.equal(scheduleNotes({ ...sample, tokens: 160_000 }).due, true);
++});
++
++test('controlled frames exclude core and framing; code points not UTF-16 units', () => {
++  const frame = '\n\n<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:3--> 🐈好\n';
++  assert.equal(countChars(pendingText('core' + frame)), 2);
++  assert.equal(pendingText('core' + frame + '- 已整理至此\n'), '');
++  assert.equal(pendingText('core\r\n- 已整理至此\r\n- 新\r\n'), '新');
++  assert.equal(pendingText('core'.repeat(5000)), '');
++});
++
++test('first ordinary append is pending; published core and unmarked prose are not', () => {
++  const text = '字'.repeat(5000);
++  const raw = appendBullets(parseNotes('').separate, [text]);
++  assert.equal(raw, `- ${text}\n`);
++  assert.equal(pendingText(raw), text);
++  assert(scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due);
++  for (const core of [text + text, `# 标题\n${text}${text}`, `${raw}${raw}- 已整理至此\n`]) {
++    assert.equal(pendingText(core), '');
++    assert(!scheduleNotes({ ...sample, raw: core }, undefined, {}).due);
++  }
++});
++
++test('framed facts keep literal list prefixes; ordinary bullets lose only the outer prefix', () => {
++  const text = '- ' + '字'.repeat(4998);
++  const title = '标题\n';
++  const raw = title + appendBullets(parseNotes(title).separate, [text]);
++  assert(raw.includes('<!--cosyee:append:v2-->'));
++  assert.equal(pendingText(raw), text);
++  assert.equal(countChars(pendingText(raw)), 5000);
++  assert(scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due);
++  const mixed = appendBullets(false, ['普通']) + appendBullets(true, [text, '- 后续']);
++  assert.equal(pendingText(mixed.replace(/\n/g, '\r\n')), `普通\n${text}\n- 后续`);
++});
++
++test('Unicode separators stay inside bullets and UTF-16 frames; damaged frames contribute nothing', () => {
++  const header = '<!--cosyee:append:v2-->\n';
++  const prefix = '+ <!--cosyee:fact:v1:';
++  const text = '字'.repeat(5000);
++  for (const suffix of ['\u2028已整理至此', '\u2029- 已整理至此']) {
++    const raw = `- ${text}${suffix}\n`;
++    assert.equal(pendingText(raw), text + suffix);
++    assert(scheduleNotes({ ...sample, raw }, undefined, {}).due);
++  }
++  for (const body of ['- 🐈', '已整理至此', '🐈\u2028- 已整理至此']) {
++    assert.equal(pendingText(`${header}${prefix}${body.length}--> ${body}`), body);
++  }
++  for (const tail of [`x--> ${text}`, '5000-->', '5000--> 短', '2--> 太长了', '3', '']) {
++    const raw = header + prefix + tail;
++    assert.equal(pendingText(raw), '');
++    assert.equal(pendingText(raw + '\n- 后续'), tail === '5000--> 短' ? '' : '后续');
++  }
++});
++
++test('short authorized frames consume physical lines before list, header and fence recognition', () => {
++  const next = appendBullets(true, ['🐈好']);
++  for (const body of ['甲\n- 乙', '甲\n```', '甲\n~~~', '\n- 空首行', '🐈\n* 子项\n- 乙\n```',
++    '甲\n\n<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:1--> 假\n- 乙', '甲\n- 已整理至此\n- 乙']) {
++    const raw = '- 前\n' + appendBullets(true, [body]);
++    assert.equal(pendingText(raw), '前');
++    assert.equal(pendingText(raw + next), '前\n🐈好');
++    assert.equal(pendingText(raw + '- 后续\n'), '前\n后续');
++  }
++  const prefix = '<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:';
++  assert.equal(pendingText(prefix + '3--> 甲\n```余部\n' + next), '🐈好');
++  assert.equal(pendingText(prefix + '99999999999999999999--> 甲\n- 乙\n~~~\n' + next), '🐈好');
++});
++
++test('controlled malformed markers and whitespace-only facts cannot contribute pending characters', () => {
++  const header = '<!--cosyee:append:v2-->\n';
++  const text = '字'.repeat(5000);
++  const marker = `<!--cosyee:fact:v1:5000--> ${text}`;
++  for (const line of [` + ${marker}`, `+  ${marker}`, `+\t${marker}`, `+${marker}`, marker,
++    `正文 ${marker}`, ` + ${marker.replace('5000', 'x')}`, `+  ${marker.replace('5000', 'x')}`,
++    '- ' + ' '.repeat(5000), '+ <!--cosyee:fact:v1:5000--> ' + ' '.repeat(5000),
++    '+ <!--cosyee:fact:v1:5000--> ' + '\t\u3000\u2028\u2029'.repeat(1250)]) {
++    const raw = header + line;
++    assert.equal(pendingText(raw), '');
++    assert(!scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due);
++    assert.equal(pendingText(raw + '\n- 后续'), '后续');
++  }
++  const valid = appendBullets(true, ['  🐈\u2028\u2029  ']) + appendBullets(true, ['后续']);
++  assert.equal(pendingText(valid), parseNotes(valid).items.join('\n'));
++});
++
++test('ordinary bullets keep literal frame examples even immediately after a header', () => {
++  const text = '字'.repeat(5000);
++  for (const body of [`<!--cosyee:fact:v1:5000--> ${text}`, `含 <!--cosyee:fact id="x"--> 字面量${text}`]) {
++    const bullet = appendBullets(false, [body]);
++    assert.equal(bullet, `- ${body}\n`);
++    for (const prefix of ['', '- 已整理至此\n', '<!--cosyee:append:v2-->\n']) {
++      const raw = prefix + bullet;
++      assert.equal(pendingText(raw), body);
++      assert(scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due);
++    }
++  }
++});
++
++test('broken frames and stray lines are skipped until the next bullet or independent frame', () => {
++  const text = '坏'.repeat(6001);
++  const header = '- 已整理至此\n\n<!--cosyee:append:v2-->\n';
++  for (const eol of ['\n', '\r\n']) {
++    for (const damaged of ['<!-cosyee:fact ', '<!-- cosyee:fact ', '+ <!-cosyee:fact:v1:6001--> ',
++      '+ <!--cosyee:fact:v1:6001\n残片\n--> ', '+ <!--cosyee:fact:v1:6001--> 短\n', '']) {
++      const raw = (header + damaged + text + '\n残余\n').replace(/\n/g, eol);
++      assert.equal(pendingText(raw), '');
++      assert(!scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due);
++      const frame = appendBullets(true, ['🐈好']).replace(/\n/g, eol);
++      assert.equal(pendingText(raw + frame), '🐈好');
++      const tail = pendingText(raw + `- 事实${eol}` + frame);
++      assert.equal(tail, '事实\n🐈好');
++      assert.equal(countChars(tail), 5);
++    }
++  }
++});
++
++test('top-level fences hide bullets, headers and dividers until a matching close', () => {
++  const hidden = '\n- 已整理至此\n\n<!--cosyee:append:v2-->\n- ' + '字'.repeat(5000);
++  for (const mark of ['`', '~']) {
++    const open = '   ' + mark.repeat(4) + ' ts';
++    const other = mark === '`' ? '~~~' : '```';
++    const raw = ['- 前', open, other, mark.repeat(3), '    ' + mark.repeat(4), mark.repeat(4) + ' x', hidden].join('\n');
++    assert.equal(pendingText(raw), '前');
++    assert.equal(pendingText(`${raw}\n  ${mark.repeat(5)} \t\n静态\n- 后`.replace(/\n/g, '\r\n')), '前\n后');
++  }
++  for (const invalid of ['    ```', '```ts`', '~~']) assert.equal(pendingText(invalid + '\n- 正文'), '正文');
++});
++
++test('character fallback independent of token delta; zero disables', () => {
++  for (const value of ['-1', '3.4', ' ', 'NaN', '1e3', '5x']) assert.equal(parseNotesCharsEnv(value), undefined);
++  const raw = '<!--cosyee:append:v2-->\n- ' + '🐈'.repeat(5000);
++  for (const tokens of [0, undefined, sample.initial]) {
++    const input = { ...sample, raw, tokens };
++    assert(scheduleNotes(input, undefined, {}).due);
++    assert(scheduleNotes(input, undefined, { COSYEE_NOTES_CHARS: '-1' }).due);
++    assert(!scheduleNotes(input, undefined, { COSYEE_NOTES_CHARS: '0' }).due);
++    assert(!scheduleNotes({ ...input, raw: raw.slice(0, -2) }, undefined, {}).due);
++  }
++});
++
++test('exact multiline length hides embedded markers; one missing UTF-16 unit permits recovery', () => {
++  const prefix = '<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:';
++  const text = '字'.repeat(5000);
++  for (const tail of [`\n${prefix}5000--> ${text}`, `- 已整理至此\n- ${text}`]) {
++    const body = `🐈\n${tail}`;
++    for (const extra of [0, 1]) {
++      const lf = `${prefix}${body.length + extra}--> ${body}`;
++      for (const raw of [lf, lf.replaceAll('\n', '\r\n'), lf.replace('🐈\n', '🐈\r\n')]) {
++        assert.equal(pendingText(raw), extra ? text : '');
++        assert.equal(scheduleNotes({ ...sample, raw, tokens: 0 }, undefined, {}).due, !!extra);
++      }
++    }
++  }
++});
++
++test('only real positive token levels rebase at a full interval', () => {
++  for (const tokens of [0, undefined, -1, NaN, 1.5, 40_001]) assert(!scheduleNotes({ ...sample, tokens }).rebased);
++  assert(scheduleNotes({ ...sample, tokens: 40_000 }).rebased);
++});
+diff --git a/server/src/session/coordinator/notesSchedule.ts b/server/src/session/coordinator/notesSchedule.ts
+new file mode 100644
+index 0000000..25d8ad3
+--- /dev/null
++++ b/server/src/session/coordinator/notesSchedule.ts
+@@ -0,0 +1,111 @@
++export interface NotesObservation {
++  readonly segmentId: string;
++  readonly generation: number;
++  readonly tokens?: number;
++  readonly actualThreshold?: number;
++  /** 首次观察该绑定时加载已提交值；同代后续观察不能用旧盘值覆盖内存自愈。 */
++  readonly watermark?: number;
++  readonly initial?: number;
++  readonly raw: string;
++}
++
++export function notesInterval(actualThreshold?: number) {
++  const threshold = actualThreshold && Number.isFinite(actualThreshold) && actualThreshold > 0 ? actualThreshold : 150_000;
++  return Math.max(40_000, Math.min(80_000, Math.ceil(threshold * 0.4)));
++}
++
++export function parseNotesCharsEnv(value?: string) {
++  const text = value?.trim();
++  if (!text || !/^\d+$/.test(text)) return undefined;
++  const n = Number(text);
++  return Number.isSafeInteger(n) ? n : undefined;
++}
++
++export function countChars(text: string) {
++  let size = 0;
++  for (const _ of text) size++;
++  return size;
++}
++
++/** 分界前也可能有独立事实帧。帧长按块 6 的 UTF-16 校验，触发量只计正文码点。 */
++export function pendingText(raw: string) {
++  const items: string[] = [];
++  let frame = false;
++  let blank = true;
++  let fence = '';
++  let remaining = 0;
++  let truncated = false;
++  // 预扣每个 CRLF 多出的码元；按行推进，不为归一化另建整份正文。
++  let available = raw.length;
++  for (let i = raw.indexOf('\r\n'); i >= 0; i = raw.indexOf('\r\n', i + 2)) available--;
++  // 与 NotesStore.append 一致，只认 CR/LF；U+2028、U+2029 是行内正文。
++  for (const match of raw.matchAll(/([^\r\n]*)(?:\r\n?|\n|$)/g)) {
++    const line = match[1];
++    const newline = match[0].length > line.length ? 1 : 0;
++    available -= line.length + newline;
++    if (remaining > 0) {
++      // 长度不可能收齐时才允许在独立新段或整理分界重新同步，避免正文中的段头生效。
++      if (truncated && ((blank && line === '<!--cosyee:append:v2-->') || /^(?:- )?已整理至此[ \t]*$/.test(line))) {
++        remaining = 0;
++      } else {
++        // 每个行间 LF 占一个码元；残片即使止于行中，也不重新解释该行余部。
++        remaining -= line.length + 1;
++        blank = truncated && !line;
++        continue;
++      }
++    }
++    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line);
++    if (fence) {
++      if (marker && marker[1].startsWith(fence) && /^[ \t]*$/.test(line.slice(marker[0].length))) fence = '';
++      continue;
++    }
++    if (marker && (marker[1][0] === '~' || !line.includes('`', marker[0].length))) {
++      fence = marker[1];
++      frame = blank = false;
++      continue;
++    }
++    if (/^(?:- )?已整理至此[ \t]*$/.test(line)) {
++      items.length = 0;
++      blank = frame = false;
++      continue;
++    }
++    if (blank && line === '<!--cosyee:append:v2-->') {
++      frame = true;
++      blank = false;
++      continue;
++    }
++    const afterHeader = frame;
++    frame = false;
++    blank = !line;
++    // 分界前后都只认两种追加格式。列表正文中的帧标记只是字面量。
++    if (line.startsWith('- ')) {
++      const body = line.slice(2);
++      if (body.trim()) items.push(body);
++    } else if (afterHeader) {
++      // 段头只授权紧随的一行，损坏帧及跨行残片不回退为普通正文。
++      const fact = /^\+ <!--cosyee:fact:v1:(\d+)--> (.*)$/s.exec(line);
++      if (!fact) continue;
++      const missing = Number(fact[1]) - fact[2].length;
++      if (missing > 0) {
++        remaining = missing - 1;
++        truncated = missing > available + newline;
++      } else if (String(fact[2].length) === fact[1] && fact[2].trim()) items.push(fact[2]);
++    }
++  }
++  return items.join('\n');
++}
++
++export function validTokens(value?: number): value is number {
++  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
++}
++
++export function scheduleNotes(sample: NotesObservation, baseline?: number, env = process.env) {
++  const interval = notesInterval(sample.actualThreshold);
++  const { tokens, watermark, initial } = sample;
++  const prior = baseline ?? (validTokens(watermark) ? watermark : validTokens(initial) ? initial : 0);
++  const rebased = validTokens(tokens) && prior - tokens >= interval;
++  const chars = parseNotesCharsEnv(env.COSYEE_NOTES_CHARS) ?? 5_000;
++  const due = (validTokens(tokens) && tokens - prior >= interval)
++    || (chars > 0 && countChars(pendingText(sample.raw)) >= chars);
++  return { due, rebased, baseline: rebased ? tokens : prior, interval };
++}
+diff --git a/server/src/session/coordinator/notesSettlement.test.ts b/server/src/session/coordinator/notesSettlement.test.ts
+new file mode 100644
+index 0000000..71e10a0
+--- /dev/null
++++ b/server/src/session/coordinator/notesSettlement.test.ts
+@@ -0,0 +1,479 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++import { DatabaseSync } from 'node:sqlite';
++import { createNotesFork, type NotesForkIO } from './notesFork.js';
++import { createNotesForkRegistry } from './notesForkRegistry.js';
++import { settleNotesBeforeTransition } from './notesSettlement.js';
++
++const raw = 'core\n- 已整理至此\n- 新';
++const options = { capable: true, raw };
++const source = { sessionId: 'S', turnId: 'T', segmentId: 'B', generation: 1,
++  contextRef: 'P', requestId: 'R', attemptId: 'A' };
++
++function fixture() {
++  const sample = { segmentId: 'B', generation: 1, tokens: 20_000, watermark: 100_000, raw };
++  const request = { ...source, bindingId: 'B' };
++  const saved: number[] = [];
++  const calls: (string | undefined)[] = [];
++  const io: NotesForkIO = {
++    observe: () => sample,
++    saveWatermark: (_, value) => { saved.push(value); return true; },
++    async prepare(_, __, reason) {
++      calls.push(reason);
++      return { source, snapshot: { request, text: '', version: 'v', boundary: null, endBytes: 0, details: [] },
++        tail: 'tail', timeoutMs: 1000 };
++    },
++    guard: () => true, register: async () => 'registered',
++    parse: () => ({ lines: [], gaps: [], details: [] }),
++    commitCandidate: async () => ({ status: 'committed', version: 'v2', assigned: [] }),
++    reconcile: async (_, r) => r?.publication === 'committed' ? 'committed' : 'unknown',
++    runtime: { authorize: () => true, onUsage() {}, acquire: s => ({ source: s,
++      mode: 'same-point-isolated-text', release() {}, send: async () => 'ok' }) },
++  };
++  const fork = createNotesFork(io);
++  return { io, sample, request, saved, calls, fork };
++}
++
++test('rebased stays in memory until a matching committed attempt', async () => {
++  const f = fixture();
++  assert.equal(await f.fork.signal('S'), 'skipped');
++  assert.deepEqual(f.saved, []);
++  f.sample.tokens += 60_000;
++  assert.equal(await f.fork.signal('S'), 'committed');
++  assert.deepEqual(f.saved, [80_000]);
++  assert.equal(await f.fork.signal('S'), 'skipped');
++  f.sample.generation++;
++  f.sample.tokens = 140_000;
++  assert.equal(await f.fork.signal('S'), 'skipped');
++});
++
++test('unknown, stale receipt and binding changes cannot save', async () => {
++  for (const kind of ['unknown', 'request', 'generation']) {
++    const f = fixture();
++    f.io.reconcile = async () => {
++      if (kind === 'unknown') return 'unknown';
++      if (kind === 'request') f.request.attemptId = 'other';
++      else f.sample.generation++;
++      return 'committed';
++    };
++    await settleNotesBeforeTransition(f.fork, 'S', options);
++    assert.deepEqual(f.saved, []);
++  }
++});
++
++test('disabled, empty, unavailable and failure backoff skip synchronously', async () => {
++  const f = fixture();
++  const opt = { ...options, onWaitStart() { throw Error('unexpected'); } };
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...opt, organizeBeforeHandoff: false }), { skipped: 'disabled' });
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...opt, raw: 'core' }), { skipped: 'empty' });
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...opt, capable: false }), { skipped: 'unsupported' });
++  assert.deepEqual(f.calls, []);
++  f.io.reconcile = async () => 'unknown';
++  await settleNotesBeforeTransition(f.fork, 'S', options);
++  assert.deepEqual(f.calls, ['transition']);
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', opt), { skipped: 'backoff' });
++});
++
++test('zero-token fallback joins background without marking dirty; cancelled waiter detaches', async () => {
++  const f = fixture();
++  f.sample.raw = raw + '新'.repeat(5000);
++  f.sample.tokens = 0;
++  const done = f.fork.signal('S');
++  const controller = new AbortController();
++  const events: string[] = [];
++  const wait = settleNotesBeforeTransition(f.fork, 'S', { ...options, signal: controller.signal,
++    onWaitStart: reason => events.push(reason), onWaitEnd: () => events.push('end') });
++  const joined = settleNotesBeforeTransition(f.fork, 'S', options);
++  controller.abort();
++  assert.deepEqual(await wait, { status: 'aborted' });
++  assert.deepEqual(await joined, { status: 'committed' });
++  assert.equal(await done, 'committed');
++  assert.deepEqual(events, ['notes-settle', 'end']);
++  assert.deepEqual(f.calls, ['scheduled']);
++  assert.deepEqual(f.saved, []);
++});
++
++test('same-tick below-threshold signal does not swallow a transition', async () => {
++  const f = fixture();
++  const done = f.fork.signal('S');
++  assert.deepEqual(await settleNotesBeforeTransition(f.fork, 'S', options), { status: 'committed' });
++  assert.equal(await done, 'committed');
++  assert.deepEqual(f.calls, ['transition']);
++});
++
++test('ordinary first append reaches both background and transition; static cores skip', async () => {
++  const text = '字'.repeat(5000);
++  const f = fixture();
++  f.sample.raw = `- ${text}\n`;
++  f.sample.tokens = 0;
++  assert.equal(await f.fork.signal('S'), 'committed');
++  assert.deepEqual(await settleNotesBeforeTransition(f.fork, 'S', { ...options, raw: f.sample.raw }), { status: 'committed' });
++  assert.deepEqual(f.calls, ['scheduled', 'transition']);
++  for (const core of [text + text, `- ${text}${text}\n- 已整理至此\n`]) {
++    assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...options, raw: core }), { skipped: 'empty' });
++  }
++});
++
++test('only real pending facts schedule and hold the transition barrier', async () => {
++  const text = '字'.repeat(5000);
++  const prefix = '<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:';
++  const f = fixture();
++  f.sample.tokens = 0;
++  for (const body of [prefix + 'x--> ' + text, prefix + '5000-->', prefix + '5000--> 短',
++    '```\n- ' + text + '\n```', '~~~\n已整理至此\n- ' + text + '\n~~~']) {
++    f.sample.raw = body;
++    assert.equal(await f.fork.signal('S'), 'skipped');
++    assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...options, raw: body }), { skipped: 'empty' });
++  }
++  assert.deepEqual(f.calls, []);
++  for (const suffix of ['\u2028已整理至此', '\u2029- 已整理至此']) {
++    f.sample.raw = `- ${text}${suffix}\n`;
++    const done = f.fork.signal('S');
++    assert.deepEqual(await settleNotesBeforeTransition(f.fork, 'S', { ...options, raw: f.sample.raw }), { status: 'committed' });
++    assert.equal(await done, 'committed');
++  }
++  assert.deepEqual(f.calls, ['scheduled', 'scheduled']);
++});
++
++test('default barrier sees recovered 5000-character tails across mixed line endings', async () => {
++  const prefix = '<!--cosyee:append:v2-->\n+ <!--cosyee:fact:v1:';
++  const text = '字'.repeat(5000);
++  for (const tail of [`\n${prefix}5000--> ${text}`, `已整理至此\n- ${text}`]) {
++    const body = `甲\n${tail}`;
++    const lf = `${prefix}${body.length + 1}--> ${body}`;
++    for (const raw of [lf, lf.replaceAll('\n', '\r\n'), lf.replace('甲\n', '甲\r\n')]) {
++      const f = fixture();
++      f.sample.tokens = 0;
++      f.sample.raw = raw;
++      assert.equal(await f.fork.signal('S'), 'committed');
++      assert.deepEqual(await settleNotesBeforeTransition(f.fork, 'S', { ...options, raw }), { status: 'committed' });
++      assert.deepEqual(f.calls, ['scheduled', 'transition']);
++    }
++  }
++});
++
++test('forget synchronously frees all barriers and isolates a replacement from late prepare', async t => {
++  const clear = t.mock.method(globalThis, 'clearTimeout');
++  const f = fixture();
++  const prepare = f.io.prepare;
++  let release!: () => void, resume!: () => void;
++  let oldSignal!: AbortSignal;
++  const oldGate = new Promise<void>(resolve => { release = resolve; });
++  const newGate = new Promise<void>(resolve => { resume = resolve; });
++  f.io.prepare = async (...args) => { oldSignal = args[1]; await oldGate; return prepare(...args); };
++  const events: string[] = [];
++  const waits = ['a', 'b'].map(id => settleNotesBeforeTransition(f.fork, 'S', { ...options,
++    onWaitStart: () => events.push(id), onWaitEnd: () => events.push(id + '-end') }));
++  const old = f.fork.joinOrStart('S');
++  await Promise.resolve();
++  f.fork.forget('S');
++  assert(oldSignal.aborted);
++  assert.equal(clear.mock.callCount(), 2);
++  assert.deepEqual(events, ['a', 'b', 'a-end', 'b-end']);
++  assert(!f.fork.backoff('S'));
++  f.sample.tokens = 170_000;
++  f.io.prepare = async (...args) => { await newGate; return prepare(...args); };
++  const fresh = f.fork.signal('S');
++  assert.notEqual(old, fresh);
++  assert.equal(await old, 'aborted');
++  assert.deepEqual(await Promise.all(waits), [{ status: 'aborted' }, { status: 'aborted' }]);
++  release();
++  await new Promise<void>(resolve => setImmediate(resolve));
++  assert.equal(f.fork.joinOrStart('S'), fresh);
++  assert(!f.fork.backoff('S'));
++  assert.deepEqual(f.saved, []);
++  resume();
++  assert.equal(await fresh, 'committed');
++  assert.deepEqual(f.saved, [170_000]);
++  assert.equal(await f.fork.signal('S'), 'skipped');
++  assert.equal(events.length, 4);
++});
++
++test('pre-cancelled or empty marker starts no work', () => {
++  const f = fixture();
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...options, signal: AbortSignal.abort() }), { status: 'aborted' });
++  assert.deepEqual(settleNotesBeforeTransition(f.fork, 'S', { ...options, raw: '<!--cosyee:append:v2-->' }), { skipped: 'empty' });
++  assert.deepEqual(f.calls, []);
++});
++
++test('timeout releases transition even if prepare hangs; late work cannot advance level', async () => {
++  const f = fixture();
++  let release!: () => void;
++  const gate = new Promise<void>(resolve => { release = resolve; });
++  const prepare = f.io.prepare;
++  f.io.prepare = async (...args) => { await gate; return prepare(...args); };
++  let ends = 0;
++  const wait = settleNotesBeforeTransition(f.fork, 'S', { ...options, timeoutMs: 5, onWaitEnd: () => ends++ });
++  const done = f.fork.joinOrStart('S');
++  assert.deepEqual(await wait, { status: 'timeout' });
++  assert.equal(ends, 1);
++  assert(f.fork.backoff('S'));
++  release();
++  assert.equal(await done, 'aborted');
++  assert.deepEqual(f.saved, []);
++});
++
++for (const mode of ['short', 'both-timeout', 'cancel-one', 'cancel-both', 'mixed']) {
++  test(`shared 40ms prepare isolates transition waiters: ${mode}`, async () => {
++    const f = fixture();
++    const prepare = f.io.prepare;
++    let shared!: AbortSignal;
++    f.io.prepare = async (...args) => {
++      shared = args[1];
++      const job = await prepare(...args);
++      await new Promise(resolve => setTimeout(resolve, 40));
++      return job;
++    };
++    const first = new AbortController(), second = new AbortController();
++    const ends: string[] = [];
++    const wait = (signal: AbortSignal, timeoutMs: number, name: string) => settleNotesBeforeTransition(f.fork,
++      'S', { ...options, signal, timeoutMs, onWaitEnd: () => ends.push(name) });
++    const cancelFirst = mode.startsWith('cancel') || mode === 'mixed';
++    const timeoutSecond = mode === 'both-timeout' || mode === 'mixed';
++    const a = wait(first.signal, 5, 'a');
++    const b = wait(second.signal, timeoutSecond ? 15 : 500, 'b');
++    const done = f.fork.joinOrStart('S');
++    await Promise.resolve();
++    if (cancelFirst) first.abort();
++    assert.deepEqual(await a, { status: cancelFirst ? 'aborted' : 'timeout' });
++    assert(!shared.aborted && !f.fork.backoff('S'));
++    if (mode === 'cancel-both') second.abort();
++    const expected = timeoutSecond ? 'timeout' : mode === 'cancel-both' ? 'aborted' : 'committed';
++    assert.deepEqual(await b, { status: expected });
++    assert.equal(shared.aborted, expected !== 'committed');
++    assert.equal(f.fork.backoff('S'), mode === 'both-timeout');
++    assert.equal(await done, expected === 'committed' ? 'committed' : 'aborted');
++    assert.deepEqual(ends, ['a', 'b']);
++    assert.deepEqual(f.calls, ['transition']);
++    if (mode === 'cancel-both' || mode === 'mixed') {
++      f.io.prepare = prepare;
++      assert.deepEqual(await settleNotesBeforeTransition(f.fork, 'S', options), { status: 'committed' });
++    }
++  });
++}
++
++const exitOrders = ['C', 'T', 'CC', 'TT', 'CT', 'TC'];
++for (const mode of ['alone', 'before', 'same', 'during', 'cancel', 'cancel-background']) {
++  for (const exits of exitOrders) test(`hung prepare detaches before abort and late settlement cannot remove retry: ${mode}/${exits}`, async t => {
++    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1 });
++    const f = fixture(), prepare = f.io.prepare;
++    let release!: () => void, reject!: (error: Error) => void, resume!: () => void;
++    const stale = new Promise<void>((ok, fail) => { release = ok; reject = fail; });
++    const fresh = new Promise<void>(ok => { resume = ok; });
++    const signals: AbortSignal[] = [];
++    let retry: ReturnType<typeof settleNotesBeforeTransition> | undefined;
++    const explicit = mode.startsWith('cancel');
++    const timeout = !explicit && !exits.includes('C');
++    if (mode === 'cancel-background') f.sample.tokens = 160_000;
++    const initial = mode === 'before' || mode === 'cancel-background' ? f.fork.signal('S') : undefined;
++    f.io.prepare = async (...args) => {
++      signals.push(args[1]);
++      if (signals.length === 1) {
++        args[1].addEventListener('abort', () => {
++          retry = settleNotesBeforeTransition(f.fork, 'S', options);
++        });
++        await stale;
++      } else await fresh;
++      return prepare(...args);
++    };
++    const callers = Array.from(exits, () => new AbortController());
++    const waits = callers.map(({ signal }, i) => settleNotesBeforeTransition(f.fork, 'S',
++      { ...options, signal, timeoutMs: 10 * (i + 1) }));
++    const old = f.fork.joinOrStart('S');
++    if (initial) assert.equal(initial, old);
++    if (mode === 'same') assert.equal(f.fork.signal('S'), old);
++    await Promise.resolve();
++    await Promise.resolve();
++    assert.equal(signals.length, 1);
++    if (mode === 'during') assert.equal(f.fork.signal('S'), old);
++    if (explicit) f.fork.cancel('S');
++    f.sample.tokens = 170_000;
++    for (const [i, caller] of callers.entries()) {
++      assert.equal(signals[0].aborted, explicit);
++      assert(!f.fork.backoff('S'));
++      if (exits[i] === 'C') caller.abort();
++      t.mock.timers.tick(10);
++    }
++    assert(signals[0].aborted && retry);
++    assert.equal(f.fork.backoff('S'), timeout);
++    assert.deepEqual(await Promise.all(waits), Array.from(exits, e => ({ status: explicit || e === 'C' ? 'aborted' : 'timeout' })));
++    if (timeout) {
++      assert.deepEqual(retry, { skipped: 'backoff' });
++      t.mock.timers.tick(999);
++      assert(f.fork.backoff('S'));
++      t.mock.timers.tick(1);
++      retry = settleNotesBeforeTransition(f.fork, 'S', options);
++    }
++    await Promise.resolve();
++    assert.equal(signals.length, 2);
++    const replacement = f.fork.joinOrStart('S');
++    assert.notEqual(old, replacement);
++    assert.equal(await old, 'aborted');
++    if (exits.endsWith('C')) reject(new Error('late prepare')); else release();
++    await new Promise<void>(resolve => setImmediate(resolve));
++    assert.equal(f.fork.joinOrStart('S'), replacement);
++    assert(!f.fork.backoff('S'));
++    assert.deepEqual(f.saved, []);
++    resume();
++    assert.deepEqual(await retry, { status: 'committed' });
++    assert.deepEqual(f.saved, [170_000]);
++    assert.equal(await f.fork.signal('S'), 'skipped');
++  });
++}
++
++for (const trigger of ['tokens', 'chars']) for (const exit of ['cancel', 'timeout']) {
++  for (const demand of ['low', 'still-due', 'takeover']) test(`scheduled skip to transition: ${trigger}/${exit}/${demand}`, async t => {
++    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1 });
++    const f = fixture(), prepare = f.io.prepare;
++    const due = () => {
++      if (trigger === 'tokens') f.sample.tokens = 160_000;
++      else f.sample.raw = '- ' + '字'.repeat(5000);
++    };
++    const low = () => { f.sample.tokens = 20_000; f.sample.raw = raw; };
++    let release!: () => void, reject!: (e: Error) => void, shared!: AbortSignal;
++    const gate = new Promise<void>((ok, fail) => { release = ok; reject = fail; });
++    const reasons: (string | undefined)[] = [];
++    f.io.prepare = async (...args) => {
++      reasons.push(args[2]);
++      if (reasons.length === 1) {
++        if (demand !== 'still-due') low();
++        return 'skipped';
++      }
++      if (reasons.length === 2) { shared = args[1]; await gate; }
++      return prepare(...args);
++    };
++    due();
++    const old = f.fork.signal('S');
++    const last = new AbortController();
++    const first = settleNotesBeforeTransition(f.fork, 'S', { ...options, timeoutMs: 5 });
++    const second = settleNotesBeforeTransition(f.fork, 'S', { ...options, signal: last.signal, timeoutMs: 10 });
++    await new Promise<void>(resolve => setImmediate(resolve));
++    assert.deepEqual(reasons, ['scheduled', 'transition']);
++    t.mock.timers.tick(5);
++    assert.deepEqual(await first, { status: 'timeout' });
++    assert(!shared.aborted && !f.fork.backoff('S'));
++    if (demand === 'takeover') { due(); assert.equal(f.fork.signal('S'), old); }
++    if (exit === 'cancel') last.abort(); else t.mock.timers.tick(5);
++    assert.deepEqual(await second, { status: exit === 'cancel' ? 'aborted' : 'timeout' });
++    assert.equal(shared.aborted, demand === 'low');
++    assert.equal(f.fork.backoff('S'), demand === 'low' && exit === 'timeout');
++    if (demand !== 'low') {
++      low();
++      release();
++      assert.equal(await old, 'committed');
++      assert.equal(f.saved.length, 1);
++      return;
++    }
++    assert.equal(await old, 'aborted');
++    if (exit === 'timeout') t.mock.timers.tick(1000);
++    due();
++    const fresh = f.fork.signal('S');
++    assert.notEqual(fresh, old);
++    if (exit === 'cancel') release(); else reject(new Error('late transition'));
++    assert.equal(await fresh, 'committed');
++    assert.deepEqual(reasons, ['scheduled', 'transition', 'scheduled']);
++    assert.equal(f.saved.length, 1);
++    assert(!f.fork.backoff('S'));
++  });
++}
++
++test('below-threshold signal still rechecks after a successful transition', async () => {
++  const f = fixture();
++  const wait = settleNotesBeforeTransition(f.fork, 'S', options);
++  await Promise.resolve();
++  const done = f.fork.signal('S');
++  f.sample.tokens = 80_000;
++  assert.deepEqual(await wait, { status: 'committed' });
++  assert.equal(await done, 'committed');
++  assert.deepEqual(f.calls, ['transition', 'scheduled']);
++  assert.deepEqual(f.saved, [20_000, 80_000]);
++});
++
++test('cancel without subscribers releases a hung join and permits immediate reuse', async () => {
++  const f = fixture(), prepare = f.io.prepare;
++  f.io.prepare = () => new Promise(() => {});
++  const old = f.fork.joinOrStart('S');
++  await Promise.resolve();
++  f.fork.cancel('S');
++  f.io.prepare = prepare;
++  const fresh = f.fork.joinOrStart('S');
++  assert.notEqual(old, fresh);
++  assert.equal(await old, 'aborted');
++  assert.equal(await fresh, 'committed');
++});
++
++for (const mode of ['before', 'same', 'during']) for (const trigger of ['tokens', 'chars']) {
++  for (const exits of exitOrders) test(`due work survives waiter exits: ${mode}/${trigger}/${exits}`, async t => {
++    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1 });
++    const f = fixture(), prepare = f.io.prepare;
++    let release!: () => void, shared!: AbortSignal;
++    const gate = new Promise<void>(ok => { release = ok; });
++    f.io.prepare = async (...args) => {
++      shared = args[1];
++      await gate;
++      return prepare(...args);
++    };
++    function due() {
++      if (trigger === 'tokens') f.sample.tokens = 160_000;
++      else f.sample.raw = '- ' + '字'.repeat(5000);
++      return f.fork.signal('S');
++    }
++    const first = mode === 'before' ? due() : undefined;
++    const callers = Array.from(exits, () => new AbortController());
++    const waits = callers.map(({ signal }, i) => settleNotesBeforeTransition(f.fork, 'S',
++      { ...options, signal, timeoutMs: 10 * (i + 1) }));
++    if (mode === 'during') await Promise.resolve();
++    const done = first ?? due();
++    await Promise.resolve();
++    for (const [i, caller] of callers.entries()) {
++      if (exits[i] === 'C') caller.abort();
++      t.mock.timers.tick(10);
++    }
++    assert.deepEqual(await Promise.all(waits), Array.from(exits, e => ({ status: e === 'C' ? 'aborted' : 'timeout' })));
++    assert(!shared.aborted && !f.fork.backoff('S'));
++    assert.equal(f.fork.joinOrStart('S'), done);
++    f.sample.raw = raw;
++    f.sample.tokens = 20_000;
++    release();
++    assert.equal(await done, 'committed');
++    assert.deepEqual(f.calls, [mode === 'before' ? 'scheduled' : 'transition']);
++    assert.equal(f.saved.length, 1);
++  });
++}
++
++test('consecutive failures back off exponentially up to 32 seconds', async t => {
++  t.mock.timers.enable({ apis: ['Date'], now: 1 });
++  const f = fixture();
++  f.io.prepare = async () => 'restricted';
++  for (const seconds of [1, 2, 4, 8, 16, 32, 32]) {
++    assert.equal(await f.fork.joinOrStart('S'), 'restricted');
++    t.mock.timers.tick(seconds * 1000 - 1);
++    assert(f.fork.backoff('S'));
++    t.mock.timers.tick(1);
++    assert(!f.fork.backoff('S'));
++  }
++});
++
++test('registry requires matching committed row and live guard in durable writer', async () => {
++  const db = new DatabaseSync(':memory:');
++  try {
++    db.exec(`CREATE TABLE context_fork_requests(session_id,turn_id,segment_id,generation,context_ref,request_id,attempt_id,state)`);
++    let live = true;
++    let writes = 0;
++    const registry = createNotesForkRegistry(db, fn => fn(), { guard: () => live,
++      execution: () => ({ source, status: 'ok', modelRequestId: 'M' }),
++      meter: () => ({ source, status: 'settled', modelRequestId: 'M' }),
++      publication: () => ({ source, status: 'committed' }), saveWatermark: () => !!++writes });
++    assert(registry !== 'restricted' && registry.saveWatermark);
++    await registry.register(source);
++    assert(!registry.saveWatermark(source, 1));
++    assert.equal(await registry.reconcile('S', { source }), 'committed');
++    for (const field of Object.keys(source)) {
++      assert(!registry.saveWatermark({ ...source, [field]: field === 'generation' ? 2 : 'stale' }, 1), field);
++    }
++    assert(registry.saveWatermark(source, 1));
++    live = false;
++    assert(!registry.saveWatermark(source, 1));
++    assert.equal(writes, 1);
++  } finally { db.close(); }
++});
+diff --git a/server/src/session/coordinator/notesSettlement.ts b/server/src/session/coordinator/notesSettlement.ts
+new file mode 100644
+index 0000000..0e48c60
+--- /dev/null
++++ b/server/src/session/coordinator/notesSettlement.ts
+@@ -0,0 +1,47 @@
++import { pendingText } from './notesSchedule.js';
++import type { createNotesFork } from './notesFork.js';
++
++export interface NotesTransition {
++  organizeBeforeHandoff?: boolean;
++  capable: boolean;
++  raw: string;
++  signal?: AbortSignal;
++  timeoutMs?: number;
++  onWaitStart?(reason: 'notes-settle'): void;
++  onWaitEnd?(): void;
++}
++
++type Settlement = { skipped: 'disabled' | 'unsupported' | 'empty' | 'backoff' }
++  | { status: 'committed' | 'skipped' | 'restricted' | 'unknown' | 'aborted' | 'timeout' };
++
++/** 只等纪要，不生成交接指令。取消一个等待者不撤销其他调用方共享的工作。 */
++export function settleNotesBeforeTransition(fork: ReturnType<typeof createNotesFork>, sessionId: string,
++  options: NotesTransition): Settlement | Promise<Settlement> {
++  if (options.organizeBeforeHandoff === false) return { skipped: 'disabled' };
++  if (!options.capable || !fork.available(sessionId)) return { skipped: 'unsupported' };
++  if (fork.backoff(sessionId)) return { skipped: 'backoff' };
++  if (!pendingText(options.raw)) return { skipped: 'empty' };
++  const { signal, timeoutMs = 30_000 } = options;
++  if (signal?.aborted) return { status: 'aborted' };
++  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return { status: 'timeout' };
++  return new Promise<Settlement>(resolve => {
++    let finished = false;
++    let detach: ((timeout: boolean) => void) | undefined;
++    const abort = () => finish('aborted');
++    const timer = setTimeout(() => finish('timeout'), Math.min(timeoutMs, 2_147_483_647));
++    function finish(status: Extract<Settlement, { status: string }>['status']) {
++      if (finished) return;
++      finished = true;
++      clearTimeout(timer);
++      signal?.removeEventListener('abort', abort);
++      detach?.(status === 'timeout');
++      try { options.onWaitEnd?.(); } catch { /* 状态投影不阻塞交接 */ }
++      resolve({ status });
++    }
++    signal?.addEventListener('abort', abort, { once: true });
++    try {
++      detach = fork.subscribe(sessionId, finish);
++      options.onWaitStart?.('notes-settle');
++    } catch { finish('unknown'); }
++  });
++}

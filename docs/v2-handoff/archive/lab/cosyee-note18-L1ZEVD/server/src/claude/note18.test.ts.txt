@@ -1,0 +1,166 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { Accounts, type AccountsDeps } from '../accounts/index.js';
+import { AccountDatabase, type AccountKey } from '../accounts/database.js';
+import { emptyFields } from '../accounts/account-migration.js';
+import { acquireAccountUse, accountUseCount, createAccountPurge } from '../accounts/account-purge.js';
+import { migrateSession } from '../engine/host/migrateCodex.js';
+import { Manager, type ManagerOptions } from './manager.js';
+import { executeAgent, type AgentDeps } from '../scheduler/executors/agent.js';
+import type { DelegateBackend } from '../delegate/backend.js';
+import { SessionStore } from '../session/store.js';
+import { StopStore } from '../stops.js';
+import { StateStore } from '../workspaces.js';
+import { delegateQuota } from '../delegate/quota.js';
+import { setClaudeRateLimitListener } from '../ledger/collect/claudeSnapshots.js';
+import { setLedgerSink } from '../ledger/sink.js';
+import { fakeMainHost, type FakeMain, type FakeMainHost } from '../engine/testing/fakeMain.js';
+
+/** 主会话每次拉起时调用；用例让它抛错表示没拉起来 */
+const spawn = vi.fn();
+/** 已拉起的主会话。收到关闭只停止接收消息，用例调用 exit 才算退出 */
+const children: FakeMain[] = [];
+let host: FakeMainHost;
+
+function launchable(runner: FakeMain) {
+  runner.holdExit = true;
+  const launch = () => {
+    if (runner.alive || runner.holdingForRestart) return;
+    try { spawn(); } catch (error) { runner.holdExit = false; throw error; }
+    children.push(runner);
+  };
+  const start = runner.start.bind(runner), send = runner.send.bind(runner), inject = runner.inject.bind(runner);
+  runner.start = () => { launch(); start(); };
+  runner.send = (...args) => { launch(); send(...args); };
+  runner.inject = (...args) => { launch(); inject(...args); };
+}
+
+vi.mock('../engine/host/migrateCodex.js', () => ({ migrateSession: vi.fn() }));
+
+let dir: string;
+let db: AccountDatabase;
+let other: AccountDatabase;
+let manager: Manager;
+const key = (id: string, family: AccountKey['family'] = 'claude') => ({ family, id });
+const count = (id: string, family?: AccountKey['family']) => accountUseCount(other, key(id, family), 'operation');
+const useAccount = (account: AccountKey) => acquireAccountUse(db, account);
+const ids = ['original', 'next'];
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  vi.mocked(migrateSession).mockReset();
+  spawn.mockReset();
+  host = fakeMainHost({ prepare: launchable });
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'account-use-'));
+  const file = path.join(dir, 'accounts.sqlite');
+  const fields = emptyFields();
+  db = new AccountDatabase({ file, legacy: { raw: fields, sanitized: fields, groupsFile: null } });
+  other = new AccountDatabase({ file, requireMigrated: true });
+  for (const family of ['claude', 'agy', 'codex', 'pi'] as const) for (const id of ids) {
+    const home = path.join(dir, family, id);
+    fs.mkdirSync(home, { recursive: true });
+    const account = { id, dir: home, label: id, createdAt: 1 };
+    db.write([{ op: 'add', family, account: family === 'pi'
+      ? { ...account, provider: 'mock', authType: 'oauth' } : account }]);
+  }
+});
+afterEach(async () => {
+  await manager?.shutdown(0);
+  for (const child of children.splice(0)) child.exit();
+  other?.close();
+  db?.close();
+  vi.restoreAllMocks();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function fixture(family: 'claude' | 'codex' = 'claude', extra: Partial<ManagerOptions> = {}) {
+  let bound = 'original';
+  const bind = vi.fn((_: string, id: string) => { bound = id; });
+  const engineAccount = vi.fn((_: string, id = 'original') => ({ id, dir: path.join(dir, family, id) }));
+  const state = new StateStore(path.join(dir, `state-${Math.random().toString(36).slice(2)}.json`), { groupsFile: null });
+  const sessionStore = extra.sessionStore ?? new SessionStore({ state, enginesFile: path.join(dir, `engines-${Math.random().toString(36).slice(2)}.json`) });
+  if (!extra.sessionStore) {
+    if (family === 'codex') {
+      sessionStore.bind('session', { engine: family, accountId: bound, nativeId: 'saved' });
+      sessionStore.setConfig('session', { model: 'model', effort: 'medium' });
+    } else {
+      sessionStore.bind('session', { engine: 'claude', accountId: bound });
+    }
+    const origBind = sessionStore.bind.bind(sessionStore);
+    vi.spyOn(sessionStore, 'bind').mockImplementation((sid, input) => {
+      if (input.accountId) bind(sid, input.accountId);
+      origBind(sid, input);
+    });
+  }
+  manager = new Manager({
+    dual: host.dual,
+    deferRecover: true, useAccount, engineAccount,
+    sessionStore,
+    dots: {
+      stateDir: dir, takeInflight: () => [], allInflight: () => ({}),
+      getInflight: () => null, setBackground: vi.fn(), markInflight: vi.fn(), clearInflight: vi.fn(), setStop: vi.fn(),
+      setRunning: vi.fn(), setWaiting: vi.fn(), isRunning: () => false, turnFinished: vi.fn(),
+    } as unknown as ManagerOptions['dots'],
+    sessions: { findCwd: async () => dir, locate: async () => ({}), locateSync: () => ({}) } as unknown as ManagerOptions['sessions'],
+    accounts: {
+      resolve: () => { throw new Error('不应重新选择来源'); }, prepare: vi.fn(),
+      boundAccount: () => bound, validateTarget: () => ({ ok: true, dir: null }),
+    },
+    ...extra,
+  });
+  vi.spyOn(manager.coordinator.recovery, 'resumeSession').mockResolvedValue();
+  vi.spyOn(manager.coordinator, 'drainSession').mockResolvedValue('idle');
+  vi.spyOn(manager, 'awaitRunnerExit').mockResolvedValue();
+  vi.spyOn(manager, 'hasPendingPrompt').mockReturnValue(false);
+  return { bind, engineAccount, sessionStore, start: () => manager.switchSessionAccount('session', 'next') };
+}
+
+const config = { model: 'sonnet', effort: 'medium' } as const;
+function mainSession(extra: Partial<ManagerOptions> = {}) {
+  const h = fixture('claude', { claudePath: 'mock-claude', ...extra });
+  const accounts = manager['accounts']!;
+  vi.spyOn(accounts, 'resolve').mockImplementation(sid => {
+    const id = accounts.boundAccount!(sid) ?? 'original';
+    return { id, dir: path.join(dir, 'claude', id) };
+  });
+  const idle = vi.fn();
+  accounts.onProcessesIdle = idle;
+  return {
+    ...h, accounts, idle,
+    probe: () => manager['startProbe']('session', dir),
+    send: async () => {
+      await manager.coordinator.recovery.startRecovery();
+      return manager['sendInternal']('session', dir, 'hello', config);
+    },
+  };
+}
+
+
+import {DelegateRecorder} from '../delegate/record.js';
+it('note18',async()=>{
+ const rec=new DelegateRecorder(path.join(dir,'delegates'));
+ try {
+ mainSession({delegateRecord:rec});
+ const jobs=manager['jobsFor']('session'), q=jobs['notifications'];
+ const n={conversationId:'dlg_'+'a'.repeat(32),toolUseId:'task',status:'done' as const,description:'test',resultId:'res_'+'b'.repeat(32),result:'ok'};
+ const notify=()=>manager['deliverNotification']('session',n,{allowSpawn:true});
+ const ack=vi.spyOn(jobs,'ackNotification');
+ q.enqueue(n,true);
+ const snapshot=(label:string,ret:boolean)=>{const v=[ret,rec.owns('session',n.conversationId),spawn.mock.calls.length,q.pendingView().length,jobs.pendingNotifications().length,ack.mock.calls.length,[...q.unreadView()].length,count('original')];console.log(label,'return,owns,spawn,raw,pending,ack,unread,use',JSON.stringify(v));return v};
+ expect(snapshot('no-owner',await notify())).toEqual([true,false,0,1,0,0,0,0]);
+ rec.ports('session').ids.createId(n.conversationId,{backend:'claude',agent:'test',cwd:dir,createdAt:1});
+ expect(jobs.hasPendingNotification(n)).toBe(true);
+ spawn.mockImplementationOnce(()=>{throw new Error('note18 fake spawn failed')});
+ expect(snapshot('failed',await notify())).toEqual([false,true,1,1,1,0,0,0]);
+ expect(jobs.pendingNotifications()).toEqual([{n,fromRestart:true}]);
+ expect(snapshot('retry',await notify())).toEqual([true,true,2,0,0,1,1,1]);
+ expect(children[0].injected).toHaveLength(1);children[0].exit();expect(count('original')).toBe(0);
+ } finally {await manager.shutdown(0); await rec.close()}
+});

@@ -1,0 +1,73 @@
+'use strict';
+// Node 24; load only the pure TypeScript helper from an explicitly named scratch copy.
+const assert=require('node:assert/strict'), path=require('node:path');
+const {markCall,copyCall,stage,plan,restore}=require(path.join(process.argv[2],'web/src/core/reducer/s4Notes.ts'));
+const turn=(n,...subagents)=>({id:`t${n-1}`,userId:`u${n}`,subagents});
+const conv=(turnOffset,...turns)=>({turnOffset,turns,book:{historyWait:new Set(),historyBefore:new Set()}});
+function run(prompt='work',msg='msgA',at=9){
+  const r={toolUseId:'A',delegate:true,background:true};markCall(r,msg,at,{prompt});return r;
+}
+const n={toolUseId:'A'}, note={n,at:30,ownerId:'u3',ownerIndex:2};
+const disk=conv(0,turn(1,run()),turn(2),turn(3)),head=conv(2,turn(3)),middle=conv(1,turn(2),turn(3));
+const collect=(base=disk,x=note,next=head)=>stage(new Map(),base,next,new Set([x]),new Set());
+const pending=collect();assert.equal(pending.size,1);
+assert.equal(collect(head).size,0);
+assert.equal(collect(conv(0,turn(1,run(),run()),turn(2),turn(3))).size,0);
+assert.equal(collect(disk,note,conv(2,turn(4))).size,0);
+assert.equal(collect(disk,note,conv(2,turn(3,run()))).size,0);
+assert.equal(collect(disk,{...note,ownerIndex:1}).size,0);
+assert.equal(collect(conv(0,turn(1,{...run()}),turn(2),turn(3))).size,0);
+const gap=plan(pending,[],2,head,head,[],[]);assert.equal(gap.remaining.size,1);assert.equal(gap.restored.size,0);
+const step=plan(pending,[turn(2)],1,head,head,[],[]);assert.equal(step.remaining.size,1);
+assert.equal(plan(pending,[turn(4)],1,head,head,[],[]).remaining.size,0);
+const retry=(page,notes=[],earlier=[])=>plan(step.remaining,page,0,middle,middle,notes,earlier);
+for(const page of [[turn(1)],[turn(4,run())],[turn(1,run('other'))],[turn(1,run('work','other'))],
+  [turn(1,run('work','msgA',11))],[turn(1,run(),run())],[turn(1,{...run(),delegate:false})]]){
+  const x=retry(page);assert.equal(x.restored.size,0);assert.equal(x.remaining.size,0);
+}
+const first=[turn(1,run())];
+assert.equal(plan(pending,first,0,head,head,[],[]).restored.size,0);
+assert.equal(plan(pending,[...first,turn(2)],0,head,head,[],[]).restored.size,1);
+assert.equal(plan(pending,[...first,turn(4)],0,head,head,[],[]).restored.size,0);
+assert.equal(plan(pending,[...first,turn(2)],0,head,conv(2,turn(3),turn(4,run())),[],[]).restored.size,0);
+assert.equal(stage(pending,head,conv(2,turn(4)),new Set(),new Set()).size,0);
+const evidence=r=>collect(conv(0,turn(1,r),turn(2),turn(3)));
+const large='x'.repeat(8193),big=evidence(run(large));assert.equal(big.size,1);
+for(const [value,count] of [[large,1],[large.slice(1)+'y',0]])
+  assert.equal(plan(big,[turn(1,run(value)),turn(2)],0,head,head,[],[]).restored.size,count);
+const src=run(),noInput={...src};markCall(noInput,'msgA',9,undefined);
+for(const r of [noInput,run('work',''),run('work','msgA',NaN),copyCall({...src},{...src}),
+  copyCall({...src,toolUseId:'B'},{...src}),copyCall({...src,background:false},{...src})])assert.equal(evidence(r).size,0);
+assert.equal(evidence(copyCall(src,{...src})).size,1);
+for(const count of [65,129]){
+  const batch=()=>Array.from({length:count},(_,i)=>{
+    const r={...src,toolUseId:'A'+i};markCall(r,'m'+i,9,{prompt:'work'});return r;
+  });
+  const users=Array.from({length:127},(_,i)=>turn(i+2)),tail=conv(127,turn(128));
+  const live=new Set(batch().map(({toolUseId})=>({n:{toolUseId},at:300,ownerId:'u128',ownerIndex:127})));
+  const proofs=stage(new Map(),conv(0,turn(1,...batch()),...users),tail,live,new Set());
+  assert.equal(proofs.size,count);const paths=new Set([...proofs.values()].map(p=>p.path));assert.equal(paths.size,1);
+  assert.deepEqual([...paths.values().next().value],Array.from({length:128},(_,i)=>[i,'u'+(i+1)]));
+  assert.equal(plan(proofs,[turn(1,...batch()),...users.slice(0,-1)],0,tail,tail,[],[]).restored.size,count);
+}
+const repeated=run();markCall(repeated,'msgA',9,{prompt:'work'});
+assert.equal(collect(conv(0,turn(1,repeated),turn(2),turn(3))).size,0);
+assert.equal(retry(first,[],[note]).restored.size,0);
+assert.equal(retry(first,[{...note,at:28}]).restored.size,0);
+const duplicate={...note,at:40}, draft=retry(first,[duplicate]);
+assert.equal(draft.restored.size,1);assert.equal(draft.remaining.size,0);
+assert.equal(step.remaining.size,1); // discard the draft (second prepend failed), then retry.
+assert.equal(retry(first).restored.size,1);
+middle.book.historyWait.add('A');
+const early=restore(middle,[duplicate],draft.restored);
+assert.equal(early.notes[0],note);assert.equal(early.notes.length,1);
+assert.equal(early.conv.book.historyWait.has('A'),false);assert.equal(early.conv.book.historyBefore.has('A'),true);
+assert.equal(middle.book.historyWait.has('A'),true);assert.equal(middle.book.historyBefore.size,0);
+const late=collect(disk,{...note,pauseAt:21});
+const delayed=plan(late,first,0,middle,middle,[],[]);
+const after=restore(conv(1,turn(2),turn(3)),[],delayed.restored);
+assert.ok(after.conv.book.historyWait.has('A'));assert.ok(!after.conv.book.historyBefore.has('A'));
+assert.equal(after.notes[0].at,30);assert.equal(after.notes[0].pauseAt,21);
+const resumed=stage(late,head,head,new Set(),new Set(),new Map([[2,new Set([21])]]));
+assert.equal(resumed.get('A').before,true);assert.equal(late.get('A').before,false);
+console.log('proof, continuity, identity, gap, retry, duplicate, ordering and immutable overlay OK');

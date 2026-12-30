@@ -1,0 +1,13 @@
+#63 / block 20 / v6 — FULL replacement. Choose ONE route only.
+Base cosyee-hub-v2 80bfb4c068032b61216842b8ba8eed2979897beb
+Physical base tree 4067be40bbb023f4685492552cb745aa0951e139
+Use an independent clean physical copy, git -c core.autocrlf=false apply --verbose --index --whitespace=error <absolute-patch-path>.
+A. Base -> block20.patch (95 files). Do NOT apply on v5.
+B. Base -> ../block20-63-v5/block20.patch -> delta-from-v5.patch (5 files). Do NOT also apply the full replacement.
+v5 SHA-256 4e334f7d21ee02f408b07abe8b02ef4f6f70165648d7ca11c2c91ce956a06463; tree 243c391f9ea6baefd05dedd26bd5c6dadcb2984d
+block20.patch SHA-256 6619d2478fab07abf056aae695bf89157863683ef47fdebcec761238be011344
+delta-from-v5.patch SHA-256 249a1b5e447b7c2d6be4dc1793ed45d4932930e80cf4ed73c25881953ca884dc
+Both routes tree a74926136e9908eaaa698555df41aca1d4b3b74c, no offset/fuzz.
+Verify (one heavy slot): node --max-old-space-size=6144 F:/cosyee-arch-work/tools/v2-finish/block20-63-v6/check.cjs
+Windows local dependencies and file symlink support required. Strict noEmit 1933+989+4 roots, zero diagnostics. Held writer after second read: real and frozen metadata x cold and warm x 50 = 200 passed; invalid files 6/6. Vitest 9 files 426/426, including agyAccounts 77 and agyResetProbe 76.
+Snapshot checks are bounded, not a mandatory writer lock. Cache hits still check bytes; only parsing is reused. Transient failure rejects this list result, not a persistent logout.

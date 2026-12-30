@@ -1,0 +1,42 @@
+diff --git a/server/src/engine/host/crashFixture.ts b/server/src/engine/host/crashFixture.ts
+index eff9cad..7135727 100644
+--- a/server/src/engine/host/crashFixture.ts
++++ b/server/src/engine/host/crashFixture.ts
+@@ -1,5 +1,6 @@
+ // 真 Manager、真宿主、真引擎库、真 Claude 适配器，只有命令行是假程序。仅供测试。
+ // 崩溃用“断点处复制数据目录，再用新实例打开副本”模拟，旧实例之后写什么都影响不到副本。
++import { spawn } from 'node:child_process';
+ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+@@ -21,7 +22,6 @@ import { StateStore } from '../../workspaces.js';
+ import { createClaudeDriver } from '../adapters/claude/driver.js';
+ import { EngineFault, fault, type EgressBindings, type EngineDriver, type Link, type PathMap, type SandboxHandle, type VmHost, type VmStatus } from '../contract.js';
+ import { RuntimeGate } from '../runtime/gate.js';
+-import { spawnHost } from '../runtime/process.js';
+ import { SessionStore } from '../../session/store.js';
+ import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
+ import { memoryLink } from '../../vm/testkit.js';
+@@ -583,7 +583,21 @@ export function crashFixture(
+               spawn: (command, args, spawnOpts) => {
+                 vmSpawnCount++;
+                 const mappedCwd = spawnOpts?.cwd ? (toHost(spawnOpts.cwd) ?? spawnOpts.cwd) : vmWorkDir;
+-                return spawnHost(command, args, { ...spawnOpts, cwd: mappedCwd });
++                // 假 VM 只运行单进程 cli.cjs，不依赖直连宿主的 Windows Job 和安全管道。
++                if (command !== process.execPath || args[0] !== js) throw fault('UNSUPPORTED', '假虚拟机只支持模拟 CLI');
++                if (spawnOpts?.signal?.aborted) throw fault('CANCELLED', '启动已取消');
++                const child = spawn(command, args, { cwd: mappedCwd, env: { ...process.env, ...spawnOpts?.env },
++                  signal: spawnOpts?.signal, windowsHide: true, stdio: 'pipe' });
++                child.on('error', () => {});
++                const pid = child.pid;
++                if (!pid) throw fault('ENGINE_UNAVAILABLE', '无法启动模拟 CLI');
++                const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
++                  child.once('exit', (code, signal) => resolve({ code, signal }));
++                });
++                return { child, pid, exited, async stop() {
++                  if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
++                  await exited;
++                } };
+               },
+               fetch: async () => { throw fault('UNSUPPORTED', '假虚拟机未开放网络'); },
+               log: () => {},

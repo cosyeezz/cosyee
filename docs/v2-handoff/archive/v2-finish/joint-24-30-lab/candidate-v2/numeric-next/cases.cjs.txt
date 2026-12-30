@@ -1,0 +1,86 @@
+'use strict';
+const assert = require('node:assert/strict');
+const {stride,hash,version,crosses,validate} = require('./paging.cjs');
+
+// No inferred joint ABI: B14 used slot 7 for crossSegment, v18 for running.
+function bindPrepend(fn, args) {
+  const crossFirst = args.includes('--cross-first');
+  assert.notEqual(crossFirst,args.includes('--running-first'),'select exactly one joint prepend signature');
+  return (nextPage,entries,offset,notes,out,peers,{crossSegment,running}) => {
+    assert.equal(typeof crossSegment,'boolean');
+    assert.equal(typeof running,'boolean');
+    return fn(nextPage,entries,offset,notes,out,peers,...(crossFirst?[crossSegment,running]:[running,crossSegment]));
+  };
+}
+const t = second => 1700000000000 + second*1000;
+const user = (uuid,second,parentUuid=null) => ({type:'user',uuid,parentUuid,timestamp:new Date(t(second)).toISOString(),message:{role:'user',content:uuid}});
+const a=user('a',1), b=user('b',4), c=user('c',9);
+const gap = {type:'system',subtype:'segment_unavailable',seq:1,engine:'claude',reason:'missing',content:'第 2 段历史不可用'};
+// These are wire inputs. Single-file raw branch selection is a reducer-only control below.
+function plan(name, directory, budget, chunks) {
+  const totalEntries = chunks.reduce((n,x)=>n+x.entries.length,0);
+  const totalTurns = chunks.reduce((n,x)=>n+x.ids.length,0);
+  let before, boundary=totalTurns;
+  const pages = chunks.map(({entries,ids,startLine,endLine},i)=>{
+    const request = i ? {...budget,before,directory} : {...budget};
+    const range = {startLine,endLine,startTurn:boundary-ids.length,endTurn:boundary,totalEntries,totalTurns};
+    const response = validate({entries,range,version:version(directory,chunks,request),hasMore:i+1<chunks.length},request,boundary);
+    before=startLine; boundary=range.startTurn;
+    return {request,response,ids,crossSegment:crosses(range)};
+  });
+  assert.equal(boundary,0);
+  return {name,pages};
+}
+const dir = hash(['segment-directory-4','joint']);
+const chunk = (line,entries,ids,endLine=line+entries.length-1) => ({startLine:line,endLine,entries,ids});
+const plans = [
+  // Entry budget: an unavailable segment spends one entry, not one turn.
+  plan('gap-only-middle',dir,{limit:1},[
+    chunk(2*stride+1,[c],['c']),chunk(stride+1,[gap],[]),chunk(1,[a],['a'])]),
+  plan('gap-only-head',dir,{limit:1},[chunk(stride+1,[gap],[]),chunk(1,[a],['a'])]),
+  plan('continuous-no-duration',undefined,{turns:1},[
+    chunk(3,[user('c',9,'b')],['c']),chunk(2,[user('b',4,'a')],['b']),chunk(1,[a],['a'])]),
+  plan('cross-roots',dir,{turns:2},[
+    chunk(2*stride+1,[c,user('d',12,'c')],['c','d']),chunk(1,[a,b],['a','b'],stride+1)]),
+];
+// Each row varies one input independently. A nonadjacent page is a reducer-only negative,
+// never a valid older HTTP response. No gap record in the branch pair: it bypasses pruning.
+const branches = [false,true].flatMap(running => [false,true].map(crossSegment=>({
+  entries:[a,b],opts:{running,crossSegment,turnOffset:0},ids:crossSegment?['a','b']:['b'],
+  lastEnd:running?undefined:t(4)
+})));
+const boundaries = [false,true].flatMap(running => [false,true].flatMap(crossSegment=>[1,2].map(turnOffset=>({
+  running,crossSegment,entries:[a],nextPage:{entries:[c],opts:{turnOffset,running,crossSegment:false}},
+  olderEnd:turnOffset===1?t(9):t(1)
+}))));
+
+// Explicit future hook: importing this module never loads the reducer or executes a case.
+function exercise(R,args) {
+  const prepend = bindPrepend(R.prependHistory,args);
+  for (const row of branches) {
+    const state = R.fromHistory(row.entries,row.opts);
+    assert.deepEqual(state.turns.map(x=>x.userId),row.ids);
+    assert.equal(state.turns.at(-1).endedAt,row.lastEnd);
+  }
+  for (const row of boundaries) {
+    const next = R.fromHistory(row.nextPage.entries,row.nextPage.opts);
+    const merged = prepend(next,row.entries,0,[],[],undefined,row);
+    assert.equal(merged.turns[0].endedAt,row.olderEnd);
+    assert.equal(merged.turns.at(-1).endedAt,row.running?undefined:t(9));
+  }
+  for (const {name,pages} of plans) for (const running of [false,true]) {
+    let next;
+    const ids=[];
+    for (const {response:{entries,range},crossSegment,ids:olderIds} of pages) {
+      const opts = {running,crossSegment,turnOffset:range.startTurn};
+      next = next ? prepend(next,entries,range.startTurn,[],[],undefined,opts) : R.fromHistory(entries,opts);
+      ids.unshift(...olderIds);
+      assert.deepEqual(next.turns.map(x=>x.userId),ids,name);
+      assert.equal(next.turnOffset??0,range.startTurn,name);
+      if (entries.includes(gap)) assert.equal(next.meta.historyNotices[0].beforeTurn,1,name);
+    }
+    if (name.startsWith('gap')) assert.deepEqual(next.meta.historyNotices.map(x=>[x.seq,x.beforeTurn]),[[1,1]],name);
+    if (name==='continuous-no-duration' || name==='cross-roots') assert.deepEqual(next.turns.slice(0,2).map(x=>x.endedAt),[t(4),t(9)],name);
+  }
+}
+module.exports = {bindPrepend,plans,branches,boundaries,exercise};

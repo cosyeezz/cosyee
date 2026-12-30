@@ -1,0 +1,92 @@
+'use strict';
+const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'),assert=require('node:assert/strict'),crypto=require('node:crypto');
+require('node:os').setPriority(0,19);
+const root=process.argv[2]||fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-b20v6-'),mode=process.argv[3];
+assert.match(root,/^F:\/cosyee-arch-tmp\/cosyee-b20v6-\w{6}$/);
+const src='F:/cosyee-arch-wt/cosyee-hub-v2',deps='F:/Cosyee-engine-next',old=path.resolve(__dirname,'../block20-63-v5'),home=root+'/.private';
+const env={};for(const k of 'PATH PATHEXT SYSTEMROOT WINDIR COMSPEC PROGRAMFILES PROGRAMFILES(X86) PROGRAMW6432 COMMONPROGRAMFILES COMMONPROGRAMFILES(X86) COMMONPROGRAMW6432 SYSTEMDRIVE NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE OS'.split(' '))if(process.env[k])env[k]=process.env[k];
+Object.assign(env,{HOME:home,USERPROFILE:home,HOMEDRIVE:'F:',HOMEPATH:home.slice(2).replaceAll('/','\\'),APPDATA:home+'/roam',LOCALAPPDATA:home+'/local',TEMP:home+'/tmp',TMP:home+'/tmp'});
+assert.equal(Object.keys(env).length,23);
+function run(cmd,args){const r=cp.spawnSync(cmd,args,{cwd:root,env,maxBuffer:64<<20,encoding:'utf8'});if(r.status!==0){console.error(r.stdout.slice(-1800),r.stderr.slice(-2200));throw r.error||Error(String(r.status))}if(cmd==='git')assert.doesNotMatch(r.stderr,/with offset|fuzz/i);return r.stdout}
+const git=(...a)=>run('git',['-c','core.autocrlf=false',...a]),tree=()=>git('write-tree').trim(),base='4067be40bbb023f4685492552cb745aa0951e139',v5='243c391f9ea6baefd05dedd26bd5c6dadcb2984d';
+const hash=x=>crypto.createHash('sha256').update(fs.readFileSync(x)).digest('hex');
+function snap(copy){const h=crypto.createHash('sha256');let n=0;function walk(dir,rel=''){for(const f of fs.readdirSync(dir+rel)){if(f==='.git')continue;const r=rel+'/'+f,x=dir+r,s=fs.lstatSync(x);assert(!s.isSymbolicLink());if(s.isDirectory())walk(dir,r);else{assert(s.isFile());let y=x;if(copy&&dir===src){fs.mkdirSync(path.dirname(root+r),{recursive:true});fs.copyFileSync(x,root+r)}if(r==='/server/src/notes/prompts.ts'){y=copy?root+r:home+'/verify.tmp';if(!copy)fs.copyFileSync(x,y)}h.update(JSON.stringify([dir,r,hash(y)]));n++}}}walk(src);walk(old);console.log('snapshot',n);return h.digest('hex')}
+function apply(p){git('apply','--verbose','--index','--whitespace=error',p);git('diff','--cached','--check',base);console.log(path.basename(p),hash(p),tree())}
+function init(){assert.deepEqual(fs.readdirSync(root),[]);const before=snap(true);git('init','-q');git('add','-f','.');assert.equal(tree(),base);console.log('base',base);for(const x of [env.APPDATA,env.LOCALAPPDATA,env.TEMP])fs.mkdirSync(x,{recursive:true});fs.writeFileSync(home+'/before',before);const p=old+'/block20.patch';assert.equal(hash(p),'4e334f7d21ee02f408b07abe8b02ef4f6f70165648d7ca11c2c91ce956a06463');apply(p);assert.equal(tree(),v5)}
+function mount(){
+ for(const part of ['','/server','/web','/desktop']){
+  const d=deps+part+'/node_modules',dest=root+part+'/node_modules';
+  function link(src,name){const y=dest+'/'+name;fs.mkdirSync(path.dirname(y),{recursive:true});fs.symlinkSync(src,y,'junction')}
+  function add(src,name){const l=fs.lstatSync(src);if(l.isSymbolicLink()||!l.isDirectory())return;
+   if(name.startsWith('@')&&!name.includes('/')){for(const i of fs.readdirSync(src))if(!i.startsWith('.'))add(src+'/'+i,name+'/'+i)}else link(src,name)}
+  if(fs.existsSync(d))for(const i of fs.readdirSync(d))if(!i.startsWith('.')&&i!=='@cosyee')add(d+'/'+i,i);
+  if(!part&&!fs.existsSync(dest+'/@koromix'))add('F:/Cosyee-engine-ui/node_modules/@koromix','@koromix');
+  link(root+'/shared','@cosyee/shared');
+ }
+ const bin='/server/src/engine/adapters/acp/secure-pipe.node';fs.copyFileSync(deps+bin,root+bin);
+}
+function clean(){let n=0;
+ function scan(x,detach){const l=fs.lstatSync(x);if(l.isSymbolicLink()){assert(detach,x);fs.unlinkSync(x);n++}else if(l.isDirectory())for(const i of fs.readdirSync(x))scan(x+'/'+i,detach)}
+ scan(root,true);scan(root,false);console.log(root,'detached',n,'remaining 0');
+ try{const after=snap(false);assert.equal(after,fs.readFileSync(home+'/before','utf8'));console.log('unchanged',after)}finally{fs.rmSync(root,{recursive:true,maxRetries:5});assert(!fs.existsSync(root));console.log('deleted')}
+}
+function types(){const ts=require(deps+'/node_modules/typescript');
+ for(const [project,count] of [['server',1933],['web',989],['desktop',4]]){
+ const parsed=ts.getParsedCommandLineOfConfigFile(root+'/'+project+'/tsconfig.json',{strict:true,noEmit:true},{...ts.sys,onUnRecoverableConfigFileDiagnostic(){throw Error(project)}});
+ assert(parsed.options.strict&&parsed.options.noEmit);
+ const program=ts.createProgram({rootNames:parsed.fileNames,options:parsed.options,projectReferences:parsed.projectReferences,configFileParsingDiagnostics:parsed.errors});
+ const diagnostics=ts.getPreEmitDiagnostics(program);
+ const files=program.getSourceFiles().map(s=>s.fileName.replaceAll('\\','/').toLowerCase());
+ assert(!files.some(f=>f.startsWith(deps.toLowerCase()+'/')&&!f.includes('/node_modules/')));
+ if(project==='server')assert(files.includes((root+'/server/src/notes/prompts.ts').toLowerCase()));
+ console.log(project,'strict noEmit',parsed.fileNames.length,'roots',diagnostics.length,'diagnostics');
+ for(const d of diagnostics.slice(0,12))console.log(d.file?.fileName,d.file?.getLineAndCharacterOfPosition(d.start).line+1,d.code,d.file?.fileName.endsWith('prompts.ts')?'':ts.flattenDiagnosticMessageText(d.messageText,' '));
+ assert.equal(parsed.fileNames.length,count);assert.equal(diagnostics.length,0);
+ }}
+function tests(){const names=['agyAccounts','agyResetProbe','agyVm','resetProbe','accounts/account-snapshot','accounts/managerLogin.agy','accounts/quotaService','accounts/dirProtection','accounts/account-startup-cleanup'];console.log(run(process.execPath,[root+'/node_modules/vitest/vitest.mjs','run',...names.map(n=>'server/src/'+n+'.test.ts'),'--pool=forks','--minWorkers=1','--maxWorkers=1','--no-file-parallelism','--no-cache']).replace(/\x1b\[[0-9;]*m/g,'').split('\n').filter(s=>s.includes('passed')||s.includes('tests)')).join('\n'))}
+function probes(){
+ const req=require('node:module').createRequire(root+'/package.json'),tmp=fs.mkdtempSync(path.join(env.TMP,'audit-')),accounts=path.join(tmp,'agy-accounts');
+ process.env.COSYEE_HOME=path.join(tmp,'home');process.env.COSYEE_AGY_ACCOUNTS_DIR=accounts;
+ req('tsx/cjs');const {AgyAccounts,readTokenEmail}=req('./server/src/accounts/agy.ts'),{StateStore}=req('./server/src/workspaces.ts');
+ const store=new StateStore(path.join(tmp,'state.json')),id='audit01',dir=path.join(accounts,id),file=path.join(dir,'antigravity-oauth-token');
+ fs.mkdirSync(dir,{recursive:true});store.accountDb.write([{op:'add',directoryPlace:'host',family:'agy',account:{id,label:id,dir,createdAt:1}}]);
+ const agy=new AgyAccounts({store,resolveAgy:()=>'/fake/agy'}),old='aaa@example.invalid',fresh='bbb@example.invalid',data=email=>JSON.stringify({id_token_email:email}),raw={...fs},now=Date.now,list=()=>agy.list({probe:false}).list[0];
+ const reject=()=>{const row=list();assert.equal(row.email,null);assert.equal(row.loggedIn,false)};
+ const stamp=s=>[s.dev,s.ino,s.ctimeNs,s.mtimeNs,s.size].join(':');
+ const live=new Set();let opened=0,closed=0;
+ try{
+ Date.now=()=>now()+60000;agy.cache.set(id,{email:'stale@example.invalid'});
+ fs.openSync=(x,...a)=>{const h=raw.openSync(x,...a);if(x===file){opened++;live.add(h)}return h};
+ fs.closeSync=h=>{raw.closeSync(h);if(live.delete(h))closed++};
+ for(const freeze of [false,true])for(const warm of [false,true]){
+ let unchanged=0;
+ for(let i=0;i<50;i++){
+ if(fs.existsSync(file))fs.unlinkSync(file);list();fs.writeFileSync(file,data(old));
+ const w=fs.openSync(file,'r+');let reads=0,changed=false;
+ try{
+ if(warm){assert.equal(list().email,old);assert.equal(list().email,old)}
+ const base=raw.lstatSync(file,{bigint:true});
+ fs.fstatSync=(h,o)=>freeze&&live.has(h)&&h!==w&&o?.bigint?base:raw.fstatSync(h,o);
+ fs.lstatSync=(x,o)=>freeze&&x===file&&o?.bigint?base:raw.lstatSync(x,o);
+ fs.readSync=(h,...args)=>{const n=raw.readSync(h,...args);if(h!==w&&live.has(h)&&++reads===2){
+ const b=Buffer.from(data(fresh));assert.equal(raw.writeSync(w,b,0,b.length,0),b.length);
+ if(stamp(base)===stamp(raw.lstatSync(file,{bigint:true})))unchanged++;
+ const check=Buffer.alloc(b.length);assert.equal(raw.readSync(w,check,0,b.length,0),b.length);assert.deepEqual(check,b);changed=true}return n};
+ reject();assert(changed);if(freeze)assert.equal(reads,3);assert.deepEqual([...live],[w]);
+ }finally{for(const k of ['readSync','lstatSync','fstatSync'])fs[k]=raw[k];fs.closeSync(w)}
+ assert.equal(list().email,fresh);assert.equal(live.size,0);
+ }console.log({freeze,warm,passed:50,actualStampUnchanged:unchanged})}
+ for(const kind of ['directory','empty','truncated','bad','link','oversize']){
+ fs.writeFileSync(file,data(old));assert.equal(list().email,old);fs.unlinkSync(file);
+ if(kind==='directory')fs.mkdirSync(file);else if(kind==='link'){fs.writeFileSync(file+'.target',data(fresh));fs.symlinkSync(file+'.target',file,'file')}
+ else fs.writeFileSync(file,{empty:'',truncated:data(fresh).slice(0,-2),bad:'{oops}',oversize:data(fresh).padEnd(65537)}[kind]);
+ assert.equal(readTokenEmail(dir),null);reject();if(kind==='directory')fs.rmdirSync(file);else fs.unlinkSync(file);fs.writeFileSync(file,data(fresh));assert.equal(list().email,fresh);
+ }assert.equal(live.size,0);assert.equal(opened,closed);console.log('edge 6/6', {opened,closed});
+ }finally{Date.now=now;fs.openSync=raw.openSync;fs.closeSync=raw.closeSync;agy.dispose();store.closeAccounts()}
+}
+function verify(){const full=__dirname+'/block20.patch',delta=__dirname+'/delta-from-v5.patch';
+ assert.equal(hash(full),'6619d2478fab07abf056aae695bf89157863683ef47fdebcec761238be011344');
+ assert.equal(hash(delta),'249a1b5e447b7c2d6be4dc1793ed45d4932930e80cf4ed73c25881953ca884dc');
+ assert.equal(tree(),v5);apply(delta);const six=tree();git('read-tree','--reset','-u',base);apply(full);assert.equal(tree(),six);assert.equal(six,'a74926136e9908eaaa698555df41aca1d4b3b74c');assert.equal(git('diff','--name-only',base,six).trim().split('\n').length,95);
+}
+if(mode==='probe')probes();else if(mode==='types')types(); else if(!mode){try{init();verify();mount();for(const m of ['probe','types'])console.log(run(process.execPath,['--max-old-space-size=6144',__filename,root,m]));tests()}finally{clean()}}

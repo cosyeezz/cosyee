@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+import { identity } from '../publication-a/publication.mjs';
+import { claim } from './publication.mjs';
+
+const [, , python, stopAt, childLab] = process.argv;
+const disk = (lab, ...parts) => join(lab, 'disk', ...parts);
+const target = lab => disk(lab, 'mac-instance');
+const stage = lab => disk(lab, 'stage');
+const write = (file, data) => writeFileSync(file, data, { flag:'wx', mode:0o600, flush:true });
+const receipt = lab => join(lab,'registration.json');
+function confirm(lab) {
+  const r = JSON.parse(readFileSync(receipt(lab), 'utf8'));
+  assert.equal(r.status, 'consumed');
+  writeFileSync(receipt(lab), JSON.stringify({ ...r, status:'confirmed' }), { flush:true });
+}
+function row(lab) {
+  const db = new DatabaseSync(pathToFileURL(disk(lab,'state.db')).href+'?mode=ro', {readOnly:true});
+  try { return db.prepare('SELECT * FROM disk').get(); } finally { db.close(); }
+}
+function fixture(root) {
+  // A accepts only this private lab layout. No registration lookup, replacement or recovery.
+  const lab = mkdtempSync(join(root, 'slot-'));
+  mkdirSync(disk(lab), {mode:0o700});
+  const diskId = randomUUID();
+  write(disk(lab,'anchor'), diskId); write(disk(lab,'state.db'), '');
+  write(receipt(lab), JSON.stringify({version:1,diskId,status:'consumed',root:identity(disk(lab),true),
+    marker:identity(disk(lab,'anchor')),database:identity(disk(lab,'state.db'))}));
+  return lab;
+}
+const injected = { python, first:true, directoryBarrier: () => true };
+function retained(lab, phase, handle) {
+  const prior = row(lab);
+  assert.equal(prior.phase, phase); assert.ok(prior.owner);
+  if (handle) {
+    assert.equal(prior.owner, handle.owner);
+    assert.throws(handle.release, /handoff unavailable/); assert.throws(handle.prepare, /preparation unavailable/);
+  }
+  assert.throws(() => claim(lab,{python})); assert.deepEqual(row(lab),prior);
+}
+if (stopAt) {
+  assert.ok(['before-intent','after-intent','after-move'].includes(stopAt));
+  const h = claim(childLab, { ...injected, checkpoint(name) { if (name === stopAt) process.exit(71); } });
+  confirm(childLab); h.prepare(); assert.fail('checkpoint not reached');
+} else {
+  const root = mkdtempSync('F:/cosyee-arch-tmp/cosyee-publication-a-');
+  console.log('B temporary lab (A layout):',root);
+  {
+    const lab = fixture(root), h = claim(lab, {first:true,python});
+    assert.throws(h.prepare,/registration not confirmed/);
+    assert.ok(!existsSync(stage(lab))); retained(lab,'unpublished',h);
+    const b = fixture(root), other = claim(b, {first:true,python}); confirm(b);
+    assert.throws(other.prepare,/no verified directory durability/);
+    assert.equal(readFileSync(join(stage(b),'root.img')).length,4096);
+    assert.ok(!existsSync(target(b))); retained(b,'unpublished',other);
+    console.log('REAL: no confirmation => no preparation; no directory guarantee => no intent or receipt');
+  }
+  for (const point of ['before-intent','after-intent','after-move']) {
+    const lab = fixture(root);
+    const result = spawnSync(process.execPath,[fileURLToPath(import.meta.url),python,point,lab],{
+      cwd:root,timeout:20000,encoding:'utf8',windowsHide:true,
+      env:{SystemRoot:process.env.SystemRoot,TEMP:root,TMP:root,HOME:root,USERPROFILE:root},
+    });
+    if (result.error) throw result.error;
+    assert.equal(result.status,71,result.stderr);
+    retained(lab,point === 'before-intent' ? 'unpublished' : 'publishing');
+    const moved = point === 'after-move';
+    assert.equal(existsSync(target(lab)),moved);assert.equal(existsSync(stage(lab)),!moved);
+    const dir = moved ? target(lab) : stage(lab);
+    assert.deepEqual(readFileSync(join(dir,'root.img')),Buffer.alloc(4096,0x42));
+    if (point !== 'before-intent') {
+      assert.equal(row(lab).folder,identity(dir,true));assert.equal(row(lab).image,identity(join(dir,'root.img')));
+      assert.equal(row(lab).instance+'\n',readFileSync(join(dir,'instance-id'),'utf8'));
+    }
+    console.log('INJECTED directory proof; real child exit, retained:',point);
+  }
+  for (const kind of ['empty','populated','file']) {
+    const lab = fixture(root); let original;
+    const h = claim(lab,{ ...injected,checkpoint(name) {
+      if (name !== 'after-intent') return;
+      if (kind === 'file') write(target(lab),'foreign');
+      else {
+        mkdirSync(target(lab));
+        if (kind === 'populated') write(join(target(lab),'untouched'),'foreign');
+      }
+      original = identity(target(lab),kind !== 'file');
+    }});
+    confirm(lab); assert.throws(h.prepare,/no-replace move failed:.*WinError (80|183|5)/s);
+    assert.equal(identity(target(lab),kind !== 'file'),original);
+    if (kind === 'empty') assert.deepEqual(readdirSync(target(lab)),[]);
+    else assert.equal(readFileSync(kind === 'file' ? target(lab) : join(target(lab),'untouched'),'utf8'),'foreign');
+    assert.equal(identity(stage(lab),true),row(lab).folder); retained(lab,'publishing',h);
+  }
+  console.log('INJECTED stage directory proof; REAL no-replace collisions: empty/nonempty directory and file');
+  for (const mode of ['stage-content','intent-content','final-content','image-inode','label-inode','uuid','final-sync']) {
+    const lab = fixture(root);
+    const h = claim(lab,{ ...injected, directoryBarrier:(_,step) => step !== 'final' || mode !== 'final-sync',
+      checkpoint(point) {
+        if (mode === 'stage-content' && point === 'before-intent' || mode === 'intent-content' && point === 'after-intent')
+          writeFileSync(join(stage(lab),'root.img'), Buffer.alloc(4096,1));
+        if (point !== 'after-move') return;
+        if (mode === 'final-content') writeFileSync(join(target(lab),'root.img'),Buffer.alloc(4096,2));
+        if (mode === 'uuid') writeFileSync(join(target(lab),'instance-id'),randomUUID()+'\n');
+        if (mode.endsWith('-inode')) {
+          const p = join(target(lab),mode === 'image-inode' ? 'root.img' : 'instance-id');
+          renameSync(p,join(lab,'retained'));copyFileSync(join(lab,'retained'),p);
+        }
+      }});
+    confirm(lab);assert.throws(h.prepare,/content mismatch|identity mismatch|directory sync not confirmed/);
+    retained(lab,mode === 'stage-content' ? 'unpublished' : 'publishing',h);
+  }
+  console.log('INJECTED directory contract: 7 content, identity, missing final sync gates');
+  {
+    const lab = fixture(root), trace = [], controller = new AbortController();
+    const h = claim(lab,{ ...injected,directoryBarrier(dir,step){ trace.push([dir,step]); return true; },
+      checkpoint(name){
+        assert.equal(row(lab).owner,h.owner);
+        assert.throws(h.prepare,/unavailable/); assert.throws(h.release,/unavailable/);
+        if(name === 'after-move') controller.abort();
+      }});
+    confirm(lab);
+    const published = h.prepare();
+    assert.equal(row(lab).phase,'published'); assert.equal(row(lab).owner,h.owner);
+    assert.throws(()=>controller.signal.throwIfAborted(), {name:'AbortError'});
+    assert.deepEqual(trace,[[stage(lab),'stage'],[disk(lab),'stage'],[target(lab),'final'],[disk(lab),'final']]);
+    h.release();assert.equal(row(lab).owner,null);
+    writeFileSync(published.image,'simulated guest changes');
+    const next = claim(lab,{python});assert.notEqual(next.owner,h.owner);
+    assert.deepEqual(next.prepare(),published);assert.equal(readFileSync(published.image,'utf8'),'simulated guest changes');
+    next.release();assert.equal(row(lab).phase,'published');assert.ok(!existsSync(stage(lab)));
+    console.log('INJECTED directory proof only: real move, final checks, A receipt before caller cancellation, reuse without reset');
+  }
+}

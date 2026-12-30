@@ -1,0 +1,107 @@
+// B: synchronous, scaled lab publication only. No allocator, Runtime or VM integration.
+import { createHash, randomUUID } from 'node:crypto';
+import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { identity, occupy } from '../publication-a/publication.mjs';
+
+function requireProof(ok, reason) { if (!ok) throw Error(reason); }
+function hash(bytes) { return createHash('sha256').update(bytes).digest('hex'); }
+function sync(path) {
+  const fd = openSync(path, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+function move(root, python) {
+  requireProof(process.platform === 'win32', 'no no-replace adapter');
+  const result = spawnSync(python, ['-I', '-B', fileURLToPath(new URL('./move.py', import.meta.url))], {
+    cwd: root, timeout: 10000, windowsHide: true, encoding: 'utf8',
+    env: { SystemRoot: process.env.SystemRoot, TEMP: root, TMP: root, USERPROFILE: root, HOME: root },
+  });
+  if (result.error) throw result.error;
+  requireProof(result.status === 0, `no-replace move failed: ${result.stderr}`);
+}
+// An actual file flush is not a proof of directory durability on this platform.
+// The harness may inject the missing directory contract only in explicitly labelled experiments.
+function unsupported() { throw Error('no verified directory durability adapter'); }
+
+export function claim(lab, { first = false, python, directoryBarrier = unsupported, checkpoint = () => {} }) {
+  const a = occupy(lab, first);
+  const root = resolve(lab, 'disk'), stage = join(root, 'stage'), final = join(root, 'mac-instance');
+  const registry = join(lab, 'registration.json'), receipt = identity(registry);
+  const dbFile = join(root, 'state.db');
+  const reg = JSON.parse(readFileSync(registry, 'utf8'));
+  const binding = JSON.stringify([1, reg.diskId, reg.root, reg.marker, reg.database]);
+  function verifyOwner() {
+    requireProof(identity(registry) === receipt && realpathSync(root) === root && identity(root, true) === reg.root &&
+      identity(join(root, 'anchor')) === reg.marker && readFileSync(join(root, 'anchor'), 'utf8') === reg.diskId &&
+      identity(dbFile) === reg.database, 'changed anchor');
+    const now = JSON.parse(readFileSync(registry, 'utf8'));
+    requireProof(now.status === 'confirmed' && JSON.stringify([now.version, now.diskId, now.root, now.marker, now.database]) === binding,
+      'registration not confirmed');
+    requireProof(readdirSync(root).every(n => ['anchor','state.db','stage','mac-instance'].includes(n)), 'unexpected residual');
+    const db = new DatabaseSync(pathToFileURL(dbFile).href + '?mode=ro', { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT * FROM disk LIMIT 2').all(), row = rows[0];
+      requireProof(rows.length === 1 && row.id === 1 && row.binding === binding && row.owner === a.owner && row.phase === a.phase,
+        'wrong owner or stage');
+      return row;
+    } finally { db.close(); }
+  }
+  function inspect(folder, expected, digest) {
+    const img = join(folder, 'root.img'), label = join(folder, 'instance-id');
+    requireProof(identity(folder, true) === expected.folder && identity(img) === expected.image && identity(label) === expected.label &&
+      readdirSync(folder).length === 2 && lstatSync(label).size === 37 && readFileSync(label, 'utf8') === expected.instance + '\n',
+      'instance identity mismatch');
+    // Only the newly created scaled image has a known digest. Reuse never restores the base image.
+    if (digest) requireProof(lstatSync(img).size === 4096 && hash(readFileSync(img)) === digest, 'image content mismatch');
+  }
+  function persist(folder, expected, digest, step) {
+    inspect(folder, expected, digest);
+    sync(join(folder,'root.img')); sync(join(folder,'instance-id'));
+    // stage and mac-instance have the same source/destination parent.
+    for (const dir of [folder, root]) requireProof(directoryBarrier(dir, step) === true, 'directory sync not confirmed');
+    inspect(folder, expected, digest);
+  }
+  let state = 'new';
+  function prepare() {
+    requireProof(state === 'new', 'preparation unavailable');
+    state = 'blocked'; // Fail closed on exceptions, lost receipts and re-entry. Never retry this owner.
+    const initial = verifyOwner();
+    if (a.phase === 'published') {
+      inspect(final, initial);
+      requireProof(!lstatSync(stage, { throwIfNoEntry: false }), 'unexpected stage');
+    } else {
+      requireProof(a.phase === 'unpublished' && !lstatSync(final, { throwIfNoEntry: false }), 'unexpected target');
+      const bytes = Buffer.alloc(4096, 0x42), digest = hash(bytes), instance = randomUUID();
+      mkdirSync(stage, { mode: 0o700 });
+      const folder = identity(stage, true);
+      const img = join(stage, 'root.img'), label = join(stage, 'instance-id');
+      writeFileSync(img, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      writeFileSync(label, instance + '\n', { flag: 'wx', mode: 0o600, flush: true });
+      const expected = { folder, image: identity(img), label: identity(label), instance };
+      checkpoint('before-intent');
+      persist(stage, expected, digest, 'stage');
+      a.intent();
+      checkpoint('after-intent');
+      const intent = verifyOwner();
+      for (const k of Object.keys(expected)) requireProof(intent[k] === expected[k], 'changed intent');
+      inspect(stage, expected, digest);
+      move(root, python);
+      checkpoint('after-move');
+      persist(final, intent, digest, 'final');
+      requireProof(!lstatSync(stage, { throwIfNoEntry: false }), 'stage not removed');
+      a.publish();
+    }
+    state = 'complete';
+    return Object.freeze({ instance: a.instance, image: join(final, 'root.img') });
+  }
+  // Lab handoff only. No live lease, Host, Cloud, or asynchronous copy exists in this fixture.
+  function release() {
+    requireProof(state === 'complete', 'handoff unavailable');
+    state = 'closed';
+    a.release();
+  }
+  return Object.freeze({ owner: a.owner, prepare, release });
+}

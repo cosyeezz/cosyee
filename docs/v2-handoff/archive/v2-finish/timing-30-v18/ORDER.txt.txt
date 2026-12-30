@@ -1,0 +1,29 @@
+#30 v18 前端主轮与委派独立计时，独立完整替代 v1–v17，禁止叠加旧补丁或 #24。仅在普通文件隔离副本内执行。
+A Hub tree 4067be40bbb023f4685492552cb745aa0951e139
+B Hub + Step-1 v8 tree 9b49b37feb17058df1040aee1f95b9a51a2ae68f
+Step-1 v8 输入 F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v8/step1-from-hub.patch
+SHA-256 6845643a9d3cec14f77684eb3df0cba6c84d7ff46f3d1875d5b9ceac74f253d1
+B 基线采用 git -c core.autocrlf=false apply --exclude=server/src/notes/prompts.ts <上述输入>；特例仅 fs.copyFileSync，A 取 Hub，B 取 cosyee-b6-entry，用 v8 diff 头 blob ID 建索引并 skip-worktree，不独立核验正文。本次复用原隔离树，没有重新初始化；两套还原后均核对 git write-tree --missing-ok。
+
+在 A 或 B 干净基线副本根仅应用一次：
+git -c core.autocrlf=false apply --verbose --whitespace=error --check F:/cosyee-arch-work/tools/v2-finish/timing-30-v18/01-timing.patch
+git -c core.autocrlf=false apply --verbose --whitespace=error F:/cosyee-arch-work/tools/v2-finish/timing-30-v18/01-timing.patch
+git add -N web/src/ui/flow/format.timing.test.ts
+git diff --check
+git diff --name-only
+A/B 实测均为 13 个授权路径，1187 insertions / 117 deletions，offset/fuzz 0，diff --check 空。原 useSessionStream.test.tsx 未改。
+
+检查须一槽串行。按包接入依赖，@cosyee/shared 指向副本 shared，不挂外部 .vite。各副本 web/ 下执行：
+node ../node_modules/vitest/vitest.mjs run src/ui/flow/format.timing.test.ts src/core/reducer src/app/useSessionStream --maxWorkers=1 --minWorkers=1 --no-file-parallelism --no-cache
+再执行：
+node F:/cosyee-arch-work/tools/v2-finish/timing-30-v18/check.cjs <副本根绝对路径> --web
+
+A + v17 原始反测，真实 Vitest 2.1.9 useSessionStream.test.tsx 11/14，3 项引用断言失败，缓存多出两个空 Set。v18 cachePage 让缓存和展示使用同一 conv；withCacheEvidence 在普通无证据时原样返回，非空时复制订阅集合，清空后仅在新副本移除旧证据。新增源码测试覆盖空、仅实时、两者、仅暂结前、清空、再次复用与旧快照。v14 探针原先直接在空集合字段调用 .has，现按输入来源严格检查无证据时双字段缺省、有证据时具体 ID 和首次时间，并继续核对 A 所属分类；未放宽既有 Vitest 断言。
+A/B 真实 Vitest 各 10 文件 260/260（计时 33、reducer 192、useSessionStream 系列 35，含原文件 14/14）。Web TS 5.9.3 strict/noEmit 各 990 roots，含 design/ui-spec.json、server/src、shared/src，均 0 诊断。
+A/B 各通过 Node 矩阵：三页 96、特殊 ID 5、重连缓存 60、校验隔离 6、保留 5、独立会话、v11 专项 4+8+20、v12 专项 6+8、v13 专项 82、v14 专项 64、v15 专项 44、v16 专项 48、v17 专项 252、v18 引用和清空 4/4。模拟传输与时钟，不等同于浏览器端到端。未启动服务，未跑全仓测试、独立 Server/Shared/Design 类型检查或性能压测。
+
+原输入 4254 项校验（Hub、b6 特例、v16 包、v8 输入）前后均 564f880f1534c231c09a9398cdd813ef211a0ded0880558ae6585e49537c0a5a，特例仅大小和时间。另核对 v17 三文件 SHA-256 与 mtimeMs 完全未变。原现场 F:/cosyee-arch-tmp/cosyee-t30v17-qhY7xK/ 保留，两个工作副本均已应用 v18。本次逐包恢复 76 个 junction，核对后全部解除，递归 lstat 残留 0，解除前后普通文件均为 17751。
+
+SHA-256
+fd2ac95ac526720b651cc4680dd13e4ebb215ccc58e8d6c13237d7724cdf358f  01-timing.patch
+e4eba85ad04c759c5984eb73b3513561acf9118b74da8c4bd35159e114507f42  check.cjs

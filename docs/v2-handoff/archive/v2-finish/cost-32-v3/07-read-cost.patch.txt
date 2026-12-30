@@ -1,0 +1,335 @@
+diff --git b/docs/hello/accounts/ledger.md a/docs/hello/accounts/ledger.md
+index 0980186..c0afdef 100644
+--- b/docs/hello/accounts/ledger.md
++++ a/docs/hello/accounts/ledger.md
+@@ -1,5 +1,7 @@
+ ---
+ paths:
++  - server/src/session/index.ts
++  - server/src/session/transcripts.ts
+   - shared/src/pricing.ts
+   - server/src/pricing.ts
+   - web/src/ui/sidebar/AccountQuota.tsx
+@@ -17,6 +19,8 @@ paths:
+ 
+ ## 概要
+ 
++- 会话汇总和子代理明细只读，不向总账补写。分段主文件在前 64 KiB 完整行核对顶层 `sessionId`（原生对段原生号，投影对宿主号）；子代理逐行核对已声明的顶层 `sessionId`、`parentSessionId`（原生号）、`engine`（旧目录默认 claude），仅期望账号已知时核对已声明的 `accountId`。缺字段兼容，冲突整份候选不认领。原生子代理同号优先当前段，再看旧段；祖先按链上最早有效 `until`（含边界）在合并前截断，缺截止不继承。截止内无有效点才能继续向上查，定位仅 ENOENT/ENOTDIR 视为路径不存在；费用文件 ENOENT 可缺省，其余定位或读取故障报错，不转认远祖先。主段、委派和翻译账本读故障不冒充零用量。见[委派费用](../delegate/send-display.md)。
++
+ - `MAIN_ENGINES.ledger` 分开声明账本计费来源、委派请求编号作用域、旧采集缺失量和积分单位。先确认账号存在再查计费；Codex 缺写缓存只在估价时按零并保留警告，Pi 缺推理量，Kiro CLI 仅报积分时各 token 量未知。CodeBuddy 积分单列，不按账号族推断。
+ 
+ - `openAutoUsageBooks`（`server/src/autoUsageBooks.ts`）管理总用量账本：实时用量始终只写新账本（`usage-v2`），不再有旧账本写入或开关；旧账本文件 `usage-ledger.sqlite` 保留并仅作只读，服务启动后在后台自动导入，失败可重试。新账本打不开时报「用量账本不可用」，不影响启动与对话，也不回写旧账本或补记。
+diff --git b/docs/hello/delegate/send-display.md a/docs/hello/delegate/send-display.md
+index e1cf0b2..8f44d10 100644
+--- b/docs/hello/delegate/send-display.md
++++ a/docs/hello/delegate/send-display.md
+@@ -19,7 +19,7 @@ paths:
+ 
+ ## 概要
+ 
+-- 原生子代理的汇总和明细共用 `nativeCostTargets`。按宿主号查段目录，核对原生文件身份后按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。本会话同号文件保留优先权（含无时间点和空明细）；祖先须在链上最早截止以内（含相等）有有效用量点才认领，全部迟到或缺时间则继续查下一候选。明细只读命中目录的元数据，计价复用已筛选的点。来源截止不扩展到原生主请求归属。
++- 原生子代理的汇总和明细共用 `nativeCostTargets`。分段主文件在前 64 KiB 完整行核对顶层 `sessionId`（原生对段原生号，投影对宿主号）；子代理逐行核对已声明的顶层 `sessionId`、`parentSessionId`（原生号）、`engine`（旧目录默认 claude），仅期望账号已知时核对已声明的 `accountId`。缺字段兼容，冲突整份候选不认领。按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。本会话同号文件保留优先权（含无时间点和空明细）；祖先须在链上最早截止以内（含相等）有有效用量点才认领，全部迟到或缺时间则继续查下一候选。定位仅 ENOENT/ENOTDIR 视为路径不存在；候选 JSONL 消失（ENOENT）可跳过，其余定位或读取故障汇总和明细均报错，不回退到远祖先。明细只读命中目录的元数据，计价复用已筛选的点。来源截止不扩展到原生主请求归属。
+ 
+ - `updates.ts` 的 `RunUpdates` 处理进度、工具监控、文字截取、路线去重和提示存档。最后一个工具到终态时只执行一项：排空取消优先，其次压缩打断，最后追加打断。
+ 
+diff --git b/server/src/delegate/record.ts a/server/src/delegate/record.ts
+index 577e3d8..05f305a 100644
+--- b/server/src/delegate/record.ts
++++ a/server/src/delegate/record.ts
+@@ -61,7 +61,8 @@ async function readDelegateUsagePoints(file: string, until?: number): Promise<Ca
+   let st: fs.Stats;
+   try {
+     st = await fs.promises.stat(file);
+-  } catch {
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+     return [];
+   }
+   const key = until === undefined ? file : `${file}\0${until}`;
+@@ -73,7 +74,8 @@ async function readDelegateUsagePoints(file: string, until?: number): Promise<Ca
+   let raw: string;
+   try {
+     raw = await fs.promises.readFile(file, 'utf8');
+-  } catch {
++  } catch (error) {
++    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+     return [];
+   }
+   const points: CachePoint[] = [];
+@@ -436,7 +438,8 @@ export class DelegateRecorder {
+     let names: string[];
+     try {
+       names = await fs.promises.readdir(sessionDir);
+-    } catch {
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+       return [];
+     }
+     const toolUseIds = names
+diff --git b/server/src/server.ts a/server/src/server.ts
+index 693bfdf..f1cf532 100644
+--- b/server/src/server.ts
++++ a/server/src/server.ts
+@@ -654,9 +654,9 @@ async function assembleServer(
+     engineOf: (id) => sessionStore.knownEngineId(id),
+     engineUsage: (id) => dual.mainUsage(id),
+     forkHead: id => {
+-      const { engine, nativeId } = sessionStore.binding(id);
++      const { engine, nativeId, accountId } = sessionStore.binding(id);
+       if (!isMainEngineId(engine)) return;
+-      return { sessionId: id, seq: 0, engine, native: nativeId ?? id, firstTurn: null, requestId: `fork:${id}` };
++      return { sessionId: id, seq: 0, engine, accountId, native: nativeId ?? id, firstTurn: null, requestId: `fork:${id}` };
+     },
+     segmentPrices: () => pricing.table(),
+     translationsOf: (id) => translationStore.read(id),
+diff --git b/server/src/session/index.ts a/server/src/session/index.ts
+index cb53987..2b44751 100644
+--- b/server/src/session/index.ts
++++ a/server/src/session/index.ts
+@@ -15,7 +15,7 @@ import type { DotState } from '../state.js';
+ import type { Scan } from '../engine/shared/history.js';
+ import type { Json } from '../engine/shared/jsonLines.js';
+ import { HttpError } from '../workspaces.js';
+-import { aggregatePoints, mapLimit, readJsonlPoints, type HistoryPageOptions, type HistoryVersionedResult, type Transcripts } from './transcripts.js';
++import { aggregatePoints, ForeignNativeOwner, mapLimit, readJsonlPoints, type NativeOwner, type HistoryPageOptions, type HistoryVersionedResult, type Transcripts } from './transcripts.js';
+ 
+ import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
+ import { segmentUsage } from './segmentUsage.js';
+@@ -394,17 +394,18 @@ class SessionReader {
+ 
+   /** 宿主号只用于查目录；从当前段向旧段、再向来源查找，同号按截止后的有效点认领。 */
+   private async nativeCostTargets(id: string, cwd: string, chain: ReadonlyMap<string, number | undefined>,
+-      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession, tolerateReadError = false) {
++      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession) {
+     const { transcripts, forkHead } = this.deps;
+-    type Target = Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number];
++    type Target = Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number] & { owner: NativeOwner };
+     const targets = new Map<string, Target[]>();
+     const seen = new Set<string>();
+-    const collect = async (loc: LocatedSession, native: string, until?: number) => {
++    const collect = async (loc: LocatedSession, native: string, until?: number, segment?: Segment) => {
+       const agents = await transcripts.collectNativeSubagents(loc, new Map([[native, until]]));
++      const owner = { sessionId: native, engine: segment?.engine ?? 'claude', accountId: segment?.accountId };
+       for (const agent of agents) {
+         const candidates = targets.get(agent.agentId);
+-        if (!candidates) targets.set(agent.agentId, [agent]);
+-        else if (candidates[0]!.until !== undefined) candidates.push(agent);
++        if (!candidates) targets.set(agent.agentId, [{ ...agent, owner }]);
++        else candidates.push({ ...agent, owner });
+       }
+     };
+     for (const [sid, until] of chain) {
+@@ -412,8 +413,8 @@ class SessionReader {
+       if (!sources.length) {
+         const head = forkHead?.(sid);
+         if (!head) {
+-          // 旧会话没有分段和绑定信息，仍沿用同项目目录。
+-          const loc = legacy ?? await transcripts.locateSegment('native', sid, cwd);
++          // 旧会话只复用本会话的位置；祖先仍须逐个定位，不能绕过访问失败。
++          const loc = sid === id && legacy ? legacy : await transcripts.locateSegment('native', sid, cwd);
+           if (loc && isSafeId(sid)) await collect(loc, sid, until);
+           continue;
+         }
+@@ -423,17 +424,24 @@ class SessionReader {
+         const source = sources[i]!;
+         if (source.root !== 'native' || !source.id) continue;
+         const loc = await source.locate();
++        if (loc.status === 'corrupt') throw new Error('无法读取原生费用来源');
+         if (loc.status !== 'located' || seen.has(loc.key)) continue;
+         if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
+         seen.add(loc.key);
+-        await collect({ file: loc.file, dir: path.dirname(loc.file) }, source.id, until);
++        await collect({ file: loc.file, dir: path.dirname(loc.file) }, source.id, until, source.segment);
+       }
+     }
+     // 不同代理限并发，同号只读到首个有效来源。当前会话保留无时间点和空明细。
+     const selected = await mapLimit([...targets.values()], CONCURRENCY, async candidates => {
+-      for (const { subDir, agentId, until } of candidates) {
+-        const read = readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until });
+-        const points = await (tolerateReadError ? read.catch(() => [] as CachePoint[]) : read);
++      for (const { subDir, agentId, until, owner } of candidates) {
++        // 读取失败不代表截止内没有用量；不能据此把费用转给远祖先。
++        let points: CachePoint[];
++        try {
++          points = await readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until, owner });
++        } catch (error) {
++          if (error instanceof ForeignNativeOwner || (error as NodeJS.ErrnoException).code === 'ENOENT') continue;
++          throw error;
++        }
+         if (until === undefined || points.length) return { subDir, agentId, points };
+       }
+       return undefined;
+@@ -497,7 +505,7 @@ class SessionReader {
+ 
+     const [main, nativeTargets, delegateRecs] = await Promise.all([
+       this.deps.transcripts.mainUsage(loc.file, () => this.deps.engineUsage?.(id)),
+-      this.nativeCostTargets(id, cwd, chain, sources, loc, true),
++      this.nativeCostTargets(id, cwd, chain, sources, loc),
+       this.collectDelegateUsages(chain),
+     ]);
+     const subPoints: CachePoint[] = [];
+diff --git b/server/src/session/segmentSources.ts a/server/src/session/segmentSources.ts
+index 8ca068e..a9c1805 100644
+--- b/server/src/session/segmentSources.ts
++++ a/server/src/session/segmentSources.ts
+@@ -9,7 +9,7 @@ import type { ParsedHistory } from '../engine/shared/history.js';
+ import type { BindingSegment } from './bindingSegments.js';
+ import type { SwitchIntent } from './coordinator/engineSwitchJournal.js';
+ 
+-export type Segment = Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
++export type Segment = Partial<Pick<BindingSegment, 'accountId'>> & Pick<BindingSegment, 'seq' | 'sessionId' | 'engine' | 'firstTurn' | 'requestId' | 'native'> &
+   Pick<SwitchIntent, 'descriptionId'> & Partial<Pick<BindingSegment, 'endedAt'>>;
+ 
+ export interface ReadDiagnostics {
+@@ -50,7 +50,8 @@ function digest(parts: unknown[]) {
+   return createHash('sha256').update(JSON.stringify(parts)).digest('base64url');
+ }
+ function failure(error: unknown) {
+-  return (error as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'missing' : 'corrupt';
++  const code = (error as NodeJS.ErrnoException)?.code;
++  return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'corrupt';
+ }
+ 
+ // 每次请求建一份计划。按需定位，不能为取最新一页先 stat 全部旧段。
+diff --git b/server/src/session/segmentUsage.ts a/server/src/session/segmentUsage.ts
+index 81cc5a6..3d44d27 100644
+--- b/server/src/session/segmentUsage.ts
++++ a/server/src/session/segmentUsage.ts
+@@ -72,6 +72,7 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
+     const { seq } = segment;
+     const db = runtime.get(seq);
+     const source = await locate();
++    if (source.status === 'corrupt') throw new Error('无法定位主段费用来源');
+     let jsonl: CachePoint[] = [];
+     let complete = source.status === 'empty' || (source.status === 'unopened' && (!started.has(seq) || !!db));
+     if (source.status === 'located' && !duplicate(source.key)) {
+@@ -92,7 +93,9 @@ export async function segmentUsage<T>(sources: ReturnType<typeof segmentSources>
+           });
+           complete = !read.badLines;
+         }
+-      } catch { /* 定位后消失或损坏，仍保留运行库记录。 */ }
++      } catch (error) {
++        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
++      }
+     }
+     main[i] = db ? [...jsonl, ...db.values()] : jsonl;
+     readable[i] = complete;
+diff --git b/server/src/session/transcripts.ts a/server/src/session/transcripts.ts
+index a546443..81d1001 100644
+--- b/server/src/session/transcripts.ts
++++ a/server/src/session/transcripts.ts
+@@ -90,17 +90,28 @@ const jsonlPointsInflight = new Map<string, Promise<CachePoint[]>>();
+ const anonymousPoints = new WeakSet<CachePoint>();
+ export function isAnonymousPoint(point: CachePoint) { return anonymousPoints.has(point); }
+ 
+-interface PointOptions { until?: number; skipSidechain?: boolean; skipProjection?: boolean }
++export interface NativeOwner { sessionId: string; engine: string; accountId?: string }
++export class ForeignNativeOwner extends Error {}
++interface PointOptions { owner?: NativeOwner; until?: number; skipSidechain?: boolean; skipProjection?: boolean }
+ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
+   const points: CachePoint[] = [];
+   const byId = new Map<string, number>();
+   const pendingTools = new Map<string, string[]>();
+   let anon = 0;
+-  const rl = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
++  const input = fs.createReadStream(file, { encoding: 'utf8' });
++  const rl = readline.createInterface({ input, crlfDelay: Infinity });
+   try {
+     for await (const line of rl) {
+-      if (!line.includes('"usage"') && !line.includes('"tool_use"')) continue;
++      if (!opts.owner && !line.includes('"usage"') && !line.includes('"tool_use"')) continue;
+       const e = parseLine(line);
++      // 归属可能只在首行或末行声明，冲突时整份候选作废，不能留下已合并的点。
++      const owner = opts.owner;
++      if (owner && e && ((e.sessionId !== undefined && e.sessionId !== owner.sessionId) ||
++          (e.parentSessionId !== undefined && e.parentSessionId !== owner.sessionId) ||
++          (e.engine !== undefined && e.engine !== owner.engine) ||
++          (owner.accountId !== undefined && e.accountId !== undefined && e.accountId !== owner.accountId))) {
++        throw new ForeignNativeOwner();
++      }
+       if (!e || e.type !== 'assistant') continue;
+       if (opts.skipSidechain && e.isSidechain === true) continue;
+       if (opts.skipProjection && typeof e.v2Line === 'number') continue;
+@@ -171,6 +182,7 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
+     }
+   } finally {
+     rl.close();
++    input.destroy();
+   }
+   return points;
+ }
+@@ -182,7 +194,7 @@ async function readJsonlPointsUncached(file: string, opts: PointOptions = {}): P
+  */
+ export async function readJsonlPoints(file: string, opts: PointOptions = {}): Promise<CachePoint[]> {
+   const st = await fs.promises.stat(file);
+-  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}:${opts.until ?? ''}`;
++  const cacheKey = `${file}\0${opts.skipSidechain ? 1 : 0}:${opts.skipProjection ? 1 : 0}:${opts.until ?? ''}:${JSON.stringify(opts.owner)}`;
+   const hit = jsonlPointsCache.get(cacheKey);
+   if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+     jsonlPointsCache.delete(cacheKey);
+@@ -283,11 +295,17 @@ export function aggregatePoints(points: Iterable<CachePoint>): TokenUsageSide {
+   return { total: finish(totalB), models };
+ }
+ 
++function missingPath(error: unknown) {
++  const code = (error as NodeJS.ErrnoException)?.code;
++  return code === 'ENOENT' || code === 'ENOTDIR';
++}
++
+ async function exists(p: string): Promise<boolean> {
+   try {
+     await fs.promises.access(p);
+     return true;
+-  } catch {
++  } catch (error) {
++    if (!missingPath(error)) throw error;
+     return false;
+   }
+ }
+@@ -425,7 +443,10 @@ function watchLocateDir(dir: string): DirectoryWatch | undefined {
+ const flushWatchEvents = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+ 
+ async function scanSession(root: string, id: string): Promise<LocatedSession | null> {
+-  const names = await fs.promises.readdir(root).catch(() => []);
++  const names = await fs.promises.readdir(root).catch(error => {
++    if (!missingPath(error)) throw error;
++    return [];
++  });
+   for (const name of names) {
+     const dir = path.join(root, name);
+     const file = path.join(dir, id + '.jsonl');
+@@ -1415,7 +1436,9 @@ export class Transcripts {
+       let names: string[] = [];
+       try {
+         names = await fs.promises.readdir(subDir);
+-      } catch { /* 没有子代理目录 */ }
++      } catch (error) {
++        if (!missingPath(error)) throw error;
++      }
+       const ids = names
+         .map((n) => /^agent-(.+)\.jsonl$/.exec(n)?.[1])
+         .filter((a): a is string => !!a && isSafeId(a))
+@@ -1434,7 +1457,8 @@ export class Transcripts {
+     let st: fs.Stats;
+     try {
+       st = await fs.promises.stat(file);
+-    } catch {
++    } catch (error) {
++      if (!missingPath(error)) throw error;
+       throw new HttpError(404, '会话不存在');
+     }
+     const engine = readEngine();
+diff --git b/server/src/translate/store.ts a/server/src/translate/store.ts
+index 8d287cc..acc3072 100644
+--- b/server/src/translate/store.ts
++++ a/server/src/translate/store.ts
+@@ -102,7 +102,8 @@ export class TranslationStore {
+     let raw: string;
+     try {
+       raw = fs.readFileSync(this.usagePath(sessionId), 'utf8');
+-    } catch {
++    } catch (error) {
++      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+       return [];
+     }
+     const points: CachePoint[] = [];

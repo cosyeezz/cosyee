@@ -1,0 +1,12 @@
+#71 A3 v10 full replacement. Apply once on Hub 80bfb4c0 + Step-1 v7 or v6, instead of A3 v1-v9.
+Step-1 v7 SHA-256 58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5
+Step-1 v6 SHA-256 1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf
+01-a3-notes-barrier.patch SHA-256 db3919acab65ba34058aa629b3c61861fb5519c7e9fc9eb8638d8abeb6ef4ff0
+check.cjs SHA-256 37754d3a8e36926da28778f8ea565fa2e2496331a4ef21617c0c0f87161adf7d
+Scope: server/src/session/coordinator/{notesFork,notesForkRegistry,notesSchedule,notesSchedule.test,notesSettlement,notesSettlement.test}.ts
+Light verification only: scoped v7/v6 copies, git apply --index --whitespace=error, diff checks, Node schedule/settlement tests. No full typecheck, store suite or performance run in this delivery.
+Optional full verification (not run): node --max-old-space-size=6144 --experimental-transform-types F:/cosyee-arch-work/tools/v2-finish/contract7-a3-notes-barrier-v10/check.cjs
+Exclude server/src/notes/prompts.ts from Step-1; sync via fs.copyFileSync from B6. No Vitest or service. Unlink junctions individually, lstat scan before deletion.
+One createNotesFork(io) per host: observe(sessionId), saveWatermark CAS, prepare(..., reason), await settleNotesBeforeTransition(fork, sessionId, options). cancel(id) detaches before abort (unknown once registration begins); forget(id) also clears session state.
+知识同步（离线交接，不随六文件补丁写入仓库）：docs/hello/sessions/index.md → idle-compact.md，关键词：纪要双水位、屏障强制补发、后台接管。
+叶子 sessions/idle-compact：后台 scheduled 准备返回 skipped，且仍有屏障需求时，强制补发的外部 reason 仍为 transition；内部 retry 复用本轮同绑定观测，按 token 或待整理字符任一达线判定后台所有权，不沿用上轮结果。普通屏障不自动获得后台所有权。补发时均低且无后续达线接管，最后一个等待者退出先分离再中止；仅全员超时退避，迟到结果不影响新任务。脏标记只要求安全完成后重查。回归：notesSettlement.test.ts 的 scheduled skip to transition 矩阵。

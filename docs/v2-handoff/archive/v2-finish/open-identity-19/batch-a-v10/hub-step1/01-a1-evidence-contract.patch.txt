@@ -1,0 +1,375 @@
+diff --git a/engine-host/host.ts b/engine-host/host.ts
+index d2e0855..3e3a0aa 100644
+--- a/engine-host/host.ts
++++ b/engine-host/host.ts
+@@ -5,7 +5,7 @@ import { join } from 'node:path';
+ import { WebSocketServer, type WebSocket } from 'ws';
+ import type { Duplex } from 'node:stream';
+ import {
+-  EngineFault, fault, type GuestInstall, type DriverAccount, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
++  EngineFault, fault, startProof, type StartReply, type GuestInstall, type DriverAccount, type DriverContext, type DriverSession, type DriverStart, type EngineDriver, type Link,
+ } from '../server/src/engine/contract.ts';
+ import { StartAttempt, trackStartSpawn } from '../server/src/engine/runtime/startAttempt.ts';
+ import { processes } from './process.ts';
+@@ -62,7 +62,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
+     const entry: Binding = { pending };
+     sessions.set(id, entry);
+     try {
+-      let result!: { native: DriverSession['native']; methods: string[] };
++      let result!: StartReply & { methods: string[] };
+       await pending.run(emit => driver.start(spec, emit), event => {
+         if (event.kind === 'exit') {
+           sessions.delete(id);
+@@ -72,7 +72,7 @@ export async function bindDriver(link: Link, ...source: [driver: EngineDriver] |
+       }, {
+         signal, isCurrent: () => sessions.get(id) === entry,
+         commit(live) {
+-          result = { native: live.native, methods: methods.filter(m => !!live[m]) };
++          result = { native: live.native, ...startProof(spec, live), methods: methods.filter(m => !!live[m]) };
+           entry.session = live;
+           entry.pending = undefined;
+         },
+diff --git a/server/src/engine/contract.ts b/server/src/engine/contract.ts
+index 8ca66ed..398b07a 100644
+--- a/server/src/engine/contract.ts
++++ b/server/src/engine/contract.ts
+@@ -11,6 +11,7 @@
+  */
+ import type { ChildProcess } from 'node:child_process';
+ import type { Duplex } from 'node:stream';
++import * as types from 'node:util/types';
+ import type { SessionSpec } from './spec.js';
+ import type {
+   AccountPlace,
+@@ -417,6 +418,8 @@ export interface ResolvedResources {
+ 
+ export interface DriverStart {
+   sessionId: string;
++  /** 仅用于同号分段后的新建，绝不是续接编号。 */
++  newNativeId?: string;
+   account: DriverAccount;
+   /** 本位置的路径 */
+   cwd: string;
+@@ -477,8 +480,270 @@ export interface DriverInventory {
+   mcp: EngineMcpInfo[];
+ }
+ 
++/** 仅记录启动配置完成后独立查询的结果；缺项为未知，不能用请求、目录或 settings 回显补齐。 */
++export type StartReadback = { source: 'rpc'; model: string | null; effort: string | null; effortSource?: 'instance' } | { source: 'unknown' };
++
++export type InstanceVersion = { component: 'engine'; source: 'handshake'; version: string }
++  | { component: 'sdk'; source: 'loaded-extension'; version: string };
++
++/** 只允许同实例最终响应；主体是账号域可比对的匿名标签，不能传邮箱、令牌或路由号。 */
++export interface StartObservation {
++  nativeSessionId: 'unknown' | { source: 'native-response'; value: string };
++  engineVersion: 'unknown' | Extract<InstanceVersion, { component: 'engine' }>;
++  sdkDiagnostic: 'unknown' | Extract<InstanceVersion, { component: 'sdk' }>;
++  accountPrincipal: 'unknown' | { source: 'instance'; value: string };
++  /** 只传实例关联的租约标识；是否仍有效由账号域独立复核。 */
++  authorizationVersion: 'unknown' | { source: 'account-grant'; value: string };
++  model: string | 'unknown';
++  effort: string | 'unknown';
++}
++
++export interface StartEvidence {
++  requested: { model?: string; effort: string };
++  observed: StartObservation;
++}
++
++type StartTarget = Pick<DriverStart, 'model' | 'effort' | 'account' | 'sessionId' | 'newNativeId'>;
++export type StartReply = Pick<DriverSession, 'native' | 'startReadback' | 'startObservation'>;
++
++function actual(value: unknown): value is string {
++  return typeof value === 'string' && value.length > 0 && value.length <= 1024 && value === value.trim()
++    && !/[\x00-\x1f\x7f]/.test(value) && !/^(default|unknown|__proto__|constructor|prototype)$/i.test(value);
++}
++
++const rejected = Symbol('rejected'); // 不可信字段不能当作缺省值（如 effortSource）。
++const observationKeys = ['nativeSessionId', 'accountPrincipal', 'authorizationVersion', 'engineVersion', 'sdkDiagnostic'];
++const evidenceKeys = ['source', 'model', 'effort', 'effortSource', 'value', 'component', 'version', ...observationKeys];
++
++const trustedFacades = new WeakMap<object, ReturnType<typeof startProof>>();
++
++/** 逐层先排除代理，再读数据描述符，不沿原型链执行访问器。 */
++function dataMember(source: object, key: PropertyKey): PropertyDescriptor | undefined {
++  let result: PropertyDescriptor | undefined, depth = 0;
++  for (let p: object | null = source; p; p = Object.getPrototypeOf(p)) {
++    if (++depth > 32 || types.isProxy(p)) throw rejected;
++    result ??= Object.getOwnPropertyDescriptor(p, key);
++  }
++  if (result && (!Object.hasOwn(result, 'value') || types.isProxy(result.value))) throw rejected;
++  return result;
++}
++
++const sessionMethods = ['prompt', 'steer', 'retract', 'interrupt', 'configure', 'reply', 'inventory', 'context',
++  'processInfo', 'rewind', 'rewound', 'fork', 'compact', 'plan', 'stopBackground', 'close'] as const;
++function validSession(raw: unknown): raw is DriverSession {
++  try {
++    if (!raw || typeof raw !== 'object' || types.isProxy(raw) || exotic(raw) || Array.isArray(raw)
++      || dataMember(raw, 'then')) return false;
++    for (const key of sessionMethods) {
++      const method = dataMember(raw, key)?.value;
++      if (method !== undefined && (typeof method !== 'function' || dataMember(method, 'then'))) return false;
++    }
++    return true;
++  } catch { return false; }
++}
++
++export function localDriverFacade(driver: EngineDriver): EngineDriver {
++  function facade<T extends object>(source: T, overrides: Partial<T>): T {
++    const bound = new WeakMap<Function, Function>();
++    return new Proxy<T>(Object.assign(Object.create(null), overrides), {
++      has(target, key) {
++        if (key === 'then') return false;
++        try { return key in target || !!dataMember(source, key); } catch { return false; }
++      },
++      get(target, key) {
++        if (key === 'then') return undefined;
++        if (key in target) return Reflect.get(target, key);
++        let value;
++        try { value = dataMember(source, key)?.value; } catch { return undefined; }
++        if (typeof value !== 'function') return value;
++        // 不读取函数自身的 bind/name/length，保留原始 this。
++        if (!bound.has(value)) bound.set(value, (...params: unknown[]) => Reflect.apply(value, source, params));
++        return bound.get(value);
++      },
++    });
++  }
++  return facade<EngineDriver>(driver, {
++    async start(spec, emit) {
++      let start;
++      try { start = dataMember(driver, 'start')?.value; } catch { /* 不调用代理或访问器。 */ }
++      const pending: unknown = typeof start === 'function' ? Reflect.apply(start, driver, [spec, emit]) : undefined;
++      // 同步结果绝不交给 await；原生 Promise 在解包前排除 constructor/then 覆盖。
++      let raw = pending;
++      if (!types.isProxy(pending) && types.isPromise(pending)) {
++        raw = Object.getPrototypeOf(pending) === Promise.prototype && !Object.hasOwn(pending, 'constructor')
++          && !Object.hasOwn(pending, 'then') ? await pending : undefined;
++      }
++      const unavailable = async (): Promise<never> => { throw new Error('会话不可用'); };
++      const live: DriverSession = !validSession(raw) ? {
++        native: null, prompt: unavailable, interrupt: unavailable, configure: unavailable,
++        reply: unavailable, inventory: unavailable, close: unavailable,
++      } : raw;
++      const proof = startProof(spec, live);
++      for (const value of Object.values(proof.startObservation)) {
++        if (typeof value === 'object') Object.freeze(value);
++      }
++      Object.freeze(proof.startObservation);
++      Object.freeze(proof.startReadback);
++      const session = facade(live, proof);
++      trustedFacades.set(session, Object.freeze(proof));
++      return session;
++    },
++  });
++}
++
++function exotic(obj: object) {
++  return types.isBoxedPrimitive(obj) || types.isDate(obj) || types.isRegExp(obj) || types.isNativeError(obj)
++    || types.isMap(obj) || types.isSet(obj) || types.isWeakMap(obj) || types.isWeakSet(obj) || types.isPromise(obj)
++    || types.isAnyArrayBuffer(obj) || ArrayBuffer.isView(obj) || types.isArgumentsObject(obj) || types.isGeneratorObject(obj)
++    || types.isMapIterator(obj) || types.isSetIterator(obj) || types.isModuleNamespaceObject(obj) || types.isExternal(obj);
++}
++
++function checkedKeys(obj: object) {
++  const names = Reflect.ownKeys(obj);
++  if (names.length > 64 || names.some(key => typeof key === 'symbol' || key === '__proto__')) throw rejected;
++  return names;
++}
++
++/** 非白名单分支也不能藏异常键。按引用去重并限制整棵附加数据图，避免深递归。 */
++function checkExtras(values: unknown[]) {
++  const seen = new Set<object>();
++  while (values.length) {
++    const obj = values.pop();
++    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || seen.has(obj)) continue;
++    if (types.isProxy(obj) || seen.size >= 256) throw rejected;
++    seen.add(obj);
++    for (const key of checkedKeys(obj)) {
++      const d = Object.getOwnPropertyDescriptor(obj, key);
++      if (!d || !Object.hasOwn(d, 'value') || types.isProxy(d.value)) throw rejected;
++      if (d.value && (typeof d.value === 'object' || typeof d.value === 'function')) values.push(d.value);
++    }
++  }
++}
++
++/** 记录与承载实例全键双扫，只保留白名单。 */
++function snapshot(obj: unknown, keys: string[], container = false) {
++  if ((typeof obj !== 'object' || obj === null) && typeof obj !== 'function') return;
++  if (types.isProxy(obj)) throw rejected;
++  if (typeof obj === 'function' || Array.isArray(obj)) throw rejected;
++  const proto = Object.getPrototypeOf(obj), extensible = Object.isExtensible(obj);
++  // 即使实例被重设为普通原型，也不能把内置对象当成证据记录。
++  if (!container && ((proto !== null && proto !== Object.prototype) || exotic(obj))) throw rejected;
++  const names = checkedKeys(obj), extras: unknown[] = [];
++  if (container && !validSession(obj)) throw rejected;
++  const scan = () => names.map(key => Object.getOwnPropertyDescriptor(obj, key));
++  const first = scan(), second = scan();
++  const fields = new Map<string, unknown>();
++  for (const [i, key] of names.entries()) {
++    const a = first[i], b = second[i];
++    if (!a || !b || !Object.prototype.hasOwnProperty.call(a, 'value') || !Object.prototype.hasOwnProperty.call(b, 'value')
++      || !Object.is(a.value, b.value) || a.enumerable !== b.enumerable || a.configurable !== b.configurable || a.writable !== b.writable) throw rejected;
++    if (types.isProxy(a.value)) throw rejected;
++    if (typeof key !== 'string') throw rejected;
++    if (!keys.includes(key)) {
++      extras.push(a.value);
++      continue;
++    }
++    // 只允许承载字段和观测子记录继续嵌套，标量槽不接受对象。
++    if (!container && ((typeof a.value === 'object' && a.value !== null) || typeof a.value === 'function')) {
++      if (key !== 'account' && !observationKeys.includes(key)) throw rejected;
++      // 同名字段也可能出现在不解析该字段的层级。
++      if (observationKeys.includes(key)) extras.push(a.value);
++    }
++    fields.set(key, a.value);
++  }
++  checkExtras(extras);
++  if (proto !== Object.getPrototypeOf(obj) || extensible !== Object.isExtensible(obj)) throw rejected;
++  return fields;
++}
++
++
++function snapshotReader(target: StartTarget, live: object) {
++  const seen = new Map<unknown, Map<string, unknown> | undefined>();
++  const own = (obj: unknown, key: string): unknown => {
++    const record = seen.get(obj);
++    return record ? record.get(key) : rejected;
++  };
++  try {
++    const request = snapshot(target, ['model', 'effort', 'account', 'sessionId', 'newNativeId']);
++    seen.set(target, request);
++    const account = request?.get('account');
++    if (account === target) throw rejected;
++    seen.set(account, snapshot(account, ['accountId']));
++    // Session 子类只提供自有承载字段；内层证据不能沿用容器的原型豁免。
++    if (seen.has(live)) throw rejected;
++    const carrier = trustedFacades.get(live) ?? live;
++    const envelope = snapshot(carrier, ['startReadback', 'startObservation'], true);
++    if (envelope?.size === 0) {
++      const direct = snapshot(live, evidenceKeys);
++      if (direct?.has('source')) envelope.set('startReadback', Object.fromEntries(direct));
++      else if (direct?.size) envelope.set('startObservation', Object.fromEntries(direct));
++    }
++    seen.set(live, envelope);
++    const payload = (obj: unknown) => {
++      if ((typeof obj !== 'object' || obj === null) && typeof obj !== 'function') return;
++      if (obj === live || obj === target || obj === account) throw rejected;
++      if (!seen.has(obj)) seen.set(obj, snapshot(obj, evidenceKeys));
++    };
++    payload(envelope?.get('startReadback'));
++    const fields = envelope?.get('startObservation');
++    payload(fields);
++    for (const key of observationKeys) payload(own(fields, key));
++  } catch { seen.delete(live); } // 任一层描述符异常，整单回读失效。
++  return own;
++}
++
++/** 本机、客体出站和宿主入站共用白名单；native 续接句柄绝不作为证明。 */
++export function startProof(target: StartTarget, live: Omit<StartReply, 'native'> | StartReadback | Partial<StartObservation>) {
++  return normalizeProof(target, live, snapshotReader(target, live));
++}
++
++function normalizeProof(target: StartTarget, live: object, own: ReturnType<typeof snapshotReader>) {
++  const rpc = own(live, 'startReadback'), fields = own(live, 'startObservation');
++  const fromRpc = own(rpc, 'source') === 'rpc', rawModel = own(rpc, 'model');
++  const rawEffort = own(rpc, 'effort'), origin = own(rpc, 'effortSource');
++  const model = fromRpc && actual(rawModel) ? rawModel : null;
++  // medium 可能是宿主补的默认档，只有显式标明来自最终回读才接受。
++  const effort = fromRpc && actual(rawEffort) && (origin === undefined || origin === 'instance')
++    && (!/^medium$/i.test(rawEffort) || origin === 'instance') ? rawEffort : null;
++  const startReadback: StartReadback = fromRpc
++    ? { source: 'rpc', model, effort, ...(effort && origin === 'instance' ? { effortSource: 'instance' } : {}) }
++    : { source: 'unknown' };
++  const n = own(fields, 'nativeSessionId'), p = own(fields, 'accountPrincipal'), a = own(fields, 'authorizationVersion');
++  const v = own(fields, 'engineVersion'), s = own(fields, 'sdkDiagnostic');
++  const native = own(n, 'value'), principal = own(p, 'value'), lease = own(a, 'value');
++  const engine = own(v, 'version'), sdk = own(s, 'version'), route = own(own(target, 'account'), 'accountId');
++  const session = own(target, 'sessionId'), fresh = own(target, 'newNativeId');
++  const startObservation: StartObservation = {
++    nativeSessionId: own(n, 'source') === 'native-response' && actual(native)
++      && session !== rejected && fresh !== rejected && native !== session && native !== fresh ? { source: 'native-response', value: native } : 'unknown',
++    accountPrincipal: own(p, 'source') === 'instance' && actual(principal)
++      && /^p1:[a-f0-9]{64}$/.test(principal) && route !== rejected && principal !== route ? { source: 'instance', value: principal } : 'unknown',
++    authorizationVersion: own(a, 'source') === 'account-grant' && actual(lease)
++      && /^[0-9a-f]{8}-[0-9a-f]{4}-[47][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(lease)
++      && route !== rejected && lease !== route ? { source: 'account-grant', value: lease } : 'unknown',
++    engineVersion: own(v, 'component') === 'engine' && own(v, 'source') === 'handshake' && actual(engine)
++      ? { component: 'engine', source: 'handshake', version: engine } : 'unknown',
++    sdkDiagnostic: own(s, 'component') === 'sdk' && own(s, 'source') === 'loaded-extension' && actual(sdk)
++      ? { component: 'sdk', source: 'loaded-extension', version: sdk } : 'unknown',
++    model: model ?? 'unknown', effort: effort ?? 'unknown',
++  };
++  return { startReadback, startObservation };
++}
++
++export function startEvidence(target: StartTarget, live: DriverSession): StartEvidence {
++  const own = snapshotReader(target, live);
++  const model = own(target, 'model'), effort = own(target, 'effort');
++  const requested = {
++    model: typeof model === 'string' || model === undefined ? model : 'unknown',
++    effort: typeof effort === 'string' ? effort : effort == null ? 'default' : 'unknown',
++  };
++  return { requested, observed: normalizeProof(target, live, own).startObservation };
++}
++
+ export interface DriverSession {
+   readonly native: NativeSessionRef | null;
++  readonly startObservation?: Partial<Omit<StartObservation, 'model' | 'effort'>>;
++  readonly startReadback?: StartReadback;
+   /** resolve 表示引擎已接收；此前失败则回合没有开始，运行时可安全重试 */
+   prompt(turn: { turnId: string; messages: DriverMessage[] }): Promise<void>;
+   /** 有 steer 能力时必备 */
+diff --git a/server/src/engine/runtime/placement.ts b/server/src/engine/runtime/placement.ts
+index 87df803..408135e 100644
+--- a/server/src/engine/runtime/placement.ts
++++ b/server/src/engine/runtime/placement.ts
+@@ -5,7 +5,7 @@ import { join } from 'node:path';
+ import { checkLoginPort, forwardLogin } from './loginForward.js';
+ import { DIRECT_NAMESPACE_ID, setupIssueOf, type AccountRef, type EgressInfo } from '@cosyee/shared';
+ import {
+-  EngineFault, fault, vmEgress, type AccountGate, type DriverAccount, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineDriver, type EngineLog,
++  EngineFault, fault, localDriverFacade, vmEgress, type AccountGate, type DriverAccount, type DriverContext, type DriverSpawnOptions, type EgressBindings, type EngineAdapter, type EngineDriver, type EngineLog,
+   type HostServices, type PathMap, type Placement, type PlacementTarget, type RouteResolver, type SandboxHandle, type SandboxMount,
+ } from '../contract.js';
+ import { accountKey, asFault } from './common.js';
+@@ -210,7 +210,7 @@ export class RuntimePlacement implements Placement {
+         },
+         log: this.options.log ?? (() => {}),
+       });
+-      return { account, driver, dispose: async () => {
++      return { account, driver: localDriverFacade(driver), dispose: async () => {
+         try {
+           try { await driver.release(ref.accountId); }
+           finally { await driver.dispose(); }
+diff --git a/server/src/engine/runtime/sandbox.ts b/server/src/engine/runtime/sandbox.ts
+index 980b3ca..2adf9a6 100644
+--- a/server/src/engine/runtime/sandbox.ts
++++ b/server/src/engine/runtime/sandbox.ts
+@@ -1,7 +1,7 @@
+ import { randomUUID } from 'node:crypto';
+ import type { AccountRef } from '@cosyee/shared';
+ import {
+-  EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
++  EngineFault, fault, startProof, type StartReply, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
+   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHandle, type SandboxHost,
+   type VmUseKind, type VmUseLease, type VmUseTracker,
+ } from '../contract.js';
+@@ -181,14 +181,14 @@ export async function connectSandbox(
+             if (skills.has(spec.sessionId)) throw fault('CONFLICT', '技能会话已启动');
+             skills.set(spec.sessionId, { id });
+           }
+-          const { native } = await link.call<Pick<DriverSession, 'native'>>('driver.start', { id, spec }, {
++          const reply = await link.call<StartReply>('driver.start', { id, spec }, {
+             signal: attempt.signal,
+           }).catch(e => {
+             if (!attempt.signal.aborted) sessions.delete(id);
+             throw e;
+           });
+           return {
+-            native, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
++            native: reply.native, ...startProof(spec, reply), prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
+             retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
+             configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
+             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),

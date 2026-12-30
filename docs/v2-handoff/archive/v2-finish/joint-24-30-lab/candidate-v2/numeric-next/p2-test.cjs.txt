@@ -1,0 +1,44 @@
+'use strict';
+const assert=require('node:assert/strict');
+const {transport}=require('./paging.cjs');
+const id='p2',cwd='test';
+const ask=(s,params={})=>s.history(id,cwd,{signal:new AbortController().signal,turns:1,...params});
+const page=uuid=>[{type:'user',uuid},{type:'system',subtype:'turn_duration'}];
+async function head(s,uuid){
+  const job=ask(s);s.reply(s.requests.shift(),page(uuid),2);s.settled();return job;
+}
+async function stale(){
+  const lab=transport(),old=lab.open(id);await head(old,'u3');
+  const active=lab.open(id),latest=await head(active,'u3');
+  let resolved=false;
+  ask(old).then(()=>{resolved=true;}); // Queued only after the newer open is active.
+  const req=old.requests.shift();assert.equal(req.record.kind,'head');
+  assert.throws(()=>old.reply(req,page('u99'),2),/stale numeric generation/);
+  await Promise.resolve();assert.equal(resolved,false);
+  const hit=ask(active,{since:latest.version});active.unchanged(active.requests.shift());active.settled();
+  assert.deepEqual(await hit,{unchanged:true,version:latest.version});
+  const fresh=await head(active,'u6');assert.notEqual(fresh.version,latest.version);
+}
+async function sequence(cache,expected,middle){
+  const lab=transport();let s=lab.open(id);const old=await head(s,expected[0]);
+  if(cache)s=lab.open(id);
+  const latest=ask(s,cache?{since:old.version}:{});
+  const refill=s.reply(s.requests.shift(),page(expected[2]),4);
+  const pending=ask(s,{turns:3});let resolved=false;pending.then(()=>{resolved=true;});
+  const req=s.requests[0],wrong=i=>page(i===3?expected[0]:'u99');
+  assert.throws(()=>refill(wrong,expected),/overlap UUID sequence/);
+  assert.throws(()=>refill(wrong),/missing overlap UUID sequence/);
+  await Promise.resolve();assert.equal(resolved,false);assert.equal(s.requests[0],req);
+  refill(i=>page(i===3?expected[0]:middle),expected);s.settled();
+  const expanded=await pending;assert.equal(expanded.version,(await latest).version);
+  assert.deepEqual(expanded.entries.filter(x=>x.uuid).map(x=>x.uuid),expected);
+  assert.deepEqual(expanded.range,{startLine:7,endLine:12,startTurn:2,endTurn:5,totalTurns:5,totalEntries:12});
+}
+(async()=>{
+  const failures=[];
+  for(const test of [stale,()=>sequence(false,['u3','u4','u5'],'u4'),()=>sequence(true,['anchor','middle','tail'],'middle')]){
+    try{await test();}catch(e){failures.push(e);console.error(e.message);}
+  }
+  if(failures.length)throw Error(`${failures.length} P2 failures`);
+  console.log('P2 late old head, unchanged version, three-turn sequence and cache controls OK');
+})().catch(e=>{console.error(e);process.exitCode=1;});

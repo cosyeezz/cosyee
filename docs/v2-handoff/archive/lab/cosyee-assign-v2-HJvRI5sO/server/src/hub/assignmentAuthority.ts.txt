@@ -1,0 +1,52 @@
+import type { DelegateJobs } from '../delegate/jobs.js';
+import type { AssignmentAttempt } from '../delegate/assignmentGate.js';
+import type { Assignment, HubAssignments } from './assignments.js';
+import { classifyOwnerSession, type SessionProof } from './ownerIdentity.js';
+
+type Resource = 'read' | 'write';
+type Rights = ReadonlyMap<string, Resource>;
+export interface AssignmentAuthority {
+  store: Parameters<typeof classifyOwnerSession>[0];
+  workspaces: Parameters<typeof classifyOwnerSession>[1];
+  ledger: Pick<HubAssignments, 'bind' | 'checkResume'>;
+  /** 原调用或恢复登记与当前活实例；不得按客户端字段合成，不得把原 Hub 委派改判为普通。 */
+  proofs(ownerId: string, jobs: DelegateJobs, attempt: AssignmentAttempt): {
+    original: SessionProof; current: SessionProof;
+  } | undefined;
+  /** 宿主证明原工作树、调用代次、账号、路线和运行时强制隔离。首次只补程序分配的号；
+   * 后续只能取持久原许可，不能从当前任务重建。effective 是实际可达的全部资源。 */
+  authorization(ownerId: string, jobs: DelegateJobs, attempt: AssignmentAttempt): {
+    assignment: Assignment; parent: Rights; child: Rights; effective: Rights;
+    enforced: true;
+  } | undefined;
+}
+
+function allows(right: Resource | undefined, need: Resource) {
+  return right === 'write' || (need === 'read' && right === 'read');
+}
+
+export function authorizeAssignment(host: AssignmentAuthority | undefined, ownerId: string,
+  jobs: DelegateJobs | undefined, attempt: AssignmentAttempt): boolean {
+  try {
+    if (!host || !jobs || !ownerId) return false;
+    const proofs = host.proofs(ownerId, jobs, attempt);
+    if (!proofs || proofs.original.sessionId !== ownerId) return false;
+    const who = classifyOwnerSession(host.store, host.workspaces, proofs.original, proofs.current);
+    if (who.kind === 'ordinary') return true;
+    if (who.kind !== 'owner' || who.role !== 'architect' || attempt.kind === 'ordinaryOnly'
+      || !attempt.conversationId || !attempt.cwd || attempt.remote) return false;
+    const grant = host.authorization(ownerId, jobs, attempt);
+    if (grant?.enforced !== true) return false;
+    const { assignment: a, parent, child, effective } = grant;
+    if (a.ownerId !== ownerId || a.taskId !== who.binding.taskId || a.revision !== who.binding.revision
+      || a.conversationId !== attempt.conversationId || !effective.size || effective.size !== a.scope.length) return false;
+    for (const key of a.scope) {
+      const need = effective.get(key);
+      if ((need !== 'read' && need !== 'write') || (need === 'write' && attempt.readOnly)
+        || !allows(parent.get(key), need) || !allows(child.get(key), need)) return false;
+    }
+    if (attempt.kind === 'bind') return host.ledger.bind(a) === 'created';
+    host.ledger.checkResume(a);
+    return true;
+  } catch { return false; }
+}

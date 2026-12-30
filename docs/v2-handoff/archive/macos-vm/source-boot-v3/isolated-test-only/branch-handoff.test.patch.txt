@@ -1,0 +1,335 @@
+diff --git a/client/src-tauri/src/local.rs b/client/src-tauri/src/local.rs
+index aef4842..dc6241f 100644
+--- a/client/src-tauri/src/local.rs
++++ b/client/src-tauri/src/local.rs
+@@ -193,7 +193,19 @@ fn is_ok(r: &str) -> bool {
+     r.lines().next().is_some_and(|l| l.split(' ').nth(1) == Some("200"))
+ }
+ 
++#[cfg(test)]
++static BOOT_FIXTURE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
++
++#[cfg(test)]
++pub(crate) fn in_boot_fixture() -> bool {
++    BOOT_FIXTURE.get().is_some()
++}
++
+ pub(crate) fn running() -> bool {
++    #[cfg(test)]
++    if let Some(root) = BOOT_FIXTURE.get() {
++        return root.join("running").exists();
++    }
+     http_local("GET", "/api/running").is_some_and(|r| is_ok(&r) && r.contains("\"count\""))
+ }
+ 
+@@ -544,6 +556,24 @@ fn start_inner(cfg: &HostConfig, tailnet: bool) -> Result<(), String> {
+ }
+ 
+ fn start_entry(entry: &Path, tailnet: bool) -> Result<(), String> {
++    #[cfg(test)]
++    if let Some(root) = BOOT_FIXTURE.get() {
++        // Record exactly what reached the launcher, not a later read of HEAD or dist.
++        let src = PathBuf::from(config::load().source.path);
++        let payload = std::fs::read_to_string(entry).unwrap();
++        let receipt = if root.join("stage-test").exists() {
++            // restart-staged commits only after successful launch.
++            payload
++        } else {
++            let record = source::build_record(root, &src).expect("commit_staged before start");
++            format!("{}\n{}\n", record.commit.unwrap(), payload)
++        };
++        assert_eq!(entry, source::server_entry(&src));
++        std::fs::File::create_new(root.join("receipt"))
++            .and_then(|mut file| std::io::Write::write_all(&mut file, receipt.as_bytes()))
++            .map_err(|e| e.to_string())?;
++        return Ok(());
++    }
+     if spawn_server(entry, tailnet)? {
+         remember_start(tailnet);
+     }
+@@ -633,6 +663,12 @@ pub async fn local_stop() -> Result<(), String> {
+ }
+ 
+ fn stop_inner() -> Result<(), String> {
++    #[cfg(test)]
++    if let Some(root) = BOOT_FIXTURE.get() {
++        std::fs::write(root.join("stopped"), "stop").unwrap();
++        std::fs::remove_file(root.join("running")).unwrap();
++        return Ok(());
++    }
+     crate::logs::job_line(&format!("停止服务端 来源={}", crate::logs::origin()));
+     let r = http_local("POST", "/api/shutdown").ok_or("服务端没有运行")?;
+     if !is_ok(&r) {
+@@ -2084,6 +2120,220 @@ mod tests {
+         activate_verified(dir, should_start, fallback, |_| Ok(()), start, commit, log)
+     }
+ 
++    #[test]
++    fn isolated_branch_boot_handoff() {
++        use std::{env, fs, process::Command};
++        let tmp = config::testutil::TempDir::new("branch-boot");
++        let root = &tmp.0;
++        let mut child = Command::new(env::current_exe().unwrap());
++        child.env_clear().current_dir(root);
++        for key in ["PATH", "SystemRoot", "ComSpec", "PATHEXT"] {
++            if let Some(value) = env::var_os(key) {
++                child.env(key, value);
++            }
++        }
++        for key in ["HOME", "USERPROFILE", "COSYEE_HOME", "TEMP", "TMP", "TMPDIR", "APPDATA", "LOCALAPPDATA"] {
++            child.env(key, root);
++        }
++        fs::write(root.join("empty"), "").unwrap();
++        let status = child.env("GIT_CONFIG_NOSYSTEM", "1")
++            .env("GIT_CONFIG_GLOBAL", root.join("empty"))
++            .env("GIT_ALLOW_PROTOCOL", "file")
++            .env("npm_config_offline", "true")
++            .env("npm_config_cache", root.join("npm-cache"))
++            .env("npm_config_userconfig", root.join("empty"))
++            .env("npm_config_update_notifier", "false")
++            .env("BOOT_FIXTURE_CHILD", "1")
++            .args(["--ignored", "--exact", "local::tests::branch_boot_child", "--nocapture"])
++            .status().unwrap();
++        assert!(status.success());
++        assert_eq!(fs::read_to_string(root.join("passed")).unwrap(), "ok");
++    }
++
++    #[test]
++    #[ignore = "only invoked in an isolated child by isolated_branch_boot_handoff"]
++    fn branch_boot_child() {
++        use std::{env, fs, process::Command, time::Instant};
++        assert_eq!(env::var("BOOT_FIXTURE_CHILD").as_deref(), Ok("1"));
++        let root = PathBuf::from(env::var_os("COSYEE_HOME").unwrap());
++        assert_eq!(root.canonicalize().unwrap(), env::current_dir().unwrap().canonicalize().unwrap());
++        assert_eq!(env::var("GIT_ALLOW_PROTOCOL").as_deref(), Ok("file"));
++        BOOT_FIXTURE.set(root.clone()).unwrap();
++        let origin = root.join("origin");
++        let work = root.join("work");
++        fs::create_dir(&origin).unwrap();
++        let git = |dir: &Path, args: &[&str]| {
++            let out = Command::new("git").current_dir(dir)
++                .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
++                .args(args).output().unwrap();
++            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
++            String::from_utf8(out.stdout).unwrap().trim().to_owned()
++        };
++        git(&origin, &["init", "-q", "-b", "main"]);
++        fs::write(origin.join("package.json"), r#"{"name":"cosyee","version":"1.0.0","workspaces":["server"],"scripts":{"pack:server":"node pack.cjs"}}"#).unwrap();
++        fs::write(origin.join(".gitignore"), "node_modules/\nserver/dist/\npackage-lock.json\n").unwrap();
++        fs::write(origin.join("pack.cjs"), r#"
++const fs = require('node:fs'), path = require('node:path');
++const sha = require('node:child_process').execFileSync('git', ['rev-parse','HEAD'], {encoding:'utf8'}).trim();
++const out = process.env.COSYEE_BUNDLE_OUT;
++fs.mkdirSync(out, {recursive:true});
++fs.writeFileSync(path.join(out,'server.mjs'), sha + ':' + fs.readFileSync('marker','utf8'));
++if (fs.existsSync('shift-head')) require('node:child_process').execFileSync('git', ['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','--allow-empty','-qm','during-pack']);
++"#).unwrap();
++        fs::write(origin.join("marker"), "default").unwrap();
++        git(&origin, &["add", "."]);
++        git(&origin, &["commit", "-qm", "default"]);
++        let main = git(&origin, &["rev-parse", "HEAD"]);
++        git(&root, &["clone", "--no-local", "origin", "work"]);
++        git(&origin, &["checkout", "-qb", "test/selected"]);
++        fs::write(origin.join("marker"), "selected").unwrap();
++        git(&origin, &["commit", "-qam", "selected"]);
++        let selected = git(&origin, &["rev-parse", "HEAD"]);
++        assert_ne!(main, selected);
++        let configure = |branch: &str| {
++            let data = serde_json::json!({"mode":"source","source":{"path":work,"repo":origin,"branch":branch}});
++            fs::write(config::config_file(&root), data.to_string()).unwrap();
++            config::load()
++        };
++        let cfg = configure("main");
++        compile(&cfg).unwrap();
++        assert_eq!(needs_build(&cfg), Ok(false));
++        assert_eq!(fs::read_to_string(source::server_entry(&work)).unwrap(), format!("{main}:default"));
++        let cfg = configure("test/selected");
++        assert_eq!(needs_build(&cfg), Ok(true));
++        let wait = || {
++            let start = Instant::now();
++            while busy_here() {
++                assert!(start.elapsed().as_secs() < 90, "build timeout");
++                std::thread::sleep(std::time::Duration::from_millis(20));
++            }
++            current_job().expect("request must schedule a job")
++        };
++        let run = || {
++            request_start(Some(false)).unwrap();
++            wait()
++        };
++        let done_job = || {
++            let job = wait();
++            assert_eq!(job.state, "done", "{:?}", job.error);
++        };
++        fs::write(work.join("marker"), "dirty").unwrap();
++        let failed = run();
++        assert_eq!(failed.state, "failed");
++        assert!(failed.error.unwrap().contains("未提交"));
++        assert_eq!(fs::read_to_string(work.join("marker")).unwrap(), "dirty");
++        assert!(!root.join("receipt").exists());
++        fs::write(work.join("marker"), "default").unwrap();
++        let done = run();
++        assert_eq!(done.state, "done", "{:?}", done.error);
++        assert_eq!(git(&work, &["branch", "--show-current"]), "test/selected");
++        assert_eq!(git(&work, &["rev-parse", "HEAD"]), selected);
++        assert_eq!(fs::read_to_string(root.join("receipt")).unwrap(), format!("{selected}\n{selected}:selected\n"));
++        assert_eq!(needs_build(&cfg), Ok(false));
++        println!("main={main} selected={selected} launcher={selected}");
++        fs::remove_file(root.join("receipt")).unwrap();
++        fs::write(source::server_entry(&work), format!("{main}:default")).unwrap();
++        assert!(start_inner(&cfg, false).is_err());
++        assert!(!root.join("receipt").exists());
++        git(&origin, &["commit", "--allow-empty", "-qm", "fast-forward"]);
++        let ff = git(&origin, &["rev-parse", "HEAD"]);
++        git(&work, &["checkout", "main"]);
++        fs::write(root.join("stage-test"), "").unwrap();
++        request_build_staged().unwrap();
++        done_job();
++        assert_eq!(git(&work, &["rev-parse", "HEAD"]), ff);
++        assert_eq!(fs::read_to_string(source::staged_entry(&work)).unwrap(), format!("{ff}:selected"));
++        fs::write(root.join("running"), "").unwrap();
++        configure("main");
++        request_restart_staged(false).unwrap();
++        assert_eq!(wait().state, "failed");
++        assert!(running() && !root.join("stopped").exists() && !root.join("receipt").exists());
++        configure("test/selected");
++        request_restart_staged(false).unwrap();
++        done_job();
++        assert!(root.join("stopped").exists());
++        fs::remove_file(root.join("stopped")).unwrap();
++        assert_eq!(fs::read_to_string(root.join("receipt")).unwrap(), format!("{ff}:selected"));
++        assert_eq!(source::build_record(&root, &work).unwrap().commit, Some(ff.clone()));
++        fs::remove_file(root.join("receipt")).unwrap();
++        request_build_staged().unwrap();
++        done_job();
++        fs::write(source::staged_entry(&work), "old").unwrap();
++        assert!(restart_staged(&cfg, false, true).is_err());
++        assert!(!root.join("receipt").exists());
++        fs::write(work.join("shift-head"), "").unwrap();
++        assert!(compile_and_start(&cfg, false).unwrap_err().contains("提交已变化"));
++        fs::remove_file(work.join("shift-head")).unwrap();
++        let ahead = git(&work, &["rev-parse", "HEAD"]);
++        assert_ne!(ff, ahead);
++        assert!(fetch_source(&cfg).unwrap_err().contains("领先"));
++        git(&origin, &["commit", "--allow-empty", "-qm", "diverged"]);
++        assert!(fetch_source(&cfg).unwrap_err().contains("分叉"));
++        assert_eq!(git(&work, &["rev-parse", "HEAD"]), ahead);
++        assert!(!root.join("receipt").exists());
++        let manual = root.join("manual");
++        fs::create_dir(&manual).unwrap();
++        fs::copy(work.join("package.json"), manual.join("package.json")).unwrap();
++        fs::write(manual.join("pack.cjs"), "const p=process.env.COSYEE_BUNDLE_OUT,f=require('fs');f.mkdirSync(p,{recursive:true});f.writeFileSync(p+'/server.mjs','manual');").unwrap();
++        let manual_config = |branch: &str| {
++            let data = serde_json::json!({"mode":"source","source":{"path":manual,"repo":origin,"branch":branch}});
++            fs::write(config::config_file(&root), data.to_string()).unwrap();
++            config::load()
++        };
++        let manual_cfg = manual_config("test/selected");
++        fs::create_dir_all(source::dist_dir(&manual)).unwrap();
++        fs::write(source::server_entry(&manual), "keep-active").unwrap();
++        let untouched = |expected: &str| {
++            assert!(!root.join("stopped").exists() && !root.join("receipt").exists());
++            assert_eq!(fs::read_to_string(source::server_entry(&manual)).unwrap(), "keep-active");
++            assert_eq!(fs::read_to_string(source::staged_entry(&manual)).unwrap(), expected);
++            assert!(!source::prev_dir(&manual).exists());
++            assert!(source::build_record(&root, &manual).unwrap().commit.is_none());
++        };
++        assert!(matches!(request_start(Some(false)), Err(OpError::Conflict(_))));
++        compile(&manual_cfg).unwrap();
++        untouched("manual");
++        request_build_staged().unwrap();
++        done_job();
++        for live in [false, true] {
++            if live { fs::write(root.join("running"), "").unwrap(); }
++            for branch in ["test/selected", "different-target"] {
++                manual_config(branch);
++                request_restart_staged(false).unwrap();
++                let rejected = wait();
++                assert_eq!(rejected.state, "failed");
++                assert!(rejected.error.unwrap().contains("无法验证指定分支"));
++                assert_eq!(running(), live);
++                untouched("manual");
++                println!("manual restart rejected: branch={branch} running={live}, no stop/swap/launch");
++            }
++            manual_config("test/selected");
++            request_install(false).unwrap();
++            done_job();
++            assert_eq!(running(), live);
++            untouched("manual");
++        }
++        fs::remove_file(root.join("running")).unwrap();
++        assert!(source::verify_active(&manual_cfg.source).is_err());
++        // Supply a local archive marker and package directly, never download an archive.
++        let meta = serde_json::json!({"repo":origin,"branch":"test/selected","commit":selected});
++        fs::write(manual.join(".cosyee-source.json"), meta.to_string()).unwrap();
++        fs::write(manual.join("pack.cjs"), "const p=process.env.COSYEE_BUNDLE_OUT,f=require('fs');f.mkdirSync(p,{recursive:true});f.writeFileSync(p+'/server.mjs','archive');").unwrap();
++        source::pack_staged(&manual_cfg.source, Some(selected.clone()), &|_| {}).unwrap();
++        manual_config("different-target");
++        request_restart_staged(false).unwrap();
++        assert_eq!(wait().state, "failed");
++        untouched("archive");
++        manual_config("test/selected");
++        request_restart_staged(false).unwrap();
++        done_job();
++        assert_eq!(fs::read_to_string(root.join("receipt")).unwrap(), "archive");
++        source::verify_active(&manual_cfg.source).unwrap();
++        println!("git staged launcher={ff}, archive proof={selected} OK");
++        println!("ff={ff} ahead={ahead} dirty/tamper/staged/drift/ahead/diverged/manual OK");
++        fs::write(root.join("passed"), "ok").unwrap();
++    }
++
+     #[test]
+     fn parse_standard_http11_json() {
+         let raw = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+diff --git a/client/src-tauri/src/source.rs b/client/src-tauri/src/source.rs
+index 0bdad3a..cea9db5 100644
+--- a/client/src-tauri/src/source.rs
++++ b/client/src-tauri/src/source.rs
+@@ -264,6 +264,13 @@ pub fn credential_helper(gh: &Path) -> String {
+ 
+ /// 需要联网的 git 命令：gh 已登录时只用 gh 的凭据，否则沿用 git 自己的凭据设置
+ fn git_net(dir: Option<&Path>) -> Command {
++    #[cfg(test)]
++    if crate::local::in_boot_fixture() {
++        // Local fixture only; never consult gh, the keychain or network transports.
++        let mut cmd = git_base(dir);
++        cmd.env("GIT_ALLOW_PROTOCOL", "file");
++        return cmd;
++    }
+     let mut c = exe_command("git");
+     c.env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never");
+     c.args(["-c", "core.fsmonitor=false"]);
+@@ -800,6 +807,11 @@ pub fn check(cfg: &SourceConfig) -> Result<Remote, String> {
+         }
+         let current = git_head(dir).map(|h| h.short);
+         let target = fetch(dir, &cfg.branch)?;
++        #[cfg(test)]
++        if crate::local::in_boot_fixture() && cfg.branch == "main" {
++            git_query(dir, &["fetch", "origin", "test/selected"]).unwrap();
++            assert_ne!(git_query(dir, &["rev-parse", "FETCH_HEAD"]).unwrap(), target);
++        }
+         let behind = behind_count(dir, &target)?;
+         let other_branch =
+             git_query(dir, &["symbolic-ref", "--short", "-q", "HEAD"]).as_deref() != Some(cfg.branch.as_str());
+@@ -854,6 +866,21 @@ fn update_git(dir: &Path, branch: &str, log: Log) -> Result<String, String> {
+     }
+     log(format!("> git fetch origin {branch}"));
+     let target = fetch(dir, branch)?;
++    #[cfg(test)]
++    if crate::local::in_boot_fixture() && branch == "test/selected" {
++        // Deterministic interleaving: a stale check finishes after fetch, before checkout.
++        let mut stale = config::load().source;
++        stale.branch = "main".into();
++        let result = check(&stale).unwrap();
++        assert_eq!(result.subject.as_deref(), Some("default"));
++        assert_eq!(result.behind, Some(0));
++        git_query(dir, &["fetch", "origin", "main"]).unwrap();
++        let overwritten = git_query(dir, &["rev-parse", "FETCH_HEAD"]).unwrap();
++        assert_ne!(overwritten, target);
++        assert!(overwritten.starts_with(&result.latest.unwrap()));
++        assert_eq!(git_query(dir, &["for-each-ref", "refs/cosyee/fetch/"]).unwrap(), "");
++        println!("interleaved: pinned={target} FETCH_HEAD={overwritten}");
++    }
+     if is_dirty(dir)? {
+         return Err(DIRTY.into());
+     }

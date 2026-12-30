@@ -1,0 +1,13 @@
+Full replacement, do not stack on v1-v5. Run node check.cjs (Node 24).
+b6-entry 0e4b3b90: 01-notes.patch -> 02-fork.patch
+Step-1 hub 80bfb4c0 + step1-b6-into-hub-v6/step1-from-hub.patch (or v5 or v4 independently): step1/01-notes.patch -> step1/02-fork.patch
+Checker only: Step-1 excludes server/src/notes/prompts.ts and copies the B6 target blob verbatim for compilation.
+SHA-256
+1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v6/step1-from-hub.patch
+953aa70927163e11e13d9fcc461f7c899f9cb96b19364feaeeb6a4cfe8a79a6b  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v5/step1-from-hub.patch
+0e2d73efb9bed721894b25a77ce545de7350a615441449e0c7f9a2145997f0d2  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v4/step1-from-hub.patch
+8b7a2f8dfc9b35bb8834f18e0e1fa30afcc7254b22d20339a78bd0f75b6e1685  01-notes.patch
+5482cbaa87542c9c548d5ff18d38f387ae6473530a6dbbcc73e7dbad8d4719d8  02-fork.patch
+374e0e17a3d23c56d4a0d6dfc3aaec3615171a1bd595cad3544be22d37b4a0ad  step1/01-notes.patch
+25caf47036427b39d69dfbd5017bd55fe7ef0077996907a89dcab5efe7497039  step1/02-fork.patch
+25e59bfa40c77fcc61dcee883fecfa8d1ab811fde82c6d8acb756af77b02244a  check.cjs

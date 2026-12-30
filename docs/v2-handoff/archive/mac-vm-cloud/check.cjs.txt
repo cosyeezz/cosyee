@@ -1,0 +1,14 @@
+const fs=require('node:fs'),assert=require('node:assert/strict');
+const deps='F:/Cosyee-engine-next/node_modules',ts=require(deps+'/typescript'),yaml=require(deps+'/yaml');
+const base='F:/cosyee-arch-wt/cosyee-hub-v2',tmp='F:/cosyee-arch-tmp/cosyee-mac-transport',dir=tmp+'/server/src/vm/';
+const opts=ts.convertCompilerOptionsFromJson(JSON.parse(fs.readFileSync(base+'/tsconfig.base.json')).compilerOptions,base).options;
+Object.assign(opts,{types:['node'],typeRoots:[deps+'/@types'],paths:{'vitest':[deps+'/vitest/dist/index.d.ts']}});
+const program=ts.createProgram([dir+'macCloud.ts',dir+'macCloud.test.ts'],opts);
+const errors=ts.getPreEmitDiagnostics(program);console.log('compiler',errors.length);for(const e of errors.slice(0,12))console.log(e.file?.fileName,e.file?.getLineAndCharacterOfPosition(e.start).line+1,ts.flattenDiagnosticMessageText(e.messageText,' '));if(errors.length)process.exitCode=1;
+const tests=[],mocks={},real=process; let after;
+const vi={hoisted:fn=>fn(),mock:(k,fn)=>mocks[k]=fn(),stubGlobal:(k,v)=>global[k]=v,unstubAllGlobals:()=>global.process=real};
+const vitest={vi,it:(n,fn)=>tests.push([n,fn]),afterEach:fn=>after=fn};
+function load(p){let src=fs.readFileSync(p,'utf8');if(p.endsWith('.test.ts'))src=src.replace(/import .*macCloud.ts';/,'').replace('const dir =',"const {prepareMacCloud}=require('./macCloud.ts');const dir =");const js=ts.transpileModule(src,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,esModuleInterop:true}}).outputText;const exp={};new Function('exports','require',js)(exp,k=>k==='vitest'?vitest:k==='./macCloud.ts'?load(dir+'macCloud.ts'):mocks[k]??require(k));return exp}
+load(dir+'macCloud.test.ts');(async()=>{for(const [n,fn] of tests){try{await fn();console.log('ok',n)}finally{after()}}
+const patch=fs.readFileSync('F:/cosyee-arch-work/tools/mac-vm-transport-v2/mac-vm-transport-v2.patch','utf8');const source=patch.split('+++ b/server/src/vm/macGuest.py\n')[1].split('diff --git')[0].split('\n').slice(1,-1).map(s=>s.substring(1)).join('\n')+'\n';assert(source.includes('socket.AF_VSOCK'));
+const writes=new Map();mocks['node:fs/promises'].writeFile=async(p,s)=>writes.set(p,s);mocks['node:fs/promises'].rename=async(p,d)=>writes.set(d,writes.get(p));vi.stubGlobal('process',Object.assign(Object.create(process),{getuid:()=>501}));try{const mod=load(dir+'macCloud.ts');const plan=await mod.prepareMacCloud('/private/cloud','vm-1',7001,source);const cfg=yaml.parse(writes.get(plan.userData));assert.equal(yaml.parse(writes.get(plan.metaData))['instance-id'],'vm-1');assert.equal(Buffer.from(cfg.write_files[0].content,'base64').toString(),source);assert.equal(cfg.write_files[0].permissions,'0600');console.log('YAML and V2 source roundtrip OK',source.length);fs.writeFileSync(tmp+'/preflight.sh',Buffer.from(cfg.write_files[1].content,'base64'));}finally{vi.unstubAllGlobals()}})();

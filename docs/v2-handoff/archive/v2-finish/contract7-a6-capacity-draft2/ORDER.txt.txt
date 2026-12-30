@@ -1,0 +1,15 @@
+#71 A6 draft2：仅发送端本地生命周期候选，未接线、未启用、非产品签署。
+按顺序：相邻 contract7-a6-capacity-draft1/01-a6-fork-capacity.patch → 本包 02-a6-local-sender.patch。
+仅追加 server/src/engine/adapters/pi/forkCapacity.ts 私有定义，不新增导出。未改 draft1、普通 fork、压缩、driver、extension、A3/A5、#19 或文档。
+SHA-256 (LF)
+draft1/01-a6-fork-capacity.patch a7a0eca4c0f420c48095a90060ff8f29005f677668925f4eaea53e9ae6b9d5c5
+02-a6-local-sender.patch acf312ec674ec2b5c9752485714cb40337921df3b58bb1ad12f2486be182ddbe
+combined forkCapacity.ts afe0607e37d56a8551673f05e6d7294cb59bbbe43c8d3042e50c993689c8452d
+check.cjs 5f38298284053eddda47277098a0fb416e9c9586cf1562787620efb42311355a
+Node 24: node F:/cosyee-arch-work/tools/v2-finish/contract7-a6-capacity-draft2/check.cjs
+检查签署输入、增量单 hunk 上下文、行数、导出面；仅内存注入私有入口，27 组离线反例。未用 Git、依赖、全根编译、真实 Pi 或服务。
+
+信任边界：发送端每个槽持续持有一个 owner；RPC 重建必须 replaceRpc，物理点/模型变化、压缩开始等必须同步 invalidate 或 close，确认新点后才 enter。取消及释放撤销对应租约，不中止外部异步准备。准备或启动抛错原样传播，不重试。start 必须在当前栈直接启动，不可另排队、再包装或再次认证。
+readNow 必须在实际同步采样现场提供新实测记录，不允许来源缓存、异步回填或复制旧值。内部保留原点身份和标量快照，同 owner 的同一记录对象由 WeakSet 防重贴；不可识别不可信采集方复制后谎报为新实测的数值。无上游可信采样和生命周期通知不得启用。所有 Symbol 只留本地。
+A3 十修来源与 A5 二修 open/租约均不能证明实际隔离句柄；Pi 七修 04-final-step1.patch:102–118 认证后才 streamSimple。未证明这些物理绑定，不能用本地反例替代真实验证。
+待接线后同步 docs/hello/engine/pi.md 与 index.md：发送端同点采样、租约撤销、异步认证后最终正文复检、unknown 不发与 exceeded 区分、一次性本地启动。当前不声明产品已具备。

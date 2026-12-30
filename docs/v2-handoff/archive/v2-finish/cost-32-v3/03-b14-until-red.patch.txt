@@ -1,0 +1,58 @@
+diff --git b/server/src/session/transcripts.test.ts a/server/src/session/transcripts.test.ts
+index ae0b0e0..e7a601e 100644
+--- b/server/src/session/transcripts.test.ts
++++ a/server/src/session/transcripts.test.ts
+@@ -852,6 +852,53 @@ describe('分段原生费用：会话查询入口', () => {
+     return { child, root, ancestor, agent, query };
+   }
+ 
++  it('近祖先截止后或缺时间不遮蔽远祖先；等于截止有效，身份不符不认领', async () => {
++    const local = path.join(tmp, 'projects', encodeCwd(CWD));
++    const remote = path.join(tmp, 'projects', 'until-other-project');
++    const child = 'until-child', near = 'until-near', far = 'until-far';
++    const line = (sessionId: string, id: string, input: number, at?: number) => JSON.stringify({
++      sessionId, type: 'assistant', timestamp: at === undefined ? undefined : new Date(at).toISOString(),
++      message: { role: 'assistant', id, model: 'claude-haiku-4-5', content: [], usage: { input_tokens: input, output_tokens: 0 } },
++    }) + '\n';
++    function make(sessionId: string, native: string, dir: string, owner = native) {
++      fs.mkdirSync(path.join(dir, native, 'subagents'), { recursive: true });
++      fs.writeFileSync(path.join(dir, `${native}.jsonl`), line(owner, native, sessionId === child ? 7 : 999, cutoff - 1));
++      return { sessionId, native, seq: 0, engine: 'claude' as const, firstTurn: null, requestId: native };
++    }
++    const directory = new Map<string, import('./segmentSources.js').Segment[]>([
++      [child, [make(child, 'until-live', local)]],
++      [near, [make(near, 'until-middle', local), { ...make(near, 'until-invalid', local, 'wrong-owner'), seq: 1, firstTurn: 't1' }]],
++      [far, [make(far, 'until-origin', remote)]],
++    ]);
++    function put(native: string, id: string, input: number, at?: number) {
++      const sub = path.join(native === 'until-origin' ? remote : local, native, 'subagents', `agent-${id}`);
++      fs.writeFileSync(`${sub}.meta.json`, JSON.stringify({ toolUseId: native }));
++      fs.writeFileSync(`${sub}.jsonl`, line(native, id, input, at) + line(native, id, 999, cutoff + 20));
++    }
++    for (const id of ['late', 'unknown', 'equal', 'wrong', 'own']) put('until-origin', id, 11, cutoff - 10);
++    put('until-middle', 'late', 99, cutoff + 1);
++    put('until-middle', 'unknown', 99);
++    put('until-middle', 'equal', 13, cutoff);
++    put('until-invalid', 'wrong', 99, cutoff - 1);
++    put('until-origin', 'outside', 99, cutoff - 9);
++    put('until-middle', 'own', 99, cutoff);
++    fs.writeFileSync(path.join(local, 'until-live', 'subagents', 'agent-own.jsonl'), line('until-live', 'own', 17));
++    const query = testSessions(dots, {
++      segmentDirectory: id => directory.get(id) ?? [],
++      segmentPrices: () => BUILTIN_PRICES, segmentUsageData: () => ({ turns: [], runtime: [] }),
++      forkOf: id => id === child ? { src: near, at: cutoff, until: cutoff }
++        : id === near ? { src: far, at: cutoff, until: cutoff - 10 } : undefined,
++    });
++    const usage = await query.usage(child, CWD);
++    expect(usage.main.total.input).toBe(7);
++    expect.soft(usage.subs.total.input).toBe(63);
++    const costs = await query.subagentCosts(child, CWD, BUILTIN_PRICES);
++    expect(costs.map(c => [c.agentId, c.toolUseId, c.requests, c.points?.[0]?.input]).sort()).toEqual([
++      ['equal', 'until-middle', 1, 13], ['late', 'until-origin', 1, 11], ['own', null, 1, 17],
++      ['unknown', 'until-origin', 1, 11], ['wrong', 'until-origin', 1, 11],
++    ]);
++  });
++
+   it('主段实际计价旧 $2、当前 $1；子代理明细跨段合计 $3', async () => {
+     const { child, query, agent } = fixture('prices');
+     agent('prices-old', 'old', 2_000_000);

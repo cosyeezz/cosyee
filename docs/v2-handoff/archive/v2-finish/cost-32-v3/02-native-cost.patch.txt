@@ -1,0 +1,114 @@
+diff --git b/docs/hello/delegate/send-display.md a/docs/hello/delegate/send-display.md
+index b7878fa..0d55d95 100644
+--- b/docs/hello/delegate/send-display.md
++++ a/docs/hello/delegate/send-display.md
+@@ -19,6 +19,8 @@ paths:
+ 
+ ## 概要
+ 
++- 原生子代理的汇总和明细共用 `nativeCostTargets`。按宿主号查段目录，核对原生文件身份后按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。来源截止不扩展到原生主请求归属。
++
+ - `updates.ts` 的 `RunUpdates` 处理进度、工具监控、文字截取、路线去重和提示存档。最后一个工具到终态时只执行一项：排空取消优先，其次压缩打断，最后追加打断。
+ 
+ delegate_send 追加的消息（steer 插话 / queue 排队 / 已结束续接）在子代理浮层以用户气泡开新轮显示，实时与刷新后一致。
+diff --git b/server/src/session/index.ts a/server/src/session/index.ts
+index 8e32b1a..73b0dd6 100644
+--- b/server/src/session/index.ts
++++ a/server/src/session/index.ts
+@@ -1,5 +1,6 @@
+ // 会话查询只拼装读取结果。文件定位、扫描和缓存由转录层负责。
+ import fs from 'node:fs';
++import type { LocatedSession } from './types.js';
+ import type { Pins } from '../pins.js';
+ import type { Trash } from '../trash.js';
+ import { SessionActivityService, type SessionActivityDeps } from '../activity.js';
+@@ -391,6 +392,41 @@ class SessionReader {
+     return this.deps.transcripts.nativeSubagent(loc, chain, toolUseId);
+   }
+ 
++  /** 宿主号只用于查目录；从当前段向旧段、再向来源查找，先认领的代理优先。 */
++  private async nativeCostTargets(id: string, cwd: string, chain: ReadonlyMap<string, number | undefined>,
++      own: ReturnType<typeof segmentSources>, legacy?: LocatedSession) {
++    const { transcripts, forkHead } = this.deps;
++    const targets = new Map<string, Awaited<ReturnType<Transcripts['collectNativeSubagents']>>[number]>();
++    const seen = new Set<string>();
++    const collect = async (loc: LocatedSession, native: string, until?: number) => {
++      const agents = await transcripts.collectNativeSubagents(loc, new Map([[native, until]]));
++      for (const agent of agents) if (!targets.has(agent.agentId)) targets.set(agent.agentId, agent);
++    };
++    for (const [sid, until] of chain) {
++      let sources = sid === id ? own : this.sources(sid, cwd);
++      if (!sources.length) {
++        const head = forkHead?.(sid);
++        if (!head) {
++          // 旧会话没有分段和绑定信息，仍沿用同项目目录。
++          const loc = legacy ?? await transcripts.locateSegment('native', sid, cwd);
++          if (loc && isSafeId(sid)) await collect(loc, sid, until);
++          continue;
++        }
++        sources = this.sources(sid, cwd, [head]);
++      }
++      for (let i = sources.length - 1; i >= 0; i--) {
++        const source = sources[i]!;
++        if (source.root !== 'native' || !source.id) continue;
++        const loc = await source.locate();
++        if (loc.status !== 'located' || seen.has(loc.key)) continue;
++        if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
++        seen.add(loc.key);
++        await collect({ file: loc.file, dir: path.dirname(loc.file) }, source.id, until);
++      }
++    }
++    return [...targets.values()];
++  }
++
+   /** 收集分支链上所有委派子代理的逐次用量记录（按 toolUseId 去重，当前会话优先） */
+   private async collectDelegateUsages(chain: ReadonlyMap<string, number | undefined>): Promise<DelegateUsageRecord[]> {
+     if (!this.deps.delegateUsages) return [];
+@@ -432,17 +468,10 @@ class SessionReader {
+       const chain = this.forkChain(id);
+       const { main, subs } = await segmentUsage(sources, async () => {
+         const nativeSubs: CachePoint[] = [];
+-        const seen = new Set<string>();
+-        for (const source of sources) {
+-          if (source.root !== 'native' || !source.id) continue;
+-          const loc = await source.locate();
+-          if (loc.status !== 'located' || seen.has(loc.key)) continue;
+-          if (!(await segmentDiagnostics(loc.file, source.segment)).identityMatches) continue;
+-          seen.add(loc.key);
+-          const agents = await transcripts.collectNativeSubagents({ file: loc.file, dir: path.dirname(loc.file) }, new Map([[source.id, undefined]]));
+-          const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId }) => readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`)));
+-          for (const list of lists) for (const point of list) nativeSubs.push(point);
+-        }
++        const agents = await this.nativeCostTargets(id, cwd, chain, sources);
++        const lists = await mapLimit(agents, CONCURRENCY, ({ subDir, agentId, until }) =>
++          readJsonlPoints(path.join(subDir, `agent-${agentId}.jsonl`), { until }));
++        for (const list of lists) for (const point of list) nativeSubs.push(point);
+         return { ...segmentUsageData(id), nativeSubs, delegates: await this.collectDelegateUsages(chain), translations: this.collectTranslateUsage(chain) };
+       }, {
+         aggregatePoints, prices: () => table, pricePoints: (points, prices) => transcripts.pricePoints(points, prices),
+@@ -456,7 +485,7 @@ class SessionReader {
+ 
+     const [main, nativeTargets, delegateRecs] = await Promise.all([
+       this.deps.transcripts.mainUsage(loc.file, () => this.deps.engineUsage?.(id)),
+-      this.deps.transcripts.collectNativeSubagents(loc, chain),
++      this.nativeCostTargets(id, cwd, chain, sources, loc),
+       this.collectDelegateUsages(chain),
+     ]);
+     const nativePointLists = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId, until }) =>
+@@ -476,12 +505,13 @@ class SessionReader {
+ 
+   /** 每个子代理的花费：原生 agent-<id>.jsonl + 委派记录 cosyee_usage，均按 forkChain 查找并按价格表计价 */
+   async subagentCosts(id: string, cwd: string, table: PriceTable): Promise<SubagentCost[]> {
+-    const loc = await this.locate(id, cwd);
+-    if (!loc) throw new HttpError(404, '会话不存在');
++    const sources = this.sources(id, cwd);
++    const loc = sources.length ? undefined : await this.locate(id, cwd);
++    if (loc === null) throw new HttpError(404, '会话不存在');
+     const chain = this.forkChain(id);
+ 
+     // 1) 原生子代理（subagents/agent-<id>.jsonl），沿分支链去重（当前会话优先）
+-    const nativeTargets = await this.deps.transcripts.collectNativeSubagents(loc, chain);
++    const nativeTargets = await this.nativeCostTargets(id, cwd, chain, sources, loc);
+     const nativeCosts = await mapLimit(nativeTargets, CONCURRENCY, async ({ subDir, agentId, until }) => {
+       let meta: Json = {};
+       try {

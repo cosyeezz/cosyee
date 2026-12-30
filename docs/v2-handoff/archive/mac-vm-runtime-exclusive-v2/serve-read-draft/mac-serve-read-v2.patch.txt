@@ -1,0 +1,290 @@
+--- a/server/src/vm/readonly.ts
++++ b/server/src/vm/readonly.ts
+@@ -144,23 +144,50 @@
+ 
+ export function serveRead(link: Link, projects: Map<string, IsolatedProject>) {
+   const pending = new Set<AbortController>();
++  let closed = false;
++  let failure: { cause: unknown } | undefined;
++  const failed = (cause: unknown) => { failure ??= { cause }; };
++  let finish!: () => void;
++  const drained = new Promise<void>((resolve, reject) => {
++    finish = () => { if (failure) reject(failure.cause); else resolve(); };
++  });
++  // Legacy disposers ignore the result. Awaiting the original promise still reports failure.
++  void drained.catch(() => {});
+   const off = link.onStream('vm.read', (stream, meta) => {
+-    if (pending.size >= 4) { stream.destroy(); return; }
+-    stream.resume();
++    if (closed || pending.size >= 4) { stream.destroy(); return; }
+     const abort = new AbortController();
++    // Register before resume/acquire: either can synchronously re-enter close.
+     pending.add(abort);
+-    stream.on('error', () => abort.abort());
+-    stream.once('close', () => abort.abort());
+     const timer = setTimeout(() => abort.abort(), 30_000);
+-    void dispatch(stream, meta, projects, abort.signal).catch(() => stream.destroy()).finally(() => {
+-      clearTimeout(timer);
+-      pending.delete(abort);
+-    });
++    const run = async () => {
++      try {
++        stream.on('error', () => abort.abort());
++        stream.once('close', () => abort.abort());
++        stream.resume();
++        await dispatch(stream, meta, projects, abort.signal, failed);
++      } catch {
++        stream.destroy();
++      } finally {
++        clearTimeout(timer);
++        pending.delete(abort);
++        if (closed && !pending.size) finish();
++      }
++    };
++    void run().catch(() => {});
+   });
+-  return () => { off(); pending.forEach(c => c.abort()); };
++  return (): Promise<void> => {
++    if (!closed) {
++      closed = true;
++      try { off(); } catch (err) { failed(err); }
++      for (const controller of pending) controller.abort();
++      if (!pending.size) finish();
++    }
++    return drained;
++  };
+ }
+ 
+-async function dispatch(stream: Duplex, meta: unknown, projects: Map<string, IsolatedProject>, signal: AbortSignal) {
++async function dispatch(stream: Duplex, meta: unknown, projects: Map<string, IsolatedProject>, signal: AbortSignal,
++  releaseFailed: (cause: unknown) => void) {
+   let started = false;
+   const frame = (kind: number, value: number) => {
+     const header = Buffer.alloc(5);
+@@ -172,8 +199,10 @@
+     const { command, cwd } = readCommand(meta);
+     const project = projects.get(cwd);
+     requireSafe(project);
++    signal.throwIfAborted();
+     const view = await project.acquire(signal);
+     try {
++      signal.throwIfAborted();
+       await checkView(view.root, command.tool === 'git');
+       signal.throwIfAborted();
+       const code = await view.run(command, signal, async (fd, data) => {
+@@ -186,7 +215,10 @@
+       });
+       requireSafe(Number.isInteger(code) && code >= 0 && code <= 255);
+       stream.end(frame(3, code));
+-    } finally { await view.release(); }
++    } finally {
++      // Request failure/cancellation is recoverable; a lost view release is not.
++      try { await view.release(); } catch (err) { releaseFailed(err); throw err; }
++    }
+   } catch {
+     if (!stream.destroyed && !stream.writableEnded) stream.end(started ? frame(3, 125) : frame(0, 0));
+   }
+--- a/server/src/vm/sandbox.ts
++++ b/server/src/vm/sandbox.ts
+@@ -350,6 +350,7 @@
+     const { stdin, stdout, stderr } = proc.child;
+     stderr?.resume();
+     const projects = new Map<string, IsolatedProject>();
++    let closeReads: ReturnType<typeof serveRead> | undefined;
+     const cleanup: (() => void)[] = [];
+     let link: Link | undefined;
+     let grantSkillPort: SandboxHandle['grantSkillPort'];
+@@ -361,13 +362,23 @@
+       if (mac) {
+         // Publish the same cleanup outcome to pending opens, live handles and every drain.
+         // Stop first to unblock link calls; a mount must never await its own queue tail.
++        let reads: Promise<void> | undefined;
++        const drainReads = async () => closeReads?.();
+         const finish = Promise.resolve().then(async () => {
+-          cleanup.forEach(fn => fn());
+-          link?.close();
+-          stdin?.end();
+-          const stopped = Promise.resolve().then(() => proc.stop({ graceMs: 300 }));
+-          const detached = tail.then(() => Promise.all([...projects.values()].map(view => view.close())));
+-          await Promise.all([stopped, detached]);
++          // Registration may finish during reentrant close. Keep the project
++          // pinned until both the mount queue and all reads settle.
++          const results = await Promise.allSettled([
++            reads ?? drainReads(),
++            ...cleanup.map(async fn => fn()),
++            (async () => link?.close())(),
++            (async () => { stdin?.end(); })(),
++            (async () => proc.stop({ graceMs: 300 }))(),
++            tail,
++          ]);
++          const detached = await Promise.allSettled([...projects.values()].map(async view => view.close()));
++          for (const result of [...results, ...detached]) {
++            if (result.status === 'rejected') throw result.reason;
++          }
+         });
+         mac.start();
+         closing = mac.closing = Promise.race([finish, mac.failed]).then(() => {
+@@ -377,6 +388,8 @@
+           // Leave forget/clean to the outer rejection handler in that case.
+           if (bootReleased) forget();
+         }, err => { throw mac.fail(err); });
++        // Publish closing before abort listeners can re-enter close().
++        if (closeReads) reads = drainReads();
+         return closing;
+       }
+       return closing = Promise.resolve().then(async () => {
+@@ -413,7 +426,9 @@
+           link = o.connect(bridges.nextBridge);
+           const bridge = loopback(link, ports, spec.skillPort);
+           grantSkillPort = bridge.grant;
+-          cleanup.push(bridge, serveRead(link, projects));
++          cleanup.push(bridge);
++          closeReads = serveRead(link, projects);
++          if (!mac) cleanup.push(closeReads);
+           cleanup.push(link.on('vm.ready', () => { clearTimeout(timer); ok(); }));
+           cleanup.push(link.onState(state => {
+             if (state === 'closed') { fail(unavailable()); void close().catch(() => {}); }
+--- a/server/src/vm/macSandbox.test.ts
++++ b/server/src/vm/macSandbox.test.ts
+@@ -9,7 +9,7 @@
+ vi.mock('./engineHost.ts', () => ({ locateEngineHost: () => '/host' }));
+ vi.mock('./install.ts', () => ({ deployHost: async () => '/host' }));
+ vi.mock('./cliManager.js', () => ({ CliManager: class { async open() { return {}; } } }));
+-vi.mock('./readonly.ts', () => ({ serveRead: () => () => {} }));
++type ReadHandler = (stream: PassThrough, meta: unknown) => void;
+ 
+ function plan(revision: string): MacMountPlan {
+   return { revision, shares: [], mounts: ['a', 'b'].map(key => ({
+@@ -27,6 +27,7 @@
+   const spawned = new Promise<void>(resolve => { started = resolve; });
+   let stops = 0;
+   const links: { closed: boolean }[] = [];
++  let read: ReadHandler | undefined;
+   const host = createSandboxHost({
+     macMounts: () => running, report() {},
+     macGeneration: () => generation,
+@@ -52,7 +53,10 @@
+       },
+     },
+     connect() {
+-      const link = { async call() {}, closed: false, close() { this.closed = true; }, onStream: () => () => {},
++      const link = { async call() {}, closed: false, close() { this.closed = true; }, onStream(name: string, cb: ReadHandler) {
++          if (name === 'vm.read') read = cb;
++          return () => { if (read === cb) read = undefined; };
++        },
+         onState: () => () => {}, on(event: string, cb: () => void) {
+           if (event === 'vm.ready') queueMicrotask(cb);
+           return () => {};
+@@ -61,7 +65,7 @@
+       return link;
+     },
+   } as unknown as SandboxOptions);
+-  return { host, links, spawned, notifications, nextGeneration() { generation++; }, spawns: () => spawns,
++  return { host, links, spawned, notifications, read: () => read, nextGeneration() { generation++; }, spawns: () => spawns,
+     stops: () => stops, change() { running = plan('new'); }, open: (key: string) => host.open({
+     key, namespaceId: 'test', type: 'claude', site: { home: '/storage', env: {}, mounts: [] },
+   }) };
+@@ -322,6 +326,73 @@
+       assert.equal(f.boots(), 2);
+       await f.runtime.stop();
+     }
++  });
++}
++
++for (const fail of [false, true]) {
++  it(`drains a cancelled vm.read before closing the project (release failure: ${fail})`, async () => {
++    function gate() {
++      let open!: () => void;
++      const wait = new Promise<void>(resolve => { open = resolve; });
++      return { open, wait };
++    }
++    const entered = gate(), acquired = gate(), releasing = gate(), released = gate();
++    const events: string[] = [];
++    const f = await coordinated(async () => ({
++      async acquire(signal) {
++        entered.open();
++        await acquired.wait;
++        events.push(signal.aborted ? 'cancelled' : 'active');
++        return { root: '/mock', async run() { events.push('ran'); return 0; }, async release() {
++          releasing.open();
++          await released.wait;
++          events.push('release');
++          if (fail) throw new Error('late view release failed');
++        } };
++      },
++      async close() { events.push('close'); },
++    }));
++    const h = await f.open('a');
++    await h.mount([project]);
++    const stream = new PassThrough();
++    const dispatch = f.read();
++    assert.ok(dispatch);
++    dispatch(stream, { tool: 'rg', args: ['abc'], cwd: project.guest });
++    await entered.wait;
++    f.lease.release();
++    let settled = 0;
++    const closing = Promise.allSettled([h.close(), h.close(), f.host.drainMacMounts(plan('new'))]
++      .map(p => p.finally(() => { settled++; })));
++    async function blocked() {
++      await new Promise<void>(resolve => setImmediate(resolve));
++      assert.equal(settled, 0);
++      assert.equal(f.read(), undefined);
++      assert.ok(!events.includes('close'));
++      await assert.rejects(f.runtime.stop(), { code: 'CONFLICT' });
++      await assert.rejects(f.runtime.acquire(plan('new')), { code: 'CONFLICT' });
++    }
++    try {
++      await blocked();
++      acquired.open();
++      await releasing.wait;
++      await blocked();
++    } finally {
++      acquired.open();
++      released.open();
++      stream.destroy();
++    }
++    assert.ok((await closing).every(r => r.status === (fail ? 'rejected' : 'fulfilled')));
++    assert.deepEqual(events, ['cancelled', 'release', 'close']);
++    if (fail) {
++      await assert.rejects(f.runtime.stop(), /宿主授权/);
++      await assert.rejects(f.runtime.acquire(plan('new')), /宿主授权/);
++      assert.equal(f.boots(), 1);
++    } else {
++      await f.runtime.stop();
++      (await f.runtime.acquire(plan('new'))).release();
++      assert.equal(f.boots(), 2);
++      await f.runtime.stop();
++    }
+   });
+ }
+ 
+--- a/docs/hello/engine/engine-v2.md
++++ b/docs/hello/engine/engine-v2.md
+@@ -42,6 +42,7 @@
+   - server/src/vm/vm.ts
+   - server/src/vm/macRuntime.ts
+   - server/src/vm/sandbox.ts
++  - server/src/vm/readonly.ts
+   - docs/engine-v2/contract-notes.md
+ ---
+ 
+@@ -82,6 +83,8 @@
+ 
+ ## Mac 沙箱授权与换代（底层接口，未启用生产入口）
+ 
++- `serveRead` 关闭时先注销 `vm.read` 并取消请求，再等待所有已登记请求退出。取消不能代替释放：迟到的 `acquire` 即使不再运行命令，也必须等待 `view.release()`。Mac 沙箱在读请求排空后才关闭项目；注销或释放失败按宿主清理不确定处理，不得先交盘再补报。
++
+ - 每个工作盘只建一个 `createMacRuntime`。先 `await runtime.acquire(plan, signal)`，再打开沙箱；`createSandboxHost` 的 `macMounts` 返回当前启动计划，`macGeneration`、`holdMacGeneration`、`onMacCleanupUncertain` 直接传同一 runtime 的同名函数。代际是每次启动新建的字符串，不是磁盘 ID 或授权 revision。缺失同步持有接口时 Mac 沙箱拒绝打开。
+ - 首次打开在 `vmUse.acquire` 之前同步持有本代，缓存命中不重复持有。外层租约 release 不能代替清理；先 `await sandbox.drainMacMounts(next)`，其余未撤销句柄也需关闭，再释放租约、显式 stop 和重建。未结算时 stop 报 CONFLICT，不要另建协调器绕过。
+ - 清理等待进程停止、动态挂载队列和所有宿主授权关闭。撤销或关闭起 30 秒超时、宿主 isolate 抛错或授权回收失败时，先同步封锁本代再报告 cleanupUncertain。通知不承担持有职责。迟到成功、重复排空或 VM 退出都不能解锁；须独立确认宿主授权已回收和旧 VM 已退出，再重建协调器和沙箱。回归见 `macSandbox.test.ts`、`macRuntime.test.ts`。
+--- a/docs/hello/engine/index.md
++++ b/docs/hello/engine/index.md
+@@ -4,7 +4,7 @@
+ - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、扩展、WS 代理、分支与压缩 → pi.md
+ - Codex、shell 名、分支、回退、压缩重点、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
+ - 前端选引擎、主会话模型目录与强度、系统健康开关 `/api/features`、按账号选择位置、引擎目录与会话 PATCH、配置回滚、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md
+-- engine-v2 契约、主会话装配与订阅、Codex 与 DeepSeek 双位置登录、无会话清单的本机与主引擎限制、技能扫描隔离、Pi 双位置运行与旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与临时/正式账号共用的 forwardLogin 回传、attachBrowser、WSL2 资产与初始化、搜索基准与选择框手工脚本、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
++- engine-v2 契约、主会话装配与订阅、Codex 与 DeepSeek 双位置登录、无会话清单的本机与主引擎限制、技能扫描隔离、Pi 双位置运行与旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与临时/正式账号共用的 forwardLogin 回传、attachBrowser、WSL2 资产与初始化、Mac 沙箱 vm.read 排空与换代、搜索基准与选择框手工脚本、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
+ - Windows 私有命名管道 → private-pipe.md
+ - 网络出口、登录浏览器身份、Codex 虚拟机出口与授权回传、DeepSeek 登录端口 1455 与占用提示、directOnly、Namespace 绑定、拓扑预览与应用、只读降级与残留绑定、解绑排空、订阅节点、虚拟机停机确认（会话数未知）与空闲策略、后台沙箱 vmFetch、VmPolicyForm、kiro.rs 手动启停 → topology.md
+ - 虚拟机技能接口授权与回环、外部 MCP 可达性诊断、虚拟机命令行安装、DeepSeek dshGuest 与主会话沙箱资源、CodeBuddy 客体安装描述与多挂载隔离根、accountVmIO 统一后台 vmFetch 与 vmProbe、旧版更新与回退、MAIN_ENGINES.vm、supportsVm、Codex、CodeBuddy 与 Pi 跨位置委派、Pi 原生会话头、客体分支来源与隔离出口（开发副本） → vm-delegates.md

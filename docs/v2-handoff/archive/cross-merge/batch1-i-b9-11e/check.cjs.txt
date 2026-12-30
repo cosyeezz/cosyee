@@ -1,0 +1,133 @@
+'use strict';
+const f=require('node:fs'),a=require('node:assert/strict'),p=require('node:path'),cp=require('node:child_process');
+const out=__dirname+'/',root='F:/cosyee-arch-tmp/cosyee-b1i-',next='F:/Cosyee-engine-next/',wt='F:/cosyee-arch-wt/cosyee-',sources=[next,...['b11e','hub-v2','pi-ultra','b19'].map(n=>wt+n+'/')];
+const prompt='server/src/notes/prompts.ts',step=v=>out+'../step1-b6-into-hub-v'+v+'/step1-from-hub.patch',patch=out+'01-b9-11e-on-step1.patch';
+const sha=b=>require('node:crypto').hash('sha256',b),hash=x=>sha(f.readFileSync(x)),text=x=>f.readFileSync(x,'utf8');
+const server='server/src/server.ts',accounts='docs/hello/accounts/index.md',engine='docs/hello/engine/index.md',snap='shared/src/accountSnapshot.test.ts';
+function scan(dir){const m={};function walk(sub){for(const n of f.readdirSync(dir+sub)){
+ const k=sub+n;if(['.git','node_modules'].includes(n)||k==='plan-hold'||(dir===next&&/^(server|web|desktop|shared)\/dist$/.test(k)))continue;
+ const x=dir+k,s=f.lstatSync(x);if(s.isSymbolicLink())continue;if(s.isDirectory())walk(k+'/');else if(s.isFile())m[k]=k===prompt?[s.size,s.mtimeMs]:hash(x);
+}}walk('');return m}
+const before=sources.map(scan),[b,r,h,g,t]=before;
+const steps=[5,6].map(v=>hash(step(v)));
+const d=f.mkdtempSync(root),tmp=d+'/',scratch=tmp+'.git/';
+for(const k of Object.keys(process.env))if(/^GIT_/i.test(k))delete process.env[k];
+function git(...args){const res=cp.spawnSync('git',['-c','core.autocrlf=false','-c','core.quotePath=false',...args],{cwd:d,env:{...process.env,GIT_CONFIG_GLOBAL:'NUL',GIT_CONFIG_NOSYSTEM:'1'},maxBuffer:32<<20});
+ if(res.status!==0&&!(res.status===1&&args.includes('--no-index')))throw Error(args.join(' ')+String(res.stderr).slice(-1000));
+ if(args.includes('apply'))a.doesNotMatch(String(res.stderr),/offset|fuzz/i);return String(res.stdout)}
+const tree=()=>git('write-tree').trim();
+function apply(file){const opt=['apply','--verbose','--index','--whitespace=error'];git(...opt,'--check',file);git(...opt,file);console.log(p.basename(file),tree())}
+function cleanup(){a(d.startsWith(root)&&p.dirname(p.resolve(d))===p.resolve('F:/cosyee-arch-tmp'));let detached=0,left=0;
+ function walk(dir,remove){for(const n of f.readdirSync(dir)){const x=dir+'/'+n,s=f.lstatSync(x);if(s.isSymbolicLink()){if(remove){f.unlinkSync(x);detached++}else left++}else if(s.isDirectory())walk(x,remove)}}
+ walk(d,true);walk(d,false);a.equal(left,0);f.rmSync(d,{recursive:true,force:true});a(!f.existsSync(d));console.log(d,{detached,left,removed:true});a.deepEqual([5,6].map(v=>hash(step(v))),steps);
+ for(const [i,x] of sources.entries()){const after=scan(x);a.equal(sha(JSON.stringify(after)),sha(JSON.stringify(before[i])),x);console.log('stable',x,Object.keys(after).length)}
+}
+function init(){a.equal(hash(step(6)),'1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf');
+ for(const k in h){f.mkdirSync(p.dirname(tmp+k),{recursive:true});f.copyFileSync(sources[2]+k,tmp+k)}git('init','--template=','-q');git('add','-f','.');a.equal(tree(),'4067be40bbb023f4685492552cb745aa0951e139');a.equal(hash(step(5)),'953aa70927163e11e13d9fcc461f7c899f9cb96b19364feaeeb6a4cfe8a79a6b')}
+function extract(){const files=[],excluded=[];
+ for(const k of [...new Set([...Object.keys(b),...Object.keys(r)])].sort()){
+ if(k===prompt||b[k]===r[k])continue;
+ if(!r[k]||/^(docs\/(architecture|engine-v2)\/|docs\/hello\/(accounts\/quota|engine\/skills)\.md|server\/src\/(accounts\/agy(-status)?\.ts|agyAccounts.test.ts|engine\/adapters\/(agy\/|codex\/)|evolve\/)|shared\/src\/protocol.ts)/.test(k)){
+ excluded.push({path:k,working:b[k],right:r[k]??null,pi:g[k]??null,b19:t[k]??null,reason:!r[k]?'working-only':'dirty per initial status; not I'});continue}
+ let base=b[k]?text(next+k):'';
+ if(k===server){base=base.split('\n').filter((_,i)=>i!==101&&(i<811||i>813)).join('\n');a.equal(sha(base),g[k]);a.equal(g[k],t[k])}
+ if(k===accounts||k===engine){const i=k===accounts?2:12,lines=base.split('\n');lines[i]=text(sources[1]+k).split('\n')[i];a.equal(lines[i],text(sources[3]+k).split('\n')[i]);base=lines.join('\n')}
+ const B=b[k]?sha(base):null,L=f.existsSync(tmp+k)?hash(tmp+k):null,R=r[k];const classification=L===R?'already-in-left':L===B?'only-right':'three-way-merged';
+ files.push({path:k,classification,base:B,left:L,right:R,working:b[k]??null});
+ f.writeFileSync(scratch+'B',base);f.copyFileSync(sources[1]+k,scratch+'R');f.writeFileSync(scratch+'L',L?text(tmp+k):'');
+ const m=cp.spawnSync('git',['merge-file','-p','.git/L','.git/B','.git/R'],{cwd:d,encoding:'utf8'});a(m.status>=0&&m.status<20);
+ const l=text(scratch+'L'),right=text(scratch+'R');let i=0;
+ let result=m.stdout.replace(/^<<<<<<< .git\/L\n([^]*?)^=======\n([^]*?)^>>>>>>> .git\/R\n/gm,(_,x,y)=>resolve(k,++i,x,y));a.equal(i,m.status);
+ if(k===accounts)result=l.replace('换号绑定写入方、','换号绑定写入方、accountMissing 未绑定账号与单账号仅切换、').replace('引擎/草稿','引擎/目录摘要 accountMissing 与独立账号/草稿');
+ if(k===engine)result=result.replace(/^- (.* → local-dual.md)$/m,'- 适配器目录与身份准入、afterRun 轮后刷新、$1');
+ if(k===manager)result=result.replace('runner && hasAccountCatalog(runner.engine)) this.dual.refresh',"runner && engineTools(runner.engine).route === 'sdk') this.dual.refresh").replace("needsModels: (engine, account) => engine !== 'claude'",'needsModels: (engine, account) => separateAccount(engine)').replace("const newClaude = fresh && this.engineIdOf(id) === 'claude';",'const newClaude = fresh && hasAccountCatalog(this.engineIdOf(id));').replace("runner.engine === 'claude') this.dual.refresh", "engineTools(runner.engine).route === 'sdk') this.dual.refresh");
+ if(k===server)result=result.replace('kiroBalanceCollector.poll(id);','onKiroTurnEnd(id);').replaceAll('Partial<Record<EngineId, () => boolean>>','Partial<Record<DelegateBackendId, () => boolean>>');
+ if(k.endsWith('dsh-placement.test.ts'))result=result.replace('const { store, tmp, key } = fixture();','const { store, tmp, key } = await fixture();');
+ if(k.endsWith('/summaryAccounts.ts'))result=l.replace('import type { AccountBatch }',"import { separateAccount } from '../engine/adapters/declarations.js';\nimport type { AccountBatch }").replace('if (b.accountId || !isMainEngineId(b.engine)) return b.accountId ?? null;', 'if (!isMainEngineId(b.engine) || separateAccount(b.engine)) return b.accountId || null;\n      if (b.accountId) return b.accountId;');
+ if(k.endsWith('/store.test.ts'))result=result.replace('claude: { sessionAccountState },','claude: { activeId: () => sessionAccountState().id, sessionAccountState },');
+ a(!result.includes('<<<<<<<'));f.writeFileSync(tmp+k,result);
+ const hunks=(from,to)=>[...git('diff','--no-index','-U0','.git/'+from,'.git/'+to).matchAll(/^@@ (.*?) @@/gm)].map(x=>x[1]);
+ const row=files.at(-1);row.baseToRight=hunks('B','R');row.baseToLeft=hunks('B','L');
+ if([accounts,engine,snap].includes(k)){for(const [j,label] of [[3,'piUltra'],[4,'b19']]){f.copyFileSync(sources[j]+k,scratch+label);row[label]=hunks('B',label)}}
+ }
+ a.equal(excluded.length,66);a.equal(excluded.filter(x=>!x.right).length,30);
+ for(const x of excluded){if(!x.right)a(!h[x.path]&&!g[x.path]&&!t[x.path]);else if(x.right!==x.pi){a(['server/src/accounts/agy.ts','shared/src/protocol.ts'].includes(x.path));x.reason+='; working vs Right only local CSRF client / prompt-engineering builtin, respectively'}}
+ return {files,excluded}
+}
+const manager='server/src/claude/manager.ts',ex='server/src/architecture/exceptions.json',sw='server/src/session/coordinator/switchAccount.ts',st='server/src/session/summaryAccounts.test.ts';
+function resolve(k,i,x,y){if(k===manager){switch(i){case 1:return x.split('\n')[0]+'\n'+y.replace('hasAccountCatalog, ','').replace('handoffPrefKey, ','').replace('isUnfinishedDelegate, ','').replace('type HandoffProgress, ','');case 4:return x+'    if (!hasAccountCatalog(this.engineIdOf(id))) return msg.config;\n';case 6:return y.split('\n')[0]+'\n'+x.split('\n')[1]+'\n';case 9:return x.replace("row.account.type === 'claude'",'!isMainEngineId(row.account.type) || !separateAccount(row.account.type)').replace('row.account.type as EngineId','row.account.type')}}
+ if(k===server)return [null,y.replace('MAIN_ENGINES, hasAccountCatalog','MAIN_ENGINES'),y,x.slice(0,x.indexOf('      onProcessesIdle'))+y,y,x.replace("family !== 'claude'",'!hasAccountCatalog(family)'),x.replace("backend === 'claude'",'isMainEngineId(backend) && hasAccountCatalog(backend)')][i];return x}
+function adapt(){const update=(k,fn)=>{const old=text(tmp+k),v=fn(old);a.notEqual(old,v);f.writeFileSync(tmp+k,v)};
+ update(st,x=>x.replaceAll("accountId ?? 'default', true",'accountId, true'));
+ update(sw,x=>x.replace('import { ADAPTER_DECLARATIONS, storageFor }','import { separateAccount, storageFor }').replace(/export function separateAccount[^]*?\n}/,'export { separateAccount };').replace('const task = this.finishSwitchIntent(id, accountId);','const task = this.finishSwitchIntent(id, accountId, data);').replace('private finishSwitchIntent(id: string, account: string)', 'private finishSwitchIntent(id: string, account: string, recovered?: { from: string; target: string })').replace("const intent = store.intents('switch', id)[0];", "const intent = store.intents<{ from: string; target: string }>('switch', id)[0];").replace('if (this.p.shuttingDown || store.get(id)?.account.accountId', 'if (this.p.shuttingDown || (recovered && this.active.has(id)) || store.get(id)?.account.accountId').replace("if (store.intents('switch', id)[0]?.step === intent.step) store.finishIntent(id, 'switch');",`const current = store.intents<{ from: string; target: string }>('switch', id)[0];
+      const { from, target } = recovered ?? intent.data;
+      if (current?.step === intent.step && current.data.from === from && current.data.target === target) store.finishIntent(id, 'switch');`));
+}
+function mount(){for(const sub of ['node_modules','server/node_modules','web/node_modules']){
+ const src=next+sub,dst=tmp+sub;const link=(s,x)=>{f.mkdirSync(p.dirname(x),{recursive:true});f.symlinkSync(s,x,'junction')};
+ for(const n of f.readdirSync(src)){if(n.startsWith('.')||n==='@cosyee'||!f.lstatSync(src+'/'+n).isDirectory())continue;
+ for(const k of n.startsWith('@')?f.readdirSync(src+'/'+n).map(x=>n+'/'+x):[n])if(f.lstatSync(src+'/'+k).isDirectory())link(src+'/'+k,dst+'/'+k)}link(tmp+'shared',dst+'/@cosyee/shared');}}
+function strict(){const ts=require(tmp+'node_modules/typescript');let errors=0;
+ for(const name of ['server','web','desktop']){const dir=tmp+name,file=dir+'/tsconfig.json',cfg=ts.readConfigFile(file,ts.sys.readFile);a(!cfg.error);
+ const paths={'@cosyee/shared':['shared/src/index.ts'],'@cosyee/shared/sketch':['shared/src/sketch/index.ts']};
+ const c=ts.parseJsonConfigFileContent(cfg.config,ts.sys,dir,{strict:true,noEmit:true,baseUrl:d,paths},file),host=ts.createCompilerHost(c.options);host.getCurrentDirectory=()=>dir;
+ a(c.options.strict&&c.options.noEmit);for(const spec in paths)a.equal(ts.resolveModuleName(spec,dir+'/src/probe.ts',c.options,host).resolvedModule?.resolvedFileName,tmp+paths[spec][0]);
+ const pr=ts.createProgram(name==='server'?[...c.fileNames,tmp+snap]:c.fileNames,c.options,host),ds=[...c.errors,...ts.getPreEmitDiagnostics(pr)],files=pr.getSourceFiles().map(x=>x.fileName);
+ console.log(name,c.fileNames.length,'diagnostics',ds.length);errors+=ds.length;
+ if(name==='server'){a(c.fileNames.includes(tmp+prompt));a(c.fileNames.some(x=>x.includes('/engine-host/')))}
+ if(name==='web')for(const sub of ['design','server/src'])a(files.some(x=>x.startsWith(tmp+sub+'/')));
+ for(const e of ds.slice(0,40))console.log(e.file?.fileName.slice(tmp.length),e.file&&e.file.getLineAndCharacterOfPosition(e.start).line+1,e.code,e.file?.fileName.endsWith('prompts.ts')?'':ts.flattenDiagnosticMessageText(e.messageText,' ').slice(0,180));
+ }a.equal(errors,0)}
+function counts(build){const ts=require(tmp+'node_modules/typescript'),{scanR4InFile}=require(tmp+'server/src/architecture/scanner.ts');const json=JSON.parse(text(tmp+ex));
+ for(const k of [manager,server]){const hits=[],lists=[];scanR4InFile(ts.createSourceFile(k,text(tmp+k),ts.ScriptTarget.Latest,true),k,hits,lists);const row=json.R4.find(v=>v.file===k);console.log(k,row.count,hits.length,lists.length,hits.map(x=>x.line+':'+x.snippet).join(';'));if(build){a(hits.length<row.count);row.count=hits.length}else a.equal(row.count,hits.length)}
+ if(build)f.writeFileSync(tmp+ex,JSON.stringify(json,null,2)+'\n')}
+function build(){const left=tree(),data=extract();a.equal(data.files.length,19);adapt();counts(true);
+ git('add','-u');git('diff','--cached','--check',left);const delta=git('diff','--cached','--full-index',left);f.writeFileSync(patch,delta);console.log(tree(),git('diff','--cached','--stat',left));
+ const overlaps=[];for(const row of data.files){row.output=hash(tmp+row.path);row.leftToOutput=[...git('diff','--cached','-U0',left,'--',row.path).matchAll(/^@@ (.*?) @@/gm)].map(x=>x[1]);if(row.piUltra)overlaps.push(row)}
+ const extra=[sw,st].map(path=>({path,left:sha(git('show',left+':'+path)),output:hash(tmp+path)}));
+ const save=(k,v)=>f.writeFileSync(out+k,JSON.stringify(v,null,2)+'\n');save('manifest.json',{range:'72ffd4f5..1d2d6ecd..dca7776e',provenance:'Commit identifiers/order from ledger, not Git metadata. SHA-256 of ordinary files; null means absent. working=next. Base reconstructed from working: accounts index L3, engine index L13 restored using identical Right/Pi/B19 lines. server.ts removed working L102 and L812-814, byte match Pi and B19. 85 candidate differences: 19 I + 36 other dirty + 30 working-only. Exclude .git, node_modules, root plan-hold, next build dist, links. prompts.ts size/mtime only.',left,tree:tree(),patch:hash(patch),step6:hash(step(6)),step5:hash(step(5)),extra,...data});save('overlap-notes.json',{notation:'-baseStart,count +sideStart,count (1-based; omitted count = 1). piUltra/b19 relative to reconstructed base.',strategy:'Keep Left six reasons once (L12,L15-16); G and b19 already match Left. Accounts I L1-2 vs G/b19 L4,14; engine I L2,11 vs G/b19 L4,14. Preserve Left on all other lines. Merge by line, not whole file: standard 3-line patch contexts overlap. Apply I first; regenerate G contexts on that tree.',overlaps});
+}
+const hubTree='4067be40bbb023f4685492552cb745aa0951e139',v6Tree='4cc3a1feab3877df7464a62524e616a1793308ac';
+function checkApply(base){apply(patch);a.equal(git('diff','--check'),'');a.equal(git('diff','--cached','--check',base),'')}
+function verify(){const m=JSON.parse(text(out+'manifest.json'));a.equal(hash(patch),m.patch);a.equal(m.files.length,19);
+ for(const v of [0,5,6]){
+ if(v)apply(step(v));const from=tree();a.equal(from,[hubTree,,,,,'58380e9a292d5a877a1bdadbd9e26ebdd4f5c982',v6Tree][v]);
+ if(v===0){a.throws(()=>checkApply(from),/server\/src\/server.ts: patch does not apply/);console.log('Hub alone: expected rejection server.ts:673');continue}
+ if(v===5){checkApply(from);a.equal(tree(),'ab84295e7c794e5e543220c0ac5e58b89cbd1e2c');git('read-tree','--reset','-u',hubTree);continue}
+ for(const row of [...m.files,...m.extra])a.equal(hash(tmp+row.path),row.left);
+ checkApply(from);a.equal(tree(),m.tree);for(const row of [...m.files,...m.extra])a.equal(hash(tmp+row.path),row.output);
+ }mount();counts(false)}
+async function probe(){const {pathToFileURL:url}=require('node:url'),prefix=url(tmp).href,ts=require(tmp+'node_modules/typescript'),tests=[];
+ const it=(name,fn)=>tests.push({name,fn});it.each=()=>()=>{};let assertions=0;
+ const expect=x=>({toEqual:y=>{a.deepEqual(x,y);assertions++},toStrictEqual:y=>{a.deepEqual(x,y);assertions++},toBe:y=>{a.equal(x,y);assertions++},toBeUndefined:()=>{a.equal(x,undefined);assertions++},not:{toHaveProperty:k=>{a(!(k in x));assertions++}}});
+ // Type-only expectations are checked by the real compiler, not executed as runtime checks.
+ globalThis.batchI={expect,it,describe:(_,fn)=>fn(),expectTypeOf:()=>({toEqualTypeOf(){},toBeNever(){},not:{toMatchTypeOf(){}}})};
+ const hooks=require('node:module').registerHooks({resolve(s,c,next){if(s==='vitest')return {shortCircuit:true,url:'data:text/javascript,export const {it,describe,expect,expectTypeOf}=globalThis.batchI'};
+ if(s==='@cosyee/shared')return {shortCircuit:true,url:prefix+'shared/src/index.ts'};
+ if(c.parentURL?.startsWith(prefix)&&s.startsWith('.')&&s.endsWith('.js')){const u=new URL(s.slice(0,-3)+'.ts',c.parentURL);if(f.existsSync(u))return {shortCircuit:true,url:u.href}}return next(s,c)},load(u,c,next){if(!u.startsWith(prefix)||!u.endsWith('.ts'))return next(u,c);a(!u.endsWith(prompt));return {shortCircuit:true,format:'module',source:ts.transpileModule(text(new URL(u)),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText}}});
+ const load=k=>import(prefix+k);
+ try{await load(snap);a.equal(tests.length,10);await load('server/src/engine/adapters/capabilities.test.ts');a.match(tests[10].name,/七引擎/);a.match(tests[11].name,/回合结束/);for(const c of tests.slice(0,12))await c.fn();console.log('12 test bodies',assertions);
+ const {MAIN_ENGINE_IDS}=await load('shared/src/index.ts'),{summaryAccounts}=await load('server/src/session/summaryAccounts.ts'),{resolvesBy}=await load('server/src/engine/host/ledgerAccountKind.ts');
+ expect(MAIN_ENGINE_IDS.filter(e=>resolvesBy(e,'account'))).toEqual(['codex','pi']);let reads=0;const pools=Object.fromEntries(MAIN_ENGINE_IDS.map(e=>[e,{accountFor:id=>id==='ok'}]));pools.claude={activeId:()=>{reads++;return 'active'},sessionAccountState:id=>({missing:id==='gone'})};
+ for(const engine of [...MAIN_ENGINE_IDS,'unknown']){const view=summaryAccounts(id=>({engine,accountId:id==='empty'?undefined:id}),pools);const batch={states:new Map()};for(const id of ['empty','empty','gone','ok'])expect([view.accountOf(id,batch),view.accountMissingOf(id)]).toEqual([id!=='empty'?id:engine==='claude'?'active':null,engine!=='unknown'&&(id==='gone'||id==='empty'&&engine!=='claude')])}expect(reads).toBe(1);
+ const {SwitchAccount}=await load(sw);for(const engine of ['agy','pi'])for(const phase of ['source','target','third','failed','activeSame','activeOther','replaced','newStep']){
+ let release,task,isolated=false,bound,config;const wait=new Promise(r=>release=r),data={from:'source',target:'target',model:'new',effort:'high'},accountId=phase==='failed'?'target':['target','third'].includes(phase)?phase:'source';let current={step:'drain',data};
+ const store={get:()=>({account:{type:engine,accountId}}),intents:()=>[current],finishIntent:()=>{current=null}};
+ const s=new SwitchAccount({dual:{local:{store}},coordinator:{takeFlow(){},recovery:{recoveryIntents:()=>[{session:'id',data}],takeOperation:(k,id,fn)=>{task=fn()},isolate:()=>{isolated=true},backgroundFailure:(_,e)=>{throw e}}},knownBinding:()=>({nativeId:'native'}),sessionStore:{bind:(_,b)=>{if(phase==='failed')throw Error('fixture');bound=b},configOf:()=>({model:'old'}),setConfig:(_,c)=>{config=c},idle:()=>wait}});
+ s.recover();if(phase.startsWith('active'))s.active.set('id',{});if(['activeOther','replaced'].includes(phase))current={...current,data:{...data,target:'other'}};if(phase==='newStep')current={...current,step:'next'};release();await task;
+ expect(isolated).toBe(phase==='failed');expect(!current).toBe(['source','target'].includes(phase));expect(config?.model).toBe(phase==='target'?'new':undefined);expect(bound).toEqual(['third','failed'].includes(phase)?undefined:{engine,accountId,nativeId:'native'})}
+ const web=text(tmp+'web/src/app/useSessionAccount.tsx'),dialog=text(tmp+'web/src/ui/header/SwitchAccountDialog.tsx');
+ function expr(src,pattern,env){const code=src.match(pattern)?.[1];a(code);return Function(...Object.keys(env),'return ('+code+')')(...Object.values(env))}
+ for(const missing of [true,false]){const s={accountMissing:missing},candidates=[{id:'work',active:true}];const from=expr(web,/const from = (s.account .*candidates.*);/,{s,candidates});expect(from).toBe(missing?null:'work');expect(expr(web,/const curAccount = (.*);/,{current:s,activeId:'work'})).toBe(from);
+ expect(expr(dialog,/className="cz-swacct__from">\{(.*?)\}/,{from:from&&{label:'Work'},unbound:missing})).toBe(missing?'未绑定账号':'Work');const sameAccount=expr(dialog,/const sameAccount = (.*);/,{pickOnly:false,target:{current:from==='work'}});expect(expr(dialog,/const unchanged = (.*);/,{sameAccount,ov:null})).toBe(!missing)}
+ // Exercise the real Dsh refresh method with a VM row pointing outside the VM root. No network or credential access.
+ process.env.COSYEE_HOME=tmp+'test-home';const {ownsVmDirectory}=await load('server/src/accounts/isolated.ts');
+ const src=text(tmp+'server/src/accounts/dsh.ts'),method=src.match(/^  async refreshSnapshot\([^]*?^  }/m)?.[0];a(method);
+ const body=ts.transpileModule(`const impl = { ${method} };`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+ const refresh=Function('ownsVmDirectory',body+';return impl.refreshSnapshot')(ownsVmDirectory);let calls=0;const blocked=()=>{calls++;throw Error('unexpected transport')};
+ const deps={vmRunning:()=>true,vmFetch:blocked,fetch:blocked};const row={place:'vm',dir:p.join(process.env.COSYEE_HOME,'local001'),generation:1,removedAt:null};
+ const acc={deps,db:{get:()=>row},supportsSnapshotRefresh:()=>true,isLoggingIn:()=>false};
+ expect(await refresh.call(acc,'guest001',1,new AbortController().signal)).toBe(false);expect(calls).toBe(0);
+ console.log('probe assertions',assertions);
+ }finally{hooks.deregister();delete globalThis.batchI}}
+(async()=>{try{init();if(process.argv.includes('--build')){apply(step(6));a.equal(tree(),v6Tree);mount();build()}else verify();await probe();strict()}finally{cleanup()}})().catch(e=>{console.error(e);process.exitCode=1});

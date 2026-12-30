@@ -1,0 +1,83 @@
+diff --git b/server/src/session/transcripts.test.ts a/server/src/session/transcripts.test.ts
+index 19d92dd..ae0b0e0 100644
+--- b/server/src/session/transcripts.test.ts
++++ a/server/src/session/transcripts.test.ts
+@@ -7,7 +7,7 @@ import os from 'node:os';
+ import path from 'node:path';
+ import { fileURLToPath } from 'node:url';
+ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+-import { BUILTIN_PRICES, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
++import { BUILTIN_PRICES, costTotal, requestCost, uncachedCost, addCost, ZERO_COST } from '@cosyee/shared';
+ import { stubFixtureHome } from '../../test-setup/fixture-home.js';
+ import { TestStores } from '../../test-setup/state-stores.js';
+ import { cosyeeHome } from '../paths.js';
+@@ -823,6 +823,69 @@ describe('account 辅助', () => {
+   });
+ });
+ 
++describe('分段原生费用：会话查询入口', () => {
++  const cutoff = Date.parse('2026-01-01T00:00:00Z');
++  function fixture(name: string, until?: number) {
++    const dir = path.join(tmp, 'projects', encodeCwd(CWD));
++    const child = `${name}-child`, parent = `${name}-parent`, root = `${name}-root`;
++    const ancestor = `${name}-native`;
++    const row = (sessionId: string, id: string, input: number, at = cutoff - 1) => JSON.stringify({
++      sessionId, type: 'assistant', timestamp: new Date(at).toISOString(),
++      message: { role: 'assistant', id, model: 'claude-haiku-4-5', content: [], usage: { input_tokens: input, output_tokens: 0 } },
++    }) + '\n';
++    const segment = (sessionId: string, native: string, seq = 0) => {
++      fs.writeFileSync(path.join(dir, `${native}.jsonl`), row(native, native, seq ? 1_000_000 : 2_000_000));
++      return { sessionId, native, seq, engine: 'claude' as const, firstTurn: seq ? 't1' : null, requestId: native };
++    };
++    const own = [segment(child, `${name}-old`), segment(child, child, 1)];
++    const source = [segment(root, ancestor)];
++    const query = testSessions(dots, {
++      segmentDirectory: id => id === child ? own : id === root ? source : [],
++      segmentPrices: () => BUILTIN_PRICES, segmentUsageData: () => ({ turns: ['t1'], runtime: [] }),
++      forkOf: id => id === child ? { src: parent, at: cutoff, until } : id === parent ? { src: root, at: cutoff, until: cutoff + 10 } : undefined,
++    });
++    function agent(native: string, id: string, input: number, later = false) {
++      const sub = path.join(dir, native, 'subagents');
++      fs.mkdirSync(sub, { recursive: true });
++      fs.writeFileSync(path.join(sub, `agent-${id}.jsonl`), row(native, 'before', input) + (later ? row(native, 'after', 99, cutoff + 1) : ''));
++    }
++    return { child, root, ancestor, agent, query };
++  }
++
++  it('主段实际计价旧 $2、当前 $1；子代理明细跨段合计 $3', async () => {
++    const { child, query, agent } = fixture('prices');
++    agent('prices-old', 'old', 2_000_000);
++    agent(child, 'new', 1_000_000);
++    const price = vi.spyOn(query.transcripts, 'pricePoints');
++    const usage = await query.usage(child, CWD);
++    expect(usage.main.total.input).toBe(3_000_000);
++    expect(price.mock.results.map(r => costTotal(r.value.cost))).toEqual([2, 1]);
++    expect(usage.subs.total.input).toBe(3_000_000);
++    const costs = await query.subagentCosts(child, CWD, BUILTIN_PRICES);
++    expect(costs.reduce((sum, c) => sum + costTotal(c.cost), 0)).toBe(3);
++  });
++
++  it.each([cutoff, undefined])('祖先按原生号、链上最早截止继承，until=%s', async until => {
++    const { child, root, ancestor, agent, query } = fixture(until ? 'bounded' : 'missing', until);
++    agent(ancestor, 'real', 17, true);
++    agent(root, 'decoy', 88);
++    const usage = await query.usage(child, CWD);
++    const costs = await query.subagentCosts(child, CWD, BUILTIN_PRICES);
++    expect(usage.main.total.input).toBe(3_000_000);
++    expect.soft(usage.subs.total.input).toBe(until ? 17 : 0);
++    expect(costs.map(c => [c.agentId, c.requests, c.points?.map(p => p.id)])).toEqual(until ? [['real', 1, ['before']]] : []);
++  });
++
++  it('当前段同号子代理优先于旧段和祖先', async () => {
++    const { child, ancestor, agent, query } = fixture('priority', cutoff);
++    agent(ancestor, 'same', 90);
++    agent('priority-old', 'same', 80);
++    agent(child, 'same', 7);
++    expect((await query.usage(child, CWD)).subs.total.input).toBe(7);
++    expect((await query.subagentCosts(child, CWD, BUILTIN_PRICES)).map(c => c.points?.[0]?.input)).toEqual([7]);
++  });
++});
++
+ describe('subagentCosts', () => {
+   const SID2 = 'bbbbbbbb-0000-4000-8000-000000000002';
+   const NL = String.fromCharCode(10);

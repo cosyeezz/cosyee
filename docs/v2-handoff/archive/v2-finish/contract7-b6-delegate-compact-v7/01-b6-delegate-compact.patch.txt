@@ -1,0 +1,820 @@
+diff --git a/docs/hello/delegate/compact.md b/docs/hello/delegate/compact.md
+index 388ccf9..01e986c 100644
+--- a/docs/hello/delegate/compact.md
++++ b/docs/hello/delegate/compact.md
+@@ -1,6 +1,10 @@
+ ---
+ paths:
+   - server/src/engine/shared/compact.ts
++  - server/src/delegate/compactBackoff.ts
++  - server/src/delegate/job.ts
++  - server/src/delegate/jobTypes.ts
++  - server/src/engine/host/claudeDelegateProtocol.ts
+   - server/src/delegate/jobs.ts
+   - server/src/delegate/turn.ts
+   - server/src/delegate/compact.ts
+@@ -34,13 +38,13 @@ paths:
+ 
+ ## 概要
+ 
+-委派子代理统一由宿主控制自动压缩（等工具结束中断 → 交接轮 → 后端按需压缩 → 带交接笔记续接），各后端原生自动压缩退居窗口 90% 兜底。
++委派子代理统一由宿主控制自动压缩（等工具结束中断 → 交接轮 → 后端按需压缩 → 带交接笔记续接），可调的原生压缩退居兜底；极小窗口和 CLI 强制预留可能让原生先触发。
+ 
+-- **阈值与提示词**（`server/src/engine/shared/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
++- **阈值与提示词**（`server/src/engine/shared/compact.ts:4-34`）：`delegateAutoCompactTokens(W)` 取 `min(190000, max(32768, W−24576))`，`COSYEE_DELEGATE_COMPACT_TOKENS`（原串仅十进制数字，不接受空白，≥1000 安全整数）只可提前；`nativeCompactTokens(W)` 取 `max(190000, floor(W×0.9))` 与 `max(32768, W−16384)` 较小者；窗口只接受正安全整数，非法值两条线均回退 190000。`observeCompactTokens` 不沿用旧窗口；`onUsage` 的 null/缺省仅复用同控制器同模型代次已知窗口（切换即清空），只有通过新鲜度校验的业务点才更新窗口或以显式非法值清除窗口，回放与非法水位不改变窗口，未知按 190000；压缩结果 `after` 用触发时窗口。DSH 原生比例按 `dshNativeCompactRatios(dshEffectiveContextWindow({ baseUrl }))` 计算：本机 CodeBuddy 网关取目录首模型窗口，目录为空回退 `DSH_DEFAULT_CONTEXT_WINDOW`，其他地址用 `DSH_CONTEXT_WINDOW`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
+ - **宿主编排**（`server/src/delegate/turn.ts`）：
+-  - **触发与去重**（`updates.ts` 的 `RunUpdates.request`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接轮不触发，也不清除 `compactAwaitDrop`，避免 agy 回放用量导致重复中断。
++  - **触发与去重**（`updates.ts` 的 `RunUpdates.request`）。上下文达到阈值且后端支持压缩时，`compactFiredThisItem` 保证一个队列项只触发一次。交接、旧控制器、旧压缩代次、同控制器倒退轮号、旧时间戳、同 id 回放和分摊点不参与。交接只登记非空 id 或匿名（轮号、水位），不推进业务轮号。每次 RunAttempt 注册回调时分配控制器代次，允许重置轮号；代次内允许固定 0 轮、同轮增长和任意向前跳轮。有无 id 都先校验输入各项为非负安全整数、有效水位为正安全整数（输入侧和为零才取 contextTokens），非法点不登记压缩快照也不推进轮号。结算后先过滤已见匿名组合，再推进轮号；严格晚于结算的时间戳可证明新点。同轮普通匿名水位跨结算累加，不因连续低点或 `after` 清空；仅真实请求回落后，同控制器同轮在下次结算前才可严格高于上一有效水位、重新增长到历史值；换控制器不继承此例外，`after` 也不授予例外。例如先后收到 100k、120k，再压到 195k，重放任一低点均不能解除退避。每任务最多精记 512 轮、每轮 512 点，满后区间内按回放处理，严格新低或新高仍可识别；超出轮数后已淘汰轮及历史最大轮号以内的未知轮保守去重，向前新轮正常处理。交接记录及非空 id 独立保留。交接、压缩续接及排空暂停保留退避与快照，`finish.endGen` 等终态经 `clearRun` 清空三类记录、水位、退避和熔断；`resetRun` 启动新任务时不继承，控制器与尝试序号不回绕。`compactBackoff.ts` 从成功的 `after` 或后续正整数水位跟踪最低值，未跌破触发线须从最低点再增 30000；跌破即恢复普通触发。
+   - **中断与交接**。`scheduleCompactInterrupt` 等工具结束或 `steerWaitMs` 超时，`fireCompactInterrupt` 中断本轮并标记 `compactAborted`。交接回复存入 `job.compactNote`，不进入最终结果。交接和压缩期间 `compacting` 屏蔽 steer，排空可取消正在压缩的请求。
+-  - **失败处理**（`turn.ts`、`compact.ts`）。交接轮失败会结束当前任务并报错。交接成功后 `beginCompact` 复核绑定、账号占用、后端实例和可用性，不符则报错。`runTurns` 只等待 `runner.compact()` 的原始 Promise；不支持压缩时同步降级。压缩失败仍用 `compactNote` 续接，并停用该任务后续宿主压缩。收尾只清本代压缩标记；发出 `resumed` 后同步安排落盘并取出续接项，不让排空微任务插入。
++  - **失败处理**（`turn.ts`、`compact.ts`）。交接轮失败会结束当前任务并报错。交接成功后 `beginCompact` 复核绑定、账号占用、后端实例和可用性，不符则报错。`runTurns` 只等待 `runner.compact()` 的原始 Promise；不支持压缩时同步降级。压缩失败仍用 `compactNote` 续接并等待新水位退避。交接和压缩共享 attempt，只结算一次；成功清零，连续三次失败才停用该任务宿主自动压缩并发一次 `cosyee_delegate_warn`。收尾只清本代压缩标记；发出 `resumed` 后同步安排落盘并取出续接项，不让排空微任务插入。
+   - **过程事件与前端**：`DELEGATE_COMPACT_SUBTYPE = 'cosyee_delegate_compact'`（`shared/src/protocol.ts`，phase：`triggered`/`handoff`/`compacting`/`compacted`/`failed`/`resumed`，`formatDelegateCompactStep` 格式化）；`record.ts` 落盘，`web/src/core/reducer/live.ts` 与 `history.ts` 渲染为步骤文本。
+ - **后端接口与引擎适配**：`DelegateBackend.compact?`（`backend.ts:161`）返回 `{ ok, before?, after?, detail? }`，失败返回 `ok:false` 不抛错（取消可抛）。七种委派统一由 `GenericDelegateBackend.compact`（`engine/host/delegateBackend.ts:1158`）转调新引擎对应驱动的 `compact()`。
+ - **各后端压缩与原生兜底**：
+@@ -49,7 +53,7 @@ paths:
+   - **kirocli**（`engine/adapters/acp/driver.ts:729`、`engine/adapters/kirocli/protocol.ts`、`engine/adapters/kirocli/window.ts`）：发 `_kiro/session/compact`（可带 `value: instructions`），等 `session_info_update` 完成信号并按实测持久化的模型窗口估算 `after`；原生兜底固定 `COMPACT_PERCENT = 80`。
+   - **dsh**（`engine/adapters/acp/driver.ts:691-731`、`engine/adapters/dsh/profile.ts`、`dsh-env.ts`）：无内置压缩 RPC，关闭当前会话释放写锁后写入低阈值 `compaction-basic` 临时 patch，另起进程恢复同会话发 `"ok"` 触发压缩再关闭；接本机 CodeBuddy 网关（`/codebuddy`）时注入 `dshCodeBuddyGatewayModels()` 的 deepseek 模型目录与 `defaultContextWindow` 以正确推算窗口。
+   - **claude**（`engine/adapters/claude/session.ts:990`）：在会话进程中写入 `/compact [instructions]`，只认主线程的 `system/compact_boundary`；原生兜底按窗口计算 `nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER`。
+-  - **codex**（`engine/adapters/codex/driver.ts:501`、`engine/adapters/codex/pool.ts`）：空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败，没有该 item 时用 `turn/completed` 判断；已知窗口模型按 `nativeCompactTokens(window)` 下发原生兜底，未知窗口不设。
++  - **codex**（`engine/adapters/codex/driver.ts:501`、`engine/adapters/codex/pool.ts`）：空闲时调 `thread/compact/start`，`contextCompaction` 标记失败或拒绝则失败，没有该 item 时用 `turn/completed` 判断；`codexAutoCompactLimit` 用 `resolveContextWindow({ model }).tokens` 推断窗口，已知时按 `Math.floor(win * 0.9)` 设置 `model_auto_compact_token_limit` 与 `compactAt`，未知时不设，不走共享原生封顶公式。
+   - **pi**（`engine/adapters/pi/driver.ts:515`、`pi-env.ts`）：经 RPC 发 `compact`，等非 `willRetry`（或带 `result`）的 `compaction_end`；按模型写 `reserveTokens = window - nativeCompactTokens(window)`，窗口未知或过小时清除覆盖。
+ 
+ ## 踩坑
+diff --git a/docs/hello/delegate/index.md b/docs/hello/delegate/index.md
+index 1484184..29e3972 100644
+--- a/docs/hello/delegate/index.md
++++ b/docs/hello/delegate/index.md
+@@ -3,2 +3,3 @@
+ - agy 模型重载/模型发现/守卫/hook → agy.md
++- 窗口封顶/同轮多低点回放/水位校验/控制器重武装/终态清理/固定轮与跳轮/最低水位退避/三次失败熔断 → compact.md
+ - 自动压缩/阈值/交接续接/失败 → compact.md
+diff --git a/server/src/accounts/pi-env.ts b/server/src/accounts/pi-env.ts
+index b236250..59fb171 100644
+--- a/server/src/accounts/pi-env.ts
++++ b/server/src/accounts/pi-env.ts
+@@ -54,7 +54,7 @@ export function ensurePiAgentDir(dir: string): void {
+ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+ 
+ /**
+- * 让 Pi 原生自动压缩作为兜底（触发点约窗口 90%，见 nativeCompactTokens）：写账号目录的 settings.json
++ * 让 Pi 原生自动压缩作为兜底（按 nativeCompactTokens 封顶，小窗口也按模型预留）：写账号目录的 settings.json
+  * （只能走配置文件，没有命令行参数 / 环境变量；项目级 .pi/settings.json 因 --no-approve 不生效）。
+  * - Pi 的触发条件是 上下文 > 模型窗口 − reserveTokens，所以按模型写 compaction.modelOverrides["提供方/模型"].reserveTokens = 窗口 − 兜底触发点；
+  * - 窗口不大于触发点或未知的模型用 Pi 默认：删掉它的 reserveTokens 覆盖（窗口变小后留着旧的大数值会一直压缩）；
+@@ -82,7 +82,7 @@ export function ensurePiCompactionSettings(
+       if (entry !== undefined && !isPlainObject(entry)) continue;
+       const cw = m.contextWindow ?? 0;
+       // Pi 只接受非负安全整数
+-      const reserve = Math.floor(cw - nativeCompactTokens(cw));
++      const reserve = Number.isSafeInteger(cw) && cw > 0 ? cw - nativeCompactTokens(cw) : 0;
+       if (reserve > 0 && Number.isSafeInteger(reserve)) {
+         overrides[key] = { ...entry, reserveTokens: reserve };
+       } else if (entry && 'reserveTokens' in entry) {
+diff --git a/server/src/delegate/compact.test.ts b/server/src/delegate/compact.test.ts
+index 182ee5e..5efb5a0 100644
+--- a/server/src/delegate/compact.test.ts
++++ b/server/src/delegate/compact.test.ts
+@@ -14,7 +14,7 @@ function setup() {
+   gen.activeRunner = runner;
+   const job = {
+     gen, conversationId: 'task', compactNote: 'note', queue: [{ text: 'next', steer: false }],
+-    drainAborted: new WeakSet(), usagePoints: new Map(),
++    drainAborted: new WeakSet(), usagePoints: new Map(), compactAttempt: 0, compactSettled: 0, compactFailures: 0,
+   } as Job;
+   const item = {
+     job, gen, options: { sessionId: 'parent' }, progress: null, toolUseId: 'tu', emit: vi.fn(), now: () => 1,
+@@ -62,11 +62,26 @@ it.each(['返回失败', '抛错', '成功'])('压缩%s，笔记续接排在已
+   expect(item.gen.peakContextTokens).toBeUndefined();
+   expect(job.lastContextTokens).toBe(200000);
+   expect(job.queue).toMatchObject([{ text: expect.stringContaining('note'), compact: 'resume' }, { text: 'next' }]);
+-  expect(!!job.compactDisabled).toBe(mode !== '成功');
++  expect(!!job.compactDisabled).toBe(false);
++  expect(job.compactFailures).toBe(mode === '成功' ? 0 : 1);
+   expect(host.changed).toHaveBeenCalledTimes(1);
+   expect(item.emit).toHaveBeenCalledTimes(3);
+ });
+ 
++it('重复完成只计一次，成功清零，连续三次失败只警告一次', async () => {
++  const { begin, item, job } = setup();
++  for (const [ok, failures] of [[false, 1], [false, 2], [true, 0], [false, 1], [false, 2], [false, 3]] as const) {
++    const plan = begin();
++    if (typeof plan === 'boolean') throw new Error('未开始压缩');
++    await plan.pending;
++    expect(plan.finish({ result: { ok } })).toBe(true);
++    expect(plan.finish({ error: new Error('duplicate') })).toBe(false);
++    expect(job.compactFailures).toBe(failures);
++    expect(!!job.compactDisabled).toBe(failures === 3);
++  }
++  expect(item.emit.mock.calls.filter(([events]) => events[0].subtype === 'cosyee_delegate_warn')).toHaveLength(1);
++});
++
+ it.each(['关闭', '排空', '换代'])('压缩迟到返回：%s 后不续接，不清新控制器', async mode => {
+   const { compact, host, run, job, item } = setup();
+   const next = new AbortController();
+diff --git a/server/src/delegate/compact.ts b/server/src/delegate/compact.ts
+index 250eefb..9f001d2 100644
+--- a/server/src/delegate/compact.ts
++++ b/server/src/delegate/compact.ts
+@@ -1,6 +1,7 @@
+ import { compactResumePrompt } from '../engine/shared/compact.js';
+ import type { BackendCompactResult, DelegateBackend } from './backend.js';
+-import { COMPACT_INSTRUCTIONS, errMsg } from './format.js';
++import { rememberHandoff, settleCompact } from './compactBackoff.js';
++import { COMPACT_INSTRUCTIONS, contextTokensOf, errMsg } from './format.js';
+ import type { DelegateCtx } from './jobTypes.js';
+ import type { DelegatePersistence } from './persistence.js';
+ import type { DelegateIdRecord } from './record.js';
+@@ -44,10 +45,19 @@ function verifyBinding(item: UsageHost, done: Handoff, host: CompactHost, bound?
+   if (!(status?.ok ?? runner.available())) throw new Error('委派账号不可用');
+ }
+ 
++export function completeCompactAttempt(item: UsageHost, attempt: number, result: BackendCompactResult): boolean {
++  const { job } = item;
++  if (!item.live() || !settleCompact(job, attempt, result.ok, result.after, item.now())) return false;
++  if (!result.ok && job.compactFailures === 3) {
++    emitWarn(item, `宿主自动压缩连续失败 3 次（attempt=${attempt}），本任务已停用自动压缩，改由引擎原生兜底。`);
++  }
++  return true;
++}
++
+ type Completion = { result: BackendCompactResult } | { error: unknown };
+ 
+ /** 无需等后端时同步收尾；只有已把续接项插到队首时才返回 true。 */
+-export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost): boolean | {
++export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost, attempt = ++item.job.compactAttempt): boolean | {
+   pending: Promise<BackendCompactResult>;
+   finish(outcome: Completion): boolean;
+ } {
+@@ -64,6 +74,7 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
+     return false;
+   };
+   if (interrupted()) return false;
++  let finished = false;
+   const ctl = new AbortController();
+   job.cur = ctl;
+   job.compacting = true;
+@@ -95,7 +106,10 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
+           cwd: host.cwd, sessionId: done.sessionId, accountId: done.accountId,
+           instructions: COMPACT_INSTRUCTIONS, signal: ctl.signal,
+           onUpdate: u => { pushProgress(item, u); },
+-          onUsage: (point, win) => handleUsage(item, done, point, win),
++          onUsage: (point, win) => {
++            if (item.live() && job.cur === ctl && !ctl.signal.aborted) rememberHandoff(job, point, contextTokensOf(point));
++            handleUsage(item, done, point, win);
++          },
+           onWarn: message => emitWarn(item, message),
+         });
+         return { pending, finish };
+@@ -107,6 +121,8 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
+   return finish(immediate);
+ 
+   function finish(outcome: Completion | null): boolean {
++    if (finished) return false;
++    finished = true;
+     let result: BackendCompactResult;
+     try {
+       if (!outcome) return false;
+@@ -122,7 +138,7 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
+       if (job.cur === ctl) job.cur = null;
+       if (item.live() && progress) item.emit(progress.finish());
+     }
+-    if (interrupted(ctl)) return false;
++    if (interrupted(ctl) || !completeCompactAttempt(item, attempt, result)) return false;
+     return enqueueResume(item, host, result);
+   }
+ }
+@@ -130,7 +146,6 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
+ function enqueueResume(item: UsageHost, host: CompactHost, result: BackendCompactResult): boolean {
+   const { job } = item;
+   const note = job.compactNote ?? '';
+-  if (!result.ok) job.compactDisabled = true;
+   emitCompact(item, {
+     phase: result.ok ? 'compacted' : 'failed',
+     ...(result.before !== undefined ? { before: result.before } : {}),
+diff --git a/server/src/delegate/compactBackoff.ts b/server/src/delegate/compactBackoff.ts
+new file mode 100644
+index 0000000..f113e8b
+--- /dev/null
++++ b/server/src/delegate/compactBackoff.ts
+@@ -0,0 +1,97 @@
++import type { CachePoint } from '@cosyee/shared';
++import { delegateCompactTokens } from '../engine/shared/compact.js';
++import type { Job } from './jobTypes.js';
++
++// 固定轮号也可能长期运行。超限不淘汰旧值放行回放，改用严格新低或新轮证明。
++const MAX_TURNS = 512;
++const MAX_POINTS = 512;
++
++function validWatermark(point: CachePoint, tokens?: number): tokens is number {
++  if (tokens === undefined || !Number.isSafeInteger(tokens) || tokens <= 0) return false;
++  for (const n of [point.input, point.read, point.create]) {
++    if (!Number.isSafeInteger(n) || n < 0) return false;
++  }
++  return Number.isSafeInteger(point.turn) && point.turn >= 0;
++}
++
++export function rememberHandoff(job: Job, point: CachePoint, tokens?: number): void {
++  if (job.compactDisabled || !validWatermark(point, tokens)) return;
++  if (point.id) job.compactSeen.add(point.id);
++  else job.compactHandoff.add(`${point.turn}:${tokens}`);
++}
++
++export function freshCompactPoint(job: Job, point: CachePoint, startedAt: number, epoch: number, tokens?: number): boolean {
++  const { id, at, turn } = point;
++  const boundary = job.compactBoundary;
++  const current = job.compactTurnEpoch === epoch;
++  if (epoch !== job.controllerEpoch || job.compactDisabled || point.allocated || ('replay' in point && point.replay) ||
++      (at !== undefined && (!Number.isSafeInteger(at) || at <= 0 || at < startedAt)) ||
++      !validWatermark(point, tokens) || (current && turn < job.compactTurn)) return false;
++  const armed = job.compactRearmed;
++  if (typeof id === 'string' && id.length > 0) {
++    if (job.compactSeen.has(id)) return false;
++    job.compactSeen.add(id);
++  } else {
++    // 先查快照再推进轮号，避免重置后的旧高轮号锁死当前控制器。固定 0 轮和跳轮均合法。
++    const history = job.compactAnonymous;
++    let seen = history.get(turn);
++    const retired = !seen && history.size >= MAX_TURNS && turn <= (job.compactMaxTurn ?? -1);
++    if (boundary !== undefined && (at === undefined || at <= boundary)) {
++      if (job.compactHandoff.has(`${turn}:${tokens}`)) return false;
++      const repeat = retired || (seen && (seen.points.has(tokens) ||
++        (seen.points.size >= MAX_POINTS && tokens >= seen.min && tokens <= seen.max)));
++      if (repeat && (!armed || armed.epoch !== epoch || armed.turn !== turn || tokens <= armed.last)) return false;
++    }
++    if (!retired) {
++      job.compactMaxTurn = Math.max(job.compactMaxTurn ?? -1, turn);
++      if (!seen) {
++        if (history.size >= MAX_TURNS) history.delete(history.keys().next().value!);
++        history.set(turn, seen = { points: new Set(), min: tokens, max: tokens });
++      }
++      seen.min = Math.min(seen.min, tokens);
++      seen.max = Math.max(seen.max, tokens);
++      if (seen.points.size < MAX_POINTS) seen.points.add(tokens);
++    }
++  }
++  if (armed && armed.epoch === epoch && armed.turn === turn) armed.last = tokens;
++  job.compactTurnEpoch = epoch;
++  job.compactTurn = turn;
++  return true;
++}
++
++/** 只接收当前请求或压缩结果明确报告的水位，不用压前 lastContextTokens 补缺。 */
++export function observeCompactTokens(job: Job, tokens: number, window?: number | null, turn?: number): boolean {
++  if (!Number.isSafeInteger(tokens) || tokens <= 0 || job.compactDisabled) return false;
++  const limit = delegateCompactTokens(process.env, window);
++  if (tokens < limit) {
++    // 只有本控制器本轮真实回落后才允许严格增长到旧值，after 不是请求。
++    if (turn !== undefined && job.compactBoundary !== undefined) {
++      job.compactRearmed = { epoch: job.controllerEpoch, turn, last: tokens };
++    }
++    job.compactAwaitDrop = false;
++    job.compactMinimum = undefined;
++    return false;
++  }
++  if (!job.compactAwaitDrop) return true;
++  job.compactMinimum = Math.min(job.compactMinimum ?? tokens, tokens);
++  return tokens >= job.compactMinimum + 30_000;
++}
++
++/** 交接轮的重试与后端压缩共享序号；迟到或重复的结果不得改变下一次尝试。 */
++export function settleCompact(job: Job, attempt: number, ok: boolean, after?: number, at = Date.now()): boolean {
++  if (attempt !== job.compactAttempt || attempt <= job.compactSettled) return false;
++  job.compactSettled = attempt;
++  job.compactBoundary = at;
++  job.compactRearmed = undefined;
++  job.compactAwaitDrop = true;
++  job.compactMinimum = undefined;
++  job.compactFailures = ok ? 0 : job.compactFailures + 1;
++  if (ok && after !== undefined) observeCompactTokens(job, after, job.compactWindow);
++  if (job.compactFailures === 3) {
++    job.compactDisabled = true;
++    job.compactSeen.clear();
++    job.compactAnonymous.clear();
++    job.compactHandoff.clear();
++  }
++  return true;
++}
+diff --git a/server/src/delegate/job.ts b/server/src/delegate/job.ts
+index 4f3b928..b8a28b7 100644
+--- a/server/src/delegate/job.ts
++++ b/server/src/delegate/job.ts
+@@ -86,6 +86,15 @@ function initialJob(
+     drainCancelScheduled: false,
+     drainAborted: new WeakSet(),
+     compactDisabled: false,
++    compactFailures: 0,
++    compactAttempt: 0,
++    compactSettled: 0,
++    compactSeen: new Set(),
++    compactAnonymous: new Map(),
++    compactHandoff: new Set(),
++    controllerEpoch: 0,
++    compactTurnEpoch: 0,
++    compactTurn: 0,
+     compactAwaitDrop: false,
+     pendingCompact: false,
+     compactTimer: null,
+@@ -197,6 +206,7 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
+   userVisible?: boolean;
+ }): void {
+   const prompt = gen.prompt;
++  if (!o.fromRestart && job.state !== 'paused' && job.state !== 'resuming') clearCompactHistory(job);
+   job.gen = gen;
+   job.state = o.initialState ?? 'running';
+   job.background = o.background;
+@@ -241,7 +251,22 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
+   clearTimers(job);
+ }
+ 
++// 交接和压缩续接仍在同一执行循环；排空暂停也不是任务终态。
++function clearCompactHistory(job: Job): void {
++  job.compactSeen.clear();
++  job.compactAnonymous.clear();
++  job.compactHandoff.clear();
++  job.compactMaxTurn = job.compactBoundary = job.compactMinimum = job.compactWindow = undefined;
++  job.compactRearmed = undefined;
++  job.compactAwaitDrop = job.compactDisabled = false;
++  job.compactTurn = job.compactTurnEpoch = job.compactFailures = 0;
++  // 失效旧控制器和未结算的尝试，序号不回绕。
++  job.controllerEpoch++;
++  job.compactSettled = job.compactAttempt;
++}
++
+ export function clearRun(job: Job): void {
++  if (job.state !== 'paused') clearCompactHistory(job);
+   job.queue = job.state === 'paused' ? job.queue.filter(isFollowUp) : [];
+   delete job.gen.sending;
+   job.inProgressTools.clear();
+diff --git a/server/src/delegate/jobTypes.ts b/server/src/delegate/jobTypes.ts
+index a63885a..7240139 100644
+--- a/server/src/delegate/jobTypes.ts
++++ b/server/src/delegate/jobTypes.ts
+@@ -276,9 +276,25 @@ export interface Job {
+   drainCancelScheduled: boolean;
+   /** 因排空主动 abort 的控制器（不走失败分类 / 重试 / 换号 / 通知） */
+   drainAborted: WeakSet<AbortController>;
+-  /** 本任务宿主自动压缩已禁用（compact 失败或交接轮失败后交由后端原生自动压缩兜底） */
++  /** 连续三次独立尝试失败后，仅保留原生兜底。 */
+   compactDisabled: boolean;
+-  /** 已触发宿主压缩，正在等待上下文用量回落到阈值以下才重新武装（防重复触发） */
++  compactFailures: number;
++  compactAttempt: number;
++  compactSettled: number;
++  /** 跨续接保留已见 id；无时间戳的回放无法按时间淘汰。 */
++  compactSeen: Set<string>;
++  compactAnonymous: Map<number, { points: Set<number>; min: number; max: number }>;
++  compactRearmed?: { epoch: number; turn: number; last: number };
++  compactMaxTurn?: number;
++  compactHandoff: Set<string>;
++  controllerEpoch: number;
++  compactTurnEpoch: number;
++  compactTurn: number;
++  /** 最近一次结算时间，严格晚于它的匿名点可复用旧水位。 */
++  compactBoundary?: number;
++  /** 等待真实回落，或从压后最低点再增长 30k。 */
++  compactMinimum?: number;
++  compactWindow?: number;
+   compactAwaitDrop: boolean;
+   /** 已达到宿主压缩阈值，正在等当前进行中的工具结束（或超时）再中断本轮 */
+   pendingCompact: boolean;
+diff --git a/server/src/delegate/turn.ts b/server/src/delegate/turn.ts
+index aacca23..e84bd3c 100644
+--- a/server/src/delegate/turn.ts
++++ b/server/src/delegate/turn.ts
+@@ -6,7 +6,7 @@ import { agentSystemPrompt, isReadOnlyAgent } from './agents.js';
+ import { RunAttempt } from './attempt.js';
+ import { BackendError, type BackendResult, type BackendRunOptions } from './backend.js';
+ import { AttemptBrowserCaller } from './browserCaller.js';
+-import { beginCompact, type Handoff } from './compact.js';
++import { beginCompact, completeCompactAttempt, type Handoff } from './compact.js';
+ import { taskContext } from './context.js';
+ import { classifyFailure } from './failure.js';
+ import { continuationPrompt, errMsg, extractTotalTokens, routeText, TAIL_MAX } from './format.js';
+@@ -57,6 +57,7 @@ interface Turn extends ItemUpdates {
+   initialIsNewSession: boolean;
+   isNewSession: boolean;
+   handoff: Handoff | null;
++  compactAttempt?: number;
+   backendPrompt: string;
+   prompt: string;
+   rec: DelegateIdRecord | null;
+@@ -90,6 +91,7 @@ function prepare(h: TurnHost, item: Item, data: Pick<Turn,
+   });
+   return {
+     ...data, isNewSession: initialIsNewSession, handoff: null, backendPrompt: prompt,
++    compactAttempt: item.compact === 'handoff' ? ++job.compactAttempt : undefined,
+     routed, disallowed, recovery, quota: h.options.quota ?? delegateQuota,
+     options: h.options, toolUseId, progress, now: h.now, ctxCwd: ctx.cwd, compactPhase: item.compact, compactFiredThisItem: false,
+     markRunning: () => h.markRunning(job, gen), live: () => h.live(job, gen),
+@@ -324,8 +326,7 @@ function failureAction(h: TurnHost, t: Turn, tried: RunAttempt, e: unknown) {
+   if (action.kind !== 'end') return action;
+   const hasSession = !!h.persistence.getId(job.conversationId)?.sessionId;
+   const conv = e instanceof BackendError ? (e.sessionId ? job.conversationId : null) : hasSession ? job.conversationId : null;
+-  if (t.compactPhase === 'handoff') {
+-    job.compactDisabled = true;
++  if (t.compactAttempt !== undefined && completeCompactAttempt(t, t.compactAttempt, { ok: false })) {
+     job.turnText = '';
+     emitCompact(t, { phase: 'failed', detail: `交接轮失败：${action.detail}` });
+   }
+@@ -492,7 +493,7 @@ export async function runTurns(h: TurnHost, job: Job, gen: Gen): Promise<void> {
+         unavailable: () => h.endGen(job, gen, {
+           state: 'error', response: '', error: '委派交接会话或账号不可用', conv: job.conversationId,
+         }),
+-      });
++      }, t.compactAttempt);
+       if (typeof plan === 'boolean') {
+         if (!plan) return;
+       } else {
+diff --git a/server/src/delegate/updates.test.ts b/server/src/delegate/updates.test.ts
+index 493fc17..58412be 100644
+--- a/server/src/delegate/updates.test.ts
++++ b/server/src/delegate/updates.test.ts
+@@ -2,8 +2,9 @@ import { expect, it, vi } from 'vitest';
+ import { delegateCompactTokens } from '../engine/shared/compact.js';
+ import { RunAttempt } from './attempt.js';
+ import type { DelegateBackend } from './backend.js';
++import { settleCompact } from './compactBackoff.js';
+ import { TAIL_MAX, TURN_TEXT_MAX } from './format.js';
+-import { JobTable, newGen } from './job.js';
++import { clearRun, JobTable, newGen, resetRun } from './job.js';
+ import type { DelegateCtx } from './jobTypes.js';
+ import { RunUpdates, type ItemUpdates } from './updates.js';
+ 
+@@ -126,15 +127,196 @@ it('同条回放低高点不重复压缩，交接不解锁，续接回落才解
+   expect(item.emit).toHaveBeenCalledTimes(1);
+   item.compactPhase = 'resume';
+   job.compactAwaitDrop = true;
+-  usage(high);
+-  expect(item.emit).toHaveBeenCalledTimes(1);
++  const resume = new RunAttempt(tried.runner, 'a', 's');
++  job.cur = resume.ctl;
++  const next = updates.callbacks(item, resume, vi.fn(), vi.fn()).onUsage!;
++  const point = (id: string, input: number) => ({ id, input, turn: 2, read: 0, create: 0, rate: 0 });
++  next(point('high', high + 5000), null);
++  next(point('pt', 1), null);
+   usage(1);
+-  usage(high);
++  expect(job.compactMinimum).toBe(high + 5000);
++  expect(item.emit).toHaveBeenCalledTimes(1);
++  next(point('low', 1), null);
++  next(point('again', high), null);
+   expect(item.emit).toHaveBeenCalledTimes(2);
+-  expect(tried.usagePoints).toBe(8);
++  expect(resume.usagePoints).toBe(4);
+   expect(updates.append(job, 'later', 'steer')).toBe('queue');
+ });
+ 
++it('交接不推进轮号，压后空 id 同值回放需有新时间', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const point = (turn: number, input: number, at?: number) => ({ id: '', turn, input, at, read: 0, create: 0, rate: 0 });
++  cb.onUsage!(point(2, 1), null);
++  item.compactPhase = 'handoff';
++  cb.onUsage!({ ...point(99, 1), id: 'handoff' }, null);
++  expect(job.compactTurn).toBe(2);
++  expect(job.compactSeen.has('handoff')).toBe(true);
++  settleCompact(job, ++job.compactAttempt, true, undefined, 1);
++  const resume = new RunAttempt(tried.runner, 'a', 's');
++  job.cur = resume.ctl;
++  const use = updates.callbacks({ ...item, compactPhase: 'resume' }, resume, vi.fn(), vi.fn()).onUsage!;
++  use({ ...point(2, 1), id: 'handoff' }, null);
++  expect(job.compactAwaitDrop).toBe(true);
++  use(point(2, 1), null);
++  expect(job.compactAwaitDrop).toBe(true);
++  use(point(2, 1, 2), null);
++  expect(job.compactAwaitDrop).toBe(false);
++  use(point(3, delegateCompactTokens()), null);
++  expect(resume.ctl.signal.aborted).toBe(true);
++});
++
++it('交接匿名回放不解锁，跳轮后真实回落允许同值触发', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const point = (turn: number, input: number) => ({ id: '', turn, input, read: 0, create: 0, rate: 0 });
++  cb.onUsage!(point(8, 200000), null);
++  function start(compactPhase: 'handoff' | 'resume') {
++    const attempt = new RunAttempt(tried.runner, 'a', 's');
++    job.cur = attempt.ctl;
++    return updates.callbacks({ ...item, compactPhase, compactFiredThisItem: false }, attempt, vi.fn(), vi.fn()).onUsage!;
++  }
++  const handoff = start('handoff');
++  for (const n of [1, 200000]) handoff(point(9, n), null);
++  settleCompact(job, ++job.compactAttempt, true, 200000, 1);
++  const use = start('resume');
++  for (const n of [1, 200000]) use(point(9, n), null);
++  expect(job.compactAwaitDrop).toBe(true);
++  expect(job.compactTurn).toBe(8);
++  use(point(10, 201000), null);
++  expect(job.cur?.signal.aborted).toBe(false);
++  use(point(10, 1), null);
++  use(point(10, 201000), null);
++  expect(job.cur?.signal.aborted).toBe(true);
++});
++
++it('非法纯上下文点不推进轮号，不登记 id，不清除已知窗口', () => {
++  const { job, cb, tried } = setup();
++  const point = (id: string, turn: number, contextTokens: number) => ({ id, turn, input: 0, read: 0, create: 0, rate: 0, contextTokens });
++  cb.onUsage!(point('first', 1, 1), 64000);
++  for (const n of [NaN, -1, 0, 0.5, 2 ** 53]) cb.onUsage!(point(String(n), 99, n), 0);
++  expect(job.compactTurn).toBe(1);
++  expect(job.compactSeen.size).toBe(1);
++  cb.onUsage!(point('NaN', 1, 40000), null);
++  expect(tried.ctl.signal.aborted).toBe(true);
++});
++
++it('换控制器后同轮低点回放不推进轮号，终态清空退避，新任务可重新触发', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const point = (turn: number, input: number) => ({ id: '', turn, input, read: 0, create: 0, rate: 0 });
++  function resume() {
++    const attempt = new RunAttempt(tried.runner, 'a', 's');
++    job.cur = attempt.ctl;
++    return updates.callbacks({ ...item, compactPhase: 'resume', compactFiredThisItem: false }, attempt, vi.fn(), vi.fn()).onUsage!;
++  }
++  cb.onUsage!(point(9, 200000), null);
++  settleCompact(job, ++job.compactAttempt, true, 200000, 1);
++  resume()(point(9, 100000), null);
++  const use = resume();
++  use(point(9, 100000), null);
++  use(point(1, 195000), null);
++  expect(job.cur?.signal.aborted).toBe(true);
++  settleCompact(job, ++job.compactAttempt, true, 195000, 1);
++  job.state = 'done';
++  clearRun(job);
++  expect(job.compactAnonymous.size).toBe(0);
++  expect(job.compactMinimum).toBeUndefined();
++  expect(job.compactAwaitDrop).toBe(false);
++  resetRun(job, newGen(), job.ctx!, () => 2, { background: false });
++  expect(job.compactBoundary).toBeUndefined();
++});
++
++it('同轮连续匿名低点跨结算均不能解除退避，严格新低仍可重新触发', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const point = (input: number) => ({ id: '', turn: 0, input, read: 0, create: 0, rate: 0 });
++  function resume() {
++    settleCompact(job, ++job.compactAttempt, true, 195000, 1);
++    const attempt = new RunAttempt(tried.runner, 'a', 's');
++    job.cur = attempt.ctl;
++    const use = updates.callbacks({ ...item, compactPhase: 'resume', compactFiredThisItem: false }, attempt, vi.fn(), vi.fn()).onUsage!;
++    return (input: number) => use(point(input), null);
++  }
++  cb.onUsage!(point(200000), null);
++  const first = resume();
++  for (const n of [100000, 120000, 200000]) first(n);
++  expect(job.cur?.signal.aborted).toBe(true);
++  const next = resume();
++  for (const n of [100000, 120000, 224999]) next(n);
++  expect(job.compactAwaitDrop).toBe(true);
++  expect(job.compactMinimum).toBe(195000);
++  expect(job.cur?.signal.aborted).toBe(false);
++  next(99999);
++  expect(job.compactAwaitDrop).toBe(false);
++  next(200000);
++  expect(job.cur?.signal.aborted).toBe(true);
++});
++
++it('重置轮号后旧匿名轮不能借续接重放，新轮仍可触发', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const point = (turn: number, input: number, id = '') => ({ id, turn, input, read: 0, create: 0, rate: 0 });
++  function resume() {
++    settleCompact(job, ++job.compactAttempt, true, 200000, 1);
++    const attempt = new RunAttempt(tried.runner, 'a', 's');
++    job.cur = attempt.ctl;
++    return updates.callbacks({ ...item, compactPhase: 'resume', compactFiredThisItem: false }, attempt, vi.fn(), vi.fn()).onUsage!;
++  }
++  cb.onUsage!(point(8, 200000), null);
++  const old = resume();
++  old(point(9, 195000), null);
++  old(point(9, 225000), null);
++  expect(job.cur?.signal.aborted).toBe(true);
++  const reset = resume();
++  reset(point(1, 230000, 'reset'), null);
++  expect(job.cur?.signal.aborted).toBe(true);
++  const use = resume();
++  for (const send of [old, reset, use]) {
++    send(point(9, 195000), null);
++    send(point(9, 225000), null);
++  }
++  expect(job.cur?.signal.aborted).toBe(false);
++  expect(job.compactMinimum).toBe(200000);
++  use(point(2, 230000), null);
++  expect(job.cur?.signal.aborted).toBe(true);
++});
++
++it('模型往返不复用旧窗口，环境覆盖不接受空白或非十进制', () => {
++  const { cb, tried } = setup();
++  cb.onModel!({ model: 'A' });
++  cb.onUsage!({ id: 'a', turn: 1, input: 1, read: 0, create: 0, rate: 0 }, 64000);
++  cb.onModel!({ model: 'B' });
++  cb.onModel!({ model: 'A' });
++  cb.onUsage!({ id: 'b', turn: 2, input: 40000, read: 0, create: 0, rate: 0 }, null);
++  expect(tried.ctl.signal.aborted).toBe(false);
++  for (const raw of [' 12345 ', '1000\n', ' 01000 ', '190000abc', '1e5', '0x10']) {
++    expect(delegateCompactTokens({ COSYEE_DELEGATE_COMPACT_TOKENS: raw })).toBe(190000);
++  }
++});
++
++it('续接超过 128 个纯上下文点后，无时间戳的压前 id 仍不能解锁', () => {
++  const { job, item, cb, tried, updates } = setup();
++  const high = delegateCompactTokens() + 5000;
++  const point = (id: string, contextTokens: number, turn = 2) =>
++    ({ id, contextTokens, turn, input: 0, read: 0, create: 0, rate: 0 });
++  cb.onUsage!(point('before', 1, 1), null);
++  expect(settleCompact(job, ++job.compactAttempt, true, high)).toBe(true);
++  cb.onUsage!(point('previous-generation', 1), null);
++  expect(job.compactMinimum).toBe(high);
++  const resume = new RunAttempt(tried.runner, 'a', 's');
++  job.cur = resume.ctl;
++  const use = updates.callbacks({ ...item, compactPhase: 'resume' }, resume, vi.fn(), vi.fn()).onUsage!;
++  for (let i = 0; i < 140; i++) use(point(`new-${i}`, high), null);
++  cb.onUsage!(point('previous-attempt', 1), null);
++  use(point('previous-turn', 1, 1), null);
++  use(point('before', 1), null);
++  expect(job.compactAwaitDrop).toBe(true);
++  expect(job.compactMinimum).toBe(high);
++  use(point('still-high', high), null);
++  expect(resume.ctl.signal.aborted).toBe(false);
++  use(point('new-low', 1), null);
++  expect(job.compactAwaitDrop).toBe(false);
++  expect(job.compactMinimum).toBeUndefined();
++  use(point('trigger', high), null);
++  expect(resume.ctl.signal.aborted).toBe(true);
++});
++
+ it('换代后迟到进度、会话、模型与进程回调不更新新任务', () => {
+   const { job, cb, host, item, session } = setup();
+   const next = job.gen = newGen();
+diff --git a/server/src/delegate/updates.ts b/server/src/delegate/updates.ts
+index d25a8fc..106e48d 100644
+--- a/server/src/delegate/updates.ts
++++ b/server/src/delegate/updates.ts
+@@ -1,5 +1,5 @@
+ import { delegateCompactEvent, delegateRouteOf, type DelegateSendMode } from '@cosyee/shared';
+-import { delegateCompactTokens } from '../engine/shared/compact.js';
++import { freshCompactPoint, observeCompactTokens, rememberHandoff } from './compactBackoff.js';
+ import type { Monitor } from '../evolve/monitor.js';
+ import { readGlobalInjection } from '../hello/global.js';
+ import { delegatePromptEvent } from '../systemPrompt/delegate.js';
+@@ -161,7 +161,12 @@ export class RunUpdates {
+     Pick<BackendRunOptions, 'onStopEvidence' | 'onPid' | 'onSession' | 'onUpdate' | 'onModel' | 'onUsage' | 'onWarn'> {
+     const { job, gen, progress, toolUseId } = item;
+     const { ctl } = tried;
+-    const onRequest = (tokens?: number) => this.request(item, tried, tokens);
++    const startedAt = item.now();
++    const settled = job.compactSettled;
++    // optionsFor 在新 RunAttempt 取得 job.cur 后注册一次，不能由用量事件推进代次。
++    const epoch = job.gen === gen && job.cur === ctl ? ++job.controllerEpoch : -1;
++    let modelEpoch = 0;
++    let window: number | undefined;
+     return {
+       onStopEvidence: value => {
+         // 取消后这一轮会先返回（cur 已清空），引擎的停止确认随后才到。
+@@ -188,7 +193,11 @@ export class RunUpdates {
+       onUpdate: u => this.update(item, tried, u),
+       onModel: m => {
+         if (m.effort !== undefined) tried.effort = m.effort ?? null;
+-        if (m.model) tried.actualModel = m.model;
++        if (m.model && m.model !== tried.actualModel) {
++          tried.actualModel = m.model;
++          modelEpoch++;
++          window = undefined;
++        }
+         item.markRunning();
+         emitRoute();
+         if (!progress || !item.live()) return;
+@@ -197,22 +206,36 @@ export class RunUpdates {
+       },
+       onUsage: (point, win, extra) => {
+         tried.usagePoints++;
++        const observedModel = modelEpoch;
++        // 同 id 结算、交接回放、旧控制器迟到点仍入账，但不能改变压缩水位。
++        const onRequest = (tokens?: number) => {
++          let fresh = false;
++          if (job.gen === gen && job.cur === ctl && !ctl.signal.aborted && item.live() &&
++              settled === job.compactSettled && epoch === job.controllerEpoch && !job.compactDisabled) {
++            if (item.compactPhase === 'handoff') rememberHandoff(job, point, tokens);
++            else {
++              fresh = observedModel === modelEpoch && freshCompactPoint(job, point, startedAt, epoch, tokens);
++              if (fresh && win != null) window = Number.isSafeInteger(win) && win > 0 ? win : undefined;
++            }
++          }
++          this.request(item, tried, fresh, window ?? null, tokens);
++        };
+         handleUsage(item, tried, point, win, onRequest, extra);
+       },
+       onWarn: message => emitWarn(item, message),
+     };
+   }
+ 
+-  private request(item: ItemUpdates, tried: RunAttempt, tokens?: number): void {
++  private request(item: ItemUpdates, tried: RunAttempt, fresh: boolean, win: number | null, tokens?: number): void {
+     const { job, gen, compactPhase } = item;
+     if (!item.live()) return;
+     if (tokens !== undefined) {
+       if (tokens > this.host.longContextTokens) this.host.reportLongContext(job, gen, tokens);
+-      if (tokens < delegateCompactTokens()) {
+-        if (compactPhase !== 'handoff' && !item.compactFiredThisItem && job.compactAwaitDrop) job.compactAwaitDrop = false;
+-      } else if (item.live() && !this.host.draining() && compactPhase !== 'handoff' &&
+-          typeof tried.runner.compact === 'function' && !job.compactDisabled && !job.compactAwaitDrop &&
+-          !job.pendingCompact && !item.compactFiredThisItem) {
++      if (fresh && job.cur === tried.ctl && !tried.ctl.signal.aborted && item.live() && !this.host.draining() &&
++          compactPhase !== 'handoff' && !job.pendingCompact && !item.compactFiredThisItem &&
++          typeof tried.runner.compact === 'function' && observeCompactTokens(job, tokens, win, job.compactTurn)) {
++        // 仅用于本次压缩结果 after，不作为后续请求的默认窗口。
++        job.compactWindow = win ?? undefined;
+         item.compactFiredThisItem = true;
+         job.compactAwaitDrop = true;
+         emitCompact(item, { phase: 'triggered', tokens });
+diff --git a/server/src/engine/adapters/dsh/profile.ts b/server/src/engine/adapters/dsh/profile.ts
+index 177677e..7d873c3 100644
+--- a/server/src/engine/adapters/dsh/profile.ts
++++ b/server/src/engine/adapters/dsh/profile.ts
+@@ -38,7 +38,6 @@ export interface DshCatalogModel {
+ }
+ 
+ const floor6 = (n: number): number => Math.floor(n * 1e6) / 1e6;
+-const ceil6 = (n: number): number => Math.ceil(n * 1e6) / 1e6;
+ 
+ /** 按 compaction-basic 的触发公式计算实际触发 token 数 */
+ export function dshCompactTriggerTokens(
+@@ -106,11 +105,12 @@ export function dshEffectiveContextWindow(o: { baseUrl?: string | null; model?:
+   return DSH_CONTEXT_WINDOW;
+ }
+ 
+-/** 按实际生效模型窗口计算原生兜底压缩比例（目标约 90%，且不低于宿主阈值） */
++/** 按实际生效模型窗口计算原生兜底压缩比例（向下取整，避免突破原生安全线） */
+ export function dshNativeCompactRatios(window = DSH_CONTEXT_WINDOW): DshCompactRatios {
+-  const w = Number.isFinite(window) && window > 0 ? window : DSH_CONTEXT_WINDOW;
++  const w = Number.isSafeInteger(window) && window > 0 ? window : DSH_CONTEXT_WINDOW;
+   const targetTokens = nativeCompactTokens(w);
+-  const thresholdRatio = Math.min(0.95, Math.max(DSH_COMPACT_THRESHOLD_RATIO, ceil6(targetTokens / w)));
++  const thresholdRatio = Math.floor(w * DSH_COMPACT_THRESHOLD_RATIO) === targetTokens
++    ? DSH_COMPACT_THRESHOLD_RATIO : Math.min(0.95, floor6(targetTokens / w));
+   const retainRatio = Math.min(DSH_COMPACT_RETAIN_RATIO, floor6(thresholdRatio * 0.2));
+   return { thresholdRatio, retainRatio };
+ }
+diff --git a/server/src/engine/host/claudeDelegateProtocol.ts b/server/src/engine/host/claudeDelegateProtocol.ts
+index 8212268..052e6c9 100644
+--- a/server/src/engine/host/claudeDelegateProtocol.ts
++++ b/server/src/engine/host/claudeDelegateProtocol.ts
+@@ -395,7 +395,7 @@ export const CLAUDE_DELEGATE_DISALLOWED_TOOLS = [
+  * Claude CLI 原生自动压缩触发点 = min(模型窗口, CLAUDE_CODE_AUTO_COMPACT_WINDOW) − min(最大输出, 20k) − 13k（当前约 窗口 − 33k）。
+  * 宿主按需压缩接管主路径后，原生自动压缩只作兜底（约窗口 90%，即 nativeCompactTokens(win)）：
+  * - 已知模型窗口且 target + 33k < win（如 1M 模型：900k + 33k = 933k < 1M）→ 写 CLAUDE_CODE_AUTO_COMPACT_WINDOW = 933000；
+- * - 模型窗口拿不到，或 target + 33k >= win（如 200k 模型：190k + 33k ≥ 200k）→ 不覆盖，沿用 CLI 默认
++ * - 模型窗口拿不到，或 target + 33k >= win（如 200k 模型：183616 + 33000 ≥ 200000）→ 不覆盖，沿用 CLI 默认
+  *   （CLI 默认触发点 ≈ 窗口 − 33k，对 200k 是 83.5%、1M 是 96.7%，作为兜底可接受）。
+  */
+ const CLAUDE_COMPACT_BUFFER = 33_000;
+@@ -408,7 +408,7 @@ export function claudeNativeCompactWindow(model: string | null | undefined, apiM
+     if (mapped) effective = mapped;
+   }
+   const win = resolveContextWindow({ model: effective }).tokens;
+-  if (win === null) return null;
++  if (win === null || !Number.isSafeInteger(win) || win <= 0) return null;
+   const windowSetting = nativeCompactTokens(win) + CLAUDE_COMPACT_BUFFER;
+   return windowSetting < win ? windowSetting : null;
+ }
+diff --git a/server/src/engine/shared/compact.ts b/server/src/engine/shared/compact.ts
+index d336395..4a38296 100644
+--- a/server/src/engine/shared/compact.ts
++++ b/server/src/engine/shared/compact.ts
+@@ -1,24 +1,33 @@
+ // 委派子代理的上下文压缩。
+ // 宿主阈值：上下文用量涨到这里，由 Cosyee 统一走「等工具结束中断 → 交接轮 → 后端压缩 → 带交接笔记续接」（见 jobs.ts）。
+-// 各后端自己的自动压缩只作兜底：触发点调到模型窗口约 90%（且高于宿主阈值），宿主压缩失败时才由它接手。
++// 原生兜底与宿主分别预留 16 Ki 和 24 Ki；极小窗口两条线可重合。
+ export const DELEGATE_AUTO_COMPACT_TOKENS = 190_000;
+ 
+ /** 宿主阈值的环境变量覆盖（只用于测试 / 端到端验证，如设成 30000 用便宜模型快速触发） */
+ export const DELEGATE_COMPACT_TOKENS_ENV = 'COSYEE_DELEGATE_COMPACT_TOKENS';
+ 
+-/** 实际生效的宿主压缩阈值：环境变量是 ≥ 1000 的整数就用它，否则 DELEGATE_AUTO_COMPACT_TOKENS */
+-export function delegateCompactTokens(env: NodeJS.ProcessEnv = process.env): number {
++export function delegateAutoCompactTokens(window?: number | null): number {
++  return typeof window === 'number' && Number.isSafeInteger(window) && window > 0
++    ? Math.min(DELEGATE_AUTO_COMPACT_TOKENS, Math.max(32_768, window - 24_576))
++    : DELEGATE_AUTO_COMPACT_TOKENS;
++}
++
++/** 验证环境可提前触发，但不能越过窗口保护线。 */
++export function delegateCompactTokens(env: NodeJS.ProcessEnv = process.env, window?: number | null): number {
+   const raw = env[DELEGATE_COMPACT_TOKENS_ENV];
+-  const n = raw ? Number(raw) : NaN;
+-  return Number.isInteger(n) && n >= 1000 ? n : DELEGATE_AUTO_COMPACT_TOKENS;
++  const n = raw && /^\d+$/.test(raw) ? Number(raw) : NaN;
++  const limit = delegateAutoCompactTokens(window);
++  return Number.isSafeInteger(n) && n >= 1000 ? Math.min(n, limit) : limit;
+ }
+ 
+ /** 后端原生自动压缩（兜底）的触发比例：模型窗口的 90% */
+ export const DELEGATE_NATIVE_COMPACT_RATIO = 0.9;
+ 
+-/** 兜底触发点：窗口 × 90%，但不低于宿主阈值（窗口太小时退回宿主阈值，保证宿主先触发或同时触发） */
+-export function nativeCompactTokens(contextWindow: number): number {
+-  return Math.max(DELEGATE_AUTO_COMPACT_TOKENS, Math.floor(contextWindow * DELEGATE_NATIVE_COMPACT_RATIO));
++/** 保留大窗口的原生兜底策略，小窗口优先保证安全余量。 */
++export function nativeCompactTokens(window?: number | null): number {
++  if (!(typeof window === 'number' && Number.isSafeInteger(window) && window > 0)) return DELEGATE_AUTO_COMPACT_TOKENS;
++  const target = Math.max(DELEGATE_AUTO_COMPACT_TOKENS, Math.floor(window * DELEGATE_NATIVE_COMPACT_RATIO));
++  return Math.min(target, Math.max(32_768, window - 16_384));
+ }
+ 
+ /** 交接轮提示：宿主在压缩前发给子代理，让它把重点写成笔记（宿主保存，压缩后随续接提示带回） */

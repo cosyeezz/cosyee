@@ -1,0 +1,1092 @@
+--- a/server/src/server.ts
++++ b/server/src/server.ts
+@@ -166,6 +166,7 @@
+ import { TranslationStore } from './translate/store.js';
+ import { cachePointToRequest, emitLedgerRequest } from './ledger/collect/common.js';
+ import { resolvePiInfo } from './delegate/pi.js';
++import { dispatchSession } from './session/dispatch.js';
+ import { Trash } from './trash.js';
+ import { randomUUID } from 'node:crypto';
+ import { TabsAi } from './tabs/ai.js';
+@@ -640,7 +641,7 @@
+     engineUsage: (id) => dual.mainUsage(id),
+     translationsOf: (id) => translationStore.read(id),
+     translateUsageOf: (id) => translationStore.readUsage(id),
+-    isDeleted: (id) => trash.isDeleted(id),
++    presence: trash.presence,
+     isDraft: (id) => manager.isDraft(id),
+     pinKind: (id) => pins.kind(id),
+     configOf: (id, lastModel) => manager.effectiveConfig(id, lastModel),
+@@ -2045,9 +2046,9 @@
+   const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
+   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
+   const scheduleService = new ScheduleService({
+-    db: scheduleDb, engine: scheduler, vault, workspaces,
++    db: scheduleDb, engine: scheduler, vault, workspaces, presence: trash.presence,
+     peers: collabPeers, mailbox: scheduleMailbox(collabMailbox),
+-    notice: scheduleNotice(() => dual.local, manager.coordinator),
++    notice: scheduleNotice(() => dual.local, manager.coordinator, trash.presence),
+     runAgent: ((payload, run) => (scheduled ??= createScheduledAgent({
+       engine: { registry: dual.local.registry, toolkitCommand: scheduleCommand },
+       supports: isDelegateBackendId,
+@@ -2337,6 +2338,8 @@
+     .map(p => browser.session(p.id).chrome.processPid()).filter((pid): pid is number => !!pid);
+   setBrowserCallerReleaser(caller => { vmBrowser.release(caller); browser.releaseCaller(caller); });
+   setBrowserSessionLookup({
++    isDeleted: id => trash.presence.isDeleted(id),
++    checkpoint: () => trash.presence.checkpoint(),
+     titleOf: (id) => sessions.cachedTitle(id),
+     sessionIds: () => sessions.cachedIds(),
+     liveSessionIds: () => manager.liveSessionIds(),
+@@ -2885,7 +2888,7 @@
+       } catch {
+         return client.send({ t: 'error', message: '消息不是合法 JSON' });
+       }
+-      manager.handle(client, msg);
++      dispatchSession(trash.presence, manager, client, msg);
+     });
+     const cleanup = () => manager.removeClient(client);
+     ws.on('close', cleanup);
+--- a/server/src/engine/host/scheduleNotice.ts
++++ b/server/src/engine/host/scheduleNotice.ts
+@@ -1,3 +1,4 @@
++import type { SessionPresence } from '../../session/presence.js';
+ import { hostSessions } from '../../session/coordinator/hostRun.js';
+ import { noticeId, notifySession } from '../../session/coordinator/notice.js';
+ import type { Coordinator } from '../../session/types.js';
+@@ -5,15 +6,37 @@
+ import type { LocalDualRuntime } from './localTypes.js';
+ 
+ /** 先按持久归属分流。自动化已接受但回包失败时不得再向聊天会话投递。 */
+-export function scheduleNotice(local: () => Pick<LocalDualRuntime, 'store' | 'registry'>, main: Pick<Coordinator, 'run'>): NoticeSender {
++export function scheduleNotice(local: () => Pick<LocalDualRuntime, 'store' | 'registry'>, main: Pick<Coordinator, 'run'>, presence: SessionPresence): NoticeSender {
+   return {
+     async sendNotice(sessionId, text, key) {
+       try {
++        const check = presence.acquire(sessionId);
+         const { store, registry } = local();
+         const row = store.get(sessionId);
++        check();
+         if (!row || row.kind === 'chat') return await notifySession(main, sessionId, text, key, 'notification');
+         if (row.kind !== 'automation') return false;
+-        await hostSessions(registry).tell(sessionId, text, noticeId(key));
++        // tell 内部等待会话与详情；只包装本次调用，在实际读取和入箱前复核同一许可。
++        const guarded = new Proxy(registry, {
++          get(target, prop) {
++            if (prop !== 'session') return Reflect.get(target, prop);
++            return async (id: string) => {
++              const session = await target.session(id);
++              check();
++              return new Proxy(session, {
++                get(handle, method) {
++                  if (method === 'info') return () => { check(); return handle.info(); };
++                  if (method === 'send') return (message: Parameters<typeof handle.send>[0]) => {
++                    check();
++                    return handle.send(message);
++                  };
++                  return Reflect.get(handle, method);
++                },
++              });
++            };
++          },
++        });
++        await hostSessions(guarded).tell(sessionId, text, noticeId(key));
+         return true;
+       } catch { return false; }
+     },
+--- a/server/src/scheduler/tasks.ts
++++ b/server/src/scheduler/tasks.ts
+@@ -1,5 +1,6 @@
+ import { randomUUID } from 'node:crypto';
+ import type { ScheduleTask, ScheduleTaskPayload, ScheduleTaskRun, ScheduleTaskSpec, ServerMsg } from '@cosyee/shared';
++import { SessionDeleted, type SessionPresence } from '../session/presence.js';
+ import type { VaultService } from '../vault/service.js';
+ import type { Workspaces } from '../workspaces.js';
+ import { OUTPUT_LIMIT, outputTail, type SqliteSchedulerPersist, type StoredRun, type StoredTask } from './db.js';
+@@ -15,6 +16,7 @@
+ import type { JobCtx } from './types.js';
+ 
+ interface Dependencies {
++  presence: SessionPresence;
+   /** 执行器由宿主注入，回报合并、超时、重试仍在本服务里做。 */
+   runAgent: (payload: Extract<ScheduleTaskPayload, { kind: 'agent' }>, run: AgentRun) => Promise<ExecutionResult>;
+   notice: NoticeSender;
+@@ -31,6 +33,33 @@
+ const lane = (payload: ScheduleTaskPayload) => payload.kind === 'agent' ? 'agent' : 'user';
+ const activeStatus = (run: StoredRun) => run.status === 'running' || run.status === 'pending_remote';
+ const remoteOwner = 'schedule.remote';
++const deletedReason = '会话已删除';
++const needsEnable = '目标已修改，请手动启用';
++type Permit = ReturnType<SessionPresence['checkpoint']>;
++
++function invalid(permit: Permit, id: string): boolean {
++  try { permit(id); return false; }
++  catch (error) {
++    if (error instanceof SessionDeleted) return true;
++    throw error;
++  }
++}
++
++function requiresEnable(task: StoredTask): boolean {
++  return task.state.stoppedReason === deletedReason || task.state.stoppedReason === needsEnable;
++}
++
++function boundSession(payload: ScheduleTaskPayload): string | undefined {
++  if (payload.kind === 'remind' || (payload.kind === 'agent' && payload.session === 'reuse')) return payload.sessionId;
++}
++
++function stopDeleted(task: StoredTask): void {
++  task.spec.enabled = false;
++  task.state.nextAt = null;
++  task.state.stoppedReason = deletedReason;
++  if (task.state.lastStatus === 'pending_remote' || task.state.lastStatus === 'running') task.state.lastStatus = 'cancelled';
++  task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
++}
+ 
+ function taskView(task: StoredTask): ScheduleTask {
+   const { day, dailyRuns, backendAccount, ...state } = task.state;
+@@ -48,6 +77,9 @@
+   private readonly db: SqliteSchedulerPersist;
+   private readonly remote?: RemoteSchedule;
+   private readonly reports = new Map<string, AgentReport | undefined>();
++  private readonly pendingStops = new Set<string>();
++  private readonly pendingBindings = new Set<string>();
++  private readonly remotePermits = new Map<string, Permit>();
+   private unsubscribe?: () => void;
+   private changeTimer?: ReturnType<typeof setTimeout>;
+   private lastChange = -Infinity;
+@@ -60,7 +92,13 @@
+   }
+ 
+   start(): void {
+-    this.unsubscribe = this.engine.onChange(() => this.changed());
++    const offEngine = this.engine.onChange(() => this.changed());
++    // 恢复时也核销遗漏的任务（删除时数据库写入可能失败），不自动启用。
++    const offPresence = this.deps.presence.onChange(ids => {
++      for (const id of ids) this.pendingBindings.add(id);
++      this.reconcileStops();
++    });
++    this.unsubscribe = () => { offPresence(); offEngine(); };
+     this.remote?.start((peer, request) => this.acceptRemote(peer, request), (peer, id, result) => {
+       if (this.closed) return;
+       const run = this.db.run(id);
+@@ -81,6 +119,7 @@
+ 
+     const now = Date.now();
+     for (const task of this.db.tasks()) {
++      if (this.stopIfDeleted(task)) continue;
+       if (!task.spec.enabled) continue;
+       let next = task.state.nextAt;
+       if (next === null && !this.db.pendingRun(task.id)) next = this.initialTime(task.spec, now);
+@@ -96,22 +135,27 @@
+     this.unsubscribe?.();
+     this.engine.disposeOwner('user');
+     this.engine.disposeOwner(remoteOwner);
++    this.remotePermits.clear();
+     clearTimeout(this.changeTimer);
+     this.db.close();
+   }
+ 
+   list(): ScheduleTask[] {
+-    return this.db.tasks().map(taskView);
++    this.reconcileStops();
++    return this.db.tasks().map(task => taskView(this.retryStop(task)));
+   }
+ 
+   get(id: string): ScheduleTask {
+     return taskView(this.requireTask(id));
+   }
+ 
+-  create(raw: unknown, origin?: string): ScheduleTask {
++  checkpoint(): Permit { return this.deps.presence.checkpoint(); }
++
++  create(raw: unknown, origin?: string, permit = this.checkpoint()): ScheduleTask {
+     const now = Date.now();
++    this.reconcileStops();
+     const spec = parseSpec(raw, origin);
+-    this.checkMachine(spec);
++    this.checkTarget(spec, permit);
+     const task: StoredTask = {
+       id: randomUUID(), spec, createdAt: now, updatedAt: now,
+       state: { nextAt: null, runCount: 0, consecutiveFailures: 0 },
+@@ -120,10 +164,17 @@
+     return this.get(task.id);
+   }
+ 
+-  update(id: string, raw: unknown): ScheduleTask {
++  update(id: string, raw: unknown, permit = this.checkpoint()): ScheduleTask {
+     const task = this.requireTask(id);
++    this.assertSettled(task);
+     const spec = parseSpec(raw);
+-    this.checkMachine(spec);
++    this.checkTarget(spec, permit);
++    const locked = requiresEnable(task) || this.stopIfDeleted(task);
++    if (locked) spec.enabled = false;
++    const now = Date.now();
++    const trigger = task.spec.trigger;
++    const unchangedPast = trigger.type === 'once' && spec.trigger.type === 'once' &&
++      trigger.at === spec.trigger.at && trigger.at < now;
+     const previous = task.spec.payload;
+     if (spec.payload.kind !== 'agent' || previous.kind !== 'agent' ||
+       previous.backend !== spec.payload.backend || previous.sessionId !== spec.payload.sessionId ||
+@@ -133,39 +184,50 @@
+     if (!task.spec.enabled && spec.enabled) task.state.consecutiveFailures = 0;
+     task.spec = spec;
+     task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
+-    delete task.state.stoppedReason;
+-    this.activate(task, this.initialTime(spec, Date.now()));
++    if (!locked) delete task.state.stoppedReason;
++    else if (boundSession(previous) !== boundSession(spec.payload)) task.state.stoppedReason = needsEnable;
++    this.activate(task, unchangedPast ? task.state.nextAt : this.initialTime(spec, now));
+     return this.get(id);
+   }
+ 
+   remove(id: string): void {
+     this.requireTask(id);
+     const pending = this.db.pendingRun(id);
+-    if (pending) this.engine.unregister(this.remoteJob(pending.id));
++    if (pending) {
++      this.remotePermits.delete(pending.id);
++      this.engine.unregister(this.remoteJob(pending.id));
++    }
+     this.engine.unregister(userJob(id));
+     this.db.deleteTask(id);
++    this.pendingStops.delete(id);
+     this.changed();
+   }
+ 
+   toggle(id: string, enabled: boolean): ScheduleTask {
+     const task = this.requireTask(id);
++    if (enabled) {
++      this.assertSettled(task);
++      this.checkTarget(task.spec);
++    }
+     if (task.spec.enabled === enabled) return taskView(task);
+-    if (enabled) this.checkMachine(task.spec);
+     task.updatedAt = Math.max(Date.now(), task.updatedAt + 1);
+     task.spec.enabled = enabled;
++    const now = Date.now();
++    const expired = task.spec.trigger.type === 'once' && task.spec.trigger.at < now;
+     if (enabled) {
+       task.state.consecutiveFailures = 0;
+       delete task.state.stoppedReason;
+     } else {
+       task.state.stoppedReason = '手动暂停';
+     }
+-    this.activate(task, this.initialTime(task.spec, Date.now()));
++    this.activate(task, expired ? null : this.initialTime(task.spec, now));
+     return this.get(id);
+   }
+ 
+   runNow(id: string): ScheduleTask {
+     const task = this.requireTask(id);
+-    this.checkMachine(task.spec);
++    this.checkTarget(task.spec);
++    if (requiresEnable(task)) throw new ScheduleError(409, 'task_stopped', '任务已停止，请先手动启用');
+     if (this.db.pendingRun(id)) return taskView(task);
+     if (!task.spec.enabled) this.register(task, null);
+     void this.engine.runNow(userJob(id)).catch((error) => console.error('[schedule]', error));
+@@ -189,13 +251,79 @@
+     this.changed();
+   }
+ 
++  private reconcileStops(): void {
++    if (!this.pendingBindings.size) return;
++    let tasks: StoredTask[];
++    try {
++      tasks = this.db.boundTasks(this.pendingBindings);
++    } catch (error) {
++      console.error('[schedule] 会话绑定查询失败', error);
++      return;
++    }
++    // 查询成功才将保护交给按任务编号补写的队列，不能用旧查询误停新任务。
++    this.stopTasks(tasks.filter(task => boundSession(task.spec.payload) &&
++      (task.spec.enabled || task.state.stoppedReason !== deletedReason)));
++    this.pendingBindings.clear();
++  }
++
+   private requireTask(id: string): StoredTask {
++    this.reconcileStops();
+     const task = this.db.task(id);
+     if (!task) throw new ScheduleError(404, 'not_found', '定时任务不存在');
++    return this.retryStop(task);
++  }
++
++  private retryStop(task: StoredTask): StoredTask {
++    const session = boundSession(task.spec.payload);
++    if (session && this.pendingBindings.has(session)) {
++      stopDeleted(task);
++      this.engine.unregister(userJob(task.id));
++    } else if (this.pendingStops.has(task.id)) this.stopTasks([task]);
+     return task;
+   }
+ 
+-  private checkMachine(spec: ScheduleTaskSpec): void {
++  private stopTasks(tasks: StoredTask[]): void {
++    if (!tasks.length) return;
++    const newlyStopped = tasks.some(task => !this.pendingStops.has(task.id));
++    // 整批先失效；事务回滚后读到的仍是旧排期，不能据此重新注册。
++    for (const task of tasks) {
++      this.pendingStops.add(task.id);
++      stopDeleted(task);
++      this.engine.unregister(userJob(task.id));
++    }
++    try {
++      this.db.transaction(() => {
++        for (const task of tasks) {
++          this.db.saveTask(task);
++          this.cancelRemote(task.id);
++        }
++      });
++      for (const task of tasks) this.pendingStops.delete(task.id);
++    } catch (error) {
++      console.error('[schedule] 会话删除停用未写入', error);
++      if (!newlyStopped) return;
++    }
++    this.changed();
++  }
++
++  private cancelRemote(taskId: string): void {
++    const run = this.db.pendingRun(taskId);
++    if (run?.status !== 'pending_remote') return;
++    this.db.saveRun({ ...run, status: 'cancelled', summary: deletedReason, endedAt: Date.now(), runSpec: undefined });
++    this.remotePermits.delete(run.id);
++    this.engine.unregister(this.remoteJob(run.id));
++  }
++
++  private stopIfDeleted(task: StoredTask, permit = this.checkpoint()): boolean {
++    const id = boundSession(task.spec.payload);
++    if (!this.pendingStops.has(task.id) && (!id || !invalid(permit, id))) return false;
++    if (task.spec.enabled || task.state.stoppedReason !== deletedReason) this.stopTasks([task]);
++    return true;
++  }
++
++  private checkTarget(spec: ScheduleTaskSpec, permit = this.checkpoint()): void {
++    const id = boundSession(spec.payload);
++    if (id) permit(id);
+     if (this.target(spec) && !this.remote) {
+       throw new ScheduleError(503, 'remote_unavailable', '跨机定时任务的信箱接线不可用');
+     }
+@@ -211,7 +339,15 @@
+     return spec.missed === 'once' ? now : null;
+   }
+ 
++  private assertSettled(task: StoredTask): void {
++    const session = boundSession(task.spec.payload);
++    if (this.pendingStops.has(task.id) || (session && this.pendingBindings.has(session))) {
++      throw new ScheduleError(503, 'stop_pending', '任务停用尚未写入，请稍后重试');
++    }
++  }
++
+   private activate(task: StoredTask, next: number | null): void {
++    this.assertSettled(task);
+     const { spec, state } = task;
+     const reason = spec.enabled ? this.stopBeforeRun(task, Date.now()) ??
+       (next === null && !this.db.pendingRun(task.id) ? '已错过单次触发' : undefined) : undefined;
+@@ -229,13 +365,34 @@
+     }, true, this.notice, this.deps.broadcast);
+   }
+ 
+-  private get notice(): NoticeSender { return this.deps.notice; }
++  private runNotice(runId: string, permit: Permit): NoticeSender {
++    return { sendNotice: async (id, text, key) => {
++      if (!invalid(permit, id)) {
++        const sent = await this.notice.sendNotice(id, text, key);
++        if (sent || !invalid(permit, id)) return sent;
++      }
++      const run = !this.closed && this.db.run(runId);
++      const note = '通知未投递：会话已删除';
++      if (run && !run.summary?.endsWith(note)) {
++        run.summary = run.summary ? `${run.summary.slice(0, 499 - note.length)}；${note}` : note;
++        this.db.saveRun(run);
++        this.changed();
++      }
++      return false;
++    } };
++  }
++
++  private readonly notice: NoticeSender = {
++    sendNotice: (id, text, key) => this.deps.presence.isDeleted(id) ? Promise.resolve(false) :
++      this.deps.notice.sendNotice(id, text, key),
++  };
+ 
+   private register(task: StoredTask, initialAt: number | null): void {
++    const permit = this.checkpoint();
+     this.engine.register({
+       id: userJob(task.id), title: task.spec.name, group: 'user', owner: 'user', lane: lane(task.spec.payload),
+       schedule: jobSchedule(task.spec.trigger), initialAt, persistNextAt: true,
+-      run: (ctx) => this.execute(task.id, ctx),
++      run: (ctx) => this.execute(task.id, ctx, task.updatedAt, permit),
+     });
+   }
+ 
+@@ -245,9 +402,15 @@
+     return undefined;
+   }
+ 
+-  private async execute(id: string, ctx: JobCtx): Promise<void> {
++  private async execute(id: string, ctx: JobCtx, revision: number, registered: Permit): Promise<void> {
++    this.reconcileStops();
+     const task = this.db.task(id);
+-    if (!task || this.closed) return;
++    if (!task || this.closed || this.retryStop(task).updatedAt !== revision || requiresEnable(task)) return;
++    if (this.stopIfDeleted(task, registered)) {
++      ctx.skip(deletedReason);
++      ctx.setNextAt(null);
++      return;
++    }
+     const { spec, state } = task;
+     const now = ctx.now();
+     const pending = this.db.pendingRun(id);
+@@ -307,14 +470,16 @@
+         ctx.setNextAt(state.nextAt);
+         return;
+       } catch (error) {
++        this.remotePermits.delete(run.id);
+         this.engine.unregister(this.remoteJob(run.id));
+         this.finish(run, { status: 'fail', summary: error instanceof Error ? error.message : '发送跨机任务失败' }, task, ctx);
+         return;
+       }
+     }
+ 
+-    const result = await this.runPayload(run, spec.payload, spec.name, state.runCount, timeoutMs, ctx.signal, state.backendAccount);
+-    if (!this.closed) this.finish(run, result, task, ctx);
++    const permit = this.checkpoint();
++    const result = await this.runPayload(run, spec.payload, spec.name, state.runCount, timeoutMs, ctx.signal, permit, state.backendAccount);
++    if (!this.closed) this.finish(run, result, task, ctx, permit);
+   }
+ 
+   private recordSkip(task: StoredTask, run: StoredRun, reason: string, stopped: string | undefined, next: number | null, ctx: JobCtx): void {
+@@ -338,9 +503,16 @@
+ 
+   private async runPayload(
+     run: StoredRun, payload: ScheduleTaskPayload, taskName: string, number: number, timeoutMs: number,
+-    parent: AbortSignal, backendAccount?: string,
++    parent: AbortSignal, permit: Permit, backendAccount?: string,
+   ): Promise<ExecutionResult> {
++    let session = boundSession(payload);
++    if (session && invalid(permit, session)) return { status: 'cancelled', summary: deletedReason };
+     const controller = new AbortController();
++    // 注销调度不会中断已经进入执行器、还在等模型或账号的运行。
++    const reuse = payload.kind === 'agent' && payload.session === 'reuse';
++    const off = (session || reuse) && this.deps.presence.onChange((ids, deleted) => {
++      if (deleted && session && ids.has(session)) controller.abort(new SessionDeleted());
++    });
+     const signal = AbortSignal.any([parent, controller.signal]);
+     const timer = setTimeout(() => controller.abort(new Error('定时任务执行超时')), timeoutMs);
+     timer.unref();
+@@ -362,6 +534,10 @@
+           id: run.id, taskName, number, backendAccount, signal, machine: run.remotePeer,
+           onSession: (sessionId, accountId) => {
+             if (this.closed || signal.aborted || this.db.run(run.id)?.status !== 'running') return;
++            if (reuse) {
++              if (invalid(permit, sessionId)) { controller.abort(new SessionDeleted()); return; }
++              session ??= sessionId;
++            }
+             run.sessionId = sessionId;
+             run.backendAccount = accountId;
+             this.db.saveRun(run);
+@@ -371,39 +547,59 @@
+         return this.deps.runAgent(payload, agentRun);
+       };
+       const result = await Promise.race([exec(), stopped]);
++      signal.throwIfAborted();
++      if (session) permit(session);
++      if (reuse && result.sessionId) permit(result.sessionId);
+       const report = this.reports.get(run.id);
+       return report ? { ...result, ...report, summary: report.summary ?? result.summary } : result;
+     } catch (error) {
++      if (error instanceof SessionDeleted || signal.reason instanceof SessionDeleted) return { status: 'cancelled', summary: deletedReason, sessionId: session };
+       return {
+         status: parent.aborted ? 'cancelled' : signal.aborted ? 'timeout' : 'fail',
+         summary: error instanceof Error ? error.message : '定时任务执行失败',
+         sessionId: run.sessionId,
+       };
+     } finally {
++      if (off) off();
+       clearTimeout(timer);
+       signal.removeEventListener('abort', abort);
+       this.reports.delete(run.id);
+     }
+   }
+ 
+-  private finish(run: StoredRun, result: ExecutionResult, startedTask?: StoredTask, ctx?: JobCtx): void {
++  private finish(run: StoredRun, result: ExecutionResult, startedTask?: StoredTask, ctx?: JobCtx, permit = this.checkpoint()): void {
++    this.reconcileStops();
+     // 重启恢复可能已经结算；迟到结果不能覆盖终态、重复计数或通知。
+     const current = this.db.run(run.id);
+     if (!current || !activeStatus(current)) return;
+     const task = this.db.task(run.taskId);
+     if (!task) return;
++    this.retryStop(task);
+     const now = ctx?.now() ?? Date.now();
+     const spec = startedTask?.spec ?? run.runSpec ?? task.spec;
+-    const judged = judgeResult(spec.judge, result, task.state.lastFingerprint);
++    const target = boundSession(spec.payload);
++    const reuse = spec.payload.kind === 'agent' && spec.payload.session === 'reuse';
++    const returned = result.sessionId ?? run.sessionId;
++    const deleted = Boolean((target && invalid(permit, target)) || (reuse && returned && invalid(permit, returned)) ||
++      ((target || reuse) && result.status === 'cancelled' && result.summary === deletedReason));
++    const judged = judgeResult(spec.judge, deleted ? { status: 'cancelled', summary: deletedReason } : result, task.state.lastFingerprint);
+     const { accountId, ...fields } = judged;
+     const complete: StoredRun = { ...run, ...fields, sessionId: fields.sessionId ?? run.sessionId,
+       backendAccount: accountId ?? run.backendAccount, endedAt: now, runSpec: undefined };
+     if (complete.summary) complete.summary = complete.summary.slice(0, 500);
+     const { state } = task;
++    const sameSpec = !requiresEnable(task) && (run.taskRevision === undefined || run.taskRevision === task.updatedAt);
++    if (!sameSpec) {
++      this.db.saveRun(complete);
++      this.changed();
++      return;
++    }
+     state.lastStatus = complete.status;
+-    const sameSpec = run.taskRevision === undefined || run.taskRevision === task.updatedAt;
+     let stopped: string | undefined;
+-    if (sameSpec) {
++    if (deleted) {
++      stopDeleted(task);
++      ctx?.setNextAt(null);
++    } else {
+       const failed = complete.status === 'fail' || complete.status === 'timeout';
+       if (complete.status !== 'cancelled') state.consecutiveFailures = failed ? state.consecutiveFailures + 1 : 0;
+       if (complete.fingerprint !== undefined) state.lastFingerprint = complete.fingerprint;
+@@ -426,14 +622,16 @@
+         ctx?.setNextAt(state.nextAt);
+       }
+     }
++    if (deleted) this.pendingStops.add(task.id);
+     this.db.transaction(() => {
+       this.db.saveRun(complete);
+       this.db.saveTask(task);
+     });
++    if (deleted) this.pendingStops.delete(task.id);
+     if (!task.spec.enabled) this.engine.unregister(userJob(task.id));
+-    else if (!ctx && sameSpec) this.register(task, task.state.nextAt);
+-    this.changed();
+-    notifyRun(task, complete, Boolean(stopped && state.stoppedReason === stopped), this.notice, this.deps.broadcast);
++    else if (!ctx) this.register(task, task.state.nextAt);
++    this.changed();
++    if (!deleted) notifyRun(task, complete, Boolean(stopped && state.stoppedReason === stopped), this.runNotice(complete.id, permit), this.deps.broadcast);
+   }
+ 
+   private remoteJob(id: string): string {
+@@ -445,12 +643,15 @@
+   }
+ 
+   private finishRemote(run: StoredRun, result: ExecutionResult): void {
+-    this.finish(run, result);
++    const permit = this.remotePermits.get(run.id);
++    this.remotePermits.delete(run.id);
++    this.finish(run, result, undefined, undefined, permit);
+     this.engine.unregister(this.remoteJob(run.id));
+   }
+ 
+   private watchRemote(run: StoredRun): void {
+     const at = run.deadline ?? Date.now();
++    this.remotePermits.set(run.id, this.checkpoint());
+     this.engine.register({
+       id: this.remoteJob(run.id), owner: remoteOwner, title: '定时任务跨机等待', group: 'user', lane: 'memory',
+       schedule: { kind: 'once', at },
+@@ -477,13 +678,14 @@
+       status: 'running', deadline, remotePeer: peer };
+     this.db.saveRun(run);
+     const id = 'schedule.exec:' + runId;
++    const permit = this.checkpoint();
+     this.engine.register({
+       id, owner: remoteOwner, title: taskName, group: 'user', lane: lane(payload),
+       schedule: { kind: 'once', at: now },
+       run: async (ctx) => {
+         const remaining = Math.min(timeoutMs, deadline - ctx.now());
+         const result: ExecutionResult = remaining <= 0 ? { status: 'timeout', summary: '跨机任务已超过截止时间' } :
+-          await this.runPayload(run, payload, taskName, number, remaining, ctx.signal, backendAccount);
++          await this.runPayload(run, payload, taskName, number, remaining, ctx.signal, permit, backendAccount);
+         if (!this.closed) this.completeIncoming(run, result);
+         this.engine.unregister(id);
+       },
+--- a/server/src/engine/host/scheduleNotice.test.ts
++++ b/server/src/engine/host/scheduleNotice.test.ts
+@@ -1,3 +1,5 @@
++import { testPresence } from '../../scheduler/fixtures.js';
++import { noticeId } from '../../session/coordinator/notice.js';
+ import { expect, it, vi } from 'vitest';
+ import { fixture } from '../runtime/fake-adapter.js';
+ import { scheduleNotice } from './scheduleNotice.js';
+@@ -11,7 +13,21 @@
+     const chat = await open('chat');
+     const delegated = await open('delegate');
+     const main = { run: vi.fn<import('../../session/types.js').Coordinator['run']>(async () => ({ status: 'done', accepted: { messageId: 'm', duplicate: false } })) };
+-    const notice = scheduleNotice(() => ({ registry: f.registry, store: f.registry.store }), main);
++    const presence = testPresence();
++    const notice = scheduleNotice(() => ({ registry: f.registry, store: f.registry.store }), main, presence);
++    const waiting = notice.sendNotice(task.sessionId, '不应送达', 'stale:1');
++    presence.markDeleted([{ id: task.sessionId, cwd: f.cwd, title: '' }], 1);
++    presence.restore(new Set([task.sessionId]));
++    expect(await waiting).toBe(false);
++    const session = await f.registry.session(task.sessionId);
++    const info = await session.info();
++    vi.spyOn(f.registry, 'session').mockResolvedValueOnce(session);
++    vi.spyOn(session, 'info').mockImplementationOnce(async () => {
++      presence.markDeleted([{ id: task.sessionId, cwd: f.cwd, title: '' }], 2);
++      presence.restore(new Set([task.sessionId]));
++      return info;
++    });
++    expect(await notice.sendNotice(task.sessionId, '读取详情时已失效', 'stale:2')).toBe(false);
+     expect(await notice.sendNotice(task.sessionId, '执行完成', 'run:1')).toBe(true);
+     expect(await notice.sendNotice(task.sessionId, '执行完成', 'run:1')).toBe(true);
+     await vi.waitFor(() => expect(f.requests).toHaveLength(1));
+@@ -23,6 +39,11 @@
+     expect(main.run.mock.calls.map(([cmd]) => cmd)).toMatchObject([
+       { sessionId: chat.sessionId, message: { text: '聊天' } }, { sessionId: 'legacy', message: { text: '旧会话' } },
+     ]);
++    expect(await notice.sendNotice(chat.sessionId, '聊天', 'run:3')).toBe(true);
++    expect(await notice.sendNotice(chat.sessionId, '停止', 'run:3:stopped')).toBe(true);
++    const ids = main.run.mock.calls.map(([cmd]) => cmd.type === 'send' ? cmd.message.messageId : undefined);
++    expect(ids).toEqual(['run:3', 'run:4', 'run:3', 'run:3:stopped'].map(noticeId));
++    expect(ids[0]).not.toBe(ids[3]);
+     expect(f.requests).toHaveLength(1);
+   } finally { await f.dispose(); }
+ });
+--- a/server/src/scheduler/tasks.test.ts
++++ b/server/src/scheduler/tasks.test.ts
+@@ -6,7 +6,10 @@
+ import type { MailHandler } from '../collab/mailbox.js';
+ import { SqliteSchedulerPersist } from './db.js';
+ import { Scheduler } from './engine.js';
+-import { specInput } from './fixtures.js';
++import { DotState } from '../state.js';
++import type { StateStore } from '../workspaces.js';
++import { Trash } from '../trash.js';
++import { specInput, testPresence } from './fixtures.js';
+ import { ScheduleError } from './spec.js';
+ import { ScheduleService } from './tasks.js';
+ import type { AgentRun } from './executors/scheduledPrompt.js';
+@@ -16,6 +19,7 @@
+ const services: ScheduleService[] = [];
+ 
+ interface Harness {
++  presence: ReturnType<typeof testPresence>;
+   service: ScheduleService;
+   engine: Scheduler;
+   db: SqliteSchedulerPersist;
+@@ -29,7 +33,7 @@
+ type RunAgent = (payload: unknown, run: AgentRun) => Promise<ExecutionResult>;
+ 
+ function harness(opts: {
+-  db?: SqliteSchedulerPersist; mailbox?: boolean; start?: boolean; runAgent?: RunAgent;
++  presence?: Harness['presence']; db?: SqliteSchedulerPersist; mailbox?: boolean; start?: boolean; runAgent?: RunAgent;
+   notice?: { sendNotice: (sessionId: string, text: string) => Promise<boolean> };
+ } = {}): Harness {
+   const db = opts.db ?? new SqliteSchedulerPersist(':memory:');
+@@ -39,8 +43,9 @@
+   const backendRun = vi.fn(async (_request: { taskId: string }) => ({ response: '好的', stopReason: 'end_turn', sessionId: 'bs1' }));
+   const handlers = new Map<string, MailHandler>();
+   const enqueued: Harness['enqueued'] = [];
++  const presence = opts.presence ?? testPresence();
+   const service = new ScheduleService({
+-    db, engine,
++    db, engine, presence,
+     notice: opts.notice ?? { sendNotice },
+     vault: { revealParam: () => null },
+     workspaces: { list: () => ({ list: [] }) } as never,
+@@ -57,7 +62,7 @@
+   });
+   services.push(service);
+   if (opts.start !== false) service.start();
+-  return { service, engine, db, sendNotice, broadcast, backendRun, handlers, enqueued };
++  return { service, engine, db, presence, sendNotice, broadcast, backendRun, handlers, enqueued };
+ }
+ 
+ const remindPayload = { kind: 'remind', sessionId: 's1', text: '喝水' };
+@@ -73,9 +78,391 @@
+ });
+ afterEach(() => {
+   for (const service of services.splice(0)) try { service.close(); } catch { /* 已关闭 */ }
+-  for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
++  for (const dir of dirs.splice(0)) {
++    if (path.dirname(dir) !== os.tmpdir() || !/^cosyee-(sched-change|run-id)-[A-Za-z0-9]{6}$/.test(path.basename(dir))) throw new Error(dir);
++    fs.rmSync(dir, { recursive: true, force: true });
++  }
+   vi.useRealTimers();
+   vi.restoreAllMocks();
++});
++
++import * as notifications from './notify.js';
++
++describe('已删除的目标会话', () => {
++  const item = { id: 's1', cwd: '/w', title: '会话' };
++  const reuse = { ...agentPayload, session: 'reuse', sessionId: item.id };
++  const stopped = { spec: { enabled: false }, state: { stoppedReason: '会话已删除', nextAt: null } };
++  const rejected = expect.objectContaining({ code: 'session_deleted', message: '会话已删除，恢复后才能使用' });
++
++  it('只停止绑定目标，恢复后不补跑，手动启用才重新排期', async () => {
++    const h = harness();
++    const { service, presence } = h;
++    const targets = [service.create(input()), service.create(input({ payload: reuse }))];
++    const script = service.create(specInput(), item.id);
++    const fresh = service.create(input({ payload: agentPayload, notify: { on: ['success'], channels: ['session'] } }), item.id);
++    presence.markDeleted([item], 1);
++    for (const { id, spec } of targets) {
++      expect(service.get(id)).toMatchObject(stopped);
++      expect(h.engine.snapshot().some(job => job.id === 'user:' + id)).toBe(false);
++      expect(() => service.runNow(id)).toThrow(rejected);
++      expect(() => service.toggle(id, true)).toThrow(rejected);
++      expect(() => service.update(id, spec)).toThrow(rejected);
++      expect(() => service.create(spec)).toThrow(rejected);
++      expect(service.runs(id, 1)).toEqual([]);
++    }
++    expect(service.get(script.id).spec.enabled).toBe(true);
++    await fire(h, fresh.id);
++    expect(h.backendRun).toHaveBeenCalledTimes(1);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++    presence.restore(new Set([item.id]));
++    for (const { id } of targets) {
++      expect(service.get(id)).toMatchObject(stopped);
++      expect(service.toggle(id, true).state.nextAt).toBeGreaterThan(Date.now());
++      service.runNow(id);
++      await vi.waitFor(() => expect(service.runs(id, 1)[0]?.status).toBe('ok'));
++    }
++    expect(h.sendNotice).toHaveBeenCalledOnce();
++    expect(h.backendRun).toHaveBeenCalledTimes(2);
++  });
++
++  it('替换目标或恢复后编辑都不能启用，立即运行不得临时注册', async () => {
++    const h = harness();
++    const { id, spec } = h.service.create(input());
++    h.presence.markDeleted([item], 1);
++    const changed = h.service.update(id, input({ payload: { ...remindPayload, sessionId: 'other' } }));
++    expect(changed.spec.enabled).toBe(false);
++    expect(() => h.service.runNow(id)).toThrow('请先手动启用');
++    h.presence.restore(new Set([item.id]));
++    expect(h.service.update(id, spec).spec.enabled).toBe(false);
++    expect(() => h.service.runNow(id)).toThrow('请先手动启用');
++    expect(h.engine.snapshot()).toEqual([]);
++    h.service.toggle(id, true);
++    await fire(h, id);
++    expect(h.sendNotice).toHaveBeenCalledOnce();
++  });
++
++  it.each([false, true])('脚本照常执行，运行记录注明通知未投递（回落来源=%s）', async fallback => {
++    const h = harness();
++    const { id } = h.service.create(specInput({
++      payload: { kind: 'script', shell: 'bash', command: 'echo done', cwd: os.tmpdir() },
++      notify: { on: ['success'], channels: ['session', 'app'], sessionId: fallback ? undefined : item.id },
++    }), fallback ? item.id : undefined);
++    h.presence.markDeleted([item], 1);
++    await fire(h, id);
++    expect(h.service.get(id).spec.enabled).toBe(true);
++    expect(h.service.runs(id, 1)[0]).toMatchObject({ status: 'ok', summary: expect.stringContaining('通知未投递：会话已删除') });
++    expect(h.sendNotice).not.toHaveBeenCalled();
++    expect(h.broadcast).toHaveBeenCalledWith(expect.objectContaining({ t: 'schedule.notify', channels: ['app'] }));
++    h.presence.restore(new Set([item.id]));
++    await fire(h, id);
++    expect(h.sendNotice).toHaveBeenCalledOnce();
++  });
++
++  it('批量删除在绑定查询故障时对每个目标都按停用显示', () => {
++    const h = harness();
++    vi.spyOn(console, 'error').mockImplementation(() => {});
++    const second = { ...item, id: 's2' };
++    const task = h.service.create(specInput({ payload: { ...remindPayload, sessionId: second.id } }));
++    vi.spyOn(h.db, 'boundTasks').mockImplementation(() => { throw Error('offline'); });
++    h.presence.markDeleted([item, second], 1);
++    expect(h.service.get(task.id)).toMatchObject(stopped);
++  });
++
++  it('编辑后已排队的旧任务回调不能执行新任务', async () => {
++    const h = harness();
++    const register = vi.spyOn(h.engine, 'register');
++    const { id } = h.service.create(specInput({ payload: remindPayload }));
++    const oldJob = register.mock.calls[0]![0];
++    h.service.update(id, specInput({ payload: { ...remindPayload, text: '更新' } }));
++    await oldJob.run({ now: Date.now, signal: new AbortController().signal, setNextAt: vi.fn(), skip: vi.fn() } as never);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++    expect(h.service.runs(id, 1)).toEqual([]);
++  });
++
++  it('首次复用回调收到跨代编号时立即中止，不记录无效编号', async () => {
++    const signals: boolean[] = [];
++    const h = harness({ runAgent: async (_, run) => {
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      run.onSession(item.id);
++      signals.push(run.signal.aborted);
++      return { status: 'ok' };
++    } });
++    const { id } = h.service.create(specInput({ payload: { ...reuse, sessionId: undefined } }));
++    await fire(h, id);
++    expect(signals).toEqual([true]);
++    expect(h.service.runs(id, 1)[0]?.sessionId).toBeUndefined();
++  });
++
++  it('完成时停用写入失败，恢复后读取仍须补写', async () => {
++    const h = harness({ runAgent: async () => {
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      vi.spyOn(h.db, 'saveTask').mockImplementationOnce(() => { throw Error('offline'); });
++      return { status: 'ok', sessionId: item.id };
++    } });
++    const { id } = h.service.create(specInput({ payload: { ...reuse, sessionId: undefined } }));
++    await fire(h, id).catch(() => {});
++    expect(h.db.task(id)?.spec.enabled).toBe(true);
++    expect(h.service.get(id)).toMatchObject(stopped);
++    expect(h.db.task(id)).toMatchObject(stopped);
++  });
++
++  it('任务运行中通知目标删后恢复，不向新代次发送', async () => {
++    const h = harness({ runAgent: async () => {
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      return { status: 'ok' };
++    } });
++    const { id } = h.service.create(specInput({ payload: agentPayload, notify: { on: ['success'], channels: ['session'], sessionId: item.id } }));
++    await fire(h, id);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++    expect(h.service.runs(id, 1)[0]?.summary).toContain('通知未投递');
++  });
++
++  it('复用等待删复后迟到的绑定与结果不覆盖原账号和配置，也不发成功通知', async () => {
++    let count = 0;
++    const h = harness({ runAgent: async (_, run) => {
++      if (++count === 1) {
++        run.onSession?.(item.id, 'original');
++        return { status: 'ok', sessionId: item.id, accountId: 'original' };
++      }
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      run.onSession?.('other', 'late');
++      return { status: 'ok', sessionId: 'other', accountId: 'late' };
++    } });
++    const { id } = h.service.create(input({ payload: { ...reuse, model: 'model-a' },
++      notify: { on: ['success'], channels: ['session'], sessionId: 'observer' } }));
++    await fire(h, id);
++    const first = h.service.runs(id, 1)[0]!;
++    expect(h.sendNotice).toHaveBeenCalledWith('observer', expect.any(String), `schedule:${first.id}:success`);
++    await fire(h, id);
++    expect(h.db.task(id)).toMatchObject({ spec: { enabled: false, payload: { sessionId: item.id, model: 'model-a' } },
++      state: { backendAccount: 'original' } });
++    expect(h.sendNotice).toHaveBeenCalledTimes(1);
++    expect(count).toBe(2);
++  });
++
++  it('首次复用编号只在完成时返回，删后恢复也不写回、不退避', async () => {
++    const h = harness({ runAgent: async () => {
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      return { status: 'fail', sessionId: item.id };
++    } });
++    const notify = vi.spyOn(notifications, 'notifyRun');
++    const { id } = h.service.create(input({ payload: { ...reuse, sessionId: undefined }, backoff: true }));
++    await fire(h, id);
++    expect(notify).not.toHaveBeenCalled();
++    expect(h.service.get(id)).toMatchObject(stopped);
++    expect(h.service.get(id).spec.payload).not.toHaveProperty('sessionId');
++    expect(h.engine.snapshot()).toEqual([]);
++  });
++
++  it.each([true, false])('跨机迟到结果不写回复用编号、不重新注册（已绑定=%s）', async bound => {
++    const h = harness({ mailbox: true });
++    const { id } = h.service.create(input({ machine: 'other', payload: bound ? reuse : { ...reuse, sessionId: undefined }, backoff: true }));
++    await fire(h, id);
++    const runId = h.enqueued[0]!.taskId;
++    h.presence.markDeleted([item], 1);
++    h.presence.restore(new Set([item.id]));
++    if (bound) expect(h.service.runs(id, 1)[0]?.status).toBe('cancelled');
++    h.handlers.get('schedule.result')!({ peer: 'other', task_id: runId } as never,
++      { runId, status: 'fail', sessionId: bound ? 'other' : item.id });
++    expect(h.service.get(id)).toMatchObject(stopped);
++    expect(h.service.runs(id, 1)[0]?.status).toBe('cancelled');
++    expect(h.engine.snapshot()).toEqual([]);
++    if (bound) expect(h.service.get(id).spec.payload).toMatchObject({ sessionId: item.id });
++    else expect(h.service.get(id).spec.payload).not.toHaveProperty('sessionId');
++  });
++
++  it.each([false, true])('停止写入失败时，真正到点前复核（失败退避=%s）', async retry => {
++    vi.useFakeTimers();
++    const h = harness();
++    h.engine.setPersist(h.db);
++    const { id } = h.service.create(input({ payload: reuse, backoff: true }));
++    h.engine.start();
++    try {
++      if (retry) {
++        h.backendRun.mockRejectedValueOnce(new Error('失败'));
++        await fire(h, id);
++        expect(h.service.get(id).state.nextAt).toBe(Date.now() + 30_000);
++      }
++      vi.spyOn(console, 'error').mockImplementation(() => {});
++      vi.spyOn(h.db, 'boundTasks').mockImplementationOnce(() => { throw Error('查询失败'); });
++      h.presence.markDeleted([item], 1);
++      expect(h.db.task(id)?.spec.enabled).toBe(true);
++      expect(h.service.get(id)).toMatchObject(stopped);
++      expect(h.db.task(id)).toMatchObject(stopped);
++      expect(() => h.service.toggle(id, true)).toThrow(rejected);
++      expect(() => h.service.runNow(id)).toThrow(rejected);
++      await vi.advanceTimersByTimeAsync(retry ? 30_001 : 60_001);
++      expect(h.backendRun).toHaveBeenCalledTimes(retry ? 1 : 0);
++      expect(h.service.get(id)).toMatchObject(stopped);
++      expect(h.service.runs(id, 10)).toHaveLength(retry ? 1 : 0);
++      h.presence.restore(new Set([item.id]));
++      h.service.toggle(id, true);
++      await vi.advanceTimersByTimeAsync(60_001);
++      expect(h.backendRun).toHaveBeenCalledTimes(retry ? 2 : 1);
++    } finally { await h.engine.shutdown(); }
++  });
++
++  it('绑定查询两次失败也必须先核销，不能误停恢复后新建的任务', async () => {
++    vi.useFakeTimers();
++    vi.spyOn(console, 'error').mockImplementation(() => {});
++    const h = harness();
++    const { id } = h.service.create(input());
++    h.engine.setPersist(h.db);
++    h.engine.start();
++    try {
++      const query = vi.spyOn(h.db, 'boundTasks').mockImplementation(() => { throw Error('查询失败'); });
++      h.presence.markDeleted([item], 1);
++      h.presence.restore(new Set([item.id]));
++      expect(h.service.list()[0]).toMatchObject(stopped);
++      expect(h.service.get(id)).toMatchObject(stopped);
++      for (const action of [() => h.service.update(id, input()), () => h.service.toggle(id, true), () => h.service.create(input())]) {
++        expect(action).toThrow(expect.objectContaining({ code: 'stop_pending' }));
++      }
++      expect(() => h.service.runNow(id)).toThrow(/手动启用/);
++      await vi.advanceTimersByTimeAsync(60_001);
++      expect(h.sendNotice).not.toHaveBeenCalled();
++      query.mockRestore();
++      expect(h.service.update(id, input())).toMatchObject(stopped);
++      expect(h.db.task(id)).toMatchObject(stopped);
++      expect(h.service.create(input()).spec.enabled).toBe(true);
++      h.service.toggle(id, true);
++      await fire(h, id);
++      expect(h.sendNotice).toHaveBeenCalledOnce();
++    } finally { await h.engine.shutdown(); }
++  });
++
++  it('持续停用写入故障：恢复后到点、立即运行和普通编辑均不能重启', async () => {
++    vi.useFakeTimers();
++    vi.spyOn(console, 'error').mockImplementation(() => {});
++    const h = harness();
++    const { id } = h.service.create(input());
++    h.engine.setPersist(h.db);
++    h.engine.start();
++    try {
++      const save = vi.spyOn(h.db, 'saveTask').mockImplementation(() => { throw Error('写入失败'); });
++      h.presence.markDeleted([item], 1);
++      expect(() => h.service.runNow(id)).toThrow(rejected);
++      h.presence.restore(new Set([item.id]));
++      expect(save.mock.calls.length).toBeGreaterThanOrEqual(2);
++      expect(() => h.service.update(id, specInput({ payload: agentPayload }))).toThrow(expect.objectContaining({ code: 'stop_pending' }));
++      expect(h.service.get(id)).toMatchObject(stopped);
++      expect(() => h.service.runNow(id)).toThrow(/手动启用/);
++      await vi.advanceTimersByTimeAsync(60_001);
++      save.mockRestore();
++      expect(h.service.update(id, input())).toMatchObject(stopped);
++      expect(h.db.task(id)).toMatchObject(stopped);
++      expect(h.engine.snapshot()).toEqual([]);
++      expect(h.sendNotice).not.toHaveBeenCalled();
++      h.service.toggle(id, true);
++      await fire(h, id);
++      expect(h.sendNotice).toHaveBeenCalledOnce();
++    } finally { await h.engine.shutdown(); }
++  });
++
++  it.each([true, false])('过期单次编辑保留原排期，不复活已错过事件（尚在等待=%s）', async waiting => {
++    vi.useFakeTimers();
++    const h = harness();
++    const at = Date.now() + 500;
++    const once = (time: number) => input({ trigger: { type: 'once', at: time }, missed: 'once' });
++    const { id } = h.service.create(once(at));
++    if (!waiting) { h.presence.markDeleted([item], 1); h.presence.restore(new Set([item.id])); }
++    vi.advanceTimersByTime(1000);
++    if (!waiting) h.service.toggle(id, true);
++    expect(h.service.update(id, { ...once(at), name: '改名' }).state.nextAt).toBe(waiting ? at : null);
++    h.engine.setPersist(h.db);
++    h.engine.start();
++    try {
++      await vi.advanceTimersByTimeAsync(100);
++      expect(h.sendNotice).toHaveBeenCalledTimes(waiting ? 1 : 0);
++      expect(h.service.update(id, once(at + 2000)).state.nextAt).toBe(at + 2000);
++    } finally { await h.engine.shutdown(); }
++  });
++
++  it('删除期间错过的单次任务即便手动启用也不补跑', () => {
++    vi.useFakeTimers();
++    const h = harness();
++    const { id } = h.service.create(input({ trigger: { type: 'once', at: Date.now() + 1000 }, missed: 'once' }));
++    h.presence.markDeleted([item], 1);
++    vi.advanceTimersByTime(2000);
++    h.presence.restore(new Set([item.id]));
++    expect(h.service.toggle(id, true)).toMatchObject({ spec: { enabled: false }, state: { nextAt: null } });
++    expect(h.engine.snapshot()).toEqual([]);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++  });
++
++  it('启动时先停旧任务，不补跑错过的触发', () => {
++    const h = harness({ start: false });
++    const { id } = h.service.create(input({ missed: 'once' }));
++    const task = h.db.task(id)!;
++    task.state.nextAt = 1;
++    h.db.saveTask(task);
++    h.presence.markDeleted([item], 1);
++    h.service.start();
++    expect(h.service.get(id)).toMatchObject(stopped);
++    expect(h.engine.snapshot()).toEqual([]);
++    h.presence.restore(new Set([item.id]));
++    expect(h.service.get(id)).toMatchObject(stopped);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++  });
++
++  it.each([true, false])('运行中拒绝单删和批删；只有调度在等时能删，立即中止且不退避（预绑定=%s）', async bound => {
++    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-sched-change-'));
++    dirs.push(dir);
++    const store = { dir, state: { deleted: {}, unread: {} }, sessionOriginOf: () => undefined, save() {} } as unknown as StateStore;
++    const dots = new DotState(store);
++    dots.engineStatus = () => 'running';
++    const trash = new Trash(store, dots, { clear() {} } as never);
++    let release!: () => void;
++    const waiting = new Promise<void>(resolve => { release = resolve; });
++    const send = vi.fn();
++    const h = harness({ presence: trash.presence, runAgent: async (_, run) => {
++      run.onSession(item.id);
++      await waiting;
++      run.signal.throwIfAborted();
++      send();
++      return { status: 'ok' };
++    } });
++    const { id } = h.service.create(input({ payload: bound ? reuse : { ...reuse, sessionId: undefined }, backoff: true }));
++    const done = fire(h, id);
++    await vi.waitFor(() => expect(h.service.get(id).state.lastStatus).toBe('running'));
++    expect(() => trash.softDelete(item.id, item.cwd, item.title)).toThrow('会话正在执行，不能删除');
++    expect(trash.softDeleteMany([item])).toEqual({ skipped: [item.id], deleted: [] });
++    expect(h.service.get(id).spec.enabled).toBe(true);
++    dots.engineStatus = () => 'idle';
++    dots.setBackground(item.id, 1, 'delegate');
++    expect(() => trash.softDelete(item.id, item.cwd, item.title)).toThrow('会话正在执行，不能删除');
++    dots.setBackground(item.id, 0, 'delegate');
++    trash.softDelete(item.id, item.cwd, item.title);
++    trash.restore(item.id);
++    const revision = h.db.task(id)?.updatedAt;
++    if (bound) expect(h.service.get(id).state.lastStatus).toBe('cancelled');
++    release();
++    await done;
++    if (bound) expect(h.db.task(id)?.updatedAt).toBe(revision);
++    expect(send).not.toHaveBeenCalled();
++    expect(h.service.runs(id, 1)[0]).toMatchObject({ status: 'cancelled', summary: '会话已删除' });
++    expect(h.service.get(id)).toMatchObject(stopped);
++    h.service.toggle(id, true);
++    await fire(h, id);
++    expect(send).toHaveBeenCalledOnce();
++  });
++
++  it.each([true, false])('跨机任务在接收与实际执行之间删除，回传取消，不投递（已恢复=%s）', async restored => {
++    const h = harness({ mailbox: true });
++    const request = { runId: 'remote-1', taskName: '提醒', payload: remindPayload, timeoutMs: 5000,
++      judge: { type: 'exit' }, number: 1, deadline: Date.now() + 60_000 };
++    h.handlers.get('schedule.exec')!({ peer: 'boss', task_id: request.runId } as never, request);
++    h.presence.markDeleted([item], 1);
++    if (restored) h.presence.restore(new Set([item.id]));
++    await h.engine.runNow('schedule.exec:' + request.runId);
++    expect(h.sendNotice).not.toHaveBeenCalled();
++    expect(h.enqueued[0]?.payload).toMatchObject({ status: 'cancelled', summary: '会话已删除' });
++  });
+ });
+ 
+ describe('ScheduleService 基本操作', () => {

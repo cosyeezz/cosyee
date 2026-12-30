@@ -1,0 +1,88 @@
+diff --git a/server/src/engine/manager.test.ts b/server/src/engine/manager.test.ts
+index 88628e56..00a8979e 100644
+--- a/server/src/engine/manager.test.ts
++++ b/server/src/engine/manager.test.ts
+@@ -6,6 +6,8 @@ import type { EngineContextUsage, ModelEffortMeta, SessionConfig, StopInfo } fro
+ import { retryPromptText } from '../session/coordinator/retry.js';
+ import { Manager } from '../claude/manager.js';
+ import { StopStore } from '../stops.js';
++import { acquireAccountUse, isPurging } from '../accounts/account-purge.js';
++import { commitRemoval, removalPlan, type RemovalPort } from '../accounts/removal.js';
+ import { DotState } from '../state.js';
+ import { StateStore } from '../workspaces.js';
+ import { testSessionPorts, testSessions } from '../session/sessionFixture.js';
+@@ -505,6 +507,74 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
+   expect(handoff).toHaveBeenCalledOnce();
+ });
+ 
++it.each([false, true])('额度切回等待退出时强删原号，排空中换代=%s，迟到 finally 不回写旧绑定', async changed => {
++  const store = createQuotaStore();
++  const db = store.accountDb;
++  const key = { family: 'codex', id: 'original01' } as const;
++  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir: path.join(root, key.id), label: '', createdAt: 1 } }]);
++  const stops = new StopStore(store);
++  const m = new Manager({ dual: testDual(), sessionStore, stops, dots: new DotState(store), sessions: manager['sessions'], retryPollMs: 0 });
++  const binding = { engine: 'codex', accountId: 'borrow01', nativeId: 'borrowed' } as const;
++  const selected = { engine: 'codex', model: 'compact', effort: 'high' } as const;
++  engines.set(id, binding);
++  sessionStore.setConfig(id, selected);
++  const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: 'limit', at: 1, attempts: 0, cwd: root };
++  const snapshot: NonNullable<StopInfo['quotaCompact']> = {
++    phase: 'compacting', originalAccount: key.id, target: { account: binding.accountId, model: selected.model },
++    originalBinding: { kind: 'engine', binding: { engine: 'codex', accountId: key.id, nativeId: 'old' } },
++    originalConfig: { ...selected, model: 'original' },
++  };
++  stops.set(id, { ...stop, state: 'compacting', quotaCompact: snapshot });
++  const runtime = { snapshot, held: stops.get(id)! };
++  m['quotaCompacts'].set(id, runtime);
++  let release!: () => void;
++  const exit = new Promise<void>(resolve => { release = resolve; });
++  const waiting = vi.spyOn(m, 'awaitRunnerExit').mockReturnValueOnce(exit);
++  const finish = m['finishQuotaCompact'](id, stop, runtime);
++  try {
++    expect(waiting).toHaveBeenCalledWith(id);
++    expect(snapshot.phase).toBe('switching-back');
++    const port: RemovalPort = {
++      sessions: k => m.removalSessions(k), scheduled: () => [], localIdentity: () => '',
++      async stopAccount(family, account, deadline) {
++        const result = await m.stopAccount(family, account, deadline);
++        expect(runtime).toMatchObject({ cancelled: 'account_deleted' });
++        expect(isPurging(db, key)).toBe(true);
++        expect(acquireAccountUse(db, key)).toBeNull();
++        if (changed) db.write([{ op: 'invalidate', key }]);
++        return result;
++      },
++    };
++    const inspect = () => removalPlan(db, db.get(key)!, port);
++    const target = inspect().occupancy.target;
++    const cleanup = vi.fn(async () => {});
++    const removal = commitRemoval(db, key, port, inspect, cleanup, { ...target, force: true });
++    if (changed) {
++      await expect(removal).rejects.toMatchObject({ status: 409, details: { code: 'generation_mismatch' } });
++      expect(cleanup).not.toHaveBeenCalled();
++    } else {
++      await expect(removal).resolves.toMatchObject({ removed: true, stoppedSessions: 1, cleanupStatus: 'cleaned' });
++      expect(cleanup).toHaveBeenCalledOnce();
++    }
++    expect(db.get(key)).toMatchObject({ generation: target.generation + 1, removedAt: changed ? null : expect.any(Number) });
++    expect(isPurging(db, key)).toBe(false);
++    const bind = vi.spyOn(sessionStore, 'bind');
++    const configure = vi.spyOn(sessionStore, 'setConfig');
++    release();
++    await expect(finish).resolves.toMatchObject({ ok: false });
++    expect(bind).not.toHaveBeenCalled();
++    expect(configure).not.toHaveBeenCalled();
++    expect(engines.get(id)).toEqual(binding);
++    expect(sessionStore.configOf(id)).toEqual(selected);
++    expect(stops.get(id)).toMatchObject({ kind: 'account_deleted', state: 'stopped', account: key.id });
++  } finally {
++    release();
++    await finish;
++    await m.shutdown();
++    await store.idle();
++  }
++});
++
+ // 账号库按状态文件所在目录定位，额度夹具不能与主夹具共用同一库。
+ let quotaStore: StateStore | undefined;
+ function createQuotaStore() {

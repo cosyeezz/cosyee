@@ -1,0 +1,518 @@
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const { registerHooks } = require('node:module');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+const { randomUUID } = require('node:crypto');
+const cp = require('node:child_process');
+const base = 'F:/cosyee-arch-wt/cosyee-b6-entry', hub = 'F:/cosyee-arch-wt/cosyee-hub-v2';
+const legacy = 'F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v4/step1-from-hub.patch';
+const current=legacy.replace('hub-v4','hub-v5');
+const latest=legacy.replace('hub-v4','hub-v6');
+const previous=path.join(__dirname,'../notes-fork-29-v5');
+function digest(dir) {
+  const hash=require('node:crypto').createHash('sha256');
+  function walk(d) {
+    for(const n of fs.readdirSync(d).sort()) {
+      const f=path.join(d,n),s=fs.lstatSync(f),rel=path.relative(dir,f).replaceAll('\\','/');
+      if(['.git','node_modules'].includes(n))continue;
+      hash.update(rel+'\0');
+      if(s.isSymbolicLink())hash.update(fs.readlinkSync(f));
+      else if(s.isDirectory())walk(f);
+      else if(rel==='server/src/notes/prompts.ts')hash.update(`${s.size}:${s.mtimeMs}`);
+      else if(s.isFile())hash.update(sha(f));
+    }
+  }
+  walk(dir);return hash.digest('hex');
+}
+const names = ['01-notes.patch','02-fork.patch'];
+const sha = file => require('node:crypto').createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+let root, ts;
+function git(args,input) {
+  const r=cp.spawnSync('git',['-C',root,'-c','core.autocrlf=false',...args],{input,encoding:'utf8',maxBuffer:32*1024*1024});
+  if(r.status!==0 || /offset|fuzz/i.test(r.stderr)) throw Error(r.stderr || r.error || r.status);
+  return r.stdout;
+}
+function cleanup(dir) {
+  function links(d) {
+    const st=fs.lstatSync(d);
+    if(st.isSymbolicLink()) return [d];
+    return st.isDirectory()?fs.readdirSync(d).flatMap(n=>links(path.join(d,n))):[];
+  }
+  assert(/^F:\/cosyee-arch-tmp\/cosyee-29v6-[\w-]+$/i.test(path.resolve(dir).replaceAll('\\','/')));
+  const list=links(dir); for(const file of list) {assert.equal(path.basename(file),'node_modules');fs.unlinkSync(file);}
+  assert.equal(links(dir).length,0);fs.rmSync(dir,{recursive:true,force:true});assert(!fs.existsSync(dir));
+  console.log('cleanup',dir,list.length,'removed; remaining=0');
+}
+function copy(src,dst) {
+  fs.mkdirSync(dst,{recursive:true});
+  for(const d of fs.readdirSync(src,{withFileTypes:true})) {
+    if(['.git','node_modules'].includes(d.name))continue;
+    const a=path.join(src,d.name),b=path.join(dst,d.name);
+    if(d.isDirectory())copy(a,b);else if(d.isFile())fs.copyFileSync(a,b);
+  }
+}
+function snapshot(step) {
+  copy(step?hub:base,root);
+  git(['init','-q']);
+  if(step) {
+    const merge=step===6?latest:step===5?current:legacy;
+    assert.equal(sha(merge),step===6?'1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf':step===5?'953aa70927163e11e13d9fcc461f7c899f9cb96b19364feaeeb6a4cfe8a79a6b':'0e2d73efb9bed721894b25a77ce545de7350a615441449e0c7f9a2145997f0d2');
+    const opaque='server/src/notes/prompts.ts';
+    git(['apply','--verbose','--check','--whitespace=error','--exclude='+opaque,merge]);
+    git(['apply','--verbose','--whitespace=error','--exclude='+opaque,merge]);
+    fs.copyFileSync(path.join(base,opaque),path.join(root,opaque));
+  }
+  const touched=names.flatMap(n=>[...fs.readFileSync(path.join(__dirname,n),'utf8').matchAll(/^diff --git a\/(\S+) /gm)].map(m=>m[1]));
+  const existing=touched.filter(n=>fs.existsSync(path.join(root,n)));
+  git(['add','-f','--',...existing]);
+  for(const part of ['', 'server','web'])fs.symlinkSync(path.join(base,part,'node_modules'),path.join(root,part,'node_modules'),'junction');
+  ts=require(path.join(root,'node_modules/typescript'));
+
+  return touched;
+}
+const url = name => pathToFileURL(path.join(root, name)).href;
+// Node 24, single process. Resolve the snapshot's sources, not prebuilt workspace packages.
+async function probes(dir) {
+  const hooks = registerHooks({
+    resolve(name, ctx, next) {
+      if (name === '@cosyee/shared') return { shortCircuit: true, url: url('shared/src/index.ts') };
+      if (name.startsWith('.') && ctx.parentURL?.endsWith('.ts')) {
+        const base = new URL(name, ctx.parentURL).href.replace(/\.js$/, '');
+        for (const file of [base+'.ts',base+'/index.ts']) if (fs.existsSync(fileURLToPath(file))) return {shortCircuit:true,url:file};
+      }
+      return next(name, ctx);
+    },
+    load(file, ctx, next) {
+      if (!file.endsWith('.ts')) return next(file, ctx);
+      const source = ts.transpileModule(fs.readFileSync(fileURLToPath(file),'utf8'), {compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext}}).outputText;
+      return {format:'module',shortCircuit:true,source};
+    }
+  });
+  try {
+    const { Transcripts } = await import(url('server/src/session/transcripts.ts'));
+    const { NotesStore } = await import(url('server/src/notes/store.ts'));
+    const { ForkRecovery } = await import(url('server/src/session/coordinator/forkRecovery.ts'));
+    const file = path.join(dir,'S1.jsonl');
+    fs.writeFileSync(file,JSON.stringify({type:'user',sessionId:'S1',message:{content:'原文'}})+'\n');
+    const transcripts = new Transcripts();
+    transcripts.locate = async () => ({dir,file}); transcripts.scan = async () => null;
+    const original = fs.promises.link;
+    const rejected = err => err.status === 409;
+    for (const mode of ['initial','restore','plain']) for (const mutation of ['append','overwrite','replace','extraLink','clean']) {
+      const child = randomUUID(), out = path.join(dir,child+'.jsonl');
+      const journal = {op:{child},save(){}};
+      const fork = () => transcripts.fork('S1',dir,undefined,child,false,mode==='plain'?undefined:journal);
+      let hits = 0;
+      try {
+        if (mode === 'restore') {
+          fs.promises.link = async () => {throw Error('interrupted')};
+          await assert.rejects(fork(),rejected);
+          assert(journal.op.receipt && !fs.existsSync(out));
+        }
+        fs.promises.link = async (from,to) => {
+          assert.equal(to,out); hits++;
+          const ino = fs.statSync(from,{bigint:true}).ino;
+          if (mutation === 'append') fs.appendFileSync(from,'original-external');
+          if (mutation === 'overwrite') {const b = fs.readFileSync(from); b[1] ^= 1; fs.writeFileSync(from,b);}
+          assert.equal(fs.statSync(from,{bigint:true}).ino,ino);
+          await original(from,to);
+          if(mutation==='extraLink') await original(from,to+'.extra');
+          if (mutation === 'replace') {fs.unlinkSync(to);fs.writeFileSync(to,'foreign');}
+        };
+        const run = fork;
+        if (mutation === 'clean') { await run(); assert.equal(fs.statSync(out).nlink,1); }
+        else {
+          await assert.rejects(run(),rejected);
+          if (mutation === 'replace') assert.equal(fs.readFileSync(out,'utf8'),'foreign');
+          else assert.equal(fs.existsSync(out),false);
+        }
+        if (mutation!=='clean') assert(!journal.op.done);
+        if(mode!=='plain' && ['append','overwrite'].includes(mutation)) {
+          await assert.rejects(fork(),rejected); assert(!fs.existsSync(out));
+          const tmp=out+'.'+journal.op.receipt.temp+'.tmp';
+          const data=fs.readFileSync(tmp).subarray(0,journal.op.receipt.bytes);if(mutation==='overwrite')data[1]^=1;
+          fs.writeFileSync(tmp,data);fs.promises.link=original;await fork();assert.equal(fs.statSync(out).nlink,1);
+        }
+        assert.equal(hits,1); console.log('post-link',mode,mutation,'PASS');
+      } finally { fs.promises.link = original; }
+    }
+    const recovery=new ForkRecovery(dir);
+    for(const mode of ['initial','restore','plain']) for(const fault of ['append','overwrite','truncate','swap','rollback']) {
+      const child=randomUUID(),out=path.join(dir,child+'.jsonl'),op={child,requestId:randomUUID()};
+      const journal={op,save(){recovery.save(op)}};
+      const fork=()=>transcripts.fork('S1',dir,undefined,child,false,mode==='plain'?undefined:journal);
+      const rename=fs.renameSync,unlink=fs.unlinkSync;
+      let injected=0,foreign;
+      try {
+        if(mode==='restore') {
+          fs.promises.link=async()=>{throw Error('stop')};await assert.rejects(fork(),rejected);fs.promises.link=original;
+        }
+        if(fault==='rollback') fs.promises.link=async(a,b)=>{await original(a,b);fs.appendFileSync(b,'!')};
+        fs.renameSync=(a,b)=>{
+          if(fault==='rollback' && a===out) {
+            injected++;unlink(out);fs.writeFileSync(out,'foreign');foreign=fs.statSync(out,{bigint:true}).ino;
+          }
+          return rename(a,b);
+        };
+        fs.unlinkSync=a=>{
+          unlink(a);
+          if(fault==='rollback'||injected||!fs.existsSync(out)||path.basename(a)!=='held')return;
+          assert.equal(fs.statSync(out).nlink,1);injected++;
+          if(fault==='append')fs.appendFileSync(out,'!');
+          if(fault==='truncate')fs.truncateSync(out,1);
+          if(fault==='overwrite'){const b=fs.readFileSync(out);b[0]^=1;fs.writeFileSync(out,b)}
+          if(fault==='swap'){unlink(out);fs.writeFileSync(out,'foreign');foreign=fs.statSync(out,{bigint:true}).ino}
+        };
+        await assert.rejects(fork(),rejected);assert.equal(injected,1);assert(!op.done);
+        if(foreign){assert.equal(fs.readFileSync(out,'utf8'),'foreign');assert.equal(fs.statSync(out,{bigint:true}).ino,foreign);assert.equal(fs.statSync(out).nlink,1)}
+        console.log('retire',mode,fault,'PASS');
+      } finally {fs.renameSync=rename;fs.unlinkSync=unlink;fs.promises.link=original}
+    }
+    for(const fault of ['append','overwrite','truncate','swap','extraLink','atRename','clean']) {
+      const child=randomUUID(),out=path.join(dir,child+'.jsonl'),op={child,requestId:randomUUID()};
+      const journal={op,save(){recovery.save(op)}};
+      await transcripts.fork('S1',dir,undefined,child,false,journal);
+      const sync=fs.fsyncSync,rename=fs.renameSync;let hits=0,swaps=0;
+      try {
+        fs.renameSync=(a,b)=>{if(fault==='atRename' && !swaps){swaps++;fs.appendFileSync(out,'!')}return rename(a,b)};
+        fs.fsyncSync=fd=>{sync(fd);hits++;
+          if(fault==='append')fs.appendFileSync(out,'!');
+          if(fault==='overwrite'){const b=fs.readFileSync(out);b[0]^=1;fs.writeFileSync(out,b)}
+          if(fault==='truncate')fs.truncateSync(out,1);
+          if(fault==='swap'){fs.renameSync(out,out+'.old');fs.copyFileSync(out+'.old',out)}
+          if(fault==='extraLink')fs.linkSync(out,out+'.alias');
+        };
+        if(fault==='clean')await recovery.complete(journal);else await assert.rejects(recovery.complete(journal),rejected);
+        assert.equal(hits,1);if(fault==='atRename')assert.equal(swaps,1);assert.equal(!!op.done,fault==='clean');assert.equal(!!recovery.read(op.requestId).done,fault==='clean');
+        console.log('commit',fault,'PASS');
+      } finally {fs.fsyncSync=sync;fs.renameSync=rename}
+    }
+    for(const prior of [false,true]) {
+      const requestId=randomUUID(),child=randomUUID(),op={child,requestId,done:false};
+      const journal={op,save(){recovery.save(op)}};
+      await transcripts.fork('S1',dir,undefined,child,false,journal);
+      const file=recovery.file(requestId),before=fs.readFileSync(file);
+      if(!prior)fs.unlinkSync(file);
+      let checks=0;
+      await assert.rejects(recovery.run(requestId,undefined,undefined,undefined,()=>recovery.complete(journal,()=>{
+        if(++checks===4)throw Error('last post-check');
+      })),rejected);
+      assert.equal(checks,4);assert.equal(op.done,false);
+      if(prior)assert.deepEqual(fs.readFileSync(file),before);else assert(!fs.existsSync(file));
+      assert(!fs.readdirSync(path.dirname(file)).some(n=>n.startsWith(path.basename(file)+'.')));
+      console.log('last post-check prior='+prior,'409/false tmp=0 PASS');
+    }
+    for(const mode of ['both','tmp','published','extraLink','sameInode','empty']) {
+      const child=randomUUID(),out=path.join(dir,child+'.jsonl'),tmp=out+'.tmp';
+      if(!['empty','tmp'].includes(mode))fs.writeFileSync(out,'foreign');
+      if(['both','tmp'].includes(mode))fs.writeFileSync(tmp,'stage');
+      if(mode==='extraLink')fs.linkSync(out,out+'.other');
+      if(mode==='sameInode')fs.linkSync(out,tmp);
+      const state=()=>[out,tmp].map(f=>fs.existsSync(f)?[fs.statSync(f,{bigint:true}).ino,fs.statSync(f).nlink,fs.readFileSync(f,'utf8')]:null);
+      const before=state(),run=transcripts.fork('S1',dir,undefined,child,true);
+      if(mode==='empty'){await run;assert.equal(fs.statSync(out).nlink,1)}else{await assert.rejects(run,rejected);assert.deepEqual(state(),before)}
+      console.log('legacy',mode,'PASS');
+    }
+    const notes = (cwd=dir) => new NotesStore(dir,{cwdOf:()=>cwd});
+    const store = notes();
+    assert.equal(fs.existsSync(store.promptLocation('A').dir),false);
+    assert.equal(notes().copyForFork('A','B',dir),'absent');
+    assert.throws(()=>new NotesStore(dir).checkForkSource('A'));
+    const prepared = store.prepare('A');
+    assert.throws(()=>notes().copyForFork('A','B',dir));
+    fs.writeFileSync(prepared.file,'');
+    assert.equal(notes().copyForFork('A','B',dir),'copied');
+    assert.equal(fs.statSync(notes().filePath('B')).size,0);
+    assert(store.append('C','决定').ok);
+    fs.unlinkSync(store.filePath('C')); assert.throws(()=>notes().checkForkSource('C'));
+    fs.rmdirSync(path.dirname(store.filePath('C'))); fs.unlinkSync(path.join(dir,'notes-index','C.json'));
+    assert.throws(()=>notes().checkForkSource('C'));
+    console.log('notes strict absent / empty / loss PASS');
+    // Compile the actual Manager fork methods without starting the service or engine.
+    const source=ts.createSourceFile('manager.ts',fs.readFileSync(path.join(root,'server/src/claude/manager.ts'),'utf8'),ts.ScriptTarget.Latest,true);
+    const methods=source.statements.find(s=>ts.isClassDeclaration(s)&&s.name?.text==='Manager').members.filter(m=>['fork','forkSession','finishFork'].includes(m.name?.text));
+    assert.equal(methods.length,3);
+    const {HttpError}=await import(url('server/src/workspaces.ts'));
+    const code=ts.transpileModule(`class Probe {${methods.map(m=>m.getText(source)).join('\n')}}`,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+    const Probe=Function('HttpError','normalizeDir',code+';return Probe')(HttpError,path.normalize);
+    const noop=()=>{};
+    for(const fault of ['missing+EIO','corrupt+EIO','notes+EIO','commit-EIO','write-EIO']) {
+      const requestId=randomUUID(),from='S1',notesStore=notes();
+      if(!fs.existsSync(notesStore.filePath(from)))assert(notesStore.append(from,'原件').ok);
+      let live,child,out,target,bytes,noteBytes,armed=false,eios=0,commits=0,verified=false;
+      const fresh=()=>{
+        const r=new ForkRecovery(dir),complete=r.complete.bind(r);
+        r.complete=async(j,check)=>{
+          live=j.op;child=live.child;out=j.history;target=notesStore.filePath(child);
+          bytes=fs.readFileSync(out);noteBytes=fs.readFileSync(target);armed=true;
+          return complete(j,()=>{check();verified=true});
+        };
+        return Object.assign(new Probe(),{forkRecovery:r,engineIdOf:()=> 'claude',trackSessionWork:()=>noop,profileIdOf:noop,
+          decisionStore:{notes:notesStore},knownBinding:()=>({engine:'claude'}),claudeForkAccountId:noop,transcriptWrites:transcripts,
+          sessionStore:{idle:noop,setFork:noop},bindFork:noop,inheritStageSession:noop,profiles:{bind:noop},cwdOf:new Map(),refreshDecisions:noop,changes:{structure:noop}});
+      };
+      const call=m=>m.fork(from,dir,undefined,requestId),first=fresh();
+      const {renameSync:rename,writeFileSync:write,fsyncSync:sync}=fs;
+      let injected=false;
+      const fail=()=>{eios++;throw Object.assign(Error('EIO'),{code:'EIO'})};
+      try {
+        fs.fsyncSync=fd=>{
+          sync(fd);if(!armed||injected||!fault.includes('+'))return;
+          if(fault==='missing+EIO')rename(out,out+'.held');
+          else if(fault==='notes+EIO')write(target,'changed');
+          else {const b=Buffer.from(bytes);b[0]^=1;write(out,b)}
+          injected=true;
+        };
+        fs.writeFileSync=(...args)=>{if(injected||armed&&fault==='write-EIO')fail();return write(...args)};
+        fs.renameSync=(a,b)=>{
+          if(armed&&b.endsWith('.json')){
+            commits++;assert(verified);assert.equal(live.done,false);assert(first.forkRecovery.pending(child));
+            if(fault==='commit-EIO'||injected)fail();
+          }
+          return rename(a,b);
+        };
+        await assert.rejects(call(first),e=>rejected(e)&&e.requestId===requestId&&e.childSessionId===child);
+        assert(armed);assert.equal(live.done,false);assert(first.forkRecovery.pending(child));
+        assert.equal(commits,fault==='commit-EIO'?1:0);
+        if(fault.includes('+')){assert(injected);assert.equal(eios,0);assert.throws(()=>fs.writeFileSync(path.join(dir,'canary'),'test'),{code:'EIO'})}
+        assert.equal(eios,1);
+      } finally {fs.renameSync=rename;fs.writeFileSync=write;fs.fsyncSync=sync}
+      const restarted=fresh(),disk=restarted.forkRecovery.read(requestId);
+      assert.equal(disk.child,child);assert.equal(disk.done,false);assert(restarted.forkRecovery.pending(child));
+      if(fault==='missing+EIO')rename(out+'.held',out);
+      if(fault==='corrupt+EIO')write(out,bytes);
+      if(fault==='notes+EIO')write(target,noteBytes);
+      const expected={sessionId:child};assert.deepEqual(await call(restarted),expected);assert.deepEqual(await call(fresh()),expected);
+      assert(live.done);assert(new ForkRecovery(dir).read(requestId).done);assert(!restarted.forkRecovery.pending(child));
+      console.log('Manager',fault,'409 memory=false pending=true restart=false pending=true EIO='+eios,'commitAttempts='+commits,'retry=200 replay=200 sameChild PASS');
+    }
+    await extraManager(Probe,noop,notes,transcripts,ForkRecovery,dir);
+    await boundaries(Probe,noop,notes,transcripts,ForkRecovery,dir);
+    const entries = new Map();
+    globalThis.sessionStorage = globalThis.localStorage = {getItem:k=>entries.get(k)??null,setItem:(k,v)=>entries.set(k,v),removeItem:k=>entries.delete(k)};
+    const ids = [];
+    let status = 200;
+    globalThis.fetch = async (_url,init) => {
+      const body=JSON.parse(init.body); assert(body.requestId); ids.push(body.requestId);
+      return new Response(JSON.stringify(status===409 ? {error:'冲突'} : {sessionId:'child'}),{status});
+    };
+    const {retryFork,clearForkRetry} = await import(url('web/src/core/retryFork.ts'));
+    const request = async (code,point='A',id='source',cwd=dir) => {
+      status=code;
+      const result=retryFork(id,cwd,point);
+      if (code===409) await assert.rejects(result); else assert.equal((await result).sessionId,'child');
+    };
+    await request(409); await request(200); await request(200); await request(409); await request(200,'B'); await request(200);
+    assert.equal(ids.length,6); assert.equal(ids[0],ids[1]); assert.equal(new Set(ids).size,5); assert.notEqual(ids[3],ids[5]);
+    console.log('A409 A200 A200 A409 B200 A200: 1 1 2 3 4 5 PASS');
+    await request(409); await request(409,'A','other'); await request(409,'A','other',dir+'/other');clearForkRetry();await request(200,'A','other',dir+'/other');
+    assert.equal(new Set(ids.slice(6)).size,4); assert(!entries.has('fork:latest'));
+    console.log('session/cwd/reset PASS');
+    ids.length=0;await request(409);await request(409);await request(200,'B');await request(200);
+    assert.equal(ids[0],ids[1]);assert.equal(new Set(ids).size,3);console.log('A409 A409 B200 A200: 1 1 2 3 PASS');
+    const normal=globalThis.fetch;
+    for(const late of [200,409]) {
+      ids.length=0;let finish;
+      globalThis.fetch=(_url,init)=>new Promise(resolve=>{ids.push(JSON.parse(init.body).requestId);finish=()=>resolve(new Response(JSON.stringify({sessionId:'child',error:'late'}),{status:late}))});
+      const first=retryFork('source',dir,'A');assert(!entries.has('fork:latest'));
+      globalThis.fetch=normal;await request(409);assert.notEqual(ids[0],ids[1]);finish();
+      if(late===409)await assert.rejects(first);else await first;
+      await request(200);assert.equal(ids[1],ids[2]);assert(!entries.has('fork:latest'));await request(200);assert.notEqual(ids[2],ids[3]);
+      console.log('in-flight, stale',late,'PASS');
+    }
+    await pageProbe(await import(url('web/src/core/retryFork.ts')),dir,ids,entries);
+  } finally { hooks.deregister(); }
+}
+async function extraManager(Probe,noop,notes,transcripts,ForkRecovery,dir) {
+  for(const mode of ['truncate','rewrite','source','source-recheck','target-recheck','receipt-EIO','absent','prepared','zero','zero-rewrite']) {
+    const store=notes(),r=new ForkRecovery(dir),request=randomUUID(),from=randomUUID();
+    const data=mode.startsWith('zero')?'':'- alpha\n';
+    if(mode!=='absent') {
+      const file=store.prepare(from).file;
+      if(mode!=='prepared')fs.writeFileSync(file,data);
+    }
+    const m=Object.assign(new Probe(),{forkRecovery:r,engineIdOf:()=> 'claude',trackSessionWork:()=>noop,profileIdOf:noop,
+      decisionStore:{notes:store},knownBinding:()=>({engine:'claude'}),claudeForkAccountId:noop,transcriptWrites:transcripts,
+      sessionStore:{idle:noop,setFork:noop},bindFork:noop,inheritStageSession:noop,profiles:{bind:noop},cwdOf:new Map(),refreshDecisions:noop,changes:{structure:noop}});
+    const run=()=>m.fork(from,dir,undefined,request);
+    const copy=store.copyForFork.bind(store),complete=r.complete.bind(r),save=r.save.bind(r);
+    let target,hits=0,checks=0,live,committing=false;
+    store.copyForFork=(...args)=>{
+      const result=copy(...args);target=store.filePath(args[1]);
+      if(['truncate','rewrite','zero-rewrite'].includes(mode)&&!hits++)fs.writeFileSync(target,mode==='truncate'?'':'- omega\n');
+      return result;
+    };
+    r.complete=(j,check)=>{
+      committing=true;
+      if(mode==='source'&&!hits++)fs.writeFileSync(store.filePath(from),'changed');
+      return complete(j,()=>{
+        check();checks++;
+        if(mode.endsWith('-recheck')&&checks===1){hits++;fs.writeFileSync(mode==='source-recheck'?store.filePath(from):target,'changed')}
+      });
+    };
+    r.save=op=>{
+      live=op;
+      if(mode==='receipt-EIO'&&op.receipt&&!hits++)throw Object.assign(Error('EIO'),{code:'EIO'});
+      save(op);
+    };
+    if(['absent','zero'].includes(mode)) {
+      const {sessionId}=await run();assert(r.read(request).done);
+      if(mode==='absent')assert.equal(store.checkForkSource(sessionId),'absent');else assert.equal(fs.statSync(target).size,0);
+      console.log('Manager',mode,'200 PASS');continue;
+    }
+    await assert.rejects(run(),e=>e.status===409);
+    if(mode==='prepared'){assert(!r.read(request));console.log('Manager prepared missing 409 PASS');continue}
+    const disk=new ForkRecovery(dir).read(request);assert.equal(hits,1);assert.equal(disk.done,false);assert.equal(live.done,false);assert(r.pending(disk.child));
+    if(mode==='receipt-EIO') {
+      assert(!live.receipt&&!disk.receipt);assert(!fs.readdirSync(dir).some(n=>n.startsWith(disk.child+'.jsonl.')&&n.endsWith('.tmp')));
+    } else {
+      assert.equal(committing,mode.startsWith('source')||mode.endsWith('-recheck'));
+      fs.writeFileSync(mode.startsWith('source')?store.filePath(from):target,data);
+    }
+    assert.equal((await run()).sessionId,disk.child);assert(r.read(request).done);assert(!r.pending(disk.child));
+    assert(!fs.readdirSync(dir).some(n=>n.startsWith(disk.child+'.jsonl.')&&n.endsWith('.tmp')));
+    console.log('Manager',mode,'409 done=false pending=true sameChild retry=200 tmp=0 PASS');
+  }
+}
+async function boundaries(Probe,noop,notes,transcripts,ForkRecovery,dir) {
+  const files=['source/notes.md','source/extra.bin','target/notes.md','target/extra.bin'];
+  for(const point of ['last-stat','last-read','rename']) for(const victim of point==='last-stat'?files:point==='last-read'?['history']:[...files,'history']) {
+    const store=notes(),r=new ForkRecovery(dir),request=randomUUID(),from=randomUUID();
+    const source=store.prepare(from).file;
+    fs.writeFileSync(source,'- alpha\n');fs.writeFileSync(path.join(path.dirname(source),'extra.bin'),Buffer.from([0,1,255]));
+    const m=Object.assign(new Probe(),{forkRecovery:r,engineIdOf:()=> 'claude',trackSessionWork:()=>noop,profileIdOf:noop,
+      decisionStore:{notes:store},knownBinding:()=>({engine:'claude'}),claudeForkAccountId:noop,transcriptWrites:transcripts,
+      sessionStore:{idle:noop,setFork:noop},bindFork:noop,inheritStageSession:noop,profiles:{bind:noop},cwdOf:new Map(),refreshDecisions:noop,changes:{structure:noop}});
+    const run=()=>m.fork(from,dir,undefined,request);
+    const complete=r.complete.bind(r),record=r.file(request),{lstatSync:stat,renameSync:rename,readFileSync:read}=fs;
+    let live,target,out,before,checks=0,hits=0,replaces=0,locked=false,lastRead=false;
+    const inject=()=>{
+      hits++;locked=r.active.has(request)&&live.done===false;
+      if(victim==='history') {const b=read(out);b[0]^=1;fs.writeFileSync(out,b);fs.utimesSync(out,1,1);}
+      else fs.truncateSync(path.join(path.dirname(victim.startsWith('source')?source:target),path.basename(victim)),0);
+    };
+    r.complete=(j,verify)=>{
+      live=j.op;target=store.filePath(live.child);out=j.history;before=read(record);
+      return complete(j,()=>{checks++;verify()});
+    };
+    try {
+      fs.lstatSync=(file,...args)=>{
+        const result=stat(file,...args);
+        if(point==='last-stat'&&checks===2&&file===out&&!hits)inject();
+        return result;
+      };
+      fs.readFileSync=(file,...args)=>{
+        const result=read(file,...args);
+        if(point==='last-read'&&checks===2&&file===target){lastRead=true;if(!hits)inject()}
+        return result;
+      };
+      fs.renameSync=(a,b)=>{
+        if(live&&b===record){if(!replaces&&point==='rename')inject();replaces++}
+        return rename(a,b);
+      };
+      await assert.rejects(run(),e=>e.status===409&&e.requestId===request&&e.childSessionId===live.child);
+    } finally {Object.assign(fs,{lstatSync:stat,renameSync:rename,readFileSync:read});r.complete=complete}
+    assert.equal(hits,1,point+' '+victim);assert(locked);assert.equal(lastRead,point==='last-read');
+    assert.equal(replaces,lastRead?0:2);assert.equal(live.done,false);assert.deepEqual(read(record),before);
+    assert(!fs.readdirSync(path.dirname(record)).some(n=>n.startsWith(path.basename(record)+'.')));
+    const disk=m.forkRecovery=new ForkRecovery(dir);assert.equal(disk.read(request).done,false);assert(disk.pending(live.child));
+    await assert.rejects(run(),e=>e.status===409);assert.equal(disk.read(request).done,false);assert(disk.pending(live.child));
+    console.log('boundary',point,victim,'409/false exactRestore=true retry=409/false PASS');
+  }
+}
+async function pageProbe(core,dir,ids,entries) {
+  const app=ts.createSourceFile('MainApp.tsx',fs.readFileSync(path.join(root,'web/src/app/MainApp.tsx'),'utf8'),ts.ScriptTarget.Latest,true);
+  const body=app.statements.find(s=>s.name?.text==='MainApp').body;
+  const names=['watchSelection','setSel','selectSession','onFork','onForkAfter'];
+  const code=names.map(name=>{
+    const decl=body.statements.flatMap(s=>s.declarationList?.declarations??[]).find(d=>d.name.getText(app)===name);
+    return `const ${name}=${decl.initializer.arguments[0].getText(app)};`;
+  }).join('\n');
+  const js=ts.transpileModule(code,{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText;
+  const normal=globalThis.fetch,noop=()=>{},tick=()=>new Promise(resolve=>setImmediate(resolve));
+  try {
+    for(const a of ['onFork','onForkAfter'])for(const b of ['onFork','onForkAfter']) {
+      core.clearForkRetry();ids.length=0;const sel={id:'source',cwd:dir},selected=[],errors=[],finish=[];
+      const env={...core,sel,selCwd:dir,selRef:{current:sel},selectionCount:{current:0},stageViewRef:{},selecting:{},shownTurns:[],turns:[],configs:{current:new Map()},config:{},draftWrites:{deleted:()=>false},readSummary:noop,getHistory:noop,api:{prefetchHistory:noop,viewed:async()=>{}},cancelStage:noop,setConfig:noop,setOpenSub:noop,commitSel:v=>selected.push(v.id),flash:noop,errText:e=>{errors.push(e);return String(e)}};
+      const page=Function(...Object.keys(env),js+';return {onFork,onForkAfter}')( ...Object.values(env));
+      globalThis.fetch=(_,init)=>new Promise(resolve=>{ids.push(JSON.parse(init.body).requestId);finish.push((status,sessionId)=>resolve(new Response(JSON.stringify({sessionId,error:'conflict'}),{status}))) });
+      page[a]('A',false);page[b]('A',false);assert.notEqual(ids[0],ids[1]);finish[1](409);await tick();assert.equal(errors.length,1);
+      finish[0](200,'old');await tick();assert.deepEqual(selected,[]);assert.equal(JSON.parse(entries.get('fork:latest')).requestId,ids[1]);
+      page[b]('A',false);assert.equal(ids[2],ids[1]);finish[2](200,'new');await tick();assert.deepEqual(selected,['new']);assert.equal(errors.length,1);assert(!entries.has('fork:latest'));
+      console.log('MainApp',a,b,'B409 A200 retry=B selected=new PASS');
+    }
+  } finally {globalThis.fetch=normal}
+}
+function strict(part) {
+  const dir = path.join(root,part), config = path.join(dir,'tsconfig.json');
+  const input = ts.readConfigFile(config,ts.sys.readFile);
+  if (input.error) throw new Error(input.error.messageText);
+  const cfg = ts.parseJsonConfigFileContent(input.config,ts.sys,dir,{strict:true,noEmit:true,baseUrl:root,paths:{'@cosyee/shared':['shared/src/index.ts']}},config);
+  assert(cfg.fileNames.length && cfg.options.strict && cfg.options.noEmit);
+  const program = ts.createProgram(cfg.fileNames,cfg.options);
+  for(const name of part==='server'?['server/src/notes/prompts.ts','shared/src/index.ts']:['design/ui-spec.json','shared/src/index.ts'])assert(program.getSourceFile(path.join(root,name)),name);
+
+  for(const folder of part==='web'?['design','server']:['engine-host'])assert(program.getSourceFiles().some(f=>f.fileName.replaceAll('\\','/').startsWith(root.replaceAll('\\','/')+'/'+folder+'/')),folder);
+  const ds = [...cfg.errors,...ts.getPreEmitDiagnostics(program)];
+  console.log(`${part} --strict --noEmit roots=${cfg.fileNames.length} diagnostics=${ds.length}`);
+  if (ds.length) {
+    process.exitCode=1;
+    console.error(ts.formatDiagnostics(ds.filter(d=>!d.file?.fileName.endsWith('prompts.ts')),{getCanonicalFileName:p=>p,getCurrentDirectory:()=>root,getNewLine:()=> '\n'}));
+  }
+}
+function calibrate(text) {
+  const lines=text.split('\n');let source;
+  for(let i=0;i<lines.length;i++) {
+    if(lines[i].startsWith('--- '))source=lines[i]==='--- /dev/null'?null:fs.readFileSync(path.join(root,lines[i].slice(6)),'utf8').replace(/\r\n/g,'\n').split('\n');
+    const m=/^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@/.exec(lines[i]);if(!m||!source) continue;
+    const context=[];for(let j=i+1;j<lines.length&&/^[ +\\-]/.test(lines[j]);j++)if(/^[ -]/.test(lines[j]))context.push(lines[j].slice(1));
+    assert.equal(context.length,Number(m[2]?.slice(1)??1));
+    const match=at=>context.every((s,k)=>source[at+k]===s),old=Number(m[1])-1;
+    if(match(old))continue;
+    const hits=source.map((_,i)=>i).filter(match);assert.equal(hits.length,1,lines[i]);
+    lines[i]=lines[i].replace(m[0],`@@ -${hits[0]+1}${m[2]??''} +${Number(m[3])+hits[0]-old}${m[4]??''} @@`);
+  }
+  return lines.join('\n');
+}
+(async()=>{
+  const outputs=[],trees=[base,hub,previous],before=trees.map(digest);
+  console.log('Drift guard: prompts.ts metadata only; content copied only for compilation');
+  try {
+  for(const prefix of ['', 'step1/']) {
+    const old=path.join(previous,prefix+names[1]);
+    assert.equal(sha(old),prefix?'46ba9f9378fa141292f102f6944980e600c7d3d67e788235a3a7c6756ae0f315':'fa8db0577fd93ea9c475897beb18513e378138a55115d8ffebfd3178e6791b6e');
+    const parts=file=>fs.readFileSync(file,'utf8').split(/(?=^diff --git )/m);
+    const a=parts(old),b=parts(path.join(__dirname,prefix+names[1]));
+    assert.deepEqual(a.map(s=>s.split('\n')[0]),b.map(s=>s.split('\n')[0]));
+    assert.deepEqual(b.filter((s,i)=>s!==a[i]).map(s=>s.split(' ')[2]),['a/docs/hello/sessions/index.md','a/docs/hello/sessions/main-engine.md','a/server/src/session/coordinator/forkRecovery.ts']);
+  }
+  for(const step of [0,6,5,4]) {
+    root=fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-29v6-');
+    try {
+      console.log(step?`Step-1 v${step}`:'b6-entry','full');
+      const touched=snapshot(step);
+      const files=names.map(n=>path.join(__dirname,step?'step1':'',n));
+      for(const [i,file] of files.entries()) {
+        if(i===0) {
+          assert.equal(sha(file),step?'374e0e17a3d23c56d4a0d6dfc3aaec3615171a1bd595cad3544be22d37b4a0ad':'8b7a2f8dfc9b35bb8834f18e0e1fa30afcc7254b22d20339a78bd0f75b6e1685');
+          assert(fs.readFileSync(file).equals(fs.readFileSync(path.join(previous,step?'step1':'',names[i]))));
+        }
+        if(step){
+          const text=calibrate(fs.readFileSync(path.join(__dirname,names[i]),'utf8'));
+          if(i && step===6 && process.argv.includes('--export')) fs.writeFileSync(file,text);
+          assert(fs.readFileSync(file,'utf8')===text,'unexpected patch change');
+        }
+        if(!step||step===6)outputs.push(file);
+        git(['apply','--verbose','--check','--whitespace=error',file]);git(['apply','--verbose','--whitespace=error',file]);
+      }
+      git(['add','-N','--',...touched]);assert.equal(git(['diff','--check']),'');console.log('zero offset, whitespace, diff --check PASS');
+
+      const dir=fs.mkdtempSync(path.join(root,'probe-'));process.env.COSYEE_HOME=dir;process.env.COSYEE_NO_PRICING_FETCH=process.env.COSYEE_NO_UPSTREAM_FETCH='1';
+      globalThis.fetch=async()=>{throw Error('offline')};
+      await probes(dir); strict('server');strict('web');
+    } finally {cleanup(root);}
+  }
+  } finally {trees.forEach((d,i)=>{assert.equal(digest(d),before[i]);console.log('zero drift',d,before[i]);});}
+  outputs.push(__filename);
+  const order='Full replacement, do not stack on v1-v5. Run node check.cjs (Node 24).\nb6-entry 0e4b3b90: 01-notes.patch -> 02-fork.patch\nStep-1 hub 80bfb4c0 + step1-b6-into-hub-v6/step1-from-hub.patch (or v5 or v4 independently): step1/01-notes.patch -> step1/02-fork.patch\nChecker only: Step-1 excludes server/src/notes/prompts.ts and copies the B6 target blob verbatim for compilation.\nSHA-256\n'+sha(latest)+'  '+latest+'\n'+sha(current)+'  '+current+'\n'+sha(legacy)+'  '+legacy+'\n'+outputs.map(f=>sha(f)+'  '+path.relative(__dirname,f).replaceAll('\\','/')).join('\n')+'\n';
+  const manifest=path.join(__dirname,'ORDER.txt');if(process.argv.includes('--export'))fs.writeFileSync(manifest,order);assert.equal(fs.readFileSync(manifest,'utf8'),order);console.log(order,sha(manifest),'ORDER.txt');
+})().catch(err=>{console.error(err);process.exitCode=1});

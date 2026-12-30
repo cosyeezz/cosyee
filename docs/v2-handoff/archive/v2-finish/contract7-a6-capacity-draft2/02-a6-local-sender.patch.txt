@@ -1,0 +1,104 @@
+diff --git a/server/src/engine/adapters/pi/forkCapacity.ts b/server/src/engine/adapters/pi/forkCapacity.ts
+--- a/server/src/engine/adapters/pi/forkCapacity.ts
++++ b/server/src/engine/adapters/pi/forkCapacity.ts
+@@ -46,3 +46,100 @@
+   }
+   return Math.ceil(twentieths / 20) > remaining - 4096 ? 'exceeded' : 'fits';
+ }
++
++interface LocalModel {
++  readonly provider: string;
++  readonly model: string;
++}
++
++type LocalReading = LocalModel & Pick<ForkWatermark, 'kind' | 'usedTokens' | 'window'>;
++type PreparedText = LocalModel & { readonly text: string };
++
++// Private candidate only. One owner per sender slot, not a remote handle.
++function localForkSender() {
++  let rpc: symbol | undefined;
++  let point: symbol | undefined;
++  let lease: symbol | undefined;
++  const seen = new WeakSet<LocalReading>();
++
++  function invalidate() {
++    point = lease = undefined;
++  }
++
++  function replaceRpc(
++    readNow: () => LocalReading | undefined,
++    start: (provider: string, model: string, text: string) => undefined,
++  ) {
++    invalidate();
++    const rpcInstance = rpc = Symbol();
++
++    function close() {
++      if (rpc === rpcInstance) {
++        invalidate();
++        rpc = undefined;
++      }
++    }
++
++    // Enter a new physical point after every context/model change, including compaction.
++    function enter(provider: string, model: string) {
++      if (rpc !== rpcInstance) return;
++      invalidate();
++      if (typeof provider !== 'string' || !provider.trim() || typeof model !== 'string' || !model.trim()) return;
++      const epoch = point = Symbol();
++      const modelKey = JSON.stringify([provider, model]);
++      const current = () => rpc === rpcInstance && point === epoch;
++      const revoke = () => { if (current()) invalidate(); };
++      let sampling = false;
++
++      // Capture synchronously at the trusted measurement site. Never accept a
++      // caller-supplied watermark or re-stamp an asynchronously returned reading.
++      function sample() {
++        if (!current() || sampling || lease !== undefined) return 'unknown' as const;
++        sampling = true;
++        try {
++          const reading = readNow();
++          if (!reading || typeof reading !== 'object' || seen.has(reading)) return 'unknown' as const;
++          seen.add(reading);
++          const { provider: p, model: m, kind, usedTokens, window } = reading;
++          if (!current() || p !== provider || m !== model) return 'unknown' as const;
++          const watermark = { rpcInstance, epoch, modelKey, current: true, kind, usedTokens, window };
++          const id = lease = Symbol();
++          const live = () => current() && lease === id;
++          const release = () => { if (live()) lease = undefined; };
++          let claimed = false;
++
++          async function submit(prepare: () => Promise<PreparedText | undefined>): Promise<ReturnType<typeof forkCapacity>> {
++            if (!live() || claimed) return 'unknown';
++            claimed = true;
++            try {
++              const prepared = await prepare();
++              if (!prepared || !live()) return 'unknown';
++              const { provider: target, model: name, text } = prepared;
++              if (target !== provider || name !== model || !live()) return 'unknown';
++              const source = { rpcInstance, epoch, modelKey, current: true };
++              const verdict = forkCapacity(source, watermark, text);
++              if (!live()) return 'unknown';
++              if (verdict !== 'fits') return verdict;
++              // Consume before calling out. No await, wrapping or authorization here.
++              revoke();
++              start(provider, model, text);
++              return verdict;
++            } finally {
++              release();
++            }
++          }
++
++          return { submit, cancel: release, release };
++        } finally {
++          sampling = false;
++        }
++      }
++
++      return { sample, invalidate: revoke };
++    }
++
++    return { enter, close };
++  }
++
++  return { replaceRpc };
++}

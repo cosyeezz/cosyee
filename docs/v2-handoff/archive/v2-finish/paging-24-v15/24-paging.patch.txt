@@ -1,0 +1,1800 @@
+diff --git a/docs/hello/sessions/history-paging.md b/docs/hello/sessions/history-paging.md
+index 0d361b7..d9cd045 100644
+--- a/docs/hello/sessions/history-paging.md
++++ b/docs/hello/sessions/history-paging.md
+@@ -1,5 +1,7 @@
+ ---
+ paths:
++  - server/src/http.ts
++  - web/src/core/api.ts
+   - server/src/session/segmentSources.ts
+   - server/src/session/segmentHistory.ts
+   - server/src/session/index.ts
+@@ -19,9 +21,17 @@ paths:
+ 
+ ## 概要
+ 
+-- `Sessions.history` → `historyVersioned`：无段沿用 `Transcripts.historyVersioned`。生产分段历史走 `numericSegmentHistory`；祖先按链上最早截止时间（每层取 `until ?? at`）只取连续封存前缀，再接本会话目录。有前缀但自身无段时尝试 `forkHead`，仍无自身段则不单独返回祖先。数字 `before` 排除该行及之后的记录，取上页 `range.startLine`；高位为拼接目录下标，低 32 位为非零行号，超出安全整数范围拒绝。尾部追加不重排旧页。前缀增删或换段使首页版本失效；旧游标越界会拒绝，须重新取首页。单独的数字游标不带目录版本，无法识别仍在界内的错位；跨页可比对响应的目录摘要。轮次、缓存点和压缩标记按前段开轮总数偏移。
++- `Sessions.history` → `historyVersioned`：无段沿用 `Transcripts.historyVersioned`。生产分段历史走 `numericSegmentHistory`；祖先按链上最早截止时间（每层取 `until ?? at`）只取连续封存前缀，再接本会话目录。有前缀但自身无段时尝试 `forkHead`，仍无自身段则不单独返回祖先。数字 `before` 排除该行及之后的记录，取上页 `range.startLine`；高位为拼接目录下标，低 32 位为非零行号，超出安全整数范围拒绝。尾部追加不重排旧页。前缀增删或换段使首页版本失效；旧游标越界会拒绝，须重新取首页。单独的数字游标无法识别仍在界内的错位，HTTP 跨页须验证目录。轮次、缓存点和压缩标记按前段开轮总数偏移。
++- 跨代：HTTP `before`（含定位、全量）来自 s4 时另传 `directory`（首页目录摘要，不传页面摘要）；服务端按读完断点后的实际目录核验。旧网页只传数字可读单文件；分段首页可读，分段续页缺证、摘要不符或带摘要切回单文件拒绝（409；非法或越界游标也可能先报错），不把首页伪装成旧页。内部直接读取未指定 `directory` 不走 HTTP 限制。新网页对旧服务端仍自行验响应：仅两端均为单文件数字版本，或两端均为同目录 s4 才拼页。裸摘要、缺版本等旧分段首页仅展示，不据此拼页。无证或冲突时丢弃旧页，绕过预取且不带 since/before 单次重取首页，本次翻页返回失败；恢复仍无证则保留视图，等显式请求或重连再试。
++- `unchanged` 只认同版缓存。无缓冲待重放时，回复、翻译按 JSON 内容比较，只有值变化（包括清空）或清除已有错误才提交。校验期间进程转为运行时，按运行中状态重建末轮：仅当权威缓存确实来自旧端无分页正文（按对象和版本弱引用标记），缓存、校验和补拉三者同版且均无分页字段时，允许补拉同格式正文。零游标本身不证明是旧端。补拉缺版本或换版时保留原视图与缓存。
++- s4 正文、目录恢复首页、已有分页视图的重连首页及跨轮二次补拉均须有布尔 `hasMore` 和合法 `range`，跨轮补拉即使是普通数字版或缺版本也不例外；残缺页不替换正文、游标或缓存，不算到底。首次普通空会话、旧端未分页正文可只有 `entries`。首次响应在计算补拉范围前、二次响应在替换前都验页：`startLine/endLine/startTurn/endTurn/totalEntries/totalTurns` 六项均为非负安全整数；空首页须无前文且六项全零；非空页行号低位非零、行区间能容纳条目，`hasMore` 为真时起行大于 1，否则起轮为零。分页首页末轮边界等于总轮数，首页和旧页均按解析后的轮数核对跨度并拒绝页内重复用户编号；起轮 ≤ 末轮 ≤ 总轮 ≤ 总条，页条数 ≤ 总条。行号含过滤行或目录高位，不能拿总条数限制行号。翻页期间（含单文件）同步留存实时事件；重连接管翻页即使缓冲为空也强制重取首页，校验失败后继续留存新事件。残缺首页被拒后，以重试开始为窗口边界：数字版本相同或 s4 目录摘要相同才重放旧窗口；换数字版本、换目录或切换格式只重放本次窗口，避免旧回答进入新代同号轮。
++- 首页缓冲按每个 `cosyee_user.id` 分轮（含 replay 内部和后续散发），明确晚于末轮的开轮即使先于锚点重发到达也排在后面；旧轮 replay 只认包内事件，包外无开轮续答仍归活动末轮。已知非末轮、无更新证据的锚点前未知轮和时间明确更早的迟到轮，每次开轮独立重建，按用户编号合并完整草稿，短重发不抹去回答、工具结果或思考。先顺序重放末轮、新轮及会话级消息（含 replay 状态、waiting 和 status），再回填已有槽，其余前置预展示。waiting 只在本次订阅有效，重连清空并拒绝旧队列中的等待快照；idle/exited 按原位置清等待，exited 错误交给当时的末轮。直接 replay、unchanged 校验期间及 HTTP 换正文后的重放，对已知前缀均按用户 id 原槽更新，不裁掉后续轮；草稿缺步骤、工具结果或文本更短时保留原轮。未知轮无共同 id 时，仅时间明确早于首页的连续前缀前置，缺时间默认在后。预展示前缀和未确认尾轮都不推进 `before`，不写入权威缓存。向上翻页先剥离两端，按用户 id 认领已落盘轮，再将未确认部分接回，重排展示编号。扩大的重连首页同样认领两端。
++- 同目录 s4 或单文件重连，首页末端轮号和重叠用户 id 连续对齐时，即使日志已排空，仍从校验前视图接回未补发的两端；数字版和 s4 同版同界时，即使收到同号重发，也先接回原末轮与未落盘尾轮；每次缓冲 replay 裁尾前取当时的同号末轮（包括本窗口新建的轮），整包分片完成后才判断是否截短。仅提问或正文、步骤均为原轮前缀的截短重发，保留完整展示；若仍是末轮，一并恢复与内容配套的工具、块位置与流式输入索引，散发的 `tool_result` 才能按调用编号回填。任务和回合状态沿用新包。对疑似截短包，独立解码的工具结果按 JSON 内容比较：对象忽略键序，数组保序，类型、字段值和错误标记必须相同。逐层比较，遇差异即停，不序列化整包。工具编号、名称或摘要变化，收到不同结果或新正文时，即使更短也采用新内容和新索引；不把旧簿记移给后续轮。比较只用当前视图，不跨版本另存答案，也不把重发当作内容已落盘。同版同界时，已认领的旧页和首页旧轮按绝对轮号与用户 id 对齐，把校验前更完整的回答、步骤、思考和工具结果留在展示槽，再原槽合并散发或整包重发；短重发不回退，换版不继承旧轮草稿。`putHistory` 只取 HTTP 构建的 `authoritative`，不把视图上叠加的回答写回；切走后未落盘部分仍需实时补发。已翻出的权威旧页另按 `keepOlderTurns` 校验（s4 要求同版）。分片接管绕过预取重取首页，同版本、轮界和行界一致时仍保留通过校验的权威旧页。单文件二次补拉从权威末轮算起，覆盖重叠锚点，不按展示尾轮缩短。空首页、无关历史不继承两端。
++- 数字版与 s4 旧页都要求 `startLine ≤ endLine < before`，`endTurn` 等于权威区起轮，实际解析轮数等于 `endTurn - startTurn`，已提供的用户 id 在页内、与权威区均不重复。过滤行和跨段允许行号跳跃，纯断点可只推进游标。跳轮、重复页返回失败，不推进游标或误报到底。
++- 服务端 `numericSegmentHistory` 在本次分段查询的切片内检查开轮行号在界内且严格递增，并检查非空用户 UUID（插话用 `source_uuid`），拼页时检查相邻切片轮边界相接、行号递增；冲突经 `Sessions.historyVersioned` 返回 409。单文件不走此检查，跨请求与已加载区的去重由网页负责。旧记录缺编号仍按轮计数，不凭空生成认领依据。
++- 冷加载和重连超过 200 条均在首次让出前保留首页基底与完整校验日志（replay 按内部事件计预算），分片期间新事件按到达顺序追加。再次重连从新首页重放，失败则从上次首页重放；成功排空后释放，切会话或卸载即清空。超过 16384 预算不中断唯一完整队列，保留实时视图并提示重开。
+ - 缺失、损坏、身份不符或重复文件在 `entries` 原位返回一条 `system / segment_unavailable`，计一条、不计轮，不返回文件路径；空段和未打开段不占位。网页 reducer 在本地 `historyNotices(meta)` 保存提示，以全局轮次 `beforeTurn` 定位，前插时按段去重；纯提示页也保留，不创建对话轮。`ConversationView` 在缺段处断开插话分组，复用系统提示分隔线；首尾和纯占位页均可显示。首页重连两处 `unchanged` 均比较完整版本，健康命中免读正文；异常版先重读再判断。
+-- 分段 `version` 内部为 `s4.<目录摘要>.<页面摘要>`，两段各 43 位 base64url。目录摘要按最终拼接顺序纳入祖先和自身段身份、封存时间、定位状态、可用物理文件键与读到的异常段位置和原因；不含查询、大小或修改时间。正常向同一非空末段追加记录只改变页面摘要，新增段会改变目录。页面摘要保留查询、全部文件版本和异常版本。目录相同不代表正文快照一致：同文件原地重写、无 inode 时同路径替换、健康版本命中时未重读的异常都可能无法区分。无段沿用单文件版本。
++- 分段 `version` 内部为 `s4.<目录摘要>.<页面摘要>`，两段各 43 位 base64url。目录摘要按最终拼接顺序纳入祖先和自身段身份、封存时间、定位状态、可用物理文件键与读到的异常段位置和原因；不含查询、大小或修改时间。正文解析后、认领文件前用实际解析句柄的 `dev/ino`（含缓存、合并请求）复核定位键；未提供句柄身份的旧端口改用读后 stat。换文件立即拒绝本次读取（409），不签发旧摘要；旧端口读后检查不能识别已换回原文件的瞬时替换。正常向同一非空末段追加记录只改变页面摘要，新增段会改变目录。页面摘要保留查询、全部文件版本和异常版本。目录相同不代表正文快照一致：同文件原地重写、无 inode 时同路径替换、健康版本命中时未重读的异常都可能无法区分。无段沿用单文件版本。
+ - `segmentSources` 按根惰性定位，投影编号与文件名取 `segmentProjectionFile`（零段用宿主号）。原生段包括零段读正式原生编号，分叉可与宿主号不同；历史、用量、删除及共享核对共用 `fileId`，旧零段另保护宿主同名文件，不据此删除。历史与用量的解析端口须返回坏行和身份校验结果。历史每次请求从新到旧，在自身与所有入选祖先间统一认领物理文件（设备号和 inode，无 inode 时用规范化路径），不按宿主内段号去重。最新通过身份核对的段优先，身份不符不读正文、不占文件；重复处仍保留断点。消息与轮数定位共用 `locateHistoryTurns`。
+ - `Sessions.usage` 有段时已接 `segmentUsage`，主用量只在自身真实目录内认领，不拼历史前缀或 `forkHead`；委派和翻译另按费用链截止。无段时仍走原用量路径。运行库仅传 main 点，找不到回合的点计入主合计并单列 `unassigned`，此时已开始的运行段只能是部分或缺失。正式编号未补时，运行段按回合照计库中主用量和费用；原生段不以库点补算。已有首轮或所属主用量但无可计数据时标缺失；两者都没有的未补号空段不读文件、不计费且完整。
+ - `segmentUsage` 按请求编号在整个会话去重主用量，跨文件同号正文归最新匹配段并按该段计价。`readJsonlPoints` 对无编号点用内存 `WeakSet` 标记，接线须传原点对象，不能克隆；匿名点不按占位号合并或映射，显式 `#数字` 仍是正式编号，协议和落盘格式不变。原生正文已计入的同号迟到点不再列为未归段，也不使运行段降级；运行投影副本仍以库为准。只对本段已有主用量的运行段跳过 v2 投影；未归段点不影响其他段读投影。投影消息号不保证是请求号，接线方须在写入时保留对应关系，读端以 `projectionRequests` 提供消息号到运行库请求号的映射。没有映射的点须已按请求号标识或确属独立历史；不能用时间、金额或同回合猜测，旧数据缺证据时不能保证精确去重。
+diff --git a/docs/hello/sessions/index.md b/docs/hello/sessions/index.md
+index 8f94c29..d8a333b 100644
+--- a/docs/hello/sessions/index.md
++++ b/docs/hello/sessions/index.md
+@@ -1,6 +1,6 @@
+ - 头像/状态点/交接按提醒次数去重未读/立绘/沙漏、停止记录归属、到点重试、压缩遇忙与重试中断 → status-dots.md
+ - 加载/会话列表热查/扫描缓存/心跳/交接等待与重连/Mermaid → stream-load.md
+-- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录摘要与重连版本、自身段主用量 → history-paging.md
++- 跨段数字分页、分叉前缀与跨宿主文件认领、断点占位、s4 目录/页面摘要、跨代翻页拒绝、HistoryRange 轮跨度与 UUID 校验、磁盘缓存与实时回答隔离、分片接管保旧页、混合重发按时序归槽、同窗短重发保末轮及工具回填索引、工具结果按 JSON 内容判等、真实更新与工具替换、等待快照按连接隔离、会话终态顺序、残缺首页跨代缓冲隔离、旧端同版补拉与 unchanged 元数据按需提交、纯文本与未确认尾轮、开轮行号递增、旧页认领去重与跳轮拒绝、自身段主用量 → history-paging.md
+ - 会话列表摘要/按条推送与目录失效/置顶与阶段共享数据、活动/纪要面板、按编号读取详情 → activity.md
+ - 系统提示 → system-prompt.md
+ - 翻译、七后端文本待命槽、短文本超时 → translate.md
+diff --git a/server/src/http.ts b/server/src/http.ts
+index 7ac3d06..45fd6e8 100644
+--- a/server/src/http.ts
++++ b/server/src/http.ts
+@@ -3153,7 +3153,10 @@ export function createHandler(deps: HttpDeps) {
+       const limit = parsePosInt(q.get('limit'));
+       const before = parsePosInt(q.get('before'));
+       const locate = q.get('locate') || undefined;
+-      const pageOpts = turns !== undefined || limit !== undefined || before !== undefined || locate ? { turns, limit, before, locate } : undefined;
++      if (q.has('before') && !Number.isSafeInteger(before)) throw new HttpError(400, '历史游标无效');
++      // HTTP 翻页必须显式区分旧网页（null）与内部直接读取（undefined）。
++      const directory = before === undefined ? undefined : q.get('directory');
++      const pageOpts = turns !== undefined || limit !== undefined || before !== undefined || locate ? { turns, limit, before, locate, directory } : undefined;
+       const id = decodeURIComponent(m[1]!);
+       return sendJsonMaybeGzip(req, res, 200, await deps.sessions.history(id, needCwd(q.get('cwd')), q.get('since'), pageOpts));
+     }
+diff --git a/server/src/session/index.ts b/server/src/session/index.ts
+index e256e3c..abe7540 100644
+--- a/server/src/session/index.ts
++++ b/server/src/session/index.ts
+@@ -17,9 +17,9 @@ import { HttpError } from '../workspaces.js';
+ import { aggregatePoints, mapLimit, readJsonlPoints, type HistoryPageOptions, type HistoryVersionedResult, type Transcripts } from './transcripts.js';
+ 
+ import { ADAPTER_DECLARATIONS } from '../engine/adapters/declarations.js';
+-import { numericSegmentHistory } from './segmentHistory.js';
++import { numericSegmentHistory, SegmentPageConflict } from './segmentHistory.js';
+ import { segmentUsage } from './segmentUsage.js';
+-import { forkHistoryPrefix, readPurgeIdentity, segmentSources, type Segment } from './segmentSources.js';
++import { forkHistoryPrefix, readPurgeIdentity, SegmentFileChanged, segmentSources, type Segment } from './segmentSources.js';
+ 
+ const CONCURRENCY = 16;
+ 
+@@ -344,8 +344,20 @@ class SessionReader {
+     // 拼接仅作用于历史；计费、委派授权和回退仍使用本会话的真实目录。
+     const sources = own.length && prefix.length
+       ? [...prefix.flatMap(rows => this.sources(rows[0]!.sessionId, cwd, rows, owners)), ...own] : own;
+-    if (!sources.length) return this.deps.transcripts.historyVersioned(id, cwd, since, opts, extra);
+-    const page = await numericSegmentHistory(sources, opts ?? {}, since);
++    const directory = opts?.before === undefined ? undefined : opts.directory;
++    const conflict = () => new HttpError(409, '历史目录已变化或缺少目录摘要，请刷新会话');
++    if (!sources.length) {
++      if (directory != null) throw conflict();
++      return this.deps.transcripts.historyVersioned(id, cwd, since, opts, extra);
++    }
++    if (directory !== undefined && !directory) throw conflict();
++    const page = await numericSegmentHistory(sources, opts ?? {}, since).catch(error => {
++      if (error instanceof SegmentFileChanged) throw conflict();
++      if (error instanceof SegmentPageConflict) throw new HttpError(409, '历史页轮次不连续或用户消息编号重复');
++      throw error;
++    });
++    // 断点也参与摘要，必须比较实际读完的版本，而非定位阶段的预估版本。
++    if (directory !== undefined && directory !== page.version.split('.')[1]) throw conflict();
+     return { ...page, ...extra(!!page.unchanged) };
+   }
+ 
+@@ -361,7 +373,9 @@ class SessionReader {
+         // 解析器会跳过坏行；不能把无法核验的坏文件当作空段或身份冲突。
+         if (diagnostics.badLines) throw new Error('分段历史无法核验');
+         if (!diagnostics.identityMatches) return diagnostics;
+-        return { ...diagnostics, parsed: await transcripts.parsedHistory(file) };
++        let physical: Pick<fs.Stats, 'dev' | 'ino'> | undefined;
++        const parsed = await transcripts.parsedHistory(file, undefined, identity => { physical = identity; });
++        return { ...diagnostics, parsed, physical };
+       },
+     }, owners);
+   }
+diff --git a/server/src/session/segmentHistory.test.ts b/server/src/session/segmentHistory.test.ts
+index 865aa56..50ff636 100644
+--- a/server/src/session/segmentHistory.test.ts
++++ b/server/src/session/segmentHistory.test.ts
+@@ -1,4 +1,4 @@
+-import { appendFile, mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
++import { appendFile, mkdtemp, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import { join } from 'node:path';
+ import { expect, it, onTestFinished, vi } from 'vitest';
+@@ -49,6 +49,21 @@ async function fixture() {
+   return { read, segments, files, middle, tail, append, missing, parsedHistory, locateSegment, legacy, dir, deps, sessions };
+ }
+ 
++it.each([[1, 2, 2, 4], [1, 3, 2, 4]])('同段开轮行号须递增：%i %i %i %i', async (...lines) => {
++  const { read, files, middle } = await fixture();
++  const parsed = files.get(middle)!;
++  files.set(middle, { ...parsed, active: parsed.active.map((row, i) => ({ ...row, line: lines[i]! })),
++    turnOpeners: [0, 1, 2, 3], realTurnOpeners: [0, 1, 2, 3], totalTurns: 4 });
++  await expect(read({ turns: 'all' })).rejects.toMatchObject({ status: 409 });
++});
++
++it('同页跨文件的重复用户编号拒绝拼接', async () => {
++  const { read, files } = await fixture();
++  const [first, second] = [...files.values()];
++  second!.active[0]!.entry.uuid = first!.active[0]!.entry.uuid;
++  await expect(read({ turns: 'all' })).rejects.toMatchObject({ status: 409 });
++});
++
+ it.each([{ turns: 1 }, { turns: 3 }, { limit: 2 }, { limit: 6 }])('混合引擎数字分页不重不漏 %o', async query => {
+   const { read, locateSegment } = await fixture();
+   const pages = [await read(query)];
+@@ -250,6 +265,23 @@ it('首页、翻页、定位共用目录摘要；末段文件追加只改变页
+   expect(appended.version).not.toBe(first.version);
+ });
+ 
++it('定位后解析前同路径换文件，即使宿主身份相同也拒绝签发旧目录', async () => {
++  const { read, tail, files, parsedHistory } = await fixture();
++  const first = await read({ turns: 1 });
++  const original = await stat(tail);
++  const replacement = `${tail}.new`;
++  await writeFile(replacement, JSON.stringify({ sessionId: 's' }) + '\n');
++  const next = await stat(replacement);
++  parsedHistory.mockImplementationOnce(async file => {
++    await rename(replacement, file);
++    return files.get(file)!;
++  });
++  if (!original.ino || !next.ino) { await unlink(replacement); return; }
++  expect(next.ino).not.toBe(original.ino);
++  await expect(read({ before: first.range!.startLine, directory: directoryOf(first.version) })).rejects.toMatchObject({ status: 409 });
++  expect(directoryOf((await read({ turns: 1 })).version)).not.toBe(directoryOf(first.version));
++});
++
+ it('祖先前插、删除、等长换段和重排改变目录，即使原数字游标仍合法', async () => {
+   const { read, deps, segments, append } = await fixture();
+   const first = await read({ turns: 1 });
+@@ -260,6 +292,10 @@ it('祖先前插、删除、等长换段和重排改变目录，即使原数字
+   deps.forkOf = id => id === 's' ? { src: 'parent', at: 2 } : undefined;
+   const inserted = directoryOf((await read({ before })).version);
+   expect(inserted).not.toBe(original);
++  for (const directory of [null, '', original]) {
++    await expect(read({ before, directory })).rejects.toMatchObject({ status: 409 });
++  }
++  expect(directoryOf((await read({ before, directory: inserted })).version)).toBe(inserted);
+   parent[0]!.requestId = 'replacement';
+   expect(directoryOf((await read({ before })).version)).not.toBe(inserted);
+   parent.length = 0;
+diff --git a/server/src/session/segmentHistory.ts b/server/src/session/segmentHistory.ts
+index 442a6d5..0121ba3 100644
+--- a/server/src/session/segmentHistory.ts
++++ b/server/src/session/segmentHistory.ts
+@@ -5,6 +5,8 @@ import type { segmentSources } from './segmentSources.js';
+ 
+ type Sources = ReturnType<typeof segmentSources>;
+ 
++export class SegmentPageConflict extends Error {}
++
+ function hash(parts: unknown[]) {
+   return createHash('sha256').update(JSON.stringify(parts)).digest('base64url');
+ }
+@@ -47,6 +49,8 @@ export async function numericSegmentHistory(sources: Sources, query: HistoryPage
+   if (before === undefined && !locate && since === version) return { version, unchanged: true as const };
+   let left = turns === 'all' || (turns === undefined && limit === undefined) ? Infinity : Math.max(1, turns ?? limit ?? 1);
+   let totalTurns = 0, totalEntries = 0, hasMore = false, found = false;
++  // 只遍历返回区间的开轮索引；不为一轮首页重扫所有旧轮。
++  const userIds = new Set<string>();
+   const parts: { page?: HistoryPage; seq: number; parsed: Pick<ParsedHistory, 'totalTurns' | 'meta'> }[] = [];
+   for (let seq = sources.length - 1; seq >= 0; seq--) {
+     const source = await sources[seq]!.read();
+@@ -78,6 +82,17 @@ export async function numericSegmentHistory(sources: Sources, query: HistoryPage
+         const count = locate ? locateHistoryTurns(parsed, locate, line) : undefined;
+         found = count !== undefined;
+         page = sliceHistoryPage(parsed, { before: line, limit: left, turns: count ?? (locate || left === Infinity ? 'all' : turns === undefined ? undefined : left) });
++        let previousLine = page.range.startLine - 1;
++        for (let i = page.range.startTurn; i < page.range.endTurn; i++) {
++          const opener = parsed.active[parsed.turnOpeners[i]!]!;
++          if (!opener || !Number.isSafeInteger(opener.line) || opener.line <= previousLine || opener.line > page.range.endLine) throw new SegmentPageConflict();
++          previousLine = opener.line;
++          const e = opener.entry;
++          const id = e.type === 'attachment' ? e.attachment?.source_uuid : e.uuid;
++          if (typeof id !== 'string' || !id) continue;
++          if (userIds.has(id)) throw new SegmentPageConflict();
++          userIds.add(id);
++        }
+         if (page.hasMore) { left = 0; hasMore = true; }
+         else if (!locate) left -= turns === undefined ? page.entries.length : turnsBefore(parsed, line);
+       }
+@@ -90,6 +105,7 @@ export async function numericSegmentHistory(sources: Sources, query: HistoryPage
+   for (const { page, seq, parsed } of parts.reverse()) {
+     if (page && (!locate || found)) {
+       if (!entries.length) { startLine = cursor(seq, page.range.startLine); startTurn = offset + page.range.startTurn; }
++      else if (endTurn !== offset + page.range.startTurn || endLine >= cursor(seq, page.range.startLine)) throw new SegmentPageConflict();
+       endLine = cursor(seq, page.range.endLine);
+       endTurn = offset + page.range.endTurn;
+       for (const entry of page.entries) entries.push(entry);
+diff --git a/server/src/session/segmentSources.ts b/server/src/session/segmentSources.ts
+index a135264..c9828ad 100644
+--- a/server/src/session/segmentSources.ts
++++ b/server/src/session/segmentSources.ts
+@@ -55,13 +55,20 @@ function fileId(root: Target['root'], { sessionId, seq, native }: Reference) {
+   return native;
+ }
+ 
++export class SegmentFileChanged extends Error {}
++
++type PhysicalFile = Pick<Stats, 'dev' | 'ino'>;
++function physicalKey(file: string, { dev, ino }: PhysicalFile) {
++  return digest(ino ? [dev, ino] : [normalize(file)]);
++}
++
+ interface Ports {
+   adapter(engine: Segment['engine']): Pick<EngineAdapter, 'history'>;
+   // 两个 locate 分别限定在一个根内，不能用会跨根回退的 Transcripts.locate。
+   native: Transcripts['locate'];
+   runtime: Transcripts['locate'];
+   stat(file: string): Promise<Pick<Stats, 'size' | 'mtimeMs' | 'dev' | 'ino'>>;
+-  parsedHistory(file: string, segment: Segment): Promise<ReadDiagnostics & { parsed?: ParsedHistory }>;
++  parsedHistory(file: string, segment: Segment): Promise<ReadDiagnostics & { parsed?: ParsedHistory; physical?: PhysicalFile }>;
+ }
+ 
+ type Absent = { status: 'unopened' | 'missing' | 'empty' | 'corrupt' | 'mismatch' | 'duplicate'; range: null; file?: string; version: string };
+@@ -97,7 +104,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
+         file = (await ports[root](id, cwd))?.file;
+         if (!file) return absent('missing');
+         const { dev, ino, size, mtimeMs } = await ports.stat(file);
+-        const key = digest(ino ? [dev, ino] : [normalize(file)]);
++        const key = physicalKey(file, { dev, ino });
+         const version = digest([identity, file, key, size, mtimeMs]);
+         if (!size) return absent('empty', file, version);
+         return { status: 'located', file, key, version };
+@@ -121,8 +128,10 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
+       const { file, version, key } = location;
+       if (duplicate(key)) return absent('duplicate', file, version);
+       try {
+-        const { parsed, badLines, identityMatches } = await ports.parsedHistory(file, segment);
++        const { parsed, physical, badLines, identityMatches } = await ports.parsedHistory(file, segment);
+         if (identityMatches !== true) return absent('mismatch', file, version);
++        // 老解析端口没有句柄信息时再做读后复核；不能用旧键认领新文件。
++        if (parsed && physicalKey(file, physical ?? await ports.stat(file)) !== key) throw new SegmentFileChanged();
+         if (!claim(key)) return absent('duplicate', file, version);
+         if (badLines || !parsed) return absent('corrupt', file, version);
+         const { active } = parsed;
+@@ -130,6 +139,7 @@ export function segmentSources(segments: readonly Segment[], cwd: string, ports:
+         return { file, status: 'ready', parsed, version,
+           range: { startLine: active[0]!.line, endLine: active[active.length - 1]!.line } };
+       } catch (error) {
++        if (error instanceof SegmentFileChanged) throw error;
+         return absent(failure(error), file, version);
+       }
+     }
+diff --git a/server/src/session/transcripts.ts b/server/src/session/transcripts.ts
+index a394575..b88cec4 100644
+--- a/server/src/session/transcripts.ts
++++ b/server/src/session/transcripts.ts
+@@ -336,6 +336,8 @@ export interface HistoryPageOptions {
+   turns?: number | 'all';
+   limit?: number;
+   before?: number;
++  /** HTTP before 必传：旧网页或单文件为 null；内部直接读取不指定。 */
++  directory?: string | null;
+ }
+ 
+ export interface HistoryVersionedResult {
+@@ -1235,18 +1237,18 @@ export class Transcripts {
+     })();
+   }
+ 
+-  private async getParsedHistory(file: string, st: fs.Stats): Promise<ParsedHistory> {
++  private async getParsedHistory(file: string, st: fs.Stats): Promise<PagedHistoryResult> {
+     for (;;) {
+       const hit = this.pagedHistoryCache.get(file);
+       if (hit && this.coversStats(hit, st)) {
+         this.pagedHistoryCache.delete(file);
+         this.pagedHistoryCache.set(file, hit);
+-        return hit.parsed;
++        return hit;
+       }
+       const pending = this.pagedHistoryInflight.get(file);
+       if (pending) {
+         const res = await pending;
+-        if (this.coversStats(res, st)) return res.parsed;
++        if (this.coversStats(res, st)) return res;
+         // inflight 结果旧于调用方 st（如解析期间文件又追加），回到循环在串行队列上续解析
+         continue;
+       }
+@@ -1255,15 +1257,17 @@ export class Transcripts {
+         if (this.pagedHistoryInflight.get(file) === job) this.pagedHistoryInflight.delete(file);
+       });
+       this.pagedHistoryInflight.set(file, job);
+-      const res = await job;
+-      return res.parsed;
++      return job;
+     }
+   }
+ 
+   /** 共享增量解析缓存入口（供 SessionActivityService 等复用，避免重复全量读主转录） */
+-  async parsedHistory(file: string, st?: fs.Stats): Promise<ParsedHistory> {
++  async parsedHistory(file: string, st?: fs.Stats, onRead?: (identity: Pick<fs.Stats, 'dev' | 'ino'>) => void): Promise<ParsedHistory> {
+     const stat = st ?? (await fs.promises.stat(file));
+-    return this.getParsedHistory(file, stat);
++    const result = await this.getParsedHistory(file, stat);
++    // 取实际解析句柄的身份（含缓存和合并请求），不以打开前的路径 stat 代替。
++    onRead?.({ dev: result.dev, ino: result.ino });
++    return result.parsed;
+   }
+ 
+   private async readDetail(file: string, full = false, replyTo?: string, continuations?: string[]): Promise<SessionDetail> {
+@@ -1347,7 +1351,7 @@ export class Transcripts {
+       return { version, entries: await this.filterFile(loc.file), replies, translations, ...peerField };
+     }
+     const before = opts.before !== undefined && Number.isFinite(opts.before) && opts.before > 0 ? Math.floor(opts.before) : undefined;
+-    const parsed = await this.getParsedHistory(loc.file, st);
++    const { parsed } = await this.getParsedHistory(loc.file, st);
+     const locateTurns = opts.locate ? locateHistoryTurns(parsed, opts.locate, before) : undefined;
+     if (opts.locate && locateTurns === undefined) return { version, entries: [], replies, translations };
+     const page =
+diff --git a/web/src/app/useSessionStream.reconnect.test.tsx b/web/src/app/useSessionStream.reconnect.test.tsx
+index 91f7bf0..cd4c34a 100644
+--- a/web/src/app/useSessionStream.reconnect.test.tsx
++++ b/web/src/app/useSessionStream.reconnect.test.tsx
+@@ -119,13 +119,256 @@ describe('按段游标回放', () => {
+     { type: 'assistant', uuid: `a${n}`, parentUuid: `u${n}`,
+       message: { role: 'assistant', content: [{ type: 'text', text: `回答${n}` }] } },
+   ];
+-  const page = (entries: unknown[], first: number, endLine: number, startTurn = 0, hasMore = false) => ({
+-    version: version(), entries, range: { startLine: line(first), endLine, startTurn }, hasMore, meta: {},
+-  });
++  const page = (entries: unknown[], first: number, endLine: number, startTurn = 0, hasMore = false) => {
++    const endTurn = startTurn + entries.filter(e => (e as { type: string }).type === 'user').length;
++    return { version: version(), entries, range: { startLine: line(first), endLine, startTurn,
++      endTurn, totalTurns: endTurn, totalEntries: startTurn + entries.length }, hasMore, meta: {} };
++  };
+   const notices = () => historyNotices(last!.conv.meta)?.map(n => [n.seq, n.beforeTurn]) ?? [];
+   const ids = () => last!.conv.turns.map(t => t.userId);
+   const reconnect = async () => { triggerReconnect(); await flush(); };
+ 
++  it.each([version(), '10.123.1'])('同版同行界保留纯文本回答，不写入磁盘缓存 %s', async stamp => {
++    const head = { ...page(rootEntries(4).slice(0, 1), 3, line(3), 3, true), version: stamp };
++    h.history.mockResolvedValue(head);
++    await show(SID);
++    emit({ t: 'replay', sessionId: SID, status: 'idle', events: [
++      { type: 'cosyee_user', id: 'u4', text: '问题4', at: 4 }, assistantEvent,
++    ] });
++    await reconnect();
++    expect(last!.conv.turns[0]?.answer).toBe('后台已完成');
++    expect(getHistory(CWD, SID)?.conv.turns[0]?.answer).toBe('');
++  });
++
++  it.each([version(), '10.123.1'])('锚点 replay 后迟到的旧轮散发不污染末轮 %s', async stamp => {
++    const head = { ...page([...rootEntries(4).slice(0, 1), ...rootEntries(5).slice(0, 1)], 3, line(3) + 1, 3, true), version: stamp };
++    h.history.mockResolvedValue(head);
++    await show(SID);
++    triggerReconnect();
++    emit({ t: 'replay', sessionId: SID, status: 'idle', events: [
++      { type: 'cosyee_user', id: 'u5', text: '问题5', at: 5 }, assistantEvent,
++    ] });
++    for (const e of [{ type: 'cosyee_user', id: 'u4', text: '问题4', at: 4 }, rootEntries(4)[1]]) {
++      emit({ t: 'event', sessionId: SID, e } as ServerMsg);
++    }
++    emit({ t: 'status', sessionId: SID, status: 'idle' });
++    await flush();
++    expect(ids()).toEqual(['u4', 'u5']);
++    expect(last!.conv.turns.map(t => t.answer)).toEqual(['回答4', '后台已完成']);
++    expect(getHistory(CWD, SID)?.conv.turns.map(t => t.answer)).toEqual(['', '']);
++  });
++
++  it.each([[version(), version('b')], ['10.123.1', '11.124.1']])('残缺首页后不向新代同号轮重放旧窗口 %s → %s', async (from, to) => {
++    const head = page(rootEntries(5).slice(0, 1), 3, line(3), 4, true);
++    h.history.mockResolvedValueOnce({ ...head, version: from })
++      .mockResolvedValueOnce({ ...head, version: from, range: undefined })
++      .mockResolvedValueOnce({ ...head, version: to });
++    await show(SID);
++    triggerReconnect();
++    emit({ t: 'replay', sessionId: SID, status: 'idle', events: [
++      { type: 'cosyee_user', id: 'u5', text: '问题5', at: 5 }, assistantEvent,
++    ] });
++    await flush();
++    expect(last!.conv.turns[0]?.answer).toBe('后台已完成');
++    await reconnect();
++    expect(ids()).toEqual(['u5']);
++    expect(last!.conv.turns[0]?.answer).toBe('');
++    expect(getHistory(CWD, SID)?.version).toBe(to);
++  });
++
++  it.each(['idle', 'exited'] as const)('旧轮交错重发保留完整内容、动态末轮及终态 %s', async status => {
++    const head = page([rootEntries(4)[0], rootEntries(5)[0]], 3, line(3) + 1, 3, true);
++    const gate = deferred<unknown>();
++    h.history.mockResolvedValueOnce(head).mockReturnValueOnce(gate.promise);
++    await show(SID);
++    triggerReconnect();
++    const opener = (n: number) => ({ type: 'cosyee_user', id: `u${n}`, text: `问题${n}`, at: n });
++    const replay = (events: unknown[]) => emit({ t: 'replay', sessionId: SID, status: 'running', events });
++    replay([opener(4), rootEntries(4)[1]]);
++    replay([opener(5), rootEntries(5)[1]]);
++    replay([opener(4)]);
++    for (const e of [opener(6), rootEntries(6)[1], opener(5), assistantEvent]) {
++      emit({ t: 'event', sessionId: SID, e } as ServerMsg);
++    }
++    const error = status === 'exited' ? '进程退出' : undefined;
++    emit({ t: 'status', sessionId: SID, status, error });
++    await act(async () => { gate.resolve(head); });
++    await flush();
++    expect(last!.status).toBe(status);
++    expect(last!.error).toBe(error);
++    expect(last!.waiting).toBeNull();
++    expect(ids()).toEqual(['u4', 'u5', 'u6']);
++    expect(last!.conv.turns.map(t => t.answer)).toEqual(['回答4', '后台已完成', '回答6']);
++    expect(getHistory(CWD, SID)?.conv.turns.map(t => t.answer)).toEqual(['', '']);
++  });
++
++  describe.each([version(), '10.123.1'])('重连缓冲的轮次和连接边界 %s', stamp => {
++    const head = { ...page([4, 5].map(n => ({ ...rootEntries(n)[0], timestamp: new Date(n).toISOString() })),
++      3, line(3) + 1, 3, true), version: stamp };
++    const opener = (n: number) => ({ type: 'cosyee_user', id: `u${n}`, text: `问题${n}`, at: n });
++    const replay = (...events: unknown[]) => emit({ t: 'replay', sessionId: SID, status: 'idle', events });
++    const event = (e: unknown) => emit({ t: 'event', sessionId: SID, e } as ServerMsg);
++    const idle = () => emit({ t: 'status', sessionId: SID, status: 'idle' });
++
++    it.each([4, 5])('先到的新轮在旧轮 u%s 重发后仍接收无开轮续答', async n => {
++      h.history.mockResolvedValue(head);
++      await show(SID);
++      triggerReconnect();
++      event(opener(6));
++      event(rootEntries(6)[1]);
++      replay(opener(n), rootEntries(n)[1]);
++      event(assistantEvent);
++      idle();
++      await flush();
++      expect(ids()).toEqual(['u4', 'u5', 'u6']);
++      expect(last!.conv.turns[n - 4]?.answer).toBe(`回答${n}`);
++      expect(last!.conv.turns[2]?.answer).toBe('后台已完成');
++    });
++
++    it.each([5, 6])('同界短重发 u%s 不抹去原锚点和未落盘尾轮，也不写缓存', async n => {
++      h.history.mockResolvedValue(head);
++      await show(SID);
++      replay(opener(5), rootEntries(5)[1]);
++      event(opener(6));
++      event(rootEntries(6)[1]);
++      idle();
++      triggerReconnect();
++      replay(opener(n));
++      await flush();
++      expect(ids()).toEqual(['u4', 'u5', 'u6']);
++      expect(last!.conv.turns.map(t => t.answer)).toEqual(['', '回答5', '回答6']);
++      expect(getHistory(CWD, SID)?.conv.turns.map(t => t.answer)).toEqual(['', '']);
++    });
++
++    describe.each([5, 6])('同窗建轮和重发 u%s', n => {
++      it.each(['empty', 'chunked', 'event', 'replacement'])('逐包保留完整回答，允许后续更新 %s', async mode => {
++        const gate = deferred<unknown>();
++        h.history.mockResolvedValueOnce(head).mockReturnValueOnce(gate.promise);
++        await show(SID);
++        triggerReconnect();
++        const pad = mode === 'chunked' ? Array.from({ length: 210 }, () => statusOnlyEvent) : [];
++        const replacement = { ...assistantEvent, message: { ...assistantEvent.message, content: [{ type: 'text', text: '新' }] } };
++        replay(opener(n), ...pad, assistantEvent);
++        replay(opener(n), ...pad);
++        if (mode === 'event') event(replacement);
++        if (mode === 'replacement') replay(opener(n), replacement);
++        idle();
++        await act(async () => { gate.resolve(head); });
++        // 两包各跨三片，另留包间和最终 idle 的调度时间。
++        for (let i = 0; i < (pad.length ? 8 : 1); i++) await flush();
++        expect(ids()).toEqual(n === 5 ? ['u4', 'u5'] : ['u4', 'u5', 'u6']);
++        expect(last!.conv.turns[n - 4]?.answer).toBe(mode === 'event' || mode === 'replacement' ? '新' : '后台已完成');
++        expect(getHistory(CWD, SID)?.conv.turns.map(t => [t.userId, t.answer])).toEqual([['u4', ''], ['u5', '']]);
++      });
++
++      const tool = (id: string) => ({ type: 'assistant', message: { id: `m${id}`, role: 'assistant',
++        content: [{ type: 'tool_use', id, name: 'Read', input: { file_path: id } }] } });
++      const result = (id: string, content: unknown = 'OK') => ({ type: 'user', message: { role: 'user',
++        content: [{ type: 'tool_result', tool_use_id: id, content }] } });
++      const toolResults = () => last!.conv.turns[n - 4]!.steps.flatMap(s => s.kind === 'tool' ? [[s.id, s.result?.content]] : []);
++
++      it.each(['sync', 'chunked', 'replace', 'updated'])('短重发后工具索引与展示一致 %s', async mode => {
++        const gate = deferred<unknown>();
++        h.history.mockResolvedValueOnce(head).mockReturnValueOnce(gate.promise);
++        await show(SID);
++        triggerReconnect();
++        const pad = mode === 'chunked' ? Array.from({ length: 210 }, () => statusOnlyEvent) : [];
++        const replace = mode === 'replace';
++        replay(opener(n), ...pad, tool('T'), ...(replace || mode === 'updated' ? [result('T', 'OLD-LONG')] : []));
++        if (replace) {
++          replay(opener(n), tool('U'));
++          event(result('U'));
++          event(result('T', 'STALE'));
++        } else if (mode === 'updated') {
++          replay(opener(n), tool('T'), result('T'));
++        } else {
++          replay(opener(n), ...pad);
++          event(result('T'));
++        }
++        idle();
++        await act(async () => { gate.resolve(head); });
++        for (let i = 0; i < (pad.length ? 8 : 1); i++) await flush();
++        expect(toolResults()).toEqual([[replace ? 'U' : 'T', 'OK']]);
++        expect(getHistory(CWD, SID)?.conv.turns.map(t => [t.userId, t.steps.length])).toEqual([['u4', 0], ['u5', 0]]);
++      });
++
++      it.each(['sync', 'chunked', 'keys', 'changed', 'order', 'generation'])('独立解码的工具结果按内容判定截短 %s', async mode => {
++        const gate = deferred<unknown>();
++        h.history.mockResolvedValueOnce(head).mockReturnValueOnce(gate.promise);
++        await show(SID);
++        const pad = mode === 'chunked' ? Array.from({ length: 210 }, () => statusOnlyEvent) : [];
++        const original = [{ type: 'text', text: 'OK' }];
++        if (mode === 'order') original.push({ type: 'text', text: 'B' });
++        const repeated = mode === 'keys' ? [{ text: 'OK', type: 'text' }] : original.map(block => ({ ...block }));
++        if (mode === 'changed') repeated[0]!.text = 'NO';
++        if (mode === 'order') repeated.reverse();
++        if (mode !== 'generation') triggerReconnect();
++        replay(opener(n), ...pad, tool('T'), result('T', original), tool('U'));
++        if (mode === 'generation') {
++          idle();
++          triggerReconnect();
++        }
++        replay(opener(n), ...pad, tool('T'), result('T', repeated));
++        event(result('U', 'DONE'));
++        idle();
++        const changed = { ...head, version: stamp.startsWith('s4.') ? version('b') : '11.124.1' };
++        await act(async () => { gate.resolve(mode === 'generation' ? changed : head); });
++        for (let i = 0; i < (pad.length ? 8 : 1); i++) await flush();
++        if (mode === 'changed' || mode === 'order' || mode === 'generation') {
++          expect(toolResults()).toEqual([['T', repeated]]);
++          expect(last!.conv.book?.tools.U).toBe(undefined);
++        } else {
++          expect(toolResults()).toEqual([['T', original], ['U', 'DONE']]);
++        }
++        expect(getHistory(CWD, SID)?.conv.turns.map(t => t.steps.length)).toEqual([0, 0]);
++      });
++
++      it('换版后同号空重发不继承工具及其索引', async () => {
++        const changed = { ...head, version: stamp.startsWith('s4.') ? version('b') : '11.124.1' };
++        h.history.mockResolvedValueOnce(head).mockResolvedValue(changed);
++        await show(SID);
++        replay(opener(n), tool('T'));
++        idle();
++        triggerReconnect();
++        replay(opener(n));
++        event(result('T', 'STALE'));
++        idle();
++        await flush();
++        expect(toolResults()).toEqual([]);
++        expect(last!.conv.book?.tools.T).toBe(undefined);
++      });
++
++      it('换版后同号空重发不继承旧回答', async () => {
++        const changed = { ...head, version: stamp.startsWith('s4.') ? version('b') : '11.124.1' };
++        h.history.mockResolvedValueOnce(head).mockResolvedValue(changed);
++        await show(SID);
++        replay(opener(n), assistantEvent);
++        idle();
++        triggerReconnect();
++        replay(opener(n));
++        idle();
++        await flush();
++        expect(last!.conv.turns[n - 4]?.answer).toBe('');
++        expect(getHistory(CWD, SID)?.conv.turns.map(t => t.answer)).toEqual(['', '']);
++      });
++    });
++
++    it.each([false, true])('重连接管后只接受本连接等待快照，新等待=%s', async fresh => {
++      const old = deferred<unknown>();
++      h.history.mockResolvedValueOnce(head).mockReturnValueOnce(old.promise).mockResolvedValueOnce(head);
++      const wait = (queued: number) => emit({ t: 'waiting', sessionId: SID, waiting: { delegates: 0, awaited: 0, queued } });
++      await show(SID);
++      triggerReconnect();
++      wait(1);
++      triggerReconnect();
++      emit({ t: 'status', sessionId: SID, status: 'running' });
++      if (fresh) wait(2);
++      await flush();
++      await act(async () => { old.resolve(head); });
++      expect(last!.waiting?.queued ?? null).toBe(fresh ? 2 : null);
++    });
++  });
++
+   it('首页从第零轮跨段，无断点或压缩标记也保留各根和答复', async () => {
+     h.history.mockResolvedValueOnce(page([...oneTurnEntries, ...rootEntries(2)], 0, line(1) + 1));
+     await show(SID);
+@@ -183,7 +426,7 @@ describe('按段游标回放', () => {
+ 
+   it('旧 locate 在新首页后完成，同一最大安全游标也不能回填或清除新请求', async () => {
+     const max = Number.MAX_SAFE_INTEGER;
+-    const tail = { ...page(rootEntries(2), 0, max, 1, true), range: { startLine: max, endLine: max, startTurn: 1 } };
++    const tail = { ...page(rootEntries(2).slice(0, 1), 0, max, 1, true), range: { startLine: max, endLine: max, startTurn: 1, endTurn: 2, totalTurns: 2, totalEntries: 4 } };
+     const late = deferred<unknown>();
+     const current = deferred<unknown>();
+     h.history.mockResolvedValueOnce(tail).mockReturnValueOnce(late.promise)
+@@ -295,6 +538,7 @@ describe('按段游标回放', () => {
+       const queries = fetchMock.mock.calls.map(([url]) => new URL(String(url), window.location.href).searchParams);
+       expect(queries.map(q => q.get('locate'))).toEqual(oldLocate ? ['u1', null] : [null, 'u1']);
+       expect(queries.map(q => q.get('before'))).toEqual([String(line(1)), String(line(1))]);
++      expect(queries.map(q => q.get('directory'))).toEqual(['a'.repeat(43), 'a'.repeat(43)]);
+       await act(async () => { late.resolve(response([...oneTurnEntries, gap(0)])); expect(await prior).toBe(false); });
+       expect(last!.loadingMore).toBe(true);
+       expect(ids()).toEqual(['u2']);
+@@ -307,7 +551,7 @@ describe('按段游标回放', () => {
+   });
+ 
+   it('普通单文件尾部追加仍保留已加载旧轮', async () => {
+-    const tail = { ...page(twoTurnEntries.slice(2), 0, 4, 1, true), range: { startLine: 3, startTurn: 1, endLine: 4 } };
++    const tail = { ...page(twoTurnEntries.slice(2), 0, 4, 1, true), range: { startLine: 3, startTurn: 1, endLine: 4, endTurn: 2, totalEntries: 4, totalTurns: 2 } };
+     h.history.mockResolvedValueOnce({ ...tail, version: '6.100.1000' })
+       .mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: '6.100.1000' })
+       .mockResolvedValueOnce({ ...tail, version: '6.120.1001.5' });
+@@ -323,7 +567,7 @@ describe('按段游标回放', () => {
+     const tail = page(rootEntries(3), 2, line(2) + 1, 2, true);
+     const fresh = { ...page(rootEntries(3), 3, line(3) + 1, 3, true), version: version('b') };
+     h.history.mockResolvedValueOnce(tail)
+-      .mockResolvedValueOnce({ ...page([...oneTurnEntries, gap(0)], 1, line(1) + 1, 1, true), version: version('b', 'q') })
++      .mockResolvedValueOnce({ ...page([...oneTurnEntries, gap(0)], 1, line(1) + 2, 1, true), version: version('b', 'q') })
+       .mockResolvedValueOnce(fresh)
+       .mockResolvedValueOnce({ ...page(rootEntries(2), 2, line(2) + 1, 2, true), version: version('b', 'r') });
+     await show(SID);
+@@ -360,7 +604,7 @@ describe('按段游标回放', () => {
+     expect(h.history.mock.calls[2]![2].bypassPrefetch).toBe(true);
+     expect(ids()).toEqual(['u3']);
+     expect(last!.hasMore).toBe(true);
+-    expect(getHistory(CWD, SID)).toBeUndefined();
++    expect(getHistory(CWD, SID)?.version).toBe(tail.version);
+   });
+ 
+   it('全量遇到跨目录，恢复首页也无证：不报到底，下一次显式请求才重试', async () => {
+@@ -403,7 +647,7 @@ describe('按段游标回放', () => {
+ 
+   it.each([false, true])('目录恢复失败后保留翻页及重试间的 WS，重试成功只重放一次；单文件切分段=%s', async single => {
+     const tail = single
+-      ? { ...page(rootEntries(3), 0, 6, 2, true), version: '6.100.1', range: { startLine: 5, endLine: 6, startTurn: 2 } }
++      ? { ...page(rootEntries(3), 0, 6, 2, true), version: '6.100.1', range: { startLine: 5, endLine: 6, startTurn: 2, endTurn: 3, totalEntries: 6, totalTurns: 3 } }
+       : page(rootEntries(3), 2, line(2) + 1, 2, true);
+     const late = deferred<unknown>();
+     h.history.mockResolvedValueOnce(tail).mockReturnValueOnce(late.promise)
+@@ -439,7 +683,7 @@ describe('按段游标回放', () => {
+       expect(h.history).toHaveBeenCalledTimes(count);
+       expect(ids()).toEqual(['u3']);
+       expect(last!.hasMore).toBe(true);
+-      expect(getHistory(CWD, SID)).toBeUndefined();
++      expect(getHistory(CWD, SID)?.version).toBe(version());
+     }
+   });
+ 
+@@ -452,6 +696,114 @@ describe('按段游标回放', () => {
+     expect(getHistory(CWD, SID)).toBeUndefined();
+   });
+ 
++  it.each([false, true])('空缓冲重连接管翻页后收到 u4，首页失败再恢复不丢不重，已落盘=%s', async included => {
++    const late = deferred<unknown>();
++    const head = deferred<unknown>();
++    const tail = page(rootEntries(3), 2, line(2) + 1, 2, true);
++    h.history.mockResolvedValueOnce(tail).mockReturnValueOnce(late.promise).mockReturnValueOnce(head.promise)
++      .mockResolvedValueOnce(included ? page(rootEntries(4), 2, line(2) + 1, 3, true) : tail);
++    await show(SID);
++    let old!: Promise<boolean>;
++    act(() => { old = older(); });
++    triggerReconnect();
++    emit({ t: 'event', sessionId: SID, e: { type: 'cosyee_user', id: 'u4', text: '问题4', at: 1 } } as ServerMsg);
++    emit({ t: 'status', sessionId: SID, status: 'running' } as ServerMsg);
++    await act(async () => { head.reject(new Error('离线')); });
++    await act(async () => { late.resolve(page(oneTurnEntries, 0, 2)); expect(await old).toBe(false); });
++    expect(ids()).toEqual(['u3', 'u4']);
++    await reconnect();
++    expect(ids()).toEqual(included ? ['u4'] : ['u3', 'u4']);
++    expect(h.history).toHaveBeenCalledTimes(4);
++  });
++
++  it.each(['legacy', 'changed', 'missing', 'partial', 'range', 'paged', 'emptyPage', 'numeric', 's4', 'changedPage'])
++    ('运行中 unchanged 只为同版旧端补拉放行无分页正文 %s', async mode => {
++      const stamp = mode === 's4' ? version() : mode === 'numeric' ? '6.105.1' : 'v1';
++      const full = { ...page(oneTurnEntries, 0, 2), version: stamp };
++      const initial = mode === 'emptyPage' ? { ...full, entries: [], range: {
++        startLine: 0, endLine: 0, startTurn: 0, endTurn: 0, totalEntries: 0, totalTurns: 0,
++      } } : ['paged', 'numeric', 's4'].includes(mode) ? full : { version: stamp, entries: oneTurnEntries };
++      const gate = deferred<unknown>();
++      const body = { version: mode === 'missing' ? undefined : mode === 'changed' ? 'v2' : stamp, entries: rootEntries(2) };
++      const response = mode === 'partial' ? { ...body, hasMore: false } : mode === 'range' ? { ...body, range: full.range }
++        : mode === 'changedPage' ? { ...body, version: 'v2', range: full.range, hasMore: false } : body;
++      h.history.mockResolvedValueOnce(initial).mockReturnValueOnce(gate.promise).mockResolvedValueOnce(response);
++      await show(SID);
++      const cached = getHistory(CWD, SID);
++      await show(null);
++      await show(SID);
++      emit({ t: 'status', sessionId: SID, status: 'running' } as ServerMsg);
++      await act(async () => { gate.resolve({ version: stamp, unchanged: true }); });
++      expect(h.history).toHaveBeenCalledTimes(3);
++      if (mode === 'legacy') {
++        expect(ids()).toEqual(['u2']);
++        expect(last!.conv.turns[0]?.status).toBe('running');
++        expect(last!.loadError).toBeUndefined();
++        expect(getHistory(CWD, SID)).toBeUndefined();
++      } else {
++        expect(ids()).toEqual(mode === 'emptyPage' ? [] : ['u1']);
++        expect(last!.loadError).toBeTruthy();
++        expect(getHistory(CWD, SID)).toBe(cached);
++      }
++    });
++
++  it('unchanged 同值元数据不提交，翻译变化、清空回复和清除错误仍提交', async () => {
++    const replies = { u2: [{ msgId: 'u1', exact: '你好' }] };
++    const translations = { u1: [{ id: 'tr1', lang: 'en', at: 1, msgId: 'u1', exact: '你好', text: 'hello' }] };
++    const hit = { version: 'v1', unchanged: true };
++    const gate = deferred<unknown>();
++    h.history.mockResolvedValueOnce({ version: 'v1', entries: oneTurnEntries, replies, translations })
++      .mockReturnValueOnce(gate.promise).mockResolvedValueOnce({ ...hit, replies: {} })
++      .mockResolvedValueOnce({ ...hit, translations: {} });
++    await show(SID);
++    triggerReconnect();
++    const before = last;
++    await act(async () => { gate.resolve({ ...hit, replies: structuredClone(replies), translations: structuredClone(translations) }); });
++    expect(last).toBe(before);
++    await reconnect();
++    expect(last!.replies).toEqual({});
++    expect(last!.translations).toEqual(translations);
++    await reconnect();
++    expect(last!.translations).toEqual({});
++    h.history.mockResolvedValueOnce({ ...hit, version: 'v2' }).mockResolvedValueOnce(hit);
++    await reconnect();
++    expect(last!.loadError).toBeTruthy();
++    await reconnect();
++    expect(last!.loadError).toBeUndefined();
++  });
++
++  it.each(['6.105.1', undefined, version()])('跨轮二次补拉版本 %s 缺分页结构不替换视图或缓存', async stamp => {
++    const single = (n: number) => ({ version: `6.10${n}.1`, entries: rootEntries(n), hasMore: true,
++      range: { startLine: n * 2 - 1, endLine: n * 2, startTurn: n - 1, endTurn: n, totalEntries: n * 2, totalTurns: n } });
++    h.history.mockResolvedValueOnce(single(3)).mockResolvedValueOnce(single(6))
++      .mockResolvedValueOnce({ version: stamp, entries: rootEntries(7) });
++    await show(SID);
++    const cached = getHistory(CWD, SID);
++    await reconnect();
++    expect(h.history).toHaveBeenCalledTimes(3);
++    expect(ids()).toEqual(['u3']);
++    expect(last!.hasMore).toBe(true);
++    expect(last!.startLine).toBe(5);
++    expect(getHistory(CWD, SID)).toBe(cached);
++  });
++
++  it('单文件翻页收到目录冲突，首页已含在途用户消息时不重复开轮', async () => {
++    const late = deferred<unknown>();
++    h.history.mockResolvedValueOnce({ ...page(rootEntries(3), 0, 6, 2, true), version: '6.100.1',
++      range: { startLine: 5, endLine: 6, startTurn: 2, endTurn: 3, totalEntries: 6, totalTurns: 3 } }).mockReturnValueOnce(late.promise)
++      .mockResolvedValueOnce(page(rootEntries(4), 1, line(1) + 1, 3, true));
++    await show(SID);
++    let request!: Promise<boolean>;
++    act(() => { request = older(); });
++    emit({ t: 'event', sessionId: SID, e: { type: 'cosyee_user', id: 'u4', text: '问题4', at: 1 } } as ServerMsg);
++    await act(async () => {
++      late.reject({ status: 409 });
++      expect(await request).toBe(false);
++    });
++    expect(ids()).toEqual(['u4']);
++    expect(h.history.mock.calls[2]![2].bypassPrefetch).toBe(true);
++  });
++
+   it('同目录定位仅比较目录摘要，首页重连仍比较完整版本', async () => {
+     const tail = page(rootEntries(2), 1, line(1) + 1, 1, true);
+     h.history.mockResolvedValueOnce(tail).mockResolvedValueOnce({ ...page(oneTurnEntries, 0, 2), version: version('a', 'r') })
+@@ -466,7 +818,9 @@ describe('按段游标回放', () => {
+   });
+ 
+   it('传统单段仍按末叶裁掉废弃的用户根', async () => {
+-    h.history.mockResolvedValueOnce(page([...oneTurnEntries, ...rootEntries(2)], 0, 4));
++    const legacy = page([...oneTurnEntries, ...rootEntries(2)], 0, 4);
++    legacy.range.endTurn = legacy.range.totalTurns = 1; // 只声明当前链的轮数
++    h.history.mockResolvedValueOnce(legacy);
+     await show(SID);
+     expect(ids()).toEqual(['u2']);
+   });
+@@ -540,8 +894,8 @@ it('重连成功清除首次加载错误', async () => {
+ 
+ it('跨轮重连补回断线时的未完成回答', async () => {
+   h.history.mockResolvedValueOnce({ entries: oneTurnEntries.slice(0, 1) })
+-    .mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
+-    .mockResolvedValueOnce({ version: 'v2', entries: twoTurnEntries, range: { startLine: 1, startTurn: 0 } })
++    .mockResolvedValueOnce({ entries: twoTurnEntries.slice(2), range: { startLine: 3, endLine: 4, startTurn: 1, endTurn: 2, totalEntries: 4, totalTurns: 2 }, hasMore: true })
++    .mockResolvedValueOnce({ version: 'v2', entries: twoTurnEntries, hasMore: false, range: { startLine: 1, endLine: 4, startTurn: 0, endTurn: 2, totalTurns: 2, totalEntries: 4 } })
+     .mockResolvedValueOnce({ version: 'v2', unchanged: true });
+   await show(SID);
+   subscribeBurst(SID, [initEvent, streamDeltaEvent]);
+@@ -590,8 +944,8 @@ it('交接快照不等历史，重连补发覆盖断线前的进度，切换会
+ });
+ 
+ it('定位旧消息只补一次历史', async () => {
+-  h.history.mockResolvedValueOnce({ version: '6.100.1', entries: twoTurnEntries.slice(2), range: { startLine: 3, startTurn: 1 }, hasMore: true })
+-    .mockResolvedValueOnce({ version: '6.100.1', entries: oneTurnEntries, range: { startLine: 1, startTurn: 0 } });
++  h.history.mockResolvedValueOnce({ version: '6.100.1', entries: twoTurnEntries.slice(2), range: { startLine: 3, endLine: 4, startTurn: 1, endTurn: 2, totalEntries: 4, totalTurns: 2 }, hasMore: true })
++    .mockResolvedValueOnce({ version: '6.100.1', entries: oneTurnEntries, hasMore: false, range: { startLine: 1, endLine: 2, startTurn: 0, endTurn: 1, totalEntries: 4, totalTurns: 2 } });
+   await show(SID);
+   await act(async () => {
+     expect(await ensure(c => c.turns.some(t => t.userId === 'u1'), 'u1')).toBe(true);
+@@ -824,7 +1178,7 @@ describe('useSessionStream 自动续轮与断线重连回归测试', () => {
+       await show(null);
+       const firstReq = deferred<{ version: string; unchanged: true }>();
+       h.history.mockReturnValueOnce(firstReq.promise);
+-      h.history.mockResolvedValueOnce({ version: 'v1', entries: twoTurnEntries });
++      h.history.mockResolvedValueOnce({ version: 'v1', entries: twoTurnEntries, hasMore: false, range: { startLine: 1, endLine: 4, startTurn: 0, endTurn: 2, totalTurns: 2, totalEntries: 4 } });
+       await show(SID);
+       subscribeBurst(SID, [{ type: 'cosyee_user', id: 'u2', text: '继续', at: 1 }, assistantEvent]);
+       await act(async () => { firstReq.resolve({ version: 'v1', unchanged: true }); await new Promise((r) => setTimeout(r, 0)); });
+diff --git a/web/src/app/useSessionStream.ts b/web/src/app/useSessionStream.ts
+index a458c26..00daa4d 100644
+--- a/web/src/app/useSessionStream.ts
++++ b/web/src/app/useSessionStream.ts
+@@ -18,6 +18,9 @@ const crossesSegments = (range?: HistoryRange) =>
+ // 只有 Transcripts 的单文件版本允许跨版本按消息锚点拼接。数字游标本身不证明目录身份。
+ const singleFileVersion = (version?: string) => !!version && /^\d+\.\d+\.-?\d+(?:\.\d+)?$/.test(version);
+ 
++// 空分页首页的游标也可能是 0；只记住确实来自旧端未分页正文的缓存对象。
++const legacyHeads = new WeakMap<ConvState, string>();
++
+ // 页摘要含查询，只有同一首页才能比较完整版本。旧版裸摘要不能证明数字游标的目录。
+ const directoryOf = (version?: string) => /^s4\.([\w-]{43})\.[\w-]{43}$/.exec(version ?? '')?.[1];
+ const validLine = (line: number) => Number.isSafeInteger(line) && line > 0 && line % 2 ** 32 !== 0;
+@@ -25,12 +28,35 @@ const validLine = (line: number) => Number.isSafeInteger(line) && line > 0 && li
+ // 只有明确的页边界才能证明已到底。空目录和未命中定位使用全零行号。
+ const validSegmentPage = ({ entries, range, hasMore }: HistoryResp) => {
+   if (!Array.isArray(entries) || typeof hasMore !== 'boolean' || !range) return false;
+-  const { startLine, endLine, startTurn } = range;
+-  if (!Number.isSafeInteger(startTurn) || startTurn < 0) return false;
+-  if (!entries.length) return startLine === 0 && endLine === 0;
+-  return validLine(startLine) && validLine(endLine) && startLine <= endLine && (!hasMore || startLine > 1);
++  const { startLine, endLine, startTurn, endTurn, totalEntries, totalTurns } = range;
++  // 行号可能跳过过滤行，也可能含目录高位；totalEntries 限定的是条目数而非行号。
++  if (![startLine, endLine, startTurn, endTurn, totalEntries, totalTurns].every(n => Number.isSafeInteger(n) && n >= 0)
++      || startTurn > endTurn || endTurn > totalTurns || totalTurns > totalEntries || entries.length > totalEntries) return false;
++  if (!entries.length) return !hasMore && !totalEntries && !totalTurns && !startLine && !endLine && !startTurn && !endTurn;
++  return validLine(startLine) && validLine(endLine) && endLine - startLine >= entries.length - 1
++    && (hasMore ? startLine > 1 : startTurn === 0);
+ };
+ 
++// 断点可以只占行；没有 UUID 的旧记录按轮计数，但不能用来认领实时轮。
++function pageIds(turns: ConvState['turns'], range?: HistoryRange) {
++  if (range && turns.length !== range.endTurn - range.startTurn) return null;
++  const ids = new Set<string>();
++  for (const { userId } of turns) {
++    if (!userId) continue;
++    if (ids.has(userId)) return null;
++    ids.add(userId);
++  }
++  return ids;
++}
++
++function parseHead(r: HistoryResp, running: boolean) {
++  const notes: DelegateNoteAt[] = [];
++  const next = fromHistory(r.entries!, { running, turnOffset: r.range?.startTurn ?? 0,
++    crossSegment: crossesSegments(r.range), meta: r.meta, notesOut: notes, peerMsgIds: r.peerMsgIds });
++  if (r.range && (r.range.endTurn !== r.range.totalTurns || !pageIds(next.turns, r.range))) throw new Error('历史首页不完整');
++  return { next, notes };
++}
++
+ export interface SessionView {
+   id: string;
+   conv: ConvState;
+@@ -123,6 +149,138 @@ const countPendingEvents = (msgs: readonly SessionMsg[]): number => {
+   return total;
+ };
+ 
++// 日志里早于首页锚点的轮不能交给首页末轮的 reducer。保留整轮事件（包括 replay 内的开轮）。
++function splitAtHead(head: ConvState, msgs: SessionMsg[], preview: number) {
++  const unsplit = { prefix: [], tail: msgs };
++  if (!head.turns.length || !msgs.length) return unsplit;
++  const ids = new Set(head.turns.slice(preview).map(t => t.userId));
++  const known = new Set(head.turns.map(t => t.userId));
++  let last = head.turns[head.turns.length - 1]?.userId;
++  const eventsOf = (m: SessionMsg) => m.t === 'event' ? [m.e] : m.t === 'replay' ? m.events : [];
++  const opener = (e: unknown) => isObj(e) && e.type === 'cosyee_user' && typeof e.id === 'string' && e.id
++    ? { id: e.id, at: typeof e.at === 'number' ? e.at : 0 } : undefined;
++  let firstAt = head.turns[preview]?.startedAt ?? 0;
++  let lastAt = head.turns[head.turns.length - 1]?.startedAt ?? 0;
++  let beforeAnchor = false;
++  scan: for (const m of msgs) {
++    for (const e of eventsOf(m)) {
++      const user = opener(e);
++      if (!user || !ids.has(user.id)) continue;
++      beforeAnchor = true;
++      if (!firstAt && user.id === head.turns[preview]?.userId) firstAt = user.at;
++      if (!lastAt && user.id === last) lastAt = user.at;
++      break scan;
++    }
++  }
++  // 末轮随新开轮推进。每次旧轮开轮都单独建草稿，短重发不能裁掉前一份完整回答。
++  const fragments: SessionMsg[][] = [];
++  const tail: SessionMsg[] = [];
++  let target = tail;
++  for (const m of msgs) {
++    // 会话状态不属于某个旧轮，必须和末轮 replay、等待快照按接收顺序应用。
++    if (m.t === 'status' || m.t === 'waiting') {
++      tail.push(m);
++      continue;
++    }
++    const events = eventsOf(m);
++    let start = 0;
++    for (let i = 0; i < events.length; i++) {
++      const user = opener(events[i]);
++      if (!user) continue;
++      if (ids.has(user.id)) beforeAnchor = false;
++      // 先到不等于更早：明确晚于末轮的新开轮不能因后面还有锚点重发而前置。
++      if (lastAt > 0 && user.at > lastAt) beforeAnchor = false;
++      const older = known.has(user.id) ? user.id !== last
++        : beforeAnchor || (user.at > 0 && user.at < firstAt);
++      const next: SessionMsg[] = older ? [] : tail;
++      if (older) fragments.push(next);
++      else last = user.id;
++      known.add(user.id);
++      if (next !== target && i && m.t === 'replay') {
++        target.push({ ...m, events: events.slice(start, i) });
++        start = i;
++      }
++      target = next;
++    }
++    target.push(start && m.t === 'replay' ? { ...m, events: events.slice(start) } : m);
++    // 旧轮正文独立归槽，但 replay 携带的会话状态仍在原位置生效。
++    if (target !== tail && m.t === 'replay') {
++      tail.push({ ...m, events: [] });
++      // 旧轮 replay 是封闭快照，包外无开轮的增量仍属于活动末轮。
++      target = tail;
++    }
++  }
++  return fragments.length ? { prefix: fragments, tail } : unsplit;
++}
++
++type StreamTurn = ConvState['turns'][number];
++function resultLength(content: unknown): number {
++  if (typeof content === 'string') return content.length;
++  if (!Array.isArray(content)) return 0;
++  return content.reduce((n, block) => n + (isObj(block) && typeof block.text === 'string' ? block.text.length : 0), 0);
++}
++
++// 同号重发可能只含提问、半段文本或尚未收到结果的工具调用。
++function losesContent(prev: StreamTurn, next: StreamTurn) {
++  return prev.answer.length > next.answer.length || prev.steps.length > next.steps.length
++    || prev.steps.some((step, i) => {
++      const other = next.steps[i];
++      if (step.kind === 'tool') return other?.kind !== 'tool' || (!!step.result && !other.result)
++        || (step.id === other.id && step.result?.content !== other.result?.content
++          && resultLength(step.result?.content) > resultLength(other.result?.content))
++        || (!step.streaming && !!other.streaming);
++      return other?.kind !== step.kind || step.text.length > other.text.length
++        || (step.kind === 'thinking' && other.kind === 'thinking' && (step.tokens ?? 0) > (other.tokens ?? 0));
++    });
++}
++
++// 两包分别解码，工具结果和历史元数据按 JSON 值比较。逐层走访，数组按序、对象按键，首个差异即停。
++function sameJsonContent(a: unknown, b: unknown): boolean {
++  if (a === b) return true;
++  if (!isObj(a) || !isObj(b)) return false;
++  type Frame = { left: Record<string, unknown>; right: Record<string, unknown>; keys: string[] | null; index: number };
++  const stack: Frame[] = [];
++  const enter = (left: Frame['left'], right: Frame['right']) => {
++    if (Array.isArray(left)) {
++      if (!Array.isArray(right) || left.length !== right.length) return false;
++      stack.push({ left, right, keys: null, index: 0 });
++    } else {
++      if (Array.isArray(right)) return false;
++      const keys = Object.keys(left);
++      if (keys.length !== Object.keys(right).length) return false;
++      stack.push({ left, right, keys, index: 0 });
++    }
++    return true;
++  };
++  if (!enter(a, b)) return false;
++  while (stack.length) {
++    const frame = stack[stack.length - 1]!;
++    const { left, right, keys } = frame;
++    const i = frame.index++;
++    if (i === (keys ? keys.length : left.length)) {
++      stack.pop();
++      continue;
++    }
++    const key = keys ? keys[i]! : i;
++    if (keys && !Object.prototype.hasOwnProperty.call(right, key)) return false;
++    const x = left[key], y = right[key];
++    if (x !== y && (!isObj(x) || !isObj(y) || !enter(x, y))) return false;
++  }
++  return true;
++}
++
++// 只有原步骤的前缀才是截短重发。不同工具即使占同一槽位，也不能沿用旧索引。
++function isShortReplay(prev: StreamTurn, next: StreamTurn) {
++  if (!prev.answer.startsWith(next.answer) || !losesContent(prev, next) || next.subagents.length) return false;
++  return next.steps.every((step, i) => {
++    const old = prev.steps[i];
++    if (step.kind !== 'tool') return old?.kind === step.kind && old.text.startsWith(step.text);
++    if (old?.kind !== 'tool' || old.id !== step.id || old.name !== step.name || old.summary !== step.summary) return false;
++    return !step.result || (!!old.result && step.result.isError === old.result.isError
++      && sameJsonContent(step.result.content, old.result.content));
++  });
++}
++
+ const yieldMainThread = () => new Promise<void>((r) => { setTimeout(r, 0); });
+ 
+ export function useSessionStream(sessionId: string | null, cwd: string | null, fresh: boolean) {
+@@ -147,13 +305,58 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     let validating = false;
+     let pending: SessionMsg[] = [];
+     let validationBuf: SessionMsg[] = [];
++    // waiting 是订阅快照，不随同版正文跨连接恢复；分片中已取出的消息也要失效。
++    let connectionWaiting = new WeakSet<SessionMsg>();
++    let rejectedHead = false;
+     // 失败后可能长期没有重试。超过重放预算不能拿缺事件的首页覆盖当前实时视图。
+     let replayOverflow = false;
+     let replaySize = 0;
++    // 分片是一次事务：换首页时连已执行的前缀也会被覆盖，完成前保留整份有界日志。
++    let replayBase: ConvState | undefined;
++    // 预展示不消耗服务端游标。只有后续旧页按 userId 确认后才进入权威区间。
++    let previewCount = 0;
++    let previewShift = 0;
++    // 权威区间为 [diskStart, diskEnd)，其后的实时轮尚未确认，不能当作分页锚点或缓存。
++    const diskStart = (conv: ConvState) => (conv.turnOffset ?? 0) + previewCount - previewShift;
++    // 只从 HTTP 正文或同源缓存推进；partition 的中段也可能已被实时事件补写。
++    let authoritative = cached?.conv ?? initState();
++    let diskEnd = (authoritative.turnOffset ?? 0) + authoritative.turns.length;
++    let headRange: HistoryRange | undefined;
++    let validationStart: ConvState | undefined;
++    let basePreview = 0;
++    let baseShift = 0;
++    const partition = (conv: ConvState) => {
++      const offset = diskStart(conv);
++      const end = previewCount + diskEnd - offset;
++      const disk = !previewCount && end === conv.turns.length ? conv : { ...conv, turnOffset: offset,
++        turns: conv.turns.slice(previewCount, end).map((t, i) => previewShift ? { ...t, id: `t${offset + i}` } : t) };
++      return { disk, prefix: conv.turns.slice(0, previewCount), tail: conv.turns.slice(end) };
++    };
++    const appendTail = (head: ConvState, tail: ConvState['turns'], source: ConvState) => {
++      if (!tail.length) return head;
++      const offset = (head.turnOffset ?? 0) + head.turns.length;
++      return { ...head, book: tail[tail.length - 1] === source.turns[source.turns.length - 1] ? source.book : null,
++        turns: [...head.turns, ...tail.map((t, i) => t.id === `t${offset + i}` ? t : { ...t, id: `t${offset + i}` })] };
++    };
++    const prependPreview = (head: ConvState, prefix: ConvState['turns']) => {
++      previewCount = prefix.length;
++      previewShift = 0;
++      if (!previewCount) return head;
++      const offset = head.turnOffset ?? 0;
++      // 历史已到底但日志还有更早的轮时，展示编号从零开始，剥离时还原服务端编号。
++      previewShift = Math.max(0, previewCount - offset);
++      const start = Math.max(0, offset - previewCount);
++      const turns = [...prefix, ...head.turns].map((t, i) =>
++        i >= previewCount && !previewShift ? t : { ...t, id: `t${start + i}` });
++      return { ...head, turnOffset: start, turns };
++    };
+     const resetValidation = (buf: SessionMsg[] = []) => {
++      validationStart = validating ? cur.conv : undefined;
+       validationBuf = buf;
+-      replaySize = buf.length;
+-      replayOverflow = false;
++      rejectedHead = false;
++      replaySize = buf.reduce((n, m) => n + (m.t === 'replay' ? 1 + m.events.length : 1), 0);
++      replayOverflow = replaySize > 16_384;
++      if (replayOverflow) validationBuf = [];
+     };
+     let historyVersion: string | undefined = cached?.version;
+     let loadSeq = 0;
+@@ -204,11 +407,60 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       if (cur.delegatesKnown) cur.conv = applyDelegates(cur.conv, cur.delegates, Date.now());
+     };
+ 
+-    const apply = (m: SessionMsg) => {
++    // reducer 的普通 replay 从首个命中轮起裁尾；迟到的旧轮则在独立草稿中重建，再按用户编号归槽。
++    const mergeSlot = (prev: StreamTurn, update?: StreamTurn) =>
++      !update || losesContent(prev, update) ? prev : { ...update, id: prev.id };
++    const replayTarget = (events: unknown[], buffered: boolean) => {
++      const head = cur.conv;
++      const first = events.find(e => isObj(e) && e.type === 'cosyee_user');
++      const id = isObj(first) && first.id;
++      const at = id ? head.turns.findIndex(t => t.userId === id) : -1;
++      if (at < 0) return { base: head, finish: (draft: ConvState) => draft };
++      if (at === head.turns.length - 1) {
++        // 每包裁尾前取同号末轮，包含本批刚建的轮；整包（含分片）完成后才判断是否残缺。
++        const prev = head.turns[at]!;
++        return { base: head, finish: (draft: ConvState) => {
++          const next = draft.turns[at];
++          if (!buffered || !next || next.userId !== prev.userId || !isShortReplay(prev, next)) return draft;
++          const turns = draft.turns.slice();
++          turns[at] = { ...next, answer: prev.answer, steps: prev.steps, subagents: prev.subagents, skills: prev.skills };
++          // Book 只服务当前末轮。内容和块位置一起恢复，任务、回合状态仍取新包。
++          const old = head.book;
++          if (at !== turns.length - 1 || !old || !draft.book) return { ...draft, turns };
++          const book = { ...draft.book, blocks: old.blocks, seen: old.seen, tools: old.tools, bufs: old.bufs,
++            answerKey: old.answerKey, textStreaming: old.textStreaming, curMsg: old.curMsg,
++            thinkingKey: old.thinkingKey, seq: old.seq };
++          return { ...draft, turns, book };
++        } };
++      }
++      return { base: initState(), finish: (draft: ConvState) => {
++        const settled = applyStatus(draft, 'idle');
++        const updates = new Map(settled.turns.map(t => [t.userId, t]));
++        const newest = draft.turns[draft.turns.length - 1];
++        if (newest?.userId === head.turns[head.turns.length - 1]?.userId && newest) updates.set(newest.userId, newest);
++        const turns = head.turns.map(t => {
++          if (!t.userId) return t;
++          const merged = mergeSlot(t, updates.get(t.userId));
++          updates.delete(t.userId);
++          return merged;
++        });
++        const added = draft.turns.filter(t => !t.userId || updates.has(t.userId));
++        const book = turns[turns.length - 1] === head.turns[head.turns.length - 1] ? head.book : draft.book;
++        return appendTail({ ...head, turns, book }, added, draft);
++      } };
++    };
++
++    const apply = (m: SessionMsg, buffered = false) => {
+       const now = Date.now();
+       switch (m.t) {
+         case 'event': cur.conv = applyEvent(cur.conv, m.e, now); break;
+-        case 'replay': cur.conv = applyReplay(cur.conv, m.events); cur.status = m.status; applyJobs(); break;
++        case 'replay': {
++          const target = replayTarget(m.events, buffered || validating);
++          cur.conv = target.finish(applyReplay(target.base, m.events));
++          cur.status = m.status;
++          applyJobs();
++          break;
++        }
+         case 'status':
+           cur.status = m.status;
+           cur.error = m.error;
+@@ -216,7 +468,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           cur.conv = applyStatus(cur.conv, m.status, m.error, now);
+           break;
+         case 'waiting':
+-          cur.waiting = m.waiting;
++          if (connectionWaiting.has(m)) cur.waiting = m.waiting;
+           break;
+         case 'settings': cur.applied = m.applied; break;
+         case 'context': cur.context = m.usage; break;
+@@ -281,7 +533,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     }).catch(() => {}); // 订阅也会下发完整快照
+ 
+     const off = socket.on((m) => {
+-      if (!('sessionId' in m) || m.sessionId !== sessionId) return;
++      if (!alive || !('sessionId' in m) || m.sessionId !== sessionId) return;
+       if (m.t === 'browser_cards') {
+         receivedCards = true;
+         setBrowserCards(sessionId, m.cards);
+@@ -291,21 +543,21 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+         setVaultCards(sessionId, m.cards);
+         return;
+       }
+-      if (!loaded && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
+-        pending.push(m);
++      if (m.t === 'waiting') connectionWaiting.add(m);
++      const queued = m.t === 'event' || m.t === 'replay' || m.t === 'status' || m.t === 'waiting';
++      if (validating && queued && !replayOverflow) {
++        replaySize += m.t === 'replay' ? 1 + m.events.length : 1;
++        if (replaySize <= 16_384) validationBuf.push(m);
++        else replayOverflow = true;
++      }
++      if (!loaded && queued) {
++        // 接管等待期间，预算内消息已经在日志内；超限后只排队额外的尾部。
++        if (!replayBase || headState !== 'checking' || replayOverflow) pending.push(m);
+         // 历史需要知道会话是否仍在跑
+         if (m.t === 'status') cur.status = m.status;
+         if (m.t === 'replay') cur.status = m.status;
+         return;
+       }
+-      // 缓存命中后台校验期间：loaded=true 直接应用，同时留一份副本，若校验替换了 conv 则按原序重放
+-      if (validating && (m.t === 'event' || m.t === 'replay' || m.t === 'status')) {
+-        if (!replayOverflow) {
+-          replaySize += m.t === 'replay' ? 1 + m.events.length : 1;
+-          if (replaySize <= 16_384) validationBuf.push(m);
+-          else { replayOverflow = true; validationBuf = []; }
+-        }
+-      }
+       if (m.t === 'event') {
+         streamQueue.push(m);
+         scheduleStreamFlush();
+@@ -336,7 +588,6 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       const recover = async (): Promise<boolean> => {
+         if (!alive || seq !== loadSeq || cur.startLine !== before) return false;
+         requireFreshHead = true;
+-        dropHistory(cwd, sessionId);
+         await loadHistory(true, true);
+         // 恢复首页不等于已取回请求的旧页，尤其不能让全量加载或定位循环继续。
+         return false;
+@@ -345,30 +596,43 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       olderController = request;
+       cur.loadingMore = true;
+       commit();
+-      const job = api.history(sessionId, cwd, { turns, before, signal: request.signal, locate })
++      const job = api.history(sessionId, cwd, { turns, before, directory, signal: request.signal, locate })
+         .then((r) => {
+           if (!alive || seq !== loadSeq) return false;
+           if (cur.startLine !== before) return false;
+           // 空 locate 也可能是目录错位，必须先验目录，再决定是否消费条目。
+           const singlePage = ordinary && singleFileVersion(r.version);
+           if (!singlePage && (!directory || directory !== directoryOf(r.version))) return recover();
+-          if (!singlePage && (!validSegmentPage(r) || !r.range || r.range.endLine >= before
++          if (locate && !r.entries?.length) return false;
++          if (singlePage && !validSegmentPage(r)) return false;
++          if (!singlePage && (!validSegmentPage(r) || !r.range
+               || (turns === 'all' && r.hasMore) || (!locate && !r.entries?.length))) return recover();
+-          if (!r.entries || (locate && !r.entries.length)) return false;
+-          const startTurn = r.range?.startTurn ?? 0;
++          if (!r.entries?.length || !r.range) return false;
++          const { startTurn, endTurn, endLine } = r.range;
++          // 物理行会跳过过滤行或跨段，只有轮次上界必须精确相接。纯断点页可以推进游标而不占轮。
++          if (endLine >= before || endTurn !== diskStart(cur.conv) || (turns === 'all' && r.hasMore)) return false;
+           const olderNotes: DelegateNoteAt[] = [];
+-          cur.conv = prependHistory(cur.conv, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds, crossesSegments(r.range));
++          const { disk, prefix, tail } = partition(cur.conv);
++          // 在独立页上解析，避免 prependHistory 按展示编号去重掩盖回包中的重复轮。
++          const older = prependHistory({ ...authoritative, turns: [] }, r.entries, startTurn, cur.delegateNotes, olderNotes, r.peerMsgIds, crossesSegments(r.range));
++          const confirmed = pageIds(older.turns, r.range);
++          if (!confirmed || authoritative.turns.some(t => t.userId && confirmed.has(t.userId))) return false;
++          const remaining = (t: ConvState['turns'][number]) => !t.userId || !confirmed.has(t.userId);
++          authoritative = { ...older, turns: [...older.turns, ...authoritative.turns] };
++          const merged = { ...older, book: disk.book, turns: [...older.turns, ...disk.turns] };
++          const live = tail.filter(remaining);
++          cur.conv = prependPreview(appendTail(merged, live, cur.conv), prefix.filter(remaining));
+           cur.delegateNotes = [...olderNotes, ...cur.delegateNotes];
+           // 更早一页里的后台委派：通知可能早已被丢弃（只留最近的任务），再用服务端任务快照落定一遍
+           applyJobs();
+           const nextStartLine = r.range?.startLine ?? 0;
+           cur.hasMore = turns !== 'all' && r.hasMore === true && nextStartLine > 1 && nextStartLine < before;
+           cur.startLine = nextStartLine;
+-          if (historyVersion && !isRunning()) {
+-            putHistory(cwd, sessionId, historyVersion, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
++          if (!previewCount && !live.length && historyVersion && !isRunning()) {
++            putHistory(cwd, sessionId, historyVersion, authoritative, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
+           }
+           return true;
+-        }, () => ordinary ? false : recover())
++        }, (err: unknown) => ordinary && !(isObj(err) && err.status === 409) ? false : recover())
+         .catch(() => false)
+         .finally(() => {
+           if (!alive || seq !== loadSeq) return;
+@@ -387,7 +651,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     const readyForPaging = (seq: number) => alive && seq === loadSeq && headState === 'ready';
+ 
+     const loadOlder = async (locate?: string): Promise<boolean> => {
+-      if (!alive || headState === 'checking') return false;
++      if (!alive || headState === 'checking' || replayBase) return false;
+       const retry = headState === 'failed' ? loadHistory(true, true) : undefined;
+       const seq = loadSeq;
+       if (retry) await retry;
+@@ -400,7 +664,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     };
+ 
+     const loadAllOlder = async (): Promise<boolean> => {
+-      if (!alive || headState === 'checking') return false;
++      if (!alive || headState === 'checking' || replayBase) return false;
+       const retry = headState === 'failed' ? loadHistory(true, true) : undefined;
+       const seq = loadSeq;
+       if (retry) await retry;
+@@ -413,7 +677,7 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     loadAllOlderRef.current = loadAllOlder;
+ 
+     const applyMsgListSync = (msgs: SessionMsg[]) => {
+-      batch(() => { for (const m of msgs) apply(m); });
++      batch(() => { for (const m of msgs) apply(m, true); });
+     };
+ 
+     /** 分片应用大 replay（与一次性 applyReplay 结果完全一致），每片之间让出主线程 */
+@@ -423,43 +687,119 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+     ): Promise<boolean> => {
+       const events = m.events;
+       if (events.length <= PENDING_CHUNK_SIZE) {
+-        apply(m);
++        apply(m, true);
+         return true;
+       }
+       const cuIdx = events.findIndex((e) => isObj(e) && e.type === 'cosyee_user');
+       // 无 cosyee_user 且含开轮事件、且已有历史轮：applyReplay 仅 O(1) 重新打开最后一轮，无需分片
+       if (cuIdx < 0 && cur.conv.turns.length > 0 && events.some(isTurnStart)) {
+-        apply(m);
++        apply(m, true);
+         return true;
+       }
+       // 含 cosyee_user 时首片包含该事件，使 applyReplay 的裁剪判定与一次性调用完全等价
+       const headEnd = cuIdx >= 0 ? Math.max(PENDING_CHUNK_SIZE, cuIdx + 1) : PENDING_CHUNK_SIZE;
+-      cur.conv = applyReplay(cur.conv, events.slice(0, headEnd));
++      const target = replayTarget(events, true);
++      let draft = applyReplay(target.base, events.slice(0, headEnd));
+       for (let i = headEnd; i < events.length; i += PENDING_CHUNK_SIZE) {
+         await yieldMainThread();
+         if (stale()) return false;
+         const slice = events.slice(i, i + PENDING_CHUNK_SIZE);
+         batch(() => {
+           const now = Date.now();
+-          for (const e of slice) cur.conv = applyEvent(cur.conv, e, now);
++          for (const e of slice) draft = applyEvent(draft, e, now);
+         });
+       }
++      cur.conv = target.finish(draft);
+       cur.status = m.status;
+       applyJobs();
+       return true;
+     };
+ 
++    // 分片只构建独立草稿。先按序排空会话流，再合并迟到轮（其原槽也可能刚在尾部创建）。
++    const replayQueue = (msgs: SessionMsg[]) => {
++      const { prefix, tail } = splitAtHead(cur.conv, msgs, previewCount);
++      const updates = new Map<string, StreamTurn>();
++      let draft = initState();
++      let fragment = 0;
++      let pos = 0;
++      let cursor = 0;
++      const consume = () => {
++        let budget = PENDING_CHUNK_SIZE;
++        batch(() => {
++          while (fragment < prefix.length && budget > 0) {
++            const messages = prefix[fragment]!;
++            const m = messages[pos]!;
++            if (m.t === 'event') draft = applyEvent(draft, m.e);
++            if (m.t === 'replay') {
++              if (!cursor) {
++                const opener = m.events.findIndex(e => isObj(e) && e.type === 'cosyee_user');
++                const resume = opener < 0 && draft.turns.length && m.events.some(isTurnStart);
++                cursor = resume ? m.events.length : Math.min(m.events.length, Math.max(budget, opener + 1));
++                draft = applyReplay(draft, m.events.slice(0, cursor));
++                budget -= cursor;
++              }
++              while (cursor < m.events.length && budget > 0) {
++                draft = applyEvent(draft, m.events[cursor++]);
++                budget--;
++              }
++              if (cursor < m.events.length) break;
++              cursor = 0;
++            }
++            if (++pos === messages.length) {
++              const turn = applyStatus(draft, 'idle').turns[0];
++              if (turn?.userId) {
++                const prev = updates.get(turn.userId);
++                updates.set(turn.userId, prev ? mergeSlot(prev, turn) : turn);
++              }
++              draft = initState();
++              fragment++;
++              pos = 0;
++            }
++            budget--;
++          }
++        });
++        return fragment === prefix.length;
++      };
++      const finish = () => {
++        if (!updates.size) return;
++        const { disk, prefix: existing, tail: live } = partition(cur.conv);
++        const merge = (turn: StreamTurn) => {
++          if (!turn.userId) return turn;
++          const update = updates.get(turn.userId);
++          updates.delete(turn.userId);
++          return mergeSlot(turn, update);
++        };
++        const retained = existing.map(merge);
++        const turns = disk.turns.map(merge);
++        const merged = appendTail({ ...disk, turns }, live.map(merge), cur.conv);
++        cur.conv = prependPreview(merged, [...retained, ...updates.values()]);
++      };
++      return { consume, tail, finish };
++    };
++    const replaySync = (msgs: SessionMsg[]) => {
++      const { consume, tail, finish } = replayQueue(msgs);
++      while (!consume()) { /* 小队列同步排空 */ }
++      applyMsgListSync(tail);
++      finish();
++    };
++
+     const finishQueuedChunked = async (initial: SessionMsg[], stale: () => boolean, shouldApplyJobs: boolean) => {
+       // 先以普通优先级提交 loading=false，历史正文立即可见
+       commit();
+-      let queue = initial;
+-      while (queue.length > 0) {
++      const { consume, tail, finish } = replayQueue(initial);
++      while (!consume()) {
++        await yieldMainThread();
++        if (stale()) return;
++      }
++      let queue = tail;
++      let mergeFragments = finish;
++      while (true) {
+         let idx = 0;
+         while (idx < queue.length) {
+           const m = queue[idx]!;
+           if (m.t === 'replay' && m.events.length > PENDING_CHUNK_SIZE) {
+             const cont = await applyReplayChunked(m, stale);
+-            if (!cont) return;
++            if (!cont || stale()) return;
+             idx++;
+           } else {
+             const start = idx;
+@@ -477,15 +817,32 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+             if (stale()) return;
+           }
+         }
++        mergeFragments();
+         // 分片让出期间新到达的消息继续按序排空
+         if (pending.length === 0) break;
+-        queue = pending;
++        const next = replayQueue(pending);
+         pending = [];
+         await yieldMainThread();
+         if (stale()) return;
++        while (!next.consume()) {
++          await yieldMainThread();
++          if (stale()) return;
++        }
++        queue = next.tail;
++        mergeFragments = next.finish;
+       }
+       if (stale()) return;
+       loaded = true;
++      if (replayBase) {
++        replayBase = undefined;
++        if (!replayOverflow && headState !== 'failed') {
++          validating = false;
++          resetValidation();
++        } else if (replayOverflow) {
++          cur.loadError = '实时事件过多，请重新打开会话';
++          headState = 'failed';
++        }
++      }
+       if (shouldApplyJobs) applyJobs();
+       commit();
+     };
+@@ -503,14 +860,19 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+         commit();
+       }
+       const stale = () => !alive || seq !== loadSeq;
+-      const previousLast = (cur.conv.turnOffset ?? 0) + cur.conv.turns.length - 1;
++      const previousLast = diskEnd - 1;
+       const runningAtStart = isRunning();
+       const refresh = requireFreshHead;
+       const hit = runningAtStart || refresh ? undefined : getHistory(cwd, sessionId);
+       if (validateCache) {
+-        if (!validating) resetValidation(streamQueue.slice());
+-        validating = true;
++        if (!validating) {
++          validating = true;
++          resetValidation(streamQueue.slice());
++        }
+       }
++      // 旧窗口暂留到验页成功；连续失败或同代重试仍须能恢复完整日志。
++      const oldWindow = rejectedHead ? validationBuf.length : 0;
++      let receivedHead = false;
+       let replaced = false;
+       let updatedMeta = false;
+       let reportError = !quiet;
+@@ -520,13 +882,29 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       return api.history(sessionId, cwd, { ...reqOpts, signal })
+         .then(async (r) => {
+           if (stale()) return;
+-          if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
+-          if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
++          receivedHead = true;
++          if (r.unchanged && hit && (r.version !== hit.version || historyVersion !== hit.version)) {
++            reportError = true;
++            throw new Error('历史首页版本或游标无效');
++          }
+           // 没变且进程不在跑：直接复用上次构建好的状态（含已加载页范围）
+-          if (r.unchanged && hit && r.version === hit.version && !isRunning()
++          if (r.unchanged && hit && !isRunning()
+               && (singleFileVersion(hit.version) || directoryOf(hit.version) || (!hit.hasMore && hit.startLine <= 1 && hit.version.length < 43))) {
++            updatedMeta = cur.loadError !== undefined;
++            if (r.replies && !sameJsonContent(cur.replies, r.replies)) {
++              cur.replies = r.replies;
++              updatedMeta = true;
++            }
++            if (r.translations && !sameJsonContent(cur.translations, r.translations)) {
++              cur.translations = r.translations;
++              updatedMeta = true;
++            }
+             cur.loadError = undefined;
+-            if (!validateCache) {
++            if (validateCache && validationStart && validationBuf.length && !replayOverflow) {
++              // 未换正文也要纠正等待期间普通 reducer 临时接到末轮的旧轮分片。
++              cur.conv = validationStart;
++              replaced = true;
++            } else if (!validateCache) {
+               cur.conv = hit.conv;
+               cur.hasMore = hit.hasMore;
+               cur.startLine = hit.startLine;
+@@ -537,50 +915,72 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+             return;
+           }
+           // 没变但进程在跑（缓存是按「已结束」构建的，最后一轮要保持未结束）：重新拉首页
++          let requirePage = refresh;
+           if (!r.entries) {
+             if (refresh) throw new Error('历史记录为空');
+             if (validateCache) reportError = true;
++            // 仅运行中同版校验命中的旧端可补拉无分页字段的正文。不能从重试响应反推缓存来源。
++            const checkedVersion = r.unchanged ? hit?.version : undefined;
++            requirePage = !(checkedVersion && isRunning() && hit && hit.conv === authoritative && legacyHeads.get(hit.conv) === checkedVersion
++              && !hit.hasMore && hit.startLine === 0 && r.range === undefined && r.hasMore === undefined);
+             r = await api.history(sessionId, cwd, { turns: HISTORY_PAGE_TURNS, signal });
++            if (stale()) return;
++            if (checkedVersion && r.version !== checkedVersion) throw new Error('历史首页版本或游标无效');
++            if (r.unchanged) throw new Error('历史记录为空');
+           }
+-          if (stale()) return;
+           if (!r.entries) throw new Error('历史记录为空');
+-          if (validateCache && replayOverflow) {
+-            reportError = true;
+-            throw new Error('实时事件过多，请重新打开会话');
+-          }
+-          if (directoryOf(r.version)) {
+-            if (!validSegmentPage(r) || (!r.entries.length && r.hasMore)) throw new Error('分段历史首页不完整');
+-          } else if (refresh && (!singleFileVersion(r.version) || typeof r.hasMore !== 'boolean' || !r.range)) {
++          if (refresh && !directoryOf(r.version) && !singleFileVersion(r.version)) {
+             throw new Error('历史首页版本或游标无效');
+           }
++          // 首次响应在计算补拉范围之前也必须通过校验。兼容旧端未分页正文及首次普通空会话。
++          if (!Array.isArray(r.entries) || ((requirePage || directoryOf(r.version) || r.range !== undefined
++              || r.hasMore !== undefined || (singleFileVersion(r.version) && r.entries.length) || (quiet && cur.startLine > 0))
++              && (!validSegmentPage(r) || (!r.entries.length && r.hasMore)))) throw new Error('历史首页不完整');
+           // 分段版本包含查询、目录和断点。版本变化或缺失时只采用新首页，不能用旧轮号扩页。
+-          const sameHead = !!directoryOf(historyVersion) && historyVersion === r.version;
++          let parsed = parseHead(r, isRunning());
+           const ordinary = singleFileVersion(historyVersion) && singleFileVersion(r.version);
+           // 跨页时补到断线前的末轮，覆盖未完成的回答，并给旧页拼接提供消息 id 锚点。
+           if (!refresh && quiet && (ordinary || (!historyVersion && !r.version && cur.startLine < 2 ** 32 && (r.range?.startLine ?? 0) < 2 ** 32))
+-              && cur.conv.turns.length && r.range && r.range.startTurn > previousLast) {
+-            const turns = (r.range.endTurn ?? r.range.startTurn + 1) - previousLast;
++              && authoritative.turns.length && r.range && r.range.startTurn > previousLast) {
++            const turns = r.range.endTurn - previousLast;
+             r = await api.history(sessionId, cwd, { signal, turns: turns > 200 ? 'all' : turns });
+             if (stale()) return;
+-            if (!r.entries) throw new Error('历史记录为空');
++            if (!r.entries || !validSegmentPage(r)) throw new Error('历史首页不完整');
++            parsed = parseHead(r, isRunning());
++          }
++          if (validateCache && replayOverflow) {
++            reportError = true;
++            throw new Error('实时事件过多，请重新打开会话');
+           }
+-          if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
+-          if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
+           const running = isRunning();
+-          const notes: DelegateNoteAt[] = [];
++          const { next, notes } = parsed;
+           const pageStart = r.range?.startTurn ?? 0;
+-          const next = fromHistory(r.entries, {
+-            running,
+-            turnOffset: pageStart,
+-            crossSegment: crossesSegments(r.range),
+-            meta: r.meta,
+-            notesOut: notes,
+-            peerMsgIds: r.peerMsgIds,
+-          });
++          const sameHead = historyVersion === r.version && (!!directoryOf(historyVersion) || singleFileVersion(historyVersion));
++          const sameBoundary = sameHead && (!headRange || r.range?.endLine === headRange.endLine);
+           const nextStartLine = r.range?.startLine ?? 0;
+           const firstSeq = r.hasMore === true ? segmentOf(nextStartLine) : 0;
+           const canKeep = sameHead || (ordinary && singleFileVersion(r.version));
+-          const kept = !refresh && quiet && canKeep ? keepOlderTurns(cur.conv, next, pageStart, firstSeq) : null;
++          // 使用本次校验前的快照，不能把校验中已临时显示的增量再重放一遍。
++          const prior = replayBase ?? validationStart ?? cur.conv;
++          if (replayBase) { previewCount = basePreview; previewShift = baseShift; }
++          const { disk, prefix, tail } = partition(prior);
++          const sameDirectory = !!directoryOf(historyVersion) && directoryOf(historyVersion) === directoryOf(r.version);
++          const overlap = Math.max(0, (disk.turnOffset ?? 0) - pageStart);
++          const discardWindow = rejectedHead && !sameHead && !sameDirectory;
++          const aligned = !discardWindow && quiet && (canKeep || sameDirectory) && overlap < next.turns.length && pageStart + next.turns.length === diskEnd
++            && next.turns.every((t, i) => i < overlap || (t.userId && t.userId === disk.turns[pageStart - (disk.turnOffset ?? 0) + i]?.userId));
++          // 强制刷新只绕过预取。接管时须重新确认原首页的版本、轮界与行界。
++          const confirmed = !refresh || (sameBoundary && headRange && headRange.startLine === nextStartLine
++            && headRange.startTurn === pageStart && headRange.endTurn === r.range?.endTurn);
++          const kept = confirmed && quiet && canKeep && pageStart < diskEnd ? keepOlderTurns(authoritative, next, pageStart, firstSeq) : null;
++          if (kept && !pageIds(kept.turns)) throw new Error('历史轮次重复');
++          if (oldWindow && discardWindow) {
++            validationBuf = validationBuf.slice(oldWindow);
++            replaySize = validationBuf.reduce((n, m) => n + (m.t === 'replay' ? 1 + m.events.length : 1), 0);
++          }
++          rejectedHead = false;
++          if (r.replies) { cur.replies = r.replies; updatedMeta = true; }
++          if (r.translations) { cur.translations = r.translations; updatedMeta = true; }
+           if (kept) {
+             // 重连补拉 / 缓存校验更新：只替换最新一页，之前向上翻过的更早轮次保留（翻页位置也保留）
+             cur.conv = kept;
+@@ -594,20 +994,60 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+             cur.hasMore = r.hasMore === true && nextStartLine > 1;
+             cur.startLine = nextStartLine;
+           }
++          authoritative = cur.conv;
++          headRange = r.range;
++          diskEnd = pageStart + next.turns.length;
++          previewCount = previewShift = 0;
+           cur.loadError = undefined;
+           historyVersion = r.version;
+           requireFreshHead = false;
+           replaced = true;
+           if (r.version && !running) {
+-            putHistory(cwd, sessionId, r.version, cur.conv, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
++            if (r.range === undefined && r.hasMore === undefined && r.version.length < 43 && !singleFileVersion(r.version)
++                && !r.version.startsWith('s4.')) legacyHeads.set(authoritative, r.version);
++            putHistory(cwd, sessionId, r.version, authoritative, { hasMore: cur.hasMore, startLine: cur.startLine, delegateNotes: cur.delegateNotes });
+           } else {
+             dropHistory(cwd, sessionId);
+           }
++          if (aligned) {
++            const replayed = new Set<string>();
++            for (const m of validationBuf) {
++              for (const e of m.t === 'event' ? [m.e] : m.t === 'replay' ? m.events : []) {
++                if (isObj(e) && e.type === 'cosyee_user' && typeof e.id === 'string') replayed.add(e.id);
++              }
++            }
++            // 已认领的旧轮也可能领先于磁盘。仅在同版同界、绝对轮号和用户 id 都匹配时
++            // 恢复展示内容，给随后重发提供原槽基准；状态、提问等仍取本次权威页。
++            if (sameBoundary && confirmed && disk.turns.length > 1) {
++              const shift = (authoritative.turnOffset ?? 0) - (disk.turnOffset ?? 0);
++              const turns = authoritative.turns.map((t, i) => {
++                const prev = disk.turns[i + shift];
++                if (i === authoritative.turns.length - 1 || !t.userId || prev?.userId !== t.userId
++                    || prev === t || !losesContent(prev, t)) return t;
++                return { ...t, answer: prev.answer, steps: prev.steps };
++              });
++              cur.conv = { ...authoritative, turns };
++            }
++            // 同版首页仍只有提问时，不抹去已经重放完成、磁盘尚未补齐的回答。
++            const last = disk.turns[disk.turns.length - 1];
++            if (sameBoundary && last?.userId && (confirmed || !replayed.has(last.userId))
++                && losesContent(last, next.turns[next.turns.length - 1]!)) {
++              cur.conv = { ...cur.conv, turns: [...cur.conv.turns.slice(0, -1), last], book: tail.length ? null : prior.book };
++            }
++            const claimed = new Set(next.turns.map(t => t.userId));
++            const live = tail.filter(t => !t.userId || (!claimed.has(t.userId)
++              && ((sameBoundary && confirmed) || !replayed.has(t.userId))));
++            // 保留已知前缀槽位，重发的同号轮由 replayQueue 原地更新。
++            cur.conv = prependPreview(appendTail(cur.conv, live, prior), prefix.filter(t => !t.userId || !claimed.has(t.userId)));
++          }
+         })
+         .catch((err: unknown) => {
+           // 重连后的补拉 / 后台校验失败：保留当前会话流，只把排队的事件照旧应用上去
+           // 保留旧页的真实 hasMore；即使缓存显示已到底，也不能当作本次校验成功。
+-          if (!stale()) headState = 'failed';
++          if (!stale()) {
++            headState = 'failed';
++            if (validateCache && receivedHead) rejectedHead = true;
++          }
+           if (!stale() && reportError) {
+             cur.loadError = err instanceof Error ? err.message : String(err);
+             updatedMeta = true;
+@@ -618,14 +1058,22 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           if (headState === 'checking') headState = 'ready';
+           if (validateCache) {
+             // 恢复失败未换正文：事件已作用于旧视图，继续留存供下次真正替换时重放。
+-            if (!replaced && requireFreshHead) {
++            if (!replaced && replayBase) {
++              // 中断后补拉失败：从上次首页重新排空日志，仍保留它供下一次成功替换。
++              cur.conv = replayBase;
++              previewCount = basePreview;
++              previewShift = baseShift;
++              void finishQueuedChunked(validationBuf.slice(), stale, true);
++              return;
++            }
++            if (!replaced && headState === 'failed') {
+               if (updatedMeta) commit();
+               return;
+             }
+-            validating = false;
+             const buf = validationBuf;
+-            resetValidation();
+             if (!replaced) {
++              validating = false;
++              resetValidation();
+               if (updatedMeta) commit();
+               return;
+             }
+@@ -634,10 +1082,15 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+             if (countPendingEvents(buf) > PENDING_CHUNK_THRESHOLD) {
+               loaded = false;
+               pending = [];
+-              void finishQueuedChunked(buf, stale, true);
++              replayBase = cur.conv;
++              basePreview = previewCount;
++              baseShift = previewShift;
++              void finishQueuedChunked(buf.slice(), stale, true);
+               return;
+             }
+-            if (buf.length > 0) applyMsgListSync(buf);
++            validating = false;
++            resetValidation();
++            if (buf.length > 0) replaySync(buf);
+             applyJobs();
+             commit();
+             return;
+@@ -647,11 +1100,16 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+           const queued = pending;
+           pending = [];
+           if (countPendingEvents(queued) > PENDING_CHUNK_THRESHOLD) {
++            validating = true;
++            resetValidation(queued.slice());
++            replayBase = cur.conv;
++            basePreview = previewCount;
++            baseShift = previewShift;
+             void finishQueuedChunked(queued, stale, replaced);
+             return;
+           }
+           loaded = true;
+-          if (queued.length > 0) applyMsgListSync(queued);
++          if (queued.length > 0) replaySync(queued);
+           if (replaced) applyJobs(); // 历史载入前就到了的委派快照（会话流被整体替换过，要重放一遍）
+           commit();
+         });
+@@ -664,18 +1122,21 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       flushStream(false);
+       // 首次加载还没完成时重连：照常按首次加载处理（失败要报错，否则会停在空白）
+       const quiet = !cur.loading;
++      connectionWaiting = new WeakSet();
++      cur.waiting = null;
+       // 目录恢复失败后的重连也走同一条校验路径，不能清空尚未重放的实时事件。
+-      if (!requireFreshHead) {
+-        validating = false;
+-        resetValidation();
+-        loaded = false;
++      if (replayBase && replayOverflow) {
++        commit();
++        return; // 不打断唯一完整的排空队列。
+       }
+-      pending = []; // 断线前排队的 status / replay 已过时，服务端会随重新订阅再发一遍
++      if (olderInflight || replayBase) requireFreshHead = true;
++      // 已有视图就持续校验，即使接管时缓冲为空，稍后到达的事件也要跨失败保留。
++      if (replayBase) pending = [];
++      // 冷加载尚未交给分片时，pending 自身就是唯一的完整日志。
+       // 重新订阅时没有等待就不发 waiting。旧委派仅供展示，等新快照再计数或重放。
+-      cur.waiting = null;
+       cur.delegatesKnown = false;
+       commit();
+-      loadHistory(quiet, requireFreshHead);
++      loadHistory(quiet, loaded || !!replayBase);
+     });
+ 
+     if (!fresh) {
+@@ -691,6 +1152,10 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
+       controller.abort();
+       olderController?.abort();
+       validating = false;
++      resetValidation();
++      replayBase = undefined;
++      pending = [];
++      streamQueue = [];
+       cancelScheduledFlush();
+       off();
+       offReconnect();
+diff --git a/web/src/core/api.ts b/web/src/core/api.ts
+index dfa4848..1196744 100644
+--- a/web/src/core/api.ts
++++ b/web/src/core/api.ts
+@@ -256,10 +256,12 @@ export async function reqRemote<T>(method: 'GET' | 'POST' | 'DELETE', path: stri
+ const q = (o: Record<string, string>) => new URLSearchParams(o).toString();
+ 
+ export interface HistoryRange {
++  /** 物理行号或含目录高位的游标，不以过滤后的 totalEntries 为上界。 */
+   startLine: number;
+   endLine: number;
+   startTurn: number;
+   endTurn: number;
++  /** 过滤后的全局有效条目数；轮次区间为 [startTurn, endTurn)。 */
+   totalEntries: number;
+   totalTurns: number;
+ }
+@@ -290,6 +292,7 @@ export interface HistoryOptions {
+   turns?: number | 'all';
+   limit?: number;
+   before?: number;
++  directory?: string;
+ }
+ 
+ /** 启动期 / 切换前预拉的 history（按 cwd+id 多槽 LRU、一次性消费 + 15s TTL，让 useSessionStream 直接复用在途请求） */
+@@ -562,7 +565,10 @@ export const api = {
+     if (o.since) params.since = o.since;
+     if (o.turns === 'all' || (typeof o.turns === 'number' && o.turns > 0)) params.turns = String(o.turns);
+     if (o.limit !== undefined && o.limit > 0) params.limit = String(o.limit);
+-    if (o.before !== undefined && o.before > 0) params.before = String(o.before);
++    if (o.before !== undefined && o.before > 0) {
++      params.before = String(o.before);
++      if (o.directory) params.directory = o.directory;
++    }
+     return req<HistoryResp>('GET', `/api/sessions/${id}/history?${q(params)}`, undefined, o.signal);
+   },
+   subagent: (id: string, toolUseId: string, cwd: string) =>

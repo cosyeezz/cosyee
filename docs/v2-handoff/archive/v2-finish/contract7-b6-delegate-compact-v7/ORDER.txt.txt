@@ -1,0 +1,18 @@
+#71 包 B6 七修，离线完整替代包，未发布。仅在隔离物理副本操作，A/B 二选一，不叠加旧版 B6。基线提交号按交付约定，封存树不运行 Git。
+A. F:/cosyee-arch-wt/cosyee-hub-v2 (80bfb4c0) 副本先应用以下一个 Step-1（优先 v7），git apply 必带 --exclude=server/src/notes/prompts.ts，使用 fs.copyFileSync 从 F:/cosyee-arch-wt/cosyee-b6-entry/server/src/notes/prompts.ts 字节同步到副本同相对路径。再应用本目录 01-b6-delegate-compact.patch。
+58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v7/step1-from-hub.patch
+1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v6/step1-from-hub.patch
+B. F:/cosyee-arch-wt/cosyee-b14-v2 (07742261) 副本只应用本目录 b14/01-b6-delegate-compact.patch。
+
+SHA-256
+35d7700db633f896f1dbf0d686b71321482067588bda44c49da4db42332b03df  01-b6-delegate-compact.patch
+90cf37b4b9d742ef26b91d79fb20606d2d44d716e3f2651cde439609cd08fbc3  b14/01-b6-delegate-compact.patch
+7ed459f2556d4d39824b72c3570fd1cea4867a5683da7dcbc582b85cfd712c4d  check.cjs
+
+离线复验（Windows、Node 24.22.3、Git）：node F:/cosyee-arch-work/tools/v2-finish/contract7-b6-delegate-compact-v7/check.cjs
+三套独立副本 v7/v6/B14：git apply --verbose --check --whitespace=error 及实际应用 0 offset/0 fuzz；git diff --check 空。14 文件 +436 -48；git diff 正负行逐行一致（含 ---/+++，LF 拼接无尾换行），SHA-256 a16923e32e6b6c2ddce26b4f6f4df1b6f46f31b4e9e4dd36ceaad91be69861ab。
+Server strict noEmit 根数 1954/1954/1827，各含 engine-host 9，0 诊断；改动生产文件 r1/r4/r4l/r6 命中 0。原进程内矩阵与以下探针均通过，不运行 Vitest、服务或端口。
+F1：21 组非法纯上下文点不登记、不推进、不改退避；另测非法水位、回放、fresh 三种显式非法窗口，仅 fresh 清除旧窗口。
+F2：重武装绑定控制器代次、轮号和上一有效水位，只允许严格增长到历史值。9 轮回落后换控制器重放旧低点/高点不锁死轮号，新轮 1 正常触发。保留六修有界记录与更新时间证明。
+F3：DelegateFinish.endGen 的 done/error/stopped 清除三类历史和退避，新代同水位 200k 可触发；单独 resetRun 新任务也清除。同任务压缩续接、排空暂停恢复保留保护。序号单调，旧尝试不重新生效。
+最终复验三副本 JbORfM、b8EBcE、TH3IN6 各解除 596 个 junction，经递归 fs.lstatSync 断言剩余 0 后删除。复验前后 F:/Cosyee-engine-next、Hub、B14、B6-entry、v6、v5 六处指纹一致（不含 .git、node_modules；链接仅目标，notes/prompts.ts 仅大小及 mtime），复验脚本输出指纹。

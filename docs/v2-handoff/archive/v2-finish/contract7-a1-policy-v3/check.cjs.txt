@@ -1,0 +1,129 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const hash = f => require('node:crypto').createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const deps = 'F:/Cosyee-engine-ui/node_modules';
+const ts = require(deps + '/typescript');
+const hub = 'F:/cosyee-arch-wt/cosyee-hub-v2';
+const b14 = 'F:/cosyee-arch-wt/cosyee-b14-v2';
+const step = 'F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v2/step1-from-hub.patch';
+const patch = path.join(__dirname,'01-main-compact-policy.patch');
+const advisor = 'server/src/claude/compactAdvisor.ts';
+const policy = 'server/src/engine/shared/mainCompactPolicy.ts';
+const tests = [advisor,policy].map(f=>f.replace('.ts','.test.ts'));
+const files = [advisor,policy,...tests].sort();
+assert.deepEqual([...fs.readFileSync(patch,'utf8').matchAll(/^diff --git a\/(\S+) b\/\1$/gm)].map(m=>m[1]).sort(),files);
+assert.equal(hash(step),'de08867bbd825157edb1a53bce62b7929d02f7692d0759d615c38e99fed9169a');
+console.log('SHA256',hash(patch));
+function git(cwd,...args) {
+  const r = spawnSync('git',['-c','core.autocrlf=false',...args],{cwd,encoding:'utf8',maxBuffer:16*1024*1024,env:{...process.env,LC_ALL:'C',GIT_OPTIONAL_LOCKS:'0'}});
+  assert.equal(r.status,0,r.stderr || String(r.error));
+  if(args[0]==='apply') assert.doesNotMatch(r.stderr,/\boffset\b|\bfuzz\b/i);
+  return r.stdout;
+}
+function strict(root) {
+  const config = path.join(root,'server/tsconfig.json');
+  const opts = ts.getParsedCommandLineOfConfigFile(config,{strict:true,noEmit:true,paths:{'@cosyee/shared':[path.join(root,'shared/src/index.ts')]}},
+    {...ts.sys,onUnRecoverableConfigFileDiagnostic(d){throw Error(d.messageText)}});
+  assert(opts.options.strict && opts.options.noEmit);
+  const host = ts.createCompilerHost(opts.options);
+  host.getCurrentDirectory = ()=>root;
+  const program = ts.createProgram(opts.fileNames,opts.options,host);
+  for (const f of [...files,'engine-host/host.ts','shared/src/index.ts']) assert(program.getSourceFile(path.join(root,f)),f);
+  assert.equal(fs.realpathSync(path.join(root,'node_modules/@cosyee/shared')),fs.realpathSync(path.join(root,'shared')));
+  const issues = [...opts.errors,...ts.getPreEmitDiagnostics(program)];
+  console.log('server + engine-host strict noEmit',opts.fileNames.length,'roots, diagnostics',issues.length);
+  assert.equal(issues.length,0,ts.formatDiagnostics(issues.slice(0,12),host));
+}
+function run(root) {
+  let passed = 0;
+  const api = {
+    it(name,fn){try{assert.equal(fn(),undefined); passed++}catch(e){console.error(name);throw e}},
+    expect(actual){return {
+      toBe:v=>assert.equal(actual,v),toEqual:v=>assert.deepEqual(actual,v),
+      toBeNull:()=>assert.equal(actual,null),toContain:v=>assert(actual.includes(v)),
+    }},
+  };
+  const cache = new Map();
+  function load(file) {
+    const f = path.resolve(root,file);
+    if(cache.has(f)) return cache.get(f);
+    const js = ts.transpileModule(fs.readFileSync(f,'utf8'),{fileName:f,compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS,esModuleInterop:true}}).outputText;
+    const out = {};
+    cache.set(f,out);
+    function local(id) {
+      if(id==='vitest') return api;
+      if(id==='typescript') return ts;
+      if(id.startsWith('node:')) return require(id);
+      assert(id.startsWith('.'),id);
+      return load(path.resolve(path.dirname(f),id.replace(/\.js$/,'.ts')));
+    }
+    new Function('require','exports',js)(local,out);
+    return out;
+  }
+  for(const test of tests) load(test);
+  assert.equal(passed,17);
+  console.log('direct Node cases',passed,'passed');
+  const scan = load('server/src/architecture/scanner.ts').scanArchitecture(root);
+  const counts = ['r1','r4','r4l','r6'].map(k=>scan[k].filter(x=>files.includes(x.from??x.file??x)).length);
+  console.log('changed R1/R4/R4L/R6',counts.join('/'));
+  assert.deepEqual(counts,[0,0,0,0]);
+}
+function countLinks(dir) {
+  let n=0;
+  for(const name of fs.readdirSync(dir)) {
+    const file=path.join(dir,name);
+    const stat=fs.lstatSync(file);
+    if(stat.isSymbolicLink()) n++;
+    else if(stat.isDirectory()) n+=countLinks(file);
+  }
+  return n;
+}
+for(const [name,src,rev] of [['hub',hub,'80bfb4c0'],['step1-v2',hub,'80bfb4c0'],['b14',b14,'07742261']]) {
+  const root = fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-a1-policy-');
+  const links = [];
+  function link(source,dest){fs.symlinkSync(source,dest,'junction');links.push(dest)}
+  try {
+    console.log(name,root);
+    assert.equal(git(src,'rev-parse','HEAD').slice(0,8),rev);
+    assert.equal(git(src,'status','--porcelain','--untracked-files=no'),'');
+    const tracked=git(src,'ls-files','-z').split('\0').filter(Boolean);
+    for(const file of tracked) {
+      const from=path.join(src,file),dest=path.join(root,file);
+      assert(fs.lstatSync(from).isFile(),file);
+      fs.mkdirSync(path.dirname(dest),{recursive:true});
+      fs.copyFileSync(from,dest);
+    }
+    console.log('physically copied',tracked.length,'tracked files');
+    git(root,'init','-q');
+    if(name==='step1-v2') git(root,'apply','--whitespace=error',step);
+    assert.equal(hash(path.join(root,advisor)),'adc2a57d6ebca7db59cd7bcca80679cd8f6808e2c85d339819fea4a7f5feb321');
+    for(const f of [policy,...tests]) assert(!fs.existsSync(path.join(root,f)),f);
+    git(root,'add','-f','--',advisor);
+    git(root,'apply','--check','--verbose','--whitespace=error',patch);
+    git(root,'apply','--verbose','--whitespace=error',patch);
+    git(root,'add','-N','-f','--',...files);
+    git(root,'diff','--check');
+    assert.deepEqual(git(root,'diff','--name-only').trim().split('\n').sort(),files);
+    console.log('apply check, whitespace, zero offset, owner OK');
+    const nm = path.join(root,'node_modules');
+    fs.mkdirSync(path.join(nm,'@cosyee'),{recursive:true});
+    link(path.join(root,'shared'),path.join(nm,'@cosyee/shared'));
+    for(const e of fs.readdirSync(deps,{withFileTypes:true})) {
+      if(e.name.startsWith('.')||e.name==='@cosyee'||!e.isDirectory()||e.isSymbolicLink()) continue;
+      link(path.join(deps,e.name),path.join(nm,e.name));
+    }
+    link(path.join(deps,'../server/node_modules'),path.join(root,'server/node_modules'));
+    run(root);
+    strict(root);
+  } finally {
+    for(const f of links.reverse()) fs.unlinkSync(f);
+    const remaining = countLinks(root);
+    console.log('removed junctions',links.length,'remaining',remaining);
+    assert.equal(remaining,0);
+    fs.rmSync(root,{recursive:true,force:true,maxRetries:3});
+    assert(!fs.existsSync(root));
+  }
+}

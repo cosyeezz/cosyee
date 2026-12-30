@@ -1,0 +1,357 @@
+diff --git a/docs/hello/delegate/index.md b/docs/hello/delegate/index.md
+index 37af60e..523081e 100644
+--- a/docs/hello/delegate/index.md
++++ b/docs/hello/delegate/index.md
+@@ -1,6 +1,6 @@
+ - 按需委派/深度调研/三角色/五工具/任务表/代次/收尾与停止/排空/重启恢复/孤儿检查/执行循环/尝试/浏览器调用方/运行参数/参数校验/覆盖回退/上下文/技能/权限 → principles.md
+ - 进程池/看门狗/后端/委派协议与模型解析/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
+-- 分叉原生费用截止与同号回退 → send-display.md
++- 分叉费用截止登记、恢复与同号回退 → send-display.md
+ - agy 模型重载/模型发现/守卫/hook → agy.md
+ - 自动压缩/阈值/交接续接/失败 → compact.md
+ - 运行更新/工具终态/追加/steer/queue 气泡/通知投递/未读/交接收尾与汇总 → send-display.md
+diff --git a/docs/hello/delegate/send-display.md b/docs/hello/delegate/send-display.md
+index 8f44d10..297c7ff 100644
+--- a/docs/hello/delegate/send-display.md
++++ b/docs/hello/delegate/send-display.md
+@@ -19,6 +19,7 @@ paths:
+ 
+ ## 概要
+ 
++- 分叉登记 `until` 来自历史复制结果，不用登记时间代替。整份取开始时间；指定消息取目标时间前一毫秒与开始时间的较早者，缺时间不继承。原生线程恢复沿用意图的开始时间，旧意图缺时间不继承。
+ - 原生子代理的汇总和明细共用 `nativeCostTargets`。分段主文件在前 64 KiB 完整行核对顶层 `sessionId`（原生对段原生号，投影对宿主号）；子代理逐行核对已声明的顶层 `sessionId`、`parentSessionId`（原生号）、`engine`（旧目录默认 claude），仅期望账号已知时核对已声明的 `accountId`。缺字段兼容，冲突整份候选不认领。按原生号找子代理；同一 agentId 优先当前段，再查本会话旧段、近到远的祖先。本会话同号文件保留优先权（含无时间点和空明细）；祖先须在链上最早截止以内（含相等）有有效用量点才认领，全部迟到或缺时间则继续查下一候选。定位仅 ENOENT/ENOTDIR 视为路径不存在；候选 JSONL 消失（ENOENT）可跳过，其余定位或读取故障汇总和明细均报错，不回退到远祖先。明细只读命中目录的元数据，计价复用已筛选的点。来源截止不扩展到原生主请求归属。
+ 
+ - `updates.ts` 的 `RunUpdates` 处理进度、工具监控、文字截取、路线去重和提示存档。最后一个工具到终态时只执行一项：排空取消优先，其次压缩打断，最后追加打断。
+diff --git a/server/src/claude/manager.ts b/server/src/claude/manager.ts
+index 1c53af2..6636b0c 100644
+--- a/server/src/claude/manager.ts
++++ b/server/src/claude/manager.ts
+@@ -6098,6 +6098,7 @@ export class Manager {
+       : this.claudeForkAccountId(id);
+     let nativeId: string | undefined;
+     let branchId: string | undefined;
++    let started: number | undefined;
+     let temporary: V2MainEngine | undefined;
+     // 之前没补完的分支留给下次启动，本次失败只撤掉自己新建的。
+     const unfinished = new Set(binding && binding.engine !== 'claude'
+@@ -6125,6 +6126,7 @@ export class Manager {
+       try {
+         nativeId = await engine.fork(targetId);
+         branchId = this.dual.forkId(id, nativeId);
++        started = this.dual.pendingForks(id).find(row => row.session === branchId)?.data.until;
+       } catch (e) {
+         this.dropForks(id, unfinished);
+         if (temporary) await releaseUnusedSource();
+@@ -6132,9 +6134,9 @@ export class Manager {
+         throw e;
+       }
+     }
+-    let res: { sessionId: string };
++    let res: { sessionId: string; until?: number };
+     try {
+-      res = branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId) : await this.transcriptWrites.fork(id, dir, targetId);
++      res = branchId ? await this.transcriptWrites.fork(id, dir, targetId, branchId, false, started) : await this.transcriptWrites.fork(id, dir, targetId);
+     } catch (error) {
+       // 原生线程撤不掉，只撤登记，否则重启会把已经报错的分支又建出来。
+       if (branchId) this.dropForks(id, unfinished);
+@@ -6148,9 +6150,9 @@ export class Manager {
+       this.bindFork(id, res.sessionId);
+     }
+     if (!nativeId && this.accounts && srcAccountId) this.sessionStore.bind(res.sessionId, { engine: 'claude', accountId: srcAccountId });
+-    this.finishFork(id, res.sessionId, dir, srcProfileId);
++    this.finishFork(id, res.sessionId, dir, res.until, srcProfileId);
+     if (branchId) this.finishForkIntent(branchId);
+-    return res;
++    return { sessionId: res.sessionId };
+   }
+ 
+   private bindFork(from: string, child: string, binding?: SessionEngineBinding) {
+@@ -6160,8 +6162,8 @@ export class Manager {
+   }
+ 
+   /** 分支的历史和绑定都有了，登记其余附属信息。断电后可以重复执行 */
+-  private finishFork(from: string, child: string, dir: string, profileId = this.profileIdOf(from)) {
+-    this.sessionStore.setFork(child, dir, from);
++  private finishFork(from: string, child: string, dir: string, until: number | undefined, profileId = this.profileIdOf(from)) {
++    this.sessionStore.setFork(child, dir, from, until);
+     this.inheritStageSession(from, child, dir, false);
+     this.profiles.bind(child, profileId);
+     // 新开的分支会话自动置顶
+@@ -6191,12 +6193,12 @@ export class Manager {
+   }
+ 
+   /** 上次分支没建完：接着建；来源历史已经没有时撤掉登记 */
+-  private async recoverFork(child: string, { from, messageId, cwd }: ForkIntent) {
++  private async recoverFork(child: string, { from, messageId, cwd, until: started }: ForkIntent) {
+     const done = this.trackSessionWork(child);
+     try {
+-      await this.transcriptWrites.fork(from, cwd, messageId, child, true);
++      const { until } = await this.transcriptWrites.fork(from, cwd, messageId, child, true, started);
+       if (this.shuttingDown) return;
+-      this.finishFork(from, child, cwd);
++      this.finishFork(from, child, cwd, until);
+       return this.finishForkIntent(child);
+     } catch (error) {
+       if (this.shuttingDown) return;
+diff --git a/server/src/delegateUsage.test.ts b/server/src/delegateUsage.test.ts
+index ea507ae..b4c73b7 100644
+--- a/server/src/delegateUsage.test.ts
++++ b/server/src/delegateUsage.test.ts
+@@ -281,7 +281,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+       path.join(subDir, 'agent-n1.jsonl'),
+       [
+         JSON.stringify({
+-          type: 'assistant',
++          type: 'assistant', timestamp: new Date(1000).toISOString(),
+           message: {
+             id: 'msg_n1',
+             model: 'claude-sonnet-4-5-20250929',
+@@ -290,7 +290,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+           },
+         }),
+         JSON.stringify({
+-          type: 'assistant',
++          type: 'assistant', timestamp: new Date(1100).toISOString(),
+           message: {
+             id: 'msg_n1',
+             model: 'claude-sonnet-4-5-20250929',
+@@ -303,6 +303,8 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+ 
+     const recorder = new DelegateRecorder(recDir);
+     // 源会话里的 codex 委派（有 jobs.json + ids 映射；同 id 两条事件后到覆盖）
++    fs.appendFileSync(path.join(subDir, 'agent-n1.jsonl'), JSON.stringify({ type: 'assistant', timestamp: new Date(3000).toISOString(),
++      message: { id: 'msg_n1', usage: { input_tokens: 9000, output_tokens: 900 } } }) + '\n');
+     const convCodex = 'dlg_aaaaaaaaaaaaaaaaaaaaaaaa';
+     await recorder.saveId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 }, SRC_SID);
+     await recorder.saveJobs(SRC_SID, {
+@@ -310,9 +312,14 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+       pendingNotifications: [],
+     });
+     recorder.write(SRC_SID, [
+-      cosyeeUsageEvent('toolu_dlg_codex', { id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 10, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c1'] }, 272000),
++      cosyeeUsageEvent('toolu_dlg_codex', { at: 1000, id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 10, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c1'] }, 272000),
+       // 同 id 重发：更新 output 与 tools
+-      cosyeeUsageEvent('toolu_dlg_codex', { id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 80, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c2'] }, 272000),
++      cosyeeUsageEvent('toolu_dlg_codex', { at: 2000, id: 'codex:t1:turn1:1', turn: 0, input: 500, create: 0, read: 500, rate: 50, output: 80, model: 'gpt-5.4', tools: ['agy_toolu_dlg_codex_c2'] }, 272000),
++    ]);
++
++    for (const tid of ['toolu_dlg_codex', 'new_delegate']) recorder.write(SRC_SID, [
++      cosyeeUsageEvent(tid, { id: 'codex:t1:turn1:1', at: 3000, turn: 0, input: 8000, output: 800, create: 0, read: 0, rate: 0 }),
++      cosyeeUsageEvent(tid, { id: 'late', at: 3001, turn: 0, input: 7000, create: 0, read: 0, rate: 0 }),
+     ]);
+ 
+     // 分支会话里的 agy 委派（没有 jobs.json：agentId 回退 toolUseId，source 从 point.id 前缀推算）
+@@ -325,14 +332,16 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+     const sessions = testSessions(new DotState(stores.track(new StateStore(path.join(tmp, 'state.json')))), {
+       isDeleted: () => false,
+       pinKind: () => null,
+-      forkSrcOf: (sid) => (sid === FORK_SID ? SRC_SID : null),
++      forkOf: (sid) => sid === FORK_SID ? { src: SRC_SID, at: 3000, until: 2000 } : undefined,
+       delegateEntries: (sid, tid) => recorder.read(sid, tid),
+-      delegateUsages: (sid) => recorder.listUsage(sid),
++      delegateUsages: (sid, until) => recorder.listUsage(sid, until),
+     });
+ 
+     onTestFinished(() => sessions.transcripts.titles.close());
+     const items = await sessions.subagentCosts(FORK_SID, cwd, BUILTIN_PRICES);
+     expect(items).toHaveLength(3);
++    expect((await sessions.usage(FORK_SID, cwd)).subs.total.input).toBe(3500);
++    expect(JSON.stringify(items)).not.toContain(convCodex);
+ 
+     // 1. 原生子代理（从源会话继承）：source='native'，points 合并了 tu_1 / tu_2，output 取 150
+     const nat = items.find((i) => i.agentId === 'n1')!;
+@@ -353,7 +362,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
+     // 2. 源会话里的 codex 委派：去重后 1 条请求，source='codex'，agentType='code-reviewer'
+     const cdx = items.find((i) => i.toolUseId === 'toolu_dlg_codex')!;
+     expect(cdx).toMatchObject({
+-      agentId: convCodex,
++      agentId: 'toolu_dlg_codex',
+       toolUseId: 'toolu_dlg_codex',
+       agentType: 'code-reviewer',
+       source: 'codex',
+diff --git a/server/src/engine/host/application.test.ts b/server/src/engine/host/application.test.ts
+index bcf3e52..fa78844 100644
+--- a/server/src/engine/host/application.test.ts
++++ b/server/src/engine/host/application.test.ts
+@@ -141,7 +141,7 @@ it('分叉与遗忘会话精确通知目录和集合', async () => {
+   try {
+     const publish = vi.fn();
+     manager.addClient({ send: publish });
+-    manager['finishFork'](id, child, dir); manager.changes.flush();
++    manager['finishFork'](id, child, dir, 1234); manager.changes.flush();
+     expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({ dirs: [dir], scopes: ['pins'] });
+     manager.forgetSession(child); manager.changes.flush();
+     expect(publish.mock.calls.at(-1)?.[0]).toMatchObject({ dirs: [dir], scopes: ['pins', 'deleted'] });
+diff --git a/server/src/engine/runtime/operations.ts b/server/src/engine/runtime/operations.ts
+index 0d9bd3b..fe6e161 100644
+--- a/server/src/engine/runtime/operations.ts
++++ b/server/src/engine/runtime/operations.ts
+@@ -256,7 +256,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
+ }
+ 
+ /** 子会话已登记，展示历史和绑定还没建完 */
+-export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string }
++export interface ForkIntent { from: string; messageId?: string; cwd: string; nativeId: string; until?: number }
+ 
+ interface RewindIntent { messageId: string; discard: string[]; anchor?: string; dropTurns: number }
+ 
+@@ -377,7 +377,7 @@ export async function invoke(s: Session, cap: string, op: string, payload: unkno
+           s.store.branch(s.sessionId, row, fork.sessionId);
+           if (p.track) {
+             s.store.intent(fork.sessionId, 'fork', 'created',
+-              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id } satisfies ForkIntent);
++              { from: s.sessionId, messageId: p.messageId, cwd: r.cwd, nativeId: native.id, until: Date.now() } satisfies ForkIntent);
+           }
+           return { sessionId: fork.sessionId };
+         });
+diff --git a/server/src/forkAccount.test.ts b/server/src/forkAccount.test.ts
+index a4b1a44..31b2d9a 100644
+--- a/server/src/forkAccount.test.ts
++++ b/server/src/forkAccount.test.ts
+@@ -20,7 +20,7 @@ function make(boundSrc: string | null, active: string | null = 'active') {
+     boundAccount: (id: string) => sessionStore.boundClaudeAccount(id),
+     prepare: vi.fn(),
+   };
+-  const sessions = { fork: vi.fn(async () => ({ sessionId: 'branch' })) };
++  const sessions = { fork: vi.fn(async () => ({ sessionId: 'branch', until: 1234 })) };
+   const m = new Manager({ sessionStore, dual: testDual(), transcriptWrites: sessions, accounts, deferRecover: true } as never);
+   return { m, accounts, sessions, sessionStore, bindSpy };
+ }
+@@ -30,6 +30,7 @@ describe('Manager.fork 账号继承', () => {
+     const { m, accounts, sessions, sessionStore, bindSpy } = make(null, null);
+     const result = await m.fork('src', 'F:\\ws', 'target');
+     expect(result).toEqual({ sessionId: 'branch' });
++    expect(sessionStore.forkOf('branch')).toMatchObject({ src: 'src', until: 1234 });
+     expect(sessions.fork).toHaveBeenCalledWith('src', expect.any(String), 'target');
+     expect(accounts.resolveForFork).toHaveBeenCalledWith('src');
+     expect(accounts.resolve).not.toHaveBeenCalled();
+diff --git a/server/src/session/transcripts.test.ts b/server/src/session/transcripts.test.ts
+index 36630ee..383a593 100644
+--- a/server/src/session/transcripts.test.ts
++++ b/server/src/session/transcripts.test.ts
+@@ -427,7 +427,7 @@ describe('fork', () => {
+     { type: 'last-prompt', sessionId: SRC },
+     { type: 'attachment', uuid: 'att-2', parentUuid: 'asst-1', sessionId: SRC },
+     { type: 'atis-latch', sessionId: SRC },
+-    { type: 'user', uuid: U2, parentUuid: 'att-2', sessionId: SRC, cwd: CWD, message: { role: 'user', content: '第二问' } },
++    { type: 'user', uuid: U2, timestamp: new Date(2000).toISOString(), parentUuid: 'att-2', sessionId: SRC, cwd: CWD, message: { role: 'user', content: '第二问' } },
+     { type: 'assistant', uuid: 'asst-2', parentUuid: U2, sessionId: SRC, message: { role: 'assistant', content: [] } },
+     { type: 'user', uuid: U3, parentUuid: 'asst-2', sessionId: SRC, cwd: CWD, message: { role: 'user', content: '第三问' } },
+     { type: 'assistant', uuid: 'asst-3', parentUuid: U3, sessionId: SRC, message: { role: 'assistant', content: [] } },
+@@ -444,7 +444,8 @@ describe('fork', () => {
+     fs.readFileSync(path.join(dir, `${id}.jsonl`), 'utf8').trim().split(NL).map((l) => JSON.parse(l));
+ 
+   it('保留目标消息之前的内容，丢掉只服务于它的附属行；sessionId 换成新 id', async () => {
+-    const { sessionId } = await sessions.transcripts.fork(SRC, CWD, U2);
++    const { sessionId, until } = await sessions.transcripts.fork(SRC, CWD, U2);
++    expect(until).toBe(1999);
+     const out = read(sessionId);
+     // 最后一条对话消息（asst-1）之后的附属行（last-prompt / att-2 / atis-latch）只服务于目标消息，一并丢掉；
+     // 末尾两行标题是分支自己追加的
+diff --git a/server/src/session/transcripts.ts b/server/src/session/transcripts.ts
+index 81d1001..a3cf05d 100644
+--- a/server/src/session/transcripts.ts
++++ b/server/src/session/transcripts.ts
+@@ -1581,7 +1581,16 @@ export class Transcripts {
+    * 返回新会话 id；新会话还会追加一个「分支 · 原标题」的标题，便于在侧栏区分。
+    * resume：接着完成上次断电中断的同一个分支，已复制完就直接返回。
+    */
+-  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false): Promise<{ sessionId: string }> {
++  async fork(id: string, cwd: string, targetId?: string, branchId?: string, resume = false, started?: number): Promise<{ sessionId: string; until?: number }> {
++    let until = started ?? (resume ? 0 : Date.now());
++    const cutoff = (line: string) => {
++      if (!targetId || !line.includes(targetId)) return;
++      const e = parseLine(line);
++      if (e && ((e.type === 'user' && e.uuid === targetId) ||
++          (e.type === 'attachment' && e.attachment?.type === 'queued_command' && e.attachment.source_uuid === targetId))) {
++        return Math.min(until, Math.max(0, (parseTimestamp(e.timestamp) ?? 0) - 1));
++      }
++    };
+     if (targetId !== undefined && !isSessionUuid(targetId)) throw new HttpError(400, '消息 id 不合法');
+     const loc = await this.locate(id, cwd);
+     if (!loc) throw new HttpError(404, '会话不存在');
+@@ -1594,7 +1603,17 @@ export class Transcripts {
+     if (branchId && resume) {
+       // 临时文件最后才删：它还在说明上次没复制完，正式文件也可能只写了一半。
+       if (!fs.existsSync(tmpFile)) {
+-        if (fs.existsSync(outFile)) return { sessionId: newId };
++        if (fs.existsSync(outFile)) {
++          if (!targetId || !until) return { sessionId: newId, until };
++          const source = fs.createReadStream(loc.file, { encoding: 'utf8' });
++          try {
++            for await (const line of readline.createInterface({ input: source, crlfDelay: Infinity })) {
++              const at = cutoff(line);
++              if (at !== undefined) return { sessionId: newId, until: at };
++            }
++            return { sessionId: newId, until: 0 };
++          } finally { source.destroy(); }
++        }
+       } else {
+         for (const file of [outFile, tmpFile]) {
+           if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) fs.unlinkSync(file);
+@@ -1645,17 +1664,11 @@ export class Transcripts {
+       const rl = readline.createInterface({ input: source, crlfDelay: Infinity });
+       for await (const line of rl) {
+         if (!line) continue;
+-        if (targetId !== undefined && line.includes(targetId)) {
+-          const e = parseLine(line);
+-          // 普通消息是 uuid 相同的 user 条目；插话（steering）在记录里没有 user 条目，只有 source_uuid 相同的 queued_command 附件
+-          if (e && e.type === 'user' && e.uuid === targetId) {
+-            found = true;
+-            break;
+-          }
+-          if (e && e.type === 'attachment' && e.attachment?.type === 'queued_command' && e.attachment.source_uuid === targetId) {
+-            found = true;
+-            break;
+-          }
++        const at = cutoff(line);
++        if (at !== undefined) {
++          until = at;
++          found = true;
++          break;
+         }
+         const type = /^\{"type":"([A-Za-z0-9_-]+)"/.exec(line)?.[1] ?? parseLine(line)?.type;
+         if (type === 'user' || type === 'assistant' || type === 'system') {
+@@ -1710,7 +1723,7 @@ export class Transcripts {
+       tmp.remove();
+       if (!dest.owned()) throw new HttpError(409, '分支会话文件已变更');
+       this.titles.seed(newId, cwd, '', 'generated', forkName);
+-      return { sessionId: newId };
++      return { sessionId: newId, until };
+     } catch (err) {
+       source?.destroy();
+       await tmp.handle.close().catch(() => {});
+diff --git a/server/src/translateUsage.test.ts b/server/src/translateUsage.test.ts
+index b05a5a6..2534def 100644
+--- a/server/src/translateUsage.test.ts
++++ b/server/src/translateUsage.test.ts
+@@ -389,12 +389,15 @@ describe('sessions 汇总翻译用量', () => {
+       for (const id of [SID, FORK]) fs.writeFileSync(path.join(dir, `${id}.jsonl`), `${JSON.stringify({ type: 'user', message: { role: 'user', content: 'hi' } })}\n`);
+       await store.load();
+       const usages: Record<string, CachePoint[]> = {
+-        [SID]: [pt('t1', { input: 1000, read: 2000, output: 500 })],
++        [SID]: [pt('t1', { at: 20, input: 1000, read: 2000, output: 500 }), pt('late', { at: 30 }), pt('unknown', { at: undefined })],
+         [FORK]: [pt('t2', { input: 10, read: 0, output: 5, model: 'some-unknown-model' })],
+       };
++      const translations = new TranslationStore(tmp);
++      for (const [sid, points] of Object.entries(usages)) for (const p of points) translations.appendUsage(sid, p);
++      translations.appendUsage(SID, pt('t1', { at: 40, output: 9000 }));
+       sessions = testSessions(new DotState(store), {
+-        translateUsageOf: (id: string) => usages[id] ?? [],
+-        forkSrcOf: (id: string) => (id === FORK ? SID : null),
++        translateUsageOf: (id: string, until?: number) => translations.readUsage(id, until),
++        forkOf: (id: string) => id === FORK ? { src: SID, at: 30, until: 20 } : undefined,
+       } as never);
+ 
+       const costs = await sessions.subagentCosts(FORK, CWD, BUILTIN_PRICES);
+@@ -407,8 +410,8 @@ describe('sessions 汇总翻译用量', () => {
+       expect(u.subs.total.input).toBe(1010);
+       expect(u.subs.total.output).toBe(505);
+ 
+-      usages[SID] = [];
+-      usages[FORK] = [];
++      translations.delete(SID);
++      translations.delete(FORK);
+       expect((await sessions.subagentCosts(SID, CWD, BUILTIN_PRICES)).some((c) => c.source === 'translate')).toBe(false);
+     } finally {
+       sessions?.transcripts.titles.close();

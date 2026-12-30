@@ -1,0 +1,10 @@
+#19 Batch A v9 — Hub full replacement. Do not stack over v1–v8.
+Hub 80bfb4c068032b61216842b8ba8eed2979897beb: use exactly ONE prerequisite on a clean copy (SHA-256):
+58ff9aa2a259c092a6396eb11f75f0ffad45ce378f60f72f5add165f780716d5  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v7/step1-from-hub.patch
+1f7b5614692b6190afe5ca8e9c5e43d30aa5740e0cbb09243edb807218626baf  F:/cosyee-arch-work/tools/cross-merge/step1-b6-into-hub-v6/step1-from-hub.patch
+For Step-1 only, exclude server/src/notes/prompts.ts from both git apply commands and use fs.copyFileSync from F:/cosyee-arch-wt/cosyee-b6-entry/server/src/notes/prompts.ts to the corresponding copy path for compilation.
+Then apply these local patches in order:
+4d100ba4af54b07576d6535aa438b69b73df45707b8a1c92d0b61c7d30e3e355  01-a1-evidence-contract.patch
+a7518c31276afa206332988eafea9dc35691be18b31354354ef5a90caab07b49  02-a2-account-authority.patch
+For each local patch: git apply --verbose --check --whitespace=error <patch>, then git apply --verbose --whitespace=error <patch>. No offsets or fuzz.
+Both variants: 10 files, 1955 server roots including engine-host, strict/noEmit zero diagnostics. See ../ORDER.txt for verification.

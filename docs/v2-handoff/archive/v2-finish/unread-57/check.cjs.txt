@@ -1,0 +1,76 @@
+// Node 24. Offline, single JS process; only git commands run separately.
+const fs = require('node:fs'), path = require('node:path'), assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { pathToFileURL, fileURLToPath } = require('node:url');
+const { registerHooks } = require('node:module');
+const base = '0774226169f0b9c13f6025151cd8f7730b3a9d88';
+const src = 'F:/cosyee-arch-wt/cosyee-b14-v2';
+const patch = fs.readFileSync(path.join(__dirname, '01-batch-unread-dedupe-b14.patch'));
+const root = fs.mkdtempSync('F:/cosyee-arch-tmp/cosyee-unread57-fix-');
+const at = p => path.resolve(root, p);
+const links = [];
+const git = (argv, input) => execFileSync('git', ['-C', root, ...argv], { input, encoding:'utf8' }).trim();
+const ts = require(src + '/node_modules/typescript');
+function types() {
+  const config = at('server/tsconfig.json');
+  const read = ts.readConfigFile(config, ts.sys.readFile);
+  if (read.error) throw Error(read.error.messageText);
+  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(config), {strict:true,noEmit:true}, config);
+  const program = ts.createProgram(parsed.fileNames, parsed.options);
+  const errors = [...parsed.errors, ...ts.getPreEmitDiagnostics(program)];
+  if (errors.length) throw Error(ts.formatDiagnostics(errors.slice(0,15), {getCurrentDirectory:()=>root,getCanonicalFileName:x=>x,getNewLine:()=> '\n'}));
+  console.log('server/tsconfig.json strict noEmit: 0 diagnostics');
+}
+async function run() {
+  console.log('SHA256',require('node:crypto').createHash('sha256').update(patch).digest('hex'));
+  execFileSync('git',['clone','-q','--local','--no-checkout',src,root]);
+  git(['-c','core.autocrlf=false','checkout','-q','--detach',base]);
+  assert.equal(git(['rev-parse','HEAD']),base); assert.equal(git(['status','--porcelain']),'');
+  git(['apply','--check','--whitespace=error','-'],patch);
+  git(['apply','--whitespace=error','-'],patch); git(['diff','--check']);
+  console.log('clean',base,'apply --check --whitespace=error - / diff --check: 0');
+  for (const p of ['node_modules','server/node_modules','shared/node_modules']) {
+    fs.symlinkSync(path.resolve(src,p),at(p),'junction'); links.push(at(p));
+  }
+  process.chdir(root); process.env.COSYEE_HOME = at('runtime'); fs.mkdirSync(process.env.COSYEE_HOME);
+  process.env.NODE_ENV='test';
+  types();
+  const cases = [], after = [];
+  function it() {}
+  it.each = rows => (name, fn) => { if (name.startsWith('中断续接头')) for (const value of rows) cases.push([name.replace(/%[is]/,value),()=>fn(value)]); };
+  function expect(v, neg=false) {
+    return { get not(){return expect(v,!neg)}, toContain:s=>assert.equal(v.includes(s),!neg,`${v} / ${s}`),
+      toBe:x=>assert.equal(v,x), toEqual:x=>assert.deepEqual(v,x), toBeUndefined:()=>assert.equal(v,undefined),
+      toBeTruthy:()=>assert.ok(v), toHaveLength:n=>assert.equal(v.length,n), toMatchObject:x=>assert.partialDeepStrictEqual(v,x) };
+  }
+  expect.poll = (fn,opt) => ({async toBe(x){ const deadline=Date.now()+(opt?.timeout??4000); while(fn()!==x){ if(Date.now()>deadline)assert.equal(fn(),x); await new Promise(r=>setTimeout(r,10)); } }});
+  globalThis.__u57={it, expect, afterEach:fn=>after.push(fn),vi:{fn:f=>f}};
+  const url = p => ({url:pathToFileURL(p).href,shortCircuit:true});
+  const hooks = registerHooks({ resolve(s,c,next){
+    if(s==='vitest')return {url:'data:text/javascript,export const {it,expect,vi,afterEach}=globalThis.__u57',shortCircuit:true};
+    if(s==='@cosyee/shared')return url(at('shared/src/index.ts'));
+    if(s.startsWith('.') && s.endsWith('.js') && c.parentURL?.endsWith('.ts')){
+      const p=fileURLToPath(new URL(s.slice(0,-3)+'.ts',c.parentURL)); if(fs.existsSync(p))return url(p);
+    }
+    return next(s,c);
+  }, load(u,c,next){
+    if(u.endsWith('.ts') && u.startsWith('file:')){
+      const p=fileURLToPath(u);
+      return {format:'module',shortCircuit:true,source:ts.transpileModule(fs.readFileSync(p,'utf8'),{fileName:p,compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText};
+    }
+    return next(u,c);
+  }});
+  try {
+    await import(pathToFileURL(at('server/src/engine/host/mainCompaction.test.ts')).href);
+    assert.equal(cases.length,9); assert.equal(after.length,1);
+    for(const [name,fn] of cases){try{await fn();console.log('PASS',name)}finally{await after[0]()}}
+  } finally {hooks.deregister()}
+}
+function checkLinks(dir){for(const e of fs.readdirSync(dir,{withFileTypes:true})){
+  const p=path.join(dir,e.name); assert(!fs.lstatSync(p).isSymbolicLink(),p); if(e.isDirectory())checkLinks(p);
+}}
+run().finally(()=>{
+  process.chdir(__dirname);
+  for(const p of links.reverse()){assert(fs.lstatSync(p).isSymbolicLink());fs.unlinkSync(p)}
+  checkLinks(root); console.log('junctions remaining: 0'); fs.rmSync(root,{recursive:true,maxRetries:5});
+}).catch(e=>{console.error(e);process.exitCode=1});

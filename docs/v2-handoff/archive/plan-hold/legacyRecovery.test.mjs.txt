@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { classify } from './legacyRecovery.ts';
+
+const turn = { sessionId: 's', turnId: 't' };
+const record = { sessionId: 's', recoveryId: 'r' };
+const plan = { sessionId: 's', status: 'pending', promptId: 'p', toolUseId: 'u' };
+const ordinary = { ...turn, kind: 'request', request: 'ordinary', promptId: 'q' };
+const tool = { ...turn, kind: 'tool', toolUseId: 'u' };
+const empty = { turnFrames: () => [] };
+
+test('只认本轮 assistant 工具块，优先于普通请求', () => {
+  const message = { content: [{ type: 'tool_use', name: 'ExitPlanMode', id: 'x' }] };
+  const turnFrames = (s, t) => {
+    assert.deepEqual([s, t], ['s', 't']);
+    return [{ type: 'assistant', message }];
+  };
+  assert.equal(classify(turn, { proof: ordinary, turnFrames }), 'plan-hold');
+  assert.equal(classify(turn, { proof: ordinary, turnFrames: () => [{ type: 'user', message }] }), 'allow');
+});
+
+test('未结计划须匹配请求或精确调用，历史及跨轮证据不算', () => {
+  assert.equal(classify(turn, { ...empty, plan, proof: tool }), 'plan-hold');
+  assert.equal(classify(turn, { ...empty, plan, proof: { ...ordinary, request: 'plan', promptId: 'p' } }), 'plan-hold');
+  for (const other of [{ status: 'approved' }, { toolUseId: 'uu' }, { sessionId: 'other' }]) {
+    assert.equal(classify(turn, { ...empty, plan: { ...plan, ...other }, proof: tool }), 'review');
+  }
+  assert.equal(classify(turn, { ...empty, plan, proof: { ...tool, turnId: 'other' } }), 'review');
+  assert.equal(classify(turn, { ...empty, plan, proof: ordinary }), 'allow');
+  assert.equal(classify(turn, { ...empty, plan }), 'review');
+});
+
+test('无回合只看具体恢复记录，未知独立待核', () => {
+  const evidence = { plan, turnFrames: () => assert.fail('不得借用其他回合') };
+  const proof = { ...record, kind: 'request', request: 'ordinary', promptId: 'q' };
+  assert.equal(classify(record, evidence), 'review');
+  assert.equal(classify(record, { ...evidence, proof }), 'allow');
+  assert.equal(classify({ ...record, recoveryId: 'next' }, { ...evidence, proof }), 'review');
+  assert.equal(classify(record, { ...evidence, proof: { ...record, kind: 'tool', toolUseId: 'u' } }), 'plan-hold');
+});
