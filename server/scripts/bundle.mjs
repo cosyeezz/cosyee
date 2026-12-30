@@ -30,7 +30,10 @@ if (!fs.existsSync(path.join(webDist, 'index.html'))) {
 // 客户端用独立暂存目录打本机包；默认打通用包，发版显式覆盖本机选项。
 const localOnly = process.env.COSYEE_BUNDLE_UNIVERSAL !== '1' && (!!outOverride || process.env.COSYEE_BUNDLE_LOCAL === '1');
 const includeWindows = process.platform === 'win32' || !localOnly;
-if (includeWindows && !fs.existsSync(securePipe)) {
+const pipeCompat = includeWindows && !fs.existsSync(securePipe) && localOnly &&
+  !process.env.CI && process.platform === 'win32' && process.arch === 'x64';
+if (pipeCompat) console.warn('本机缺少 secure-pipe.node，使用 Koffi 私有管道兼容模式');
+if (includeWindows && !pipeCompat && !fs.existsSync(securePipe)) {
   console.error('缺少 secure-pipe.node：先在 Windows 上运行 node server/scripts/build-acp-pipe.mjs');
   process.exit(1);
 }
@@ -58,13 +61,15 @@ await build({
   external: ['bufferutil', 'utf-8-validate'],
   // ESM bundle 里的 CJS 依赖（ws）需要 require
   banner: { js: "import { createRequire as __cosyeeCreateRequire } from 'node:module';\nconst require = __cosyeeCreateRequire(import.meta.url);" },
-  define: { __COSYEE_VERSION__: JSON.stringify(version) },
+  define: { __COSYEE_VERSION__: JSON.stringify(version), __LOCAL_PIPE_COMPAT__: String(pipeCompat) },
   logLevel: 'info',
 });
 if (includeWindows) {
   const { packageWindowsNative } = await tsImport('./windowsNative.ts', import.meta.url);
   await packageWindowsNative(out);
-  fs.copyFileSync(securePipe, path.join(out, 'secure-pipe.node'));
+  const dest = path.join(out, 'secure-pipe.node');
+  if (pipeCompat) fs.rmSync(dest, { force: true });
+  else fs.copyFileSync(securePipe, dest);
 }
 await buildHost(path.join(out, 'engine-host'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));

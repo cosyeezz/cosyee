@@ -10,7 +10,8 @@ import type { Session } from './session.js';
 const identity = { COSYEE_SESSION_ID: 'parent', COSYEE_TASK_ID: 'dlg_1', COSYEE_BROWSER_CALLER: 'dlg_1' };
 
 const acpFamilies = ['codebuddy', 'dsh', 'kirocli'] as const;
-const hasSecurePipe = process.platform !== 'win32'
+// Windows x64 source tests exercise the compatibility path when the addon is absent.
+const hasSecurePipe = process.platform !== 'win32' || process.arch === 'x64'
   || existsSync(fileURLToPath(new URL('./secure-pipe.node', import.meta.url)));
 
 async function setup(type: Family, wrap?: (p: DriverProcess) => DriverProcess) {
@@ -83,6 +84,6 @@ it.runIf(hasSecurePipe)('pi 委派保留本会话编号供宿主核对，另带�
 it.each(acpFamilies)('%s 启动后上报独占进程号，崩溃后仍保留原 PID', assertReportsAndKeepsPid);
 it.each(acpFamilies)('%s 进程号无效或未挂载 rpc 时返回 null', assertNullWhenInvalid);
 
-// PiSession 继承自 acp/session.ts 的 Session（未覆写 processInfo），启动时强依赖 secure-pipe.node 私有管道。
+// PiSession 启动时需要私有管道，兼容模式也必须运行这些断言。
 it.runIf(hasSecurePipe)('pi 启动后上报独占进程号，崩溃后仍保留原 PID', () => assertReportsAndKeepsPid('pi'));
 it.runIf(hasSecurePipe)('pi 进程号无效或未挂载 rpc 时返回 null', () => assertNullWhenInvalid('pi'));

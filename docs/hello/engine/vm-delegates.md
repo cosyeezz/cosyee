@@ -16,7 +16,7 @@ paths:
 
 - 客户端「源码 → 启动」：服务未运行且缺仓库、目标分支不符或当前提交无匹配构建时，先下载或切分支并快进，再装依赖、暂存打包、切换提交并启动。更新与检查用各自的临时 Git 引用锁定完整提交，不读共享 FETCH_HEAD；本地有未提交改动、领先或分叉时拒绝更新，不强制覆盖。构建前后及交接时核对目标分支和提交，复用时检查记录、入口修改时间及 SHA-256；已匹配时不自动拉最新。面板按目录、仓库、分支及请求代次隔离检查结果。无 Git 和版本标记的手工目录仅编译到 `cosyee-server.next`，不覆盖当前产物，不停服、不重启。`/install` 与 `/build-staged` 编译成功不代表可启动；`/restart-staged` 在停服和切换前必须核实构建分支、完整提交、入口摘要及 Git 或归档版本证据，未换分支也不能用空记录启动。单独点编译不改变原先停止状态。
 
-- 独立服务打包默认生成通用包。客户端源码编译传非空 `COSYEE_BUNDLE_OUT`，也可显式设 `COSYEE_BUNDLE_LOCAL=1`：仅非 Windows 本机包跳过 secure-pipe.node 和 Windows koffi，仍构建 engine-host、入口与静态资源。Windows 缺管道组件先运行 `node server/scripts/build-acp-pipe.mjs`。server-dist 直接执行 `npm run pack:server`，依赖默认通用模式，不显式设置 `COSYEE_BUNDLE_UNIVERSAL`。需要覆盖本机选项时可设 `COSYEE_BUNDLE_UNIVERSAL=1`；通用包在任何平台都必须带齐 Windows 组件。
+- 独立服务打包默认生成通用包。客户端源码编译传非空 `COSYEE_BUNDLE_OUT`，也可显式设 `COSYEE_BUNDLE_LOCAL=1`：仅非 Windows 本机包跳过 secure-pipe.node 和 Windows koffi，仍构建 engine-host、入口与静态资源。Windows x64 非 CI 本机包缺管道组件时使用 Koffi 兼容路径（VM 宿主不引入此实现）；需恢复原生组件时运行 `node server/scripts/build-acp-pipe.mjs`。server-dist 直接执行 `npm run pack:server`，依赖默认通用模式，不显式设置 `COSYEE_BUNDLE_UNIVERSAL`。需要覆盖本机选项时可设 `COSYEE_BUNDLE_UNIVERSAL=1`；通用包在任何平台都必须带齐 Windows 组件。
 
 - 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 分别挂载 auth 和 `.codebuddy`，`assemble.directory` 复核 `site.isolatedRoot` 后以隔离账号根定位原生记录，不拿子挂载当 HOME。
 - `virtualPlacement.accountVmIO` 为 Pi 模型、DeepSeek 余额和 CodeBuddy 签到装配 `placement.vmFetch`，为 CodeBuddy 探测装配 `vmProbe`，与 Codex 共用运行状态。`backgroundGate` 取得账号和后台占用，`backgroundClient` 复核客体位置和出口；缺少客体网络或位置变化即拒绝，不回落本机。建沙箱传 `startVm: false`，占用保持到响应体读完、取消或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。

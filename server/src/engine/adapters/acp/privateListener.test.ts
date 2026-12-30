@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { Server } from 'node:net';
+import { connect, Server } from 'node:net';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -72,7 +73,25 @@ windows('ToolBridge 只用私有管道，名字被占时拒绝监听', async () 
   expect(tools.released).toBe(true);
 });
 
-windows('缺少原生组件时 ToolBridge 监听失败，不退回默认管道', async () => {
+windows('私有管道支持连续连接和双向通信，关闭后可重新绑定', async () => {
+  const name = '\\\\.\\pipe\\cosyee-' + randomUUID();
+  const listener = new PrivateListener(socket => socket.once('data', data => socket.end(data)));
+  try {
+    await listener.listen(name);
+    for (const text of ['one', 'two']) {
+      const client = connect(name);
+      try {
+        client.write(text);
+        const [response] = await once(client, 'data');
+        expect(response.toString()).toBe(text);
+      } finally { client.destroy(); }
+    }
+    listener.close();
+    await listener.listen(name);
+  } finally { listener.close(); }
+});
+
+windows('私有监听失败时 ToolBridge 不退回默认管道', async () => {
   const tools = bridge();
   const missing = vi.spyOn(PrivateListener.prototype, 'listen').mockRejectedValue(new Error('Cannot find module'));
   const old = vi.spyOn(Server.prototype, 'listen');

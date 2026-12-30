@@ -1,6 +1,9 @@
-import { closeSync } from 'node:fs';
+import { closeSync, lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createServer, Socket, type Server } from 'node:net';
+import { localPipe } from './localPipe.js';
+
+declare const __LOCAL_PIPE_COMPAT__: boolean;
 
 interface WindowsPipe {
   (name: string, first: boolean, accept: (fd: number) => void): () => void;
@@ -8,7 +11,10 @@ interface WindowsPipe {
 }
 
 function binding(): WindowsPipe {
-  // No default-DACL fallback, PATH search, or user-configurable binary location.
+  const local = typeof __LOCAL_PIPE_COMPAT__ === 'boolean' ? __LOCAL_PIPE_COMPAT__
+    : import.meta.url.endsWith('/server/src/engine/adapters/acp/privateListener.ts');
+  if (local && !lstatSync(new URL('./secure-pipe.node', import.meta.url), { throwIfNoEntry: false })) return localPipe;
+  // Never mask a broken addon or a failed access check.
   return createRequire(import.meta.url)('./secure-pipe.node');
 }
 

@@ -213,6 +213,13 @@ export async function bundleHost(out: string, transport: string, drivers: Record
       })();
   const result = await build({
     absWorkingDir: repoRoot, stdin: { contents: entry, resolveDir: here },
+    // The VM host must never load the local Windows runtime or its Koffi binding.
+    define: { __LOCAL_PIPE_COMPAT__: 'false' },
+    plugins: [{ name: 'exclude-local-windows-pipe', setup(builder) {
+      builder.onLoad({ filter: /[\\/]adapters[\\/]acp[\\/]localPipe\.ts$/ }, () => ({
+        contents: 'export function localPipe() { throw Error("Local pipe unavailable in VM host"); }',
+      }));
+    } }],
     bundle: true, platform: 'node', format: 'esm', target: 'node24', write: false,
     metafile: true, logLevel: 'silent', external,
     banner,
