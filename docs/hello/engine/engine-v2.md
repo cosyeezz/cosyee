@@ -45,6 +45,8 @@ paths:
   - server/src/vm/assets.ts
   - server/src/vm/image.ts
   - server/src/vm/vm.ts
+  - server/src/vm/macRuntime.ts
+  - server/src/vm/sandbox.ts
   - docs/engine-v2/contract-notes.md
 ---
 
@@ -84,6 +86,12 @@ paths:
 - 已消费插话（候选待验）：保存失败仍出队并显示一次，提示「插话已发送，但保存失败，稍后将补存。」`unsavedSteers` 仅存于内存，回合结束、下次启动和关闭时尝试补存。若持续失败，会话重建后未确认的输入仍可能重复投递。
 - 退出补存（`runtime/session.ts`）：普通退出先隔离旧驱动、归还占用，再分阶段保存和发布。已 `stale` 的待答保留原引用，不重复发布。拒写时 `pendingExit` 在本实例保留原错误、`hostClosing` 和保存进度，不提前发 `closed`，仅显式启动或关闭时重试，不跨重建。`live.close()` 拒绝本身不代表已退出。
 - 一致性测试夹具在 afterEach 释放；动态 `ctx.skip()` 跳过 afterEach 时由 afterAll 兜底，`skip-cleanup.test.ts` 验证临时目录清理。
+
+## Mac 沙箱授权与换代（底层接口，未启用生产入口）
+
+- 每个工作盘只建一个 `createMacRuntime`。先 `await runtime.acquire(plan, signal)`，再打开沙箱；`createSandboxHost` 的 `macMounts` 返回当前启动计划，`macGeneration`、`holdMacGeneration`、`onMacCleanupUncertain` 直接传同一 runtime 的同名函数。代际是每次启动新建的字符串，不是磁盘 ID 或授权 revision。缺失同步持有接口时 Mac 沙箱拒绝打开。
+- 首次打开在 `vmUse.acquire` 之前同步持有本代，缓存命中不重复持有。外层租约 release 不能代替清理；先 `await sandbox.drainMacMounts(next)`，其余未撤销句柄也需关闭，再释放租约、显式 stop 和重建。未结算时 stop 报 CONFLICT，不要另建协调器绕过。
+- 清理等待进程停止、动态挂载队列和所有宿主授权关闭。撤销或关闭起 30 秒超时、宿主 isolate 抛错或授权回收失败时，先同步封锁本代再报告 cleanupUncertain。通知不承担持有职责。迟到成功、重复排空或 VM 退出都不能解锁；须独立确认宿主授权已回收和旧 VM 已退出，再重建协调器和沙箱。回归见 `macSandbox.test.ts`、`macRuntime.test.ts`。
 
 ## 虚拟机里的 Claude
 

@@ -14,9 +14,11 @@ import { createVmHost } from '../../vm/vm.js';
 import { EngineFault, fault, type AccountGate, type EgressBindings, type GuestInstall, type RouteResolver, type VmHost } from '../contract.js';
 
 /** 发行版名整机唯一；同机再开一份服务时用 COSYEE_ENGINE_VM_NAME 换名，合法性由 createVmHost 把关。 */
-export function placementVm(home: string) {
+export function placementVm(home: string, guestArch: GuestArch = 'x64') {
   const name = process.env.COSYEE_ENGINE_VM_NAME || 'cosyee-engine-v2';
-  return createVmHost({ name, disk: path.join(home, name) });
+  // checkCli 可退回磁盘上同名旧 CLI，不能只隔离当前版本的安装键。
+  const disk = path.join(home, guestArch === 'arm64' ? `${name}.arm64` : name);
+  return createVmHost({ name, disk });
 }
 
 /** 将 RouteResolver 投影为 EgressBindings，供 hostGate、canRun 等只读绑定接口复用同一真相。 */
@@ -109,13 +111,43 @@ export const KIRO_GUEST_INSTALL: GuestInstall = {
   preunpack: 'kiro-runtime',
 };
 
+export type GuestArch = 'x64' | 'arm64';
+
+const armArchives = {
+  claudeGuest: {
+    ...CLAUDE_GUEST_INSTALL,
+    url: 'https://registry.npmjs.org/@anthropic-ai/claude-code-linux-arm64/-/claude-code-linux-arm64-2.1.357.tgz',
+    sha512: '9e593a75d6349dadc6937bbbd1ec8bbff9093de01467e789a86498dfbeda94bdb3bd9fb7c896c2ae21e19901a0043f50b220202e3ac0a98b9f13c0e2fbed78a6',
+  },
+  agyGuest: {
+    ...AGY_GUEST_INSTALL,
+    url: 'https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.4-4620199824064512/linux-arm/cli_linux_arm64.tar.gz',
+    sha512: '4ccca64dd7eb8aafcc0513350f4d7f3b46c71c2a71751eca329a0c492b4c59fe627d9e741786dcba0fb02c70143747392eb1380573ce0629690868afee409265',
+  },
+  kiroGuest: {
+    ...KIRO_GUEST_INSTALL,
+    url: 'https://prod.download.cli.kiro.dev/stable/3.14.0/kirocli-aarch64-linux.tar.gz',
+    sha256: '91f0f9c65e30308d8b59a509ddcecda9f0c3c71cfa93750bff03468b53f4d02b',
+  },
+} satisfies Record<string, GuestInstall>;
+
+export function guestInstalls(guestArch: GuestArch, versions: { codex: string; pi: string }) {
+  if (guestArch !== 'x64' && guestArch !== 'arm64') throw fault('UNSUPPORTED', '不支持的虚拟机客体架构');
+  // cliRoot 对完整描述取摘要。保留旧 x64 键；npm 仍由客体自行选原生可选依赖。
+  const cache = guestArch === 'arm64' ? { guestArch } : {};
+  const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex, ...cache };
+  const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi, ...cache };
+  const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3', ...cache };
+  const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE, ...cache };
+  const archives = guestArch === 'arm64' ? armArchives : {
+    claudeGuest: CLAUDE_GUEST_INSTALL, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL,
+  };
+  return { pi, codebuddyGuest, dshGuest, codexGuest, ...archives };
+}
+
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
-  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver) {
-  const codexGuest: GuestInstall = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: versions.codex };
-  const pi: GuestInstall = { kind: 'npm', package: '@earendil-works/pi-coding-agent', bin: 'pi', version: versions.pi };
-  const codebuddyGuest: GuestInstall = { kind: 'npm', package: '@tencent-ai/codebuddy-code', bin: 'codebuddy', version: '2.191.3' };
-  const dshGuest: GuestInstall = { kind: 'npm', package: DSH_PACKAGE, bin: 'dsh', version: '0.3.0-rc.3', node: NODE_RANGE };
-  const guests = { codebuddyGuest, dshGuest, claudeGuest: CLAUDE_GUEST_INSTALL, codexGuest, agyGuest: AGY_GUEST_INSTALL, kiroGuest: KIRO_GUEST_INSTALL };
+  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver, guestArch: GuestArch = 'x64') {
+  const { pi, ...guests } = guestInstalls(guestArch, versions);
   const installs = new Map<string, GuestInstall>();
   for (const spec of [pi, ...Object.values(guests)]) {
     checkInstall(spec);

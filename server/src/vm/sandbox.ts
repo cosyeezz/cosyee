@@ -11,7 +11,8 @@ import { ensureBrowserRuntime } from './browserRuntime.ts';
 import { locateEngineHost } from './engineHost.ts';
 import { deployHost } from './install.ts';
 import { CliManager } from './cliManager.js';
-import { drvfs } from './paths.ts';
+import { drvfs, macPaths } from './paths.ts';
+import { sameMacGrants, type MacMountPlan } from './macMounts.ts';
 import { serveRead, type IsolatedProject } from './readonly.ts';
 
 export type NextBridge = (signal: AbortSignal) => Promise<Duplex>;
@@ -19,6 +20,13 @@ type Open = Parameters<SandboxHost['open']>[0];
 type BrowserOpen = Parameters<NonNullable<SandboxHost['openBrowser']>>[0];
 export interface SandboxOptions {
   vm: VmHost;
+  /** Return only the running VM's boot plan, not pending authorizations. */
+  macMounts?(): MacMountPlan;
+  /** Capture the owning VM generation before acquire; never look up a replacement on failure. */
+  macGeneration?(): string | number;
+  /** Required with macMounts. The sandbox alone settles this synchronous hold. */
+  holdMacGeneration?(generation: string | number): (outcome: 'clean' | 'uncertain') => void;
+  onMacCleanupUncertain?(generation: string | number, error: EngineFault): void | Promise<void>;
   vmUse: VmUseTracker & Partial<Pick<import('./lifecycle.js').VmLifecycle, 'policy' | 'refreshPolicy'>>;
   network: NamespaceNetwork;
   machine: string;
@@ -226,7 +234,52 @@ export function loopback(link: Link, ports: number[], skillPort?: number,
   return Object.assign(() => { off(); for (const socket of sockets.keys()) socket.destroy(); }, { grant });
 }
 
-async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, forget: () => void): Promise<SandboxHandle> {
+const stale = () => fault('CONFLICT', '共享目录授权已变化，请排空会话并重建虚拟机');
+
+function macCleanup(options: SandboxOptions, revoked: AbortSignal, generation: string | number | undefined) {
+  const notify = options.onMacCleanupUncertain;
+  if (generation === undefined || !options.holdMacGeneration) throw unavailable();
+  const settle = options.holdMacGeneration(generation);
+  if (typeof settle !== 'function') throw unavailable();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let reject!: (error: EngineFault) => void;
+  const failed = new Promise<never>((_, fail) => { reject = fail; });
+  const state = {
+    generation, failed, closing: undefined as Promise<void> | undefined, failure: undefined as EngineFault | undefined,
+    finish() {
+      state.clear();
+      settle('clean');
+    },
+    fail(cause: unknown) {
+      if (state.failure) return state.failure;
+      const error = Object.assign(fault('ENGINE_UNAVAILABLE', '沙箱回收未确认，不能重用或重建虚拟机',
+        { cause, detail: { cleanupUncertain: true } }), { cleanupUncertain: true });
+      state.failure = error;
+      state.clear();
+      // Block the owner synchronously, before observers or the asynchronous notification can run.
+      settle('uncertain');
+      reject(error);
+      if (notify) {
+        void Promise.resolve().then(() => notify(generation, error)).catch(() => {});
+      }
+      return error;
+    },
+    start() {
+      if (!timer && !state.failure) timer = setTimeout(() => state.fail(unavailable()), 30_000);
+    },
+    clear() {
+      clearTimeout(timer);
+      revoked.removeEventListener('abort', state.start);
+    },
+  };
+  revoked.addEventListener('abort', state.start, { once: true });
+  return state;
+}
+
+type MacCleanup = ReturnType<typeof macCleanup>;
+
+async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, forget: () => void,
+  current: () => MacMountPlan | undefined, revoked: AbortSignal, mac?: MacCleanup): Promise<SandboxHandle> {
   const { vm, vmUse, network } = o;
   const ports = [...new Set(spec.site.loopback ?? [])];
   // nft 按沙箱 uid 在启动时预留；实际宿主连接只在技能授权存续期间允许。
@@ -235,18 +288,24 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
   if (ports.some(p => !Number.isInteger(p) || p <= 0 || p > 65535)) throw fault('INVALID_ARGUMENT', '回环端口无效');
   const id = randomUUID();
   const start = spec.startVm !== false;
+  let closeOnReleaseError: (() => Promise<void>) | undefined;
+  let bootReleased = false;
   const bootLease = await vmUse.acquire(
     { kind: start ? 'session' : 'background', id: 'sandbox-open:' + id },
     { start },
   );
   try {
+  current();
   const { netns } = await network.ensure(spec.namespaceId, { startVm: start });
+  current();
   if (!netns || network.state(spec.namespaceId) !== 'ok') throw blocked();
   const net = netns.includes('/') ? netns : '/run/netns/' + netns;
   if (!/^\/(?:proc\/[1-9]\d*\/ns\/net|run\/netns\/[a-zA-Z0-9_.-]+)$/.test(net)
     || net.split('/').some(part => part === '.' || part === '..')) throw blocked();
   const key = await netnsIdentity(vm, net);
+  current();
   const cli = await manager.open(spec.type, net, spec.updateCli ?? start, spec.onCliUpdate);
+  current();
   const host = await deployHost(vm, o.bundle ?? locateEngineHost());
   const launch = ['unshare', '--mount', '--propagation', 'private', '--', 'python3', '-I', host + '/sandbox.py'];
   let slot = 0;
@@ -258,7 +317,12 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     releaseSlot(key, held);
   };
   try {
-    const prepared = await Promise.allSettled(spec.site.mounts.map(prepareTracked));
+    const plan = current();
+    const track = async (item: SandboxMount, account: boolean) => plan
+      ? { mount: await plan.prepare(spec.key, item, account), created: [] as string[] }
+      : prepareTracked(item);
+    const prepared = await Promise.allSettled(spec.site.mounts.map(item => track(item, true)));
+    if (mac) current();
     const rejected = prepared.find((item): item is PromiseRejectedResult => item.status === 'rejected');
     if (rejected) {
       await removeCreatedDirs(prepared.flatMap(item => item.status === 'fulfilled' ? item.value.created : []));
@@ -281,6 +345,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     };
     const input = JSON.stringify({ netns: net, mounts, cliRoot: cli.root, start }) + '\n';
     if (Buffer.byteLength(input) > 2 ** 20) throw invalid();
+    current();
     const proc = vm.spawn([...launch, 'start', id]);
     const { stdin, stdout, stderr } = proc.child;
     stderr?.resume();
@@ -292,7 +357,29 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     let tail = Promise.resolve();
 
     function close(): Promise<void> {
-      return closing ??= Promise.resolve().then(async () => {
+      if (closing) return closing;
+      if (mac) {
+        // Publish the same cleanup outcome to pending opens, live handles and every drain.
+        // Stop first to unblock link calls; a mount must never await its own queue tail.
+        const finish = Promise.resolve().then(async () => {
+          cleanup.forEach(fn => fn());
+          link?.close();
+          stdin?.end();
+          const stopped = Promise.resolve().then(() => proc.stop({ graceMs: 300 }));
+          const detached = tail.then(() => Promise.all([...projects.values()].map(view => view.close())));
+          await Promise.all([stopped, detached]);
+        });
+        mac.start();
+        closing = mac.closing = Promise.race([finish, mac.failed]).then(() => {
+          if (mac.failure) throw mac.failure;
+          release();
+          // A failed open awaits this close before its finally releases the boot lease.
+          // Leave forget/clean to the outer rejection handler in that case.
+          if (bootReleased) forget();
+        }, err => { throw mac.fail(err); });
+        return closing;
+      }
+      return closing = Promise.resolve().then(async () => {
         cleanup.forEach(fn => fn());
         link?.close();
         stdin?.end();
@@ -305,9 +392,14 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
       });
     }
 
+    if (mac) closeOnReleaseError = close;
     try {
     if (!stdin || !stdout) throw unavailable();
+    current();
     const ready = new Promise<void>((ok, fail) => {
+      const cancel = () => { fail(stale()); void close().catch(() => {}); };
+      revoked.addEventListener('abort', cancel);
+      cleanup.push(() => revoked.removeEventListener('abort', cancel));
       const timer = setTimeout(() => fail(unavailable()), 45_000);
       const read = () => {
         const marker = stdout.read(3) as Buffer | null;
@@ -315,6 +407,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
         stdout.off('readable', read);
         if (marker.toString() !== 'OK\n') { fail(unavailable()); return; }
         try {
+          current();
           const bridges = bridgeFactory(vm, host + '/sandbox.py', id);
           cleanup.push(bridges.close);
           link = o.connect(bridges.nextBridge);
@@ -333,11 +426,13 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     });
     stdin.write(input);
     await ready;
+    current();
     if (!link || closing) throw unavailable();
     const handle: SandboxHandle = {
-      link, close, grantSkillPort,
+      link, close, grantSkillPort: grantSkillPort && (port => { current(); return grantSkillPort!(port); }),
       mount(batch) {
         const result = tail.then(async () => {
+          current();
           if (closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
           if (network.state(spec.namespaceId) !== 'ok') throw blocked();
           if (batch.length > 256) throw fault('INVALID_ARGUMENT', '沙箱挂载数量超限');
@@ -346,7 +441,8 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
           let keepCreated = false;
           try {
             for (const item of batch) {
-              const preparedItem = await prepareTracked(item);
+              const preparedItem = await track(item, false);
+              current();
               const mount = preparedItem.mount;
               created.push(...preparedItem.created);
               const prev = active.get(item.guest) ?? additions.find(m => m.guest === mount.guest);
@@ -365,28 +461,42 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
               await link!.call('vm.mountpoints', {
                 items: additions.map(mount => ({ guest: mount.guest, file: mount.file })),
               });
+              current();
               const result = await vm.exec([...launch, 'mount', id], { input: JSON.stringify(additions) });
+              current();
               if (result.code !== 0) throw invalid();
             } catch {
-              await close();
+              if (mac) void close().catch(() => {});
+              else await close();
+              if (revoked.aborted) throw stale();
               throw fault('ENGINE_UNAVAILABLE', '挂载失败，已关闭沙箱');
             }
             keepCreated = true;
             for (const mount of additions) {
               active.set(mount.guest, mount);
-              if (!o.isolate || mount.file || drvfs.toGuest(mount.host) !== mount.guest) continue;
+              if (!o.isolate || mount.file || (plan ? macPaths : drvfs).toGuest(mount.host) !== mount.guest) continue;
               try {
                 const grant = await o.isolate(mount.host);
-                if (closing) await grant.close();
+                if (closing && !mac) await grant.close();
                 else projects.set(mount.guest, grant);
-              } catch { o.report('项目无法隔离，已回退虚拟机内执行'); }
+              } catch (err) {
+                if (mac) {
+                  // No grant handle means we cannot prove that the broker rolled back.
+                  const failure = mac.fail(err);
+                  void close().catch(() => {});
+                  throw failure;
+                }
+                o.report('项目无法隔离，已回退虚拟机内执行');
+              }
+              current();
             }
           } finally {
             if (!keepCreated) await removeCreatedDirs(created);
           }
         });
         tail = result.catch(() => {});
-        return result;
+        // The caller can await cleanup, but the tail awaited by close() must not.
+        return mac ? result.catch(async err => { await closing; throw err; }) : result;
       },
     };
     return handle;
@@ -395,12 +505,22 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
       throw err;
     }
   } catch (err) {
+    if (mac?.failure) throw mac.failure;
     release();
     await removeCreatedDirs(createdInitial);
     throw err;
   }
   } finally {
-    bootLease.release();
+    // A throwing release must not send an already live sandbox through the clean-open failure path.
+    try {
+      bootLease.release();
+      bootReleased = true;
+    } catch (err) {
+      if (!mac) throw err;
+      const failure = mac.fail(err);
+      void closeOnReleaseError?.().catch(() => {});
+      throw failure;
+    }
   }
 }
 
@@ -496,27 +616,96 @@ async function openBrowserSandbox(o: SandboxOptions, spec: BrowserOpen, forget: 
   }
 }
 
-export function createSandboxHost(options: SandboxOptions): SandboxHost & { cliManager: CliManager } {
+export function createSandboxHost(options: SandboxOptions): SandboxHost & {
+  cliManager: CliManager;
+  /** Call before changing devices. Only a matching boot plan can admit changed keys again. */
+  drainMacMounts(next: MacMountPlan): Promise<void>;
+} {
   const cliManager = new CliManager(options.vm, options.vmUse, options.guestInstall);
-  const live = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
+  let desired: { generation?: string | number; plan: MacMountPlan } | undefined;
+  function running(key: string) {
+    const plan = options.macMounts?.();
+    if (!plan && (options.macMounts || process.platform === 'darwin')) throw unavailable();
+    if (desired && desired.generation === options.macGeneration?.()
+      && (!plan || !sameMacGrants(plan, desired.plan, key))) throw stale();
+    return plan;
+  }
+  const live = new Map<string, { generation?: string | number; identity: string; handle: Promise<SandboxHandle>;
+    current(): MacMountPlan | undefined; revoke(): Promise<void> }>();
   const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
     cliManager,
+    async drainMacMounts(next) {
+      if (!options.macMounts) throw unavailable();
+      const generation = options.macGeneration?.();
+      desired = { generation, plan: next };
+      const drains: Promise<void>[] = [];
+      for (const entry of live.values()) {
+        if (entry.generation !== generation) continue;
+        try { entry.current(); } catch { drains.push(entry.revoke()); }
+      }
+      const results = await Promise.allSettled(drains);
+      const failed = results.find(r => r.status === 'rejected');
+      if (failed?.status === 'rejected') throw failed.reason;
+    },
     async open(spec) {
-      const key = JSON.stringify([spec.namespaceId, spec.key]);
+      const generation = options.macGeneration?.();
+      const key = JSON.stringify([generation, spec.namespaceId, spec.key]);
       const identity = JSON.stringify([spec.type, spec.site, spec.skillPort]);
       const prior = live.get(key);
       if (prior) {
+        prior.current();
         if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');
-        return prior.handle;
+        const existing = await prior.handle;
+        prior.current();
+        return existing;
       }
-      const forget = () => { if (live.get(key)?.handle === handle) live.delete(key); };
-      const handle = openSandbox(options, cliManager, spec, forget).catch(err => {
+      const initial = running(spec.key);
+      const revoked = new AbortController();
+      const mac = initial ? macCleanup(options, revoked.signal, generation) : undefined;
+      const current = () => {
+        if (mac?.failure) throw mac.failure;
+        if (revoked.signal.aborted) throw stale();
+        if (mac?.closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
+        try {
+          if (mac && mac.generation !== options.macGeneration?.()) throw stale();
+          const plan = running(spec.key);
+          if (initial && (!plan || !sameMacGrants(initial, plan, spec.key))) throw stale();
+          return plan;
+        } catch (err) {
+          revoked.abort();
+          throw err;
+        }
+      };
+      const forget = () => {
+        if (mac?.failure) return;
+        if (live.get(key)?.handle !== handle) return;
+        live.delete(key);
+        mac?.finish();
+      };
+      // Keep the underlying acquire alive so its finally releases a late lease. The public
+      // handle and all drains race the same deadline, including pre-spawn preparation.
+      const opening: Promise<SandboxHandle> = openSandbox(options, cliManager, spec, forget, current, revoked.signal, mac);
+      const handle: Promise<SandboxHandle> = (mac ? Promise.race([opening, mac.failed]) : opening).catch(err => {
+        if (mac?.failure) throw mac.failure;
         forget();
         throw err instanceof EngineFault ? err : unavailable();
       });
-      live.set(key, { identity, handle });
-      return handle;
+      live.set(key, { generation, identity, handle, current, async revoke() {
+        revoked.abort();
+        // An internal close can finish before the opening lease is released. Wait for
+        // the public verdict here, never from close() itself (open may await close).
+        let active: SandboxHandle;
+        try { active = await handle; }
+        catch {
+          if (mac?.failure) throw mac.failure;
+          return mac?.closing;
+        }
+        await active.close();
+      } });
+      const opened = await handle;
+      current();
+      return opened;
     },
     async openBrowser(spec) {
       validateBrowserSpec(spec);

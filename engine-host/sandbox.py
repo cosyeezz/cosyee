@@ -39,9 +39,31 @@ def check(rc):
 
 
 def source(item, directory, uid, gid):
-    # DrvFS mounts a single authorized directory, never an entire drive.
+    # Mount a single authorized directory, never an entire drive.
     dst = Path(tempfile.mkdtemp(dir=directory))
     os.chmod(dst, 0o755)
+    if "tag" in item:
+        # VZ exports exactly one directory per tag. Never interpret a host path
+        # as a guest source, or fall back to DrvFS on a missing device.
+        tag = item["tag"]
+        guest_parts(item["guest"])
+        if (not isinstance(tag, str) or not re.fullmatch(r"cy-[0-9a-f]{28}", tag)
+                or item["file"] or item["mode"] not in ("ro", "rw")):
+            raise ValueError()
+        opts = "nosuid,nodev" + (",ro" if item["mode"] == "ro" else "")
+        subprocess.run(["mount", "-t", "virtiofs", "-o", opts, tag, dst], check=True,
+                       stdout=subprocess.DEVNULL, timeout=15)
+        # Probe with exactly the workload's credentials, not the supervisor's.
+        # Never change ownership or modes on the shared host directory.
+        access = os.R_OK | os.X_OK | (os.W_OK if item["mode"] == "rw" else 0)
+        probe = subprocess.run(
+            [sys.executable, "-I", "-c",
+             "import os,sys; sys.exit(not os.access(sys.argv[1], int(sys.argv[2])))",
+             dst, str(access)], user=uid, group=gid, extra_groups=[], stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, timeout=5)
+        if probe.returncode:
+            raise PermissionError(13, "virtiofs sandbox uid/gid access denied")
+        return dst
     src = item["host"]
     if item["file"]:
         src, leaf = os.path.split(src.replace("\\", "/"))

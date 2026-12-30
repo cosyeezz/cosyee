@@ -489,7 +489,29 @@ interface SharedPrepare {
   waiters: Set<PrepareWaiter>;
 }
 
-// 去重键只用发行版名，前提是 VmHost 目前只操作本机 WSL；将来若出现远程 VmHost，需在键中加入机器身份。
+// 由 macOS 后端提供当前客体实例的稳定标识，不从宿主环境、镜像版本或共享路径推断。
+type BrowserVmHost = VmHost & { readonly macGuestId?: string };
+
+async function prepareIdentity(vm: BrowserVmHost, signal?: AbortSignal): Promise<string> {
+  const id = vm.macGuestId;
+  const unavailable = () => fault('ENGINE_UNAVAILABLE', '无法识别虚拟机发行版');
+  if (id !== undefined && (typeof id !== 'string' || !/^[a-zA-Z0-9._-]{1,128}$/.test(id))) throw unavailable();
+  // 保留 WSL 的发行版探测和取消时序；Mac 有独立身份，不执行 printenv。
+  const distro = id === undefined
+    ? await run(vm, ['printenv', 'WSL_DISTRO_NAME'], { signal, timeoutMs: 15_000 })
+    : undefined;
+  if (signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
+  if (distro && (distro.code !== 0 || !distro.stdout.trim())) throw unavailable();
+  const status = await vm.status().catch(error => {
+    if (error instanceof EngineFault) throw error;
+    throw unavailable();
+  });
+  if (status.state !== 'running') throw unavailable();
+  if (status.kind === 'macos' && id !== undefined) return `macos:${id}`;
+  if (status.kind === 'wsl2' && distro) return `wsl2:${distro.stdout.trim()}`;
+  throw unavailable();
+}
+
 const pending = new Map<string, SharedPrepare>();
 
 function finishSharedPrepare(distro: string, entry: SharedPrepare, failure?: unknown) {
@@ -529,11 +551,8 @@ export async function ensureBrowserRuntime(vm: VmHost, options: BrowserRuntimeOp
     options.signingFingerprint ?? chromeSigningFingerprint,
   );
   if (options.signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
-  // VmHost 不公开 wsl -d 的目标名。从当前发行版读取，不能用镜像版本或共享的 paths 代替。
-  const identity = await run(vm, ['printenv', 'WSL_DISTRO_NAME'], { signal: options.signal, timeoutMs: 15_000 });
+  const distro = await prepareIdentity(vm, options.signal);
   if (options.signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
-  const distro = identity.stdout.trim();
-  if (identity.code !== 0 || !distro) throw fault('ENGINE_UNAVAILABLE', '无法识别虚拟机发行版');
   const existing = pending.get(distro);
   if (existing) return waitForSharedPrepare(distro, existing, options.signal);
 

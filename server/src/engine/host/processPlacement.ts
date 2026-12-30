@@ -4,7 +4,7 @@ import { createRouteResolver, type AccountPlace, type RouteResolver } from '../.
 import type { VmBrowserServices } from '../../browser/vm/entry.js';
 import { TopologyService, type TopologyOptions } from '../../egress/topology.js';
 import { LockUnavailable } from '../../egress/lock.js';
-import { placementVm, routeBindings, virtualPlacement } from './virtualPlacement.js';
+import { placementVm, routeBindings, virtualPlacement, type GuestArch } from './virtualPlacement.js';
 import { TopologyStore } from '../../egress/store.js';
 import { createVmLifecycle, type VmLifecycle } from '../../vm/lifecycle.js';
 import { EngineFault, fault, type AccountGate, type GuestInstall, type VmHost } from '../contract.js';
@@ -155,14 +155,20 @@ export interface AccountPlacesSource {
   onPlaceChange?(cb: (refs: AccountRef[]) => void): () => void;
 }
 
-type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>>;
+type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>> & { guestArch?: GuestArch };
+
+/** 按后端选客体镜像，不按运行服务的 Node 架构推断（可能经 Rosetta）。 */
+export function placementGuestArch(platform = process.platform): GuestArch {
+  return platform === 'darwin' ? 'arm64' : 'x64';
+}
 export type PlacementSources = TopologySources & {
   places: AccountPlacesSource;
 };
 
 export async function openProcessTopology(home: string, sources: TopologySources = {}, writable = false, store = new TopologyStore(home), blocked?: string) {
   const gate = new RuntimeGate();
-  const vm = blocked === undefined ? placementVm(home) : blockedVm(blocked);
+  const { guestArch = placementGuestArch(), ...topologySources } = sources;
+  const vm = blocked === undefined ? placementVm(home, guestArch) : blockedVm(blocked);
   const topology = await TopologyService.open({
     home, machine: 'local', gate, vm, readOnly: !writable, blocked, subscriptionFetch: fetch,
     accounts: async () => [],
@@ -173,9 +179,9 @@ export async function openProcessTopology(home: string, sources: TopologySources
       }] : []));
     } },
     browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} },
-    ...sources,
+    ...topologySources,
   }, store);
-  return { topology, gate, vm };
+  return { topology, gate, vm, guestArch };
 }
 
 export async function openProcessPlacement(homeDir: string, setting: string, sources: PlacementSources): Promise<ProcessPlacement & { topology: TopologyService }> {
@@ -190,7 +196,7 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
     })();
   }
   try {
-    const { topology, gate, vm } = await openProcessTopology(homeDir, sources, true, store);
+    const { topology, gate, vm, guestArch } = await openProcessTopology(homeDir, sources, true, store);
     const vmLifecycle = topology.lifecycle;
     shutdown = () => closePlacement({ topology, vmLifecycle });
     const route = createRouteResolver({
@@ -200,7 +206,7 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
       nodeIdOfNamespace: nsId => topology.nodeIdOf(nsId),
     });
     const versions = choice.mode === 'wsl2' ? choice : VM_VERSIONS;
-    const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route);
+    const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route, guestArch);
     const browser = { vm, vmUse: vmLifecycle, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
     const { cliManager } = placement.routing;
     shutdown = async () => {

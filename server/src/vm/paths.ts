@@ -1,6 +1,20 @@
 import { win32 } from 'node:path';
 import { fault, type PathMap } from '../engine/contract.ts';
 
+function macAbsolute(path: string) {
+  return typeof path === 'string' && path.startsWith('/') && !/[\\\x00-\x1f]/.test(path)
+    && path.slice(1).split('/').every(part => part && part !== '.' && part !== '..');
+}
+
+/** Identity mapping is not a grant. Only explicitly planned roots are exported. */
+export const macPaths: PathMap = {
+  toGuest(path) {
+    if (!macAbsolute(path)) throw fault('INVALID_ARGUMENT', '需要规范的 macOS 绝对路径');
+    return path;
+  },
+  toHost(path) { return macAbsolute(path) ? path : null; },
+};
+
 function valid(part: string) {
   return part && !/[<>:"\\|?*\x00-\x1f]|[. ]$/.test(part)
     && !/^(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i.test(part);
