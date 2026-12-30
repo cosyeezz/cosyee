@@ -81,5 +81,5 @@ export function handoffSummaryText(
   sourceEngine: Engine = 'claude',
 ): string {
   const te = c.target.engine && c.target.engine !== sourceEngine ? c.target.engine : undefined;
-  return `整理 ${choiceText(c.organize, labelOf, modelLabel)} → 新会话 ${choiceText(c.target, labelOf, modelLabel, te)}`;
+  return `新会话 ${choiceText(c.target, labelOf, modelLabel, te)}`;
 }

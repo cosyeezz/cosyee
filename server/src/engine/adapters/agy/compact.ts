@@ -199,6 +199,7 @@ export async function replayOldSession(
 export async function summarizeText(
   ctx: DriverContext, cli: Cli | undefined, account: DriverAccount, spec: DriverStart,
   transcript: string, focus?: string, previous?: string, autoCompactThreshold?: number | string,
+  progress?: (bytes: number) => void,
 ): Promise<string> {
   const agent = agySummaryAgent();
   await ensureAgentFile(account.home, agent);
@@ -212,22 +213,39 @@ export async function summarizeText(
     await guard.check();
     if (typeof sessionId !== 'string' || !sessionId.trim()) throw new Error('summary session missing sessionId');
     let answer = '';
+    let bytes = 0;
+    let timer: NodeJS.Timeout | undefined;
     const collector = {
       update(method: string, p: Json) {
         if (method !== 'session/update' || p.sessionId !== sessionId) return;
         if (p.update?.sessionUpdate === 'agent_message_chunk' && typeof p.update?.content?.text === 'string') {
-          answer += p.update.content.text;
+          const text = p.update.content.text;
+          answer += text;
+          bytes += Buffer.byteLength(text);
+          if (timer && text.trim()) {
+            timer.refresh();
+            progress?.(bytes);
+          }
         }
       },
       request() { return Promise.resolve({ outcome: { outcome: 'cancelled' } }); },
       gone() {},
     };
     rpc.listeners.set(sessionId, collector);
-    const result = await fallbackRace(rpc.call('session/prompt', {
-      sessionId,
-      prompt: [{ type: 'text', text: summaryPrompt(focus, transcript, previous) }],
-      _meta: { messageIds: ['cosyee-compact'] },
-    }, 180000), guard.promise);
+    const idle = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(fault('TIMEOUT', '压缩超时')), 600_000);
+    });
+    let result: Json;
+    try {
+      result = await Promise.race([idle, guard.promise, rpc.call('session/prompt', {
+        sessionId,
+        prompt: [{ type: 'text', text: summaryPrompt(focus, transcript, previous) }],
+        _meta: { messageIds: ['cosyee-compact'] },
+      }, 0)]);
+    } finally {
+      clearTimeout(timer);
+      timer = undefined;
+    }
     await guard.check();
     if (result.stopReason !== 'end_turn') {
       throw new Error(result.stopReason === 'cancelled' ? '压缩已取消' : '摘要生成未正常结束');

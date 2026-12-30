@@ -170,7 +170,7 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 清单里的每个工具�
   { recall: async () => ok('回查') }, { intent: async () => ({ outcome: 'confirmed' }), requestCompaction: vi.fn() });
   const names = (await f.resources.resolve(f.r)).resources.cosyeeTools.map(t => t.name);
   for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents', 'session_send',
-    'confirm_intent', 'record_decision', 'request_compaction', 'vault_save', 'vault_search', 'vault_get', 'vault_request_secret',
+    'confirm_intent', 'record_decision', 'organize_decision', 'request_compaction', 'vault_save', 'vault_search', 'vault_get', 'vault_request_secret',
     'tool_result_search', ...(engine === 'claude' ? [] : ['Skill'])]) {
     expect(names).toContain(name);
   }

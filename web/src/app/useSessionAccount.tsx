@@ -1,7 +1,7 @@
 // 会话绑定账号的前端接线：会话行「切换账号」与标题栏账号按钮打开的确认框、对话末尾的等待提示条、
 // 「交给新会话」框与停止提示条上的交接操作、会话详情的账号轨迹。组件本身不访问后端，都在这里调 api。
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { DEFAULT_MAIN_ENGINE, handoffPrefKey, hasImplicitHostDefault, isUnfinishedDelegate, MAIN_ENGINE_IDS, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, handoffPrefKey, hasImplicitHostDefault, MAIN_ENGINE_IDS, menuModelLabel, recacheCost, type AccountList, type HandoffPrefs, type PriceTable, type SessionAccountUsageSegment, type SessionConfig, type SessionSummary, type StopInfo } from '@cosyee/shared';
 import { engineModels, type EngineAccountList, type EngineAccountLists } from './useEngineData';
 import { accountStore } from '../core/accounts';
 import { api, type EngineId } from '../core/api';
@@ -17,7 +17,7 @@ import type { EngineCatalog } from '../ui/composer/DraftEnginePicker';
 import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
-import { HandoffNotice, handoffWaitText } from '../ui/flow/HandoffNotice';
+import { HandoffNotice, handoffPreparingText, handoffWaitText } from '../ui/flow/HandoffNotice';
 import type { StopHandoff } from '../ui/flow/ConversationView';
 import type { StopNoticeProps } from '../ui/flow/StopNotice';
 import { openNetworkPanel } from '../ui/network/open';
@@ -258,7 +258,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       onOpen={selectSession && (id => selectSession(id, current?.cwd))}
     />
   ) : null, [liveId, progress, selectSession, current?.cwd]);
-  // 交接过程中可能临时切到整理账号，不提供强制停止和换号操作。
+  // 交接过程中不提供强制停止和换号操作。
   if (handoffNotice) {
     notice = transferring || !notice ? handoffNotice : <>{handoffNotice}{notice}</>;
   }
@@ -644,16 +644,8 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
     const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
     if (from) {
-      // 侧栏其它会话没有订阅明细，不借用当前会话的委派人数。
       const source = isCurrent ? live : null;
-      const waiting = source?.waiting;
       const busy = isCurrent ? (!view || !!live) && running : !!s.running;
-      // Codex 主轮执行时 waiting 可能为空。新快照到达前只信本次订阅的正数，忙碌时未知不等于零。
-      const delegatesRunning = source?.handoff?.state === 'wrapping' ? source.handoff.remaining ?? null
-        : source?.handoff?.state === 'preparing' ? 0
-        : source?.delegatesKnown ? source.delegates?.reduce((n, job) => n + Number(isUnfinishedDelegate(job.state)), 0) ?? 0
-        : waiting && waiting.delegates > 0 ? waiting.delegates
-        : busy ? null : 0;
       const close = () => setHandoff(null);
       const native = !usesAccountCatalog(handoffEngine);
       const settings = handoff.mode === 'settings';
@@ -677,8 +669,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
           memory={memory}
           defaults={native ? engineConfigs?.[handoffEngine + ':'] ?? engineEmptyDefaults(handoffEngine) : defaults ?? FALLBACK_DEFAULTS}
           onNeedModels={(a) => requestHandoffModels(handoffEngine, a)}
-          running={isCurrent && source?.handoff?.state !== 'preparing' && (busy || source?.handoff?.state === 'wrapping')}
-          delegatesRunning={delegatesRunning}
+          running={source?.handoff?.state !== 'preparing' && (busy || source?.handoff?.state === 'wrapping')}
           onConfirm={async (r) => {
             const e = r.target.engine ?? handoffEngine;
             const pool = lists[e];
@@ -691,7 +682,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
             if (settings) await api.saveHandoffPref(from, r, handoffEngine);
             else {
               const { wrapping } = await api.handoffSession(s.id, r);
-              if (!isCurrent) flash?.(wrapping == null ? '正在整理交接说明…' : `${handoffWaitText(wrapping)}，可在原会话查看进度或取消交接`);
+              if (!isCurrent) flash?.(wrapping == null ? handoffPreparingText : `${handoffWaitText}，可在原会话查看进度或取消交接`);
             }
             void loadPrefs();
           }}

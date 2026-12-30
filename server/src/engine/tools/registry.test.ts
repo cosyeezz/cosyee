@@ -6,6 +6,7 @@ import {
   DELEGATE_TOOL_NAME,
   DELEGATE_TOOL_NAMES,
   DELEGATE_TOOLS,
+  ORGANIZE_DECISION_TOOL_NAME,
   RECORD_DECISION_TOOL_NAME,
   REQUEST_COMPACTION_TOOL_NAME,
 } from '../../delegate/mcp.js';
@@ -14,7 +15,7 @@ import { mainPromptPreview } from '../../systemPrompt/preview.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ResourceRequest } from '../contract.js';
 import { definitions } from '../host/appResources.js';
-import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../kit/catalog.js';
+import { buildToolCatalog, eagerBridgeTool, engineToolLoad, hostBridgeTools } from '../kit/catalog.js';
 import { hostedName, hostedPermission } from './hosted.js';
 import {
   AGENT_HOST_TOOL_NAMES,
@@ -49,6 +50,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       'mcp__cosyee__vault_search',
       'mcp__cosyee__vault_get',
       'mcp__cosyee__vault_request_secret',
+      'mcp__cosyee__organize_decision',
     ];
     expect(hostBridgeTools('codex')).toEqual(expectedAll);
     expect(hostBridgeTools('agy')).toEqual(expectedAll.filter((n) => n !== 'AskUserQuestion'));
@@ -66,6 +68,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       mcp__cosyee__delegate_result: '查询委派子代理的运行状态与输出结果',
       mcp__cosyee__delegate_agents: '列出当前可用的委派子代理类型与路由',
       mcp__cosyee__request_compaction: '向宿主申请在安全边界压缩当前会话上下文',
+      mcp__cosyee__organize_decision: '读取并整理当前会话纪要',
       mcp__cosyee__record_decision: '记录关键设计决策与里程碑到会话纪要',
       mcp__cosyee__tool_result_search: '在被截短的工具结果里查找',
       mcp__cosyee__confirm_intent: '执行高影响操作前弹出意图确认卡片',
@@ -80,6 +83,17 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     for (const [name, desc] of Object.entries(expectedDescriptions)) {
       expect(catalog[name]?.description, name).toBe(desc);
     }
+  });
+
+  it('Pi 开启 tool_search 时仅追加常驻，整理经搜索加载', () => {
+    const names = [RECORD_DECISION_TOOL_NAME, ORGANIZE_DECISION_TOOL_NAME];
+    const active = ['tool_search', RECORD_DECISION_TOOL_NAME];
+    expect(engineToolLoad('pi', names, { active })).toEqual({
+      [RECORD_DECISION_TOOL_NAME]: { load: 'resident' },
+      [ORGANIZE_DECISION_TOOL_NAME]: { load: 'deferred' },
+    });
+    expect(engineToolLoad('pi', names, { active: [...active, ORGANIZE_DECISION_TOOL_NAME] })[ORGANIZE_DECISION_TOOL_NAME])
+      .toEqual({ load: 'deferred', loaded: true });
   });
 
   it('hosted.ts 权限与名称映射从登记表派生且与原规则一致', () => {
@@ -100,6 +114,9 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     expect(DELEGATE_TOOL_NAME).toBe('mcp__cosyee__delegate');
     expect(REQUEST_COMPACTION_TOOL_NAME).toBe('mcp__cosyee__request_compaction');
     expect(CONFIRM_INTENT_TOOL_NAME).toBe('mcp__cosyee__confirm_intent');
+    expect(ORGANIZE_DECISION_TOOL_NAME).toBe('mcp__cosyee__organize_decision');
+    expect(eagerBridgeTool(ORGANIZE_DECISION_TOOL_NAME)).toBe(false);
+    expect(eagerBridgeTool(RECORD_DECISION_TOOL_NAME)).toBe(true);
     expect(RECORD_DECISION_TOOL_NAME).toBe('mcp__cosyee__record_decision');
     expect(DELEGATE_TOOL_NAMES).toEqual([...DELEGATE_HOST_TOOL_CANONICAL_NAMES]);
     expect(DELEGATE_AUX_TOOL_NAMES).toEqual([
@@ -110,6 +127,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
     ]);
     expect([...SUBAGENT_GUARDED_MAIN_TOOLS].sort()).toEqual([
       'confirm_intent',
+      'organize_decision',
       'record_decision',
       'request_compaction',
     ]);
@@ -226,6 +244,7 @@ describe('宿主工具唯一登记表（registry.ts）与派生一致性', () =>
       'vault_search',
       'vault_get',
       'vault_request_secret',
+      'organize_decision',
     ]);
 
     expect(AGENT_HOST_TOOL_NAMES).toEqual(['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']);

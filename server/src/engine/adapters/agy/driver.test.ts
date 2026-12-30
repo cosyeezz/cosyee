@@ -493,7 +493,7 @@ it('恢复时策略一致复用旧会话，不一致或缺少记录时宿主压�
   expect(await readFile(file, 'utf8')).toContain('tools: [read_file]');
   const phases = f.events.filter(e => e.kind === 'compaction')
     .map(e => (e.data as { phase: string }).phase);
-  expect(phases).toEqual(['running', 'done']);
+  expect(phases).toEqual(['running', 'running', 'done']);
   const added = (await f.wire()).slice(wireBefore);
   expect(added.some(l => l.method === 'session/load' && l.params.sessionId === old.id)).toBe(true);
   expect(added.some(l => l.method === 'session/prompt' && l.params.sessionId === old.id)).toBe(false);

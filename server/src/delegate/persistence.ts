@@ -267,6 +267,19 @@ export class DelegatePersistence {
     return this.archiveWriting || !!this.commit.handoff;
   }
 
+  /** 交接只携带快照内的会话和未读结果，不能依靠来源曾经读过的缓存跨越归属边界。 */
+  retainTransferred(data: PersistedJobs): void {
+    const ids = new Set(data.jobs.map(j => j.conversationId));
+    const results = new Set<string>();
+    for (const n of [...data.pendingNotifications, ...data.unreadNotifications ?? []]) {
+      ids.add(n.conversationId);
+      if (n.resultId) results.add(n.resultId);
+    }
+    for (const id of this.idMap.keys()) if (!ids.has(id)) this.idMap.delete(id);
+    for (const id of this.results.keys()) if (!results.has(id)) this.results.delete(id);
+    this.lastIndexJson = null;
+  }
+
   /** 结果先进内存，由调用方随后的快照一起落盘 */
   storeResult(text: string, conversationId: string): string {
     const resultId = `res_${randomUUID().replace(/-/g, '')}`;
@@ -302,7 +315,9 @@ export class DelegatePersistence {
     if (!isValidConvId(id)) return null;
     if (this.o.storage.ids) {
       // 旧的裸 UUID 也要能查到归属，否则别的会话凭编号就能续聊
-      const disk = await this.o.storage.ids.readId(id);
+      const port = this.o.storage.ids;
+      const disk = await port.readId(id);
+      if (port !== this.o.storage.ids) return this.resolveIdRecord(id);
       if (disk) {
         // 等磁盘期间可能已经写进了更新的记录
         const fresh = this.idMap.get(id);

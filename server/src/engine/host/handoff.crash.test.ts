@@ -1,8 +1,6 @@
 // 交接：有排队、卡片、工具时照旧接受；断电以信箱里有没有交接信为准，只建一个新会话，旧消息不丢，整理回合不续跑。
-import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { DelegateNotification, HandoffPref } from '@cosyee/shared';
-import { notesLocation } from '../../notes/prompts.js';
 import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { crashFixture, SID, until, type Host } from './crashFixture.js';
 
@@ -16,19 +14,37 @@ const NOTE: DelegateNotification = { conversationId: M(7), toolUseId: M(8), resu
 const LETTER = '交接说明：继续剩余工作';
 const wrap = (text: string) => text.startsWith(HANDOFF_INSTRUCTION);
 /** 命令行收到的消息，整理指令和交接说明用短名代替 */
-const log = () => f.received().map(text => wrap(text) ? '整理' : text.startsWith('即将压缩') ? '压缩前补记' : text.includes(LETTER) ? '新会话' : text);
+const log = () => f.received().map(text => wrap(text) ? '整理' : text.startsWith('即将压缩') ? '压缩前补记' : text.includes(LETTER) || text.includes('【直接交接】') ? '新会话' : text);
 const idle = (h: Host, id = SID) => until(() => !h.dual.local.mailbox.hasOutstanding(id)
   && h.manager['runners'].get(id)?.status === 'idle', '会话没有回到空闲');
 const children = () => [...new Set(f.starts().map(t => t.start!).filter(id => id !== SID))];
 const intent = (h: Host) => h.dual.local.handoffs.unfinished()[0]?.state;
 async function finishLetter() {
-  f.release();
+  releaseBuild();
   await until(() => children().length === 1, '未创建交接目标');
   return children()[0]!;
 }
 /** 订阅会话时看到的交接状态 */
 const shown = (h: Host) => h.manager['activeHandoffs'].get(SID)?.info ?? (h.manager.handoffs.lost.has(SID) ? 'lost' : null);
-const start = (h: Host) => h.manager.startHandoff(SID, REQ);
+// 用原文读取屏障替代假命令行的整理轮；重试已保存的原文时不经过屏障。
+let building: Host | undefined;
+let releaseBuild: () => void;
+function start(h: Host, pref = REQ, fail = false) {
+  const port = h.manager.handoffs['p'] as Required<typeof h.manager.handoffs['p']>;
+  const build = port.buildDirectHandoff;
+  let notify!: () => void;
+  const entered = new Promise<void>(resolve => { notify = resolve; });
+  building = undefined;
+  vi.spyOn(port, 'buildDirectHandoff').mockImplementationOnce(async id => {
+    building = h;
+    notify();
+    await new Promise<void>(resolve => { releaseBuild = resolve; });
+    if (fail) throw Error('无法读取原文');
+    return build(id);
+  });
+  const result = h.manager.startHandoff(SID, pref);
+  return Promise.race([result, entered.then(() => ({ ok: true }))]);
+}
 async function hello() {
   const h = f.boot();
   h.send('你好', M(1), true);
@@ -37,17 +53,20 @@ async function hello() {
   return h;
 }
 async function wrapping(h: Host) {
-  await until(() => log().includes('整理'), '没有开始整理');
+  await until(() => building === h, '没有开始构造原文');
 }
 /** 交接已经做完：只有一个新会话、用对账号，原会话没有残留，能继续聊 */
 async function finished(h: Host, child: string) {
   await until(() => log().includes('新会话'), '新会话没有收到交接说明');
   await until(() => !h.store.intents('handoff').length && !shown(h), '交接没有收尾');
+  // 假命令行会把历史原话中的测试控制词也当命令；结束这个模拟阻塞，不改交接正文。
+  const letter = f.received().find(text => text.includes('【直接交接】'));
+  if (letter && /HOLD|ASK|TOOL/.test(letter)) h.manager['runners'].get(child)?.interrupt();
   await idle(h, child);
   expect(children()).toEqual([child]);
   expect(f.starts().filter(t => t.start === child)).toEqual([expect.objectContaining({ account: 'claude-b', resume: false })]);
   expect(log().filter(t => t === '新会话')).toHaveLength(1);
-  expect(log().filter(t => t === '整理').length).toBeLessThanOrEqual(1);
+  expect(log()).not.toContain('整理');
   await clean(h);
 }
 /** 恢复成普通会话：没有新会话，不续跑整理，提示重新发起；可以再交接一次 */
@@ -64,9 +83,11 @@ async function clean(h: Host) {
     expect(h.store.receipts.blocked(id)).toEqual([]);
   }
   await until(() => ![...h.store.inflight()].length, '还有没结清的回合');
+  expect(h.manager.hasPendingPrompt(SID)).toBe(false);
   h.send('之后再聊');
   await until(() => log().at(-1) === '之后再聊', '交接后不能继续聊');
   await idle(h);
+  expect([...h.store.inflight()]).toEqual([]);
 }
 
 it('旧整理意图转为持久中断提示，空闲来源解除占用后唤醒恢复', () => {
@@ -82,9 +103,10 @@ it('旧整理意图转为持久中断提示，空闲来源解除占用后唤醒�
 
 it('丢弃断电整理轮只结清对应整理指令的在途标记', async () => {
   const h = await hello();
-  await start(h);
-  await wrapping(h);
-  const writer = h.dual.local.handoffs.unfinished()[0]!.writer!;
+  const writer = M(2);
+  h.send('HOLD 旧整理轮', writer);
+  await until(() => log().length === 2);
+  h.dual.local.handoffs.begin(SID, 'legacy', writer);
   const turn = h.store.inflightTurnId(SID)!;
   expect(h.store.turnInput(SID, turn).map(item => item.id)).toContain(writer);
   h.manager.handoffs.dropHandoffTurn(SID, M(6));
@@ -355,18 +377,18 @@ it.each(['受理恢复', '受理恢复且来源补投成功', '原件撤回', '�
   }
 });
 
-it('空闲会话：整理后只建一个新会话，用目标账号', async () => {
+it('空闲会话：直接交接只建一个新会话，用目标账号', async () => {
   const h = await hello();
   await start(h);
   await wrapping(h);
   expect(intent(h)).toBe('writing');
-  expect(await h.sessionSend(LETTER)).toEqual({ ok: false, error: '交接说明由程序发送，请直接作为最后一条回复输出' });
+  expect(log()).toEqual(['你好']);
   h.recover();
   const sessionId = await finishLetter();
   await finished(h, sessionId!);
 });
 
-it('有排队消息时接受：停下当前回合，整理在前，旧消息留到交接后由原会话发', async () => {
+it('有排队消息时接受：停下当前回合，直接交接在前，旧消息留到交接后由原会话发', async () => {
   const h = await hello();
   h.send('HOLD 进行中', M(2));
   await until(() => log().length === 2);
@@ -374,13 +396,13 @@ it('有排队消息时接受：停下当前回合，整理在前，旧消息留�
   h.send('排队乙', M(4));
   await start(h);
   await wrapping(h);
-  expect(log()).toEqual(['你好', 'HOLD 进行中', '整理']);
+  expect(log()).toEqual(['你好', 'HOLD 进行中']);
   h.send('交接中再发', M(5));
   h.recover();
-  expect(log().filter(t => t !== '新会话')).toEqual(['你好', 'HOLD 进行中', '整理']);
+  expect(log().filter(t => t !== '新会话')).toEqual(['你好', 'HOLD 进行中']);
   const sessionId = await finishLetter();
   await until(() => log().includes('交接中再发'));
-  expect(log().filter(t => t !== '新会话')).toEqual(['你好', 'HOLD 进行中', '整理', '排队甲', '排队乙', '交接中再发']);
+  expect(log().filter(t => t !== '新会话')).toEqual(['你好', 'HOLD 进行中', '排队甲', '排队乙', '交接中再发']);
   await finished(h, sessionId!);
 });
 
@@ -399,7 +421,7 @@ it('有工具在执行：等工具做完才停，不打断工具', async () => {
   await finished(h, sessionId!);
 });
 
-it('有待答复卡片：撤掉卡片后整理', async () => {
+it('有待答复卡片：撤掉卡片后直接交接', async () => {
   const h = await hello();
   h.send('ASK 选一个', M(2));
   await until(() => h.manager['runners'].get(SID)?.promptItems().length);
@@ -413,7 +435,7 @@ it('有待答复卡片：撤掉卡片后整理', async () => {
   await finished(h, sessionId!);
 });
 
-it('正在压缩：等压完再整理，压缩期间排队的消息也留到交接后', async () => {
+it('正在压缩：等压完再直接交接，压缩期间排队的消息也留到交接后', async () => {
   const h = await hello();
   h.send('/compact', M(2));
   await until(() => log().includes('/compact'), '假命令行未收到压缩命令');
@@ -424,17 +446,14 @@ it('正在压缩：等压完再整理，压缩期间排队的消息也留到交�
   expect(log()).toEqual(['你好', '/compact']);
   f.release();
   await wrapping(h);
-  expect(log()).toEqual(['你好', '/compact', '整理']);
+  expect(log()).toEqual(['你好', '/compact']);
   expect(h.store.inputState(SID, M(3)).item?.content).toEqual([{ type: 'text', text: '排队甲' }]);
   h.recover();
   const sessionId = await finishLetter();
   await until(() => f.inputs().some(t => t.uuid === M(3)), '交接后未收到排队甲的原消息编号');
   await finished(h, sessionId!);
-  const file = path.join(h.cwd, '.cosyee', 'notes', SID, 'notes.md');
-  const hint = notesLocation(file);
-  expect(hint).toMatch(/^【本会话纪要】仅在接手时先读完核心纪要，包括未整理的追加，长文件分段读完。/);
   expect(f.inputs().filter(t => t.uuid === M(3) || t.user?.includes('排队甲'))).toMatchObject([
-    { uuid: M(3), user: `${hint}\n\n排队甲` },
+    { uuid: M(3), user: '排队甲' },
   ]);
 });
 
@@ -448,18 +467,20 @@ it('重启后卡片还没答：可以直接交接', async () => {
   next.recover();
   await start(next);
   await wrapping(next);
+  expect(next.store.get(SID)?.requests).toHaveLength(1);
   const sessionId = await finishLetter();
   await finished(next, sessionId!);
+  expect(next.store.get(SID)?.requests).toEqual([]);
 });
 
-it('整理回合没发说明就结束：失败并放行旧消息', async () => {
+it('构造原文失败，放行旧消息', async () => {
   const h = await hello();
   h.send('HOLD 进行中', M(2));
   await until(() => log().length === 2);
   h.send('排队甲', M(3));
-  await start(h);
+  await start(h, REQ, true);
   await wrapping(h);
-  f.release();
+  releaseBuild();
   await until(() => log().at(-1) === '排队甲');
   await idle(h);
   expect(h.store.intents('handoff')).toEqual([]);
@@ -493,8 +514,9 @@ it('等工具做完时断电：恢复成普通会话，旧消息照常发，可�
 it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时一并清掉，不重新整理', async kind => {
   const h = await hello();
   const copy = kind === '已预留' ? f.crashAt(h.store.receipts, 'reserve') : undefined;
-  await start(h);
-  const writer = h.manager['activeHandoffs'].get(SID)!.writerMessageId!;
+  const writer = M(2);
+  h.dual.local.handoffs.begin(SID, 'legacy', writer);
+  if (copy) h.store.receipts.reserve(SID, M(3), [{ messageId: writer, source: 'system', at: 1, mode: 'queue', content: [{ type: 'text', text: HANDOFF_INSTRUCTION }] }], 'prompt', { origin: { kind: 'system' } });
   if (!copy) h.store.intent(SID, 'send', 'pending', { engine: 'claude', accountId: 'a', isNew: false, cwd: h.cwd,
     args: [HANDOFF_INSTRUCTION, h.sessionStore.configOf(SID), writer, 'next', null, 'system'] }, writer);
   const home = copy ? await copy : f.crash();
@@ -518,8 +540,8 @@ it.each(['旧发送意图', '已预留'])('整理指令%s时断电，恢复时�
 });
 
 it.each([
-  ['整理指令刚记下、还没发出', async (h: Host) => { const at = f.crashAt(h.manager.handoffs, 'beginWriting'); void start(h); return at; }],
-  ['整理到一半', async (h: Host) => { await start(h); await wrapping(h); return f.crash(); }],
+  ['意图刚记下', async (h: Host) => { const at = f.crashAt(h.dual.local.handoffs, 'begin'); void start(h); return at; }],
+  ['构造原文中', async (h: Host) => { await start(h); await wrapping(h); return f.crash(); }],
 ] as const)('%s时断电：没有新会话，不续跑整理，用户发消息后提示消失', async (_name, at) => {
   const h = await hello();
   h.send('HOLD 进行中', M(2));
@@ -531,9 +553,9 @@ it.each([
   const next = f.boot(home);
   next.recover();
   await lost(next);
-  await until(() => log().includes('排队甲'), '旧消息没有发出');
+  await until(() => log().some(t => t.endsWith('排队甲')), '旧消息没有发出');
   await idle(next);
-  expect(log().filter(t => t === '排队甲')).toHaveLength(1);
+  expect(log().join().match(/排队甲/g)).toHaveLength(1);
   // 提示一直留到用户发消息，再重启一次也不丢。
   const again = f.crash();
   await next.close();
@@ -547,7 +569,7 @@ it.each([
 
 it.each([
   ['新会话首条消息刚暂存', (h: Host) => f.crashAt(h.manager as never, 'inheritStageSession' as never, { before: true })],
-  ['已确认送达、委派结果还没确认', (h: Host) => f.crashAt(h.manager['jobsFor'](SID), 'ackNotification', { before: true })],
+  ['信箱已受理、委派尚未转移', (h: Host) => f.crashAt(h.manager['jobsFor'](SID), 'transferDelegates', { before: true })],
 ] as const)('%s时断电：只有一个新会话，旧消息由原会话接着发', async (_name, at) => {
   const h = await hello();
   h.send('HOLD 进行中', M(2));
@@ -555,10 +577,9 @@ it.each([
   h.send('排队甲', M(3));
   await start(h);
   await wrapping(h);
-  h.manager['activeHandoffs'].get(SID)!.notifications = [NOTE];
   const copy = at(h);
   h.mailbox.start();
-  f.release();
+  releaseBuild();
   const home = await copy;
 
   await h.close();
@@ -567,12 +588,10 @@ it.each([
   const saved = next.dual.local.handoffs;
   const sessionId = (saved.unfinished()[0] ?? saved.pendingTransfers()[0])!.targetS;
   const jobs = next.manager['jobsFor'](SID);
-  jobs['notifications'].enqueue(NOTE, true);
-  const ack = vi.spyOn(jobs, 'ackNotification');
+  const transfer = vi.spyOn(jobs, 'transferDelegates');
   next.recover();
   await finished(next, sessionId!);
-  expect(ack.mock.calls).toEqual([[[NOTE], sessionId]]);
-  expect(jobs.hasPendingNotification(NOTE)).toBe(false);
+  expect(transfer).toHaveBeenCalledOnce();
   expect(log()).not.toContain('整理');
   expect(log().filter(t => t === '排队甲')).toHaveLength(1);
 });
@@ -584,7 +603,7 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   const h = await hello();
   h.state.setSkillOptSession(SID, { target: 'skill:cosyee:hello', stage: 'struct' });
   await h.state.idle();
-  await h.manager.startHandoff(SID, { organize: { ...REQ.organize, account: 'aaaa' }, target: { ...REQ.target, account: 'bbbb' } });
+  await start(h, { organize: { ...REQ.organize, account: 'aaaa' }, target: { ...REQ.target, account: 'bbbb' } });
   await wrapping(h);
   const active = h.manager.handoffs.active.get(SID)!;
   const store = h.dual.local.handoffs;
@@ -595,9 +614,9 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     // 让目标消费完原件再断电：这时没有 opening 帮忙恢复绑定，也没有原件可读配置。
     await h.state.idle();
     const blocked = point === 'writeFail' ? vi.spyOn(h.state, 'save').mockImplementation(() => {}) : undefined;
-    const barrier = point === 'edited' ? vi.spyOn(active.jobs, 'flushPersist') : vi.spyOn(h.sessionStore, 'idle');
+    const barrier = vi.spyOn(h.sessionStore, 'idle');
     barrier.mockRejectedValueOnce(Error('disk'));
-    f.release();
+    releaseBuild();
     await until(() => shown(h) === 'lost');
     expect(h.manager.handoffs.progress(SID)?.state).toBe('failed');
     expect(active.info.state).toBe('failed');
@@ -610,9 +629,9 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     blocked?.mockRestore();
   } else {
     const copy = point === 'origin' ? f.crashAt(h.sessionStore, 'setOrigin', { before: true })
-      : point === 'ackTail' ? f.crashAt(active.jobs, 'ackNotification')
+      : point === 'ackTail' ? f.crashAt(store, 'advance', { nth: 3, before: true })
       : f.crashAt(store, 'advance', { nth: point === 'done' ? 3 : 2, before: point === 'sentTail' });
-    f.release();
+    releaseBuild();
     snapshot = await copy;
   }
   const child = active.toId!;
@@ -625,8 +644,8 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
     Object.assign(next.manager, { autoTitle: { first, stop() {} }, onSessionCreated: created });
     await next.mainMailbox.start();
     await until(() => !intent(next) && !shown(next));
-    if (!i && point !== 'done' && point !== 'ackTail') {
-      expect(first).toHaveBeenCalledWith(child, next.cwd, expect.stringContaining(LETTER));
+    if (!i && point !== 'done') {
+      expect(first).toHaveBeenCalledWith(child, next.cwd, expect.stringContaining('【直接交接】'));
       expect(created).toHaveBeenCalledWith(child, next.cwd);
     } else {
       expect(first).not.toHaveBeenCalled();
@@ -723,7 +742,7 @@ it('新会话受理后抛错，断电重启只补确认', async () => {
     await send(input);
     throw new Error('受理后异常');
   });
-  f.release();
+  releaseBuild();
   await until(() => !shown(h));
   const saved = h.dual.local.handoffs.unfinished()[0]!;
   const copy = f.crash();
@@ -749,7 +768,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
     store['db'].exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs WHEN OLD.state!='writing' BEGIN SELECT RAISE(ABORT,'disk'); END");
     if (point === 'readFail') vi.spyOn(store, 'accepted').mockImplementation(() => { throw Error('read'); });
     const send = vi.spyOn(h.manager.entries, 'session');
-    f.release();
+    releaseBuild();
     await until(() => !shown(h));
     expect(active.info.state).toBe('failed');
     expect(send).not.toHaveBeenCalled();
@@ -757,7 +776,7 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
     snapshot = f.crash();
   } else {
     const copy = point === 'prepared' ? f.crashAt(store, 'prepare') : f.crashAt(h.manager.entries, 'session', { before: true });
-    f.release();
+    releaseBuild();
     snapshot = await copy;
   }
   await h.close();
@@ -781,13 +800,13 @@ it.each(['diskLow', 'readFail', 'prepared', 'attempt', 'attemptTail'])('%s 未�
         await wrapping(next);
         expect(next.dual.local.handoffs.unfinished()[0]!.id).not.toBe(saved.id);
         expect(log().filter(t => t === '尾条')).toHaveLength(1);
-        f.release();
+        releaseBuild();
       }
       await until(() => send.mock.calls.length > 0);
       const target = send.mock.calls[0]![0];
       if (!tail) expect(target).toMatchObject({ toId: saved.targetS, msgId: saved.messageId });
       await finished(next, target.toId);
-      expect(log().includes('整理')).toBe(tail);
+      expect(log()).not.toContain('整理');
       return;
     }
     await lost(next);
@@ -805,7 +824,7 @@ it('投递尝试已提交、信箱还没收时断电：等用户重试原编号'
   await start(h);
   await wrapping(h);
   const copy = f.crashAt(h.manager.entries, 'session', { before: true });
-  f.release();
+  releaseBuild();
   const snapshot = await copy;
   await h.close();
   f.clear();
@@ -829,7 +848,7 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
     db.exec("CREATE TEMP TRIGGER refuse BEFORE UPDATE ON handoffs BEGIN SELECT RAISE(ABORT,'disk'); END");
     throw new Error('未受理');
   });
-  f.release();
+  releaseBuild();
   await until(() => !shown(h));
   expect(active.info.state).toBe('failed');
   expect(h.dual.local.mailbox.holdReasons(SID)).not.toContain('handoff');
@@ -853,12 +872,12 @@ it('首次投递被拒且写库持续失败，恢复扫描和重启都不续投'
   expect(log()).not.toContain('整理');
 });
 
-it('投递失败已告知后重启不自动投递，新回合后重新整理', async () => {
+it('投递失败已告知后重启不自动投递，新回合后重新构造原文', async () => {
   const h = await hello();
   await start(h);
   await wrapping(h);
   vi.spyOn(h.manager.entries, 'session').mockRejectedValueOnce(new Error('未能新建'));
-  f.release();
+  releaseBuild();
   await until(() => !shown(h) && intent(h) === 'prepared');
   const saved = h.dual.local.handoffs.unfinished()[0]!;
   expect(saved.error).toBeTruthy();

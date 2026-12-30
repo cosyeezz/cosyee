@@ -10,13 +10,11 @@ interface Props {
   onDismiss?: () => Promise<unknown>;
 }
 
-export function handoffWaitText(remaining?: number) {
-  return remaining === 0 ? '等待主会话到达安全点'
-    : remaining == null ? '等待主会话和子代理就绪' : `等待 ${remaining} 个子代理完成`;
-}
+export const handoffWaitText = '等待主会话到达安全点';
+export const handoffPreparingText = '正在交给新会话…';
 
 export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpen, onDismiss }: Props) {
-  const { state, remaining, newSessionId } = info;
+  const { state, newSessionId } = info;
   const [dismissed, setDismissed] = useState(false);
   const cancelling = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -56,8 +54,8 @@ export const HandoffNotice = memo(function HandoffNotice({ info, onCancel, onOpe
   const tone = state === 'failed' ? 'is-switch-failed'
     : wrapping || state === 'preparing' ? 'is-switching' : 'is-finished';
   const text = wrapping
-    ? handoffWaitText(remaining)
-    : state === 'preparing' ? '正在整理交接说明…'
+    ? handoffWaitText
+    : state === 'preparing' ? handoffPreparingText
     : state === 'failed' ? `交接失败${info.error ? ' · ' + info.error : ''}`
     : state === 'done' ? '已交给新会话' : '已取消交接';
   return (

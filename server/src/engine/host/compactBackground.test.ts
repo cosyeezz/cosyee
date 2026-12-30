@@ -64,6 +64,7 @@ it('request_compaction 有运行中后台委派时，压缩轮收尾并自动发
     engine: 'claude',
     accountId: 'a',
     nativeId: () => undefined,
+    delegateStatus: () => jobs.list().map(job => `${job.conversationId} ${job.description}`).join('\n'),
     init: {
       sessionId,
       delegateJobs: jobs,
@@ -95,7 +96,7 @@ it('request_compaction 有运行中后台委派时，压缩轮收尾并自动发
   f.script([{ kind: 'gate', id: 'turn1' }]);
   main.send('TRIGGER_REQUEST_COMPACT', config);
   await expect.poll(() => f.requests.length, { timeout: 3000 }).toBe(1);
-  main.requestCompaction('keep plan next: step B');
+  main.requestCompaction();
   f.release('turn1');
 
   // 压缩收尾后应自动发出 AUTO_CONTINUE_TEXT 续接消息，且模型侧携带进行中后台任务提示
@@ -108,8 +109,6 @@ it('request_compaction 有运行中后台委派时，压缩轮收尾并自动发
   const lastModelText = f.requests.at(-1)!.messages
     .flatMap(m => m.content.map(c => (c.type === 'text' ? c.text : '')))
     .join('');
-  expect(lastModelText).toContain(AUTO_CONTINUE_TEXT);
-  expect(lastModelText).toContain('bg-job-1');
-  expect(lastModelText).toContain('后台分析任务');
+  expect(lastModelText).toBe(`bg-job-1 后台分析任务\n\n${AUTO_CONTINUE_TEXT}`);
   expect(ends.some(e => e.ok)).toBe(true);
 });

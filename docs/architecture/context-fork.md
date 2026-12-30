@@ -1,5 +1,7 @@
 # Context Fork 与后台纪要整理
 
+> **历史方案，已被取代。** 以下纪要分叉、独立请求及验收条件不再适用。改由主模型[按需整理](usage-and-context.md#纪要生命周期)。
+
 **V2 施工契约，不是接入报告。** [总图](cosyee-engine-target-v2.svg) · [上下文更新](cosyee-engine-target-v2-flow.svg) · [纪要生命周期](cosyee-engine-target-v2-notes.svg) · [提示词工程](cosyee-engine-target-v2-prompts.svg) · [分叉高清 PNG](cosyee-engine-target-v2-fork.png) · [提示词与设计思想](notes-prompts.md) · [验收清单](target-v2-checklist.md)
 
 ![Context Fork 请求与提交边界](cosyee-engine-target-v2-fork.svg)

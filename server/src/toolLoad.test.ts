@@ -197,13 +197,15 @@ describe('classifyTools 兜底顺序', () => {
 
     // 无实时记录、无缓存 → 静态表
     const res3 = classifyTools({
-      enabled: ['Read', 'Monitor', 'MysteryTool'],
+      enabled: ['Read', 'Monitor', 'MysteryTool', 'mcp__cosyee__record_decision', 'mcp__cosyee__organize_decision'],
       disabled: [],
       session: null,
       cachedDeferred: [],
     });
     expect(res3.source).toBe('static');
     expect(res3.toolLoad).toEqual({
+      mcp__cosyee__record_decision: { load: 'resident', source: 'static' },
+      mcp__cosyee__organize_decision: { load: 'deferred', source: 'static' },
       Read: { load: 'resident', source: 'static' },
       Monitor: { load: 'deferred', source: 'static' },
       MysteryTool: { load: 'unknown' },

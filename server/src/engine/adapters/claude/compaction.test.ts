@@ -31,25 +31,32 @@ async function setup(model?: string) {
 
 it('Claude 换进程仍用受理时的标记，子代理和重放边界不确认主压缩', async () => {
   const { session, cli, events, compactions, ended } = await setup();
-  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  cli.compactGate = 'hold';
   const options = { focus: '保留进展', operationId: 'private-claude' };
   const accepted = session.compact!(options);
   options.operationId = 'changed';
   await accepted;
-  await vi.waitFor(() => expect(events.some(e => e.kind === 'context')).toBe(true), { interval: 5 });
+  await vi.waitFor(() => expect(cli.requests).toHaveLength(1), { interval: 5 });
   await expect(session.compact!({ operationId: 'busy' })).rejects.toMatchObject({ code: 'CONFLICT' });
   const proc = cli.processes[1];
   const boundary = { type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 1 } };
   proc.send({ ...boundary, parent_tool_use_id: 'child' });
   proc.send({ ...boundary, isReplay: true });
   proc.send({ type: 'result', subtype: 'success', parent_tool_use_id: 'child' });
-  expect(events.filter(e => e.kind === 'context')).toHaveLength(1);
+  expect(events.filter(e => e.kind === 'context')).toHaveLength(0);
+  const delta = { type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: '摘' } } };
+  proc.send({ ...delta, parent_tool_use_id: 'child' });
+  proc.send({ ...delta, isReplay: true });
   expect(compactions()).toHaveLength(1);
+  proc.send(delta);
+  proc.send(delta);
   expect(events.some(e => e.kind === 'turn.end')).toBe(false);
   cli.wait('hold').release();
   await ended(1);
   expect(compactions()).toMatchObject([
     { operationId: 'private-claude', data: { phase: 'running', trigger: 'manual' } },
+    { operationId: 'private-claude', data: { phase: 'running', progressBytes: 3 } },
+    { operationId: 'private-claude', data: { phase: 'running', progressBytes: 6 } },
     { operationId: 'private-claude', data: { phase: 'done', trigger: 'manual', afterTokens: 17 } },
   ]);
   expect(events.find(e => e.kind === 'turn.start')?.data).toMatchObject({ startedBy: 'engine', messageIds: [] });

@@ -640,10 +640,8 @@ it('换号意图与现在的账号都对不上时，不再扣住消息', async (
 });
 
 function expectCompactTail(f: ReturnType<typeof crashFixture>, uuid: string, text: string) {
-  const file = path.join(f.cwd, '.cosyee', 'notes', SID, 'notes.md');
-  const hint = `【本会话纪要】仅在接手时先读完核心纪要，包括未整理的追加，长文件分段读完。结合最近有效对话和在办任务继续，不要重复委派进行中的工作。用户最新明确要求和决定优先于旧纪要，执行结果以核实后的状态为准。需要依据时按权限查阅同目录详情；应有的记录读不到，说明缺口并暂停依赖它的操作，不猜测、不跨任务查找。核心原件：${file}`;
   const received = f.inputs().filter(t => t.user !== undefined);
-  expect(received).toMatchObject([{ user: '/compact' }, { uuid, user: `${hint}\n\n${text}` }]);
+  expect(received).toMatchObject([{ user: '/compact' }, { uuid, user: text }]);
   expect(received[0]?.uuid).not.toBe(uuid);
 }
 
@@ -1910,7 +1908,7 @@ it('引擎请求自动压缩时遇到回退，不开启压缩也不挂扣', asyn
   const { manager, runner, box, h } = await idleHost();
   manager['exclusiveOps'].set(SID, '回退');
   try {
-    runner.requestCompaction('保留重点');
+    runner.requestCompaction();
     expect(h.store.readCompaction(SID)).toBeUndefined();
     expect(box.holdReasons(SID)).toEqual([]);
   } finally { manager['exclusiveOps'].delete(SID); }
@@ -2323,7 +2321,7 @@ it('手动压缩应用配置期间开始回退：返回入口原拒绝原因，�
     return result;
   });
   try {
-    expect(await manager.coordinator.run({ type: 'compact', sessionId: SID, focus: '进度' }, { by: 'user' }))
+    expect(await manager.coordinator.run({ type: 'compact', sessionId: SID }, { by: 'user' }))
       .toEqual({ status: 'failed', code: 409, error: '会话正在回退' });
     expect(session.compactionRecord).toBeFalsy();
     expect(box.holdReasons(SID)).toEqual([]);

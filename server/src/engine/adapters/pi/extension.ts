@@ -149,49 +149,7 @@ export function reorderProviderPayload(payload, canonicalOrder) {
 }
 
 
-export default function extension(pi, sdk) {
-  // Pi 会吞掉扩展异常；未返回明确结论便会再次发起默认摘要。
-  pi.on('session_before_compact', async (event, ctx) => {
-    const cancel = { cancel: true };
-    let timer, abort;
-    try {
-      if (event?.reason !== 'manual' || event.signal?.aborted) return cancel;
-      const { preparation: prep, signal, customInstructions } = event;
-      const model = ctx.model, registry = ctx.modelRegistry;
-      if (!model || !prep?.firstKeptEntryId || !Number.isFinite(prep.tokensBefore) || prep.tokensBefore < 0 ||
-          !signal || signal.aborted || typeof sdk?.compact !== 'function' || typeof registry?.streamSimple !== 'function' ||
-          (!prep.messagesToSummarize?.length && !(prep.isSplitTurn && prep.turnPrefixMessages?.length))) return cancel;
-      const controller = new AbortController();
-      const stopped = new Promise(resolve => {
-        abort = () => { controller.abort(); resolve(cancel); };
-        timer = setTimeout(abort, 540000);
-        signal.addEventListener('abort', abort, { once: true });
-      });
-      const run = async () => {
-        if (await request('claimPiCompact', { customInstructions }, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])) !== true || controller.signal.aborted) return cancel;
-        const auth = await registry.getApiKeyAndHeaders(model);
-        if (!auth?.ok || controller.signal.aborted) return cancel;
-        const target = auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
-        const instructions = customInstructions.length === 36 ? undefined : customInstructions.slice(37);
-        const stream = (m, context, options) => {
-          controller.signal.throwIfAborted();
-          return registry.streamSimple(m, context, { ...options, signal: controller.signal, maxRetries: 0 });
-        };
-        const compaction = await sdk.compact(prep, target, auth.apiKey, auth.headers, instructions,
-          controller.signal, ctx.thinkingLevel, stream, auth.env, { enabled: false }, undefined, ctx.sessionManager.getSessionId());
-        if (signal.aborted || controller.signal.aborted || typeof compaction?.summary !== 'string' || !compaction.summary.trim() ||
-            compaction.firstKeptEntryId !== prep.firstKeptEntryId || compaction.tokensBefore !== prep.tokensBefore) return cancel;
-        // 认领后仍可能被宿主撤权，摘要不可直接交回 Pi。
-        if (await request('finishPiCompact', { customInstructions }, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)])) !== true || controller.signal.aborted) return cancel;
-        return { compaction };
-      };
-      return await Promise.race([stopped, run()]);
-    } catch { return cancel; }
-    finally {
-      clearTimeout(timer);
-      try { if (abort) event.signal.removeEventListener('abort', abort); } catch { return cancel; }
-    }
-  });
+export default function extension(pi) {
   let socket;
   let seq = 0;
   const pending = new Map();
@@ -341,7 +299,4 @@ export default function extension(pi, sdk) {
 }
 `;
 
-// 静态别名由当前 Pi 进程的扩展加载器解析，不能从临时目录动态查找 SDK。
-export const runtimeExtension = `import * as sdk from '@earendil-works/pi-coding-agent';\n` +
-  extension.replace('export default function extension(pi, sdk)', 'function extension(pi, sdk)') +
-  '\nexport default function load(pi) { return extension(pi, sdk); }\n';
+export const runtimeExtension = extension;

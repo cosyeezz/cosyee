@@ -760,9 +760,9 @@ export class AcpSession extends Session {
       await Promise.race([this.prepareUsage('compact-' + Date.now()), cancelled]);
       if (this.closed) throw fault('CANCELLED', '会话已关闭');
       const response = this.type === 'kirocli'
-        ? this.rpc.request('_kiro/session/compact', { sessionId: this.sid, ...(focus && { value: focus }) }, 120_000)
+        ? this.rpc.request('_kiro/session/compact', { sessionId: this.sid, ...(focus && { value: focus }) }, 600_000)
         : this.rpc.request('session/prompt', { sessionId: this.sid, prompt: [{ type: 'text',
-          text: dsh ? 'ok' : ['/compact', focus].filter(Boolean).join(' ') }] }, dsh ? 180_000 : 60_000);
+          text: dsh ? 'ok' : ['/compact', focus].filter(Boolean).join(' ') }] }, 600_000);
       const receipt: CompactReceipt = { marker: false };
       this.compactReceipt = receipt;
       const result = await response;

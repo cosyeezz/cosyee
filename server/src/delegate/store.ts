@@ -218,6 +218,7 @@ export class DelegateStore {
       CREATE TABLE IF NOT EXISTS controlled_owners(owner TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS sessions(owner TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS tombstones(owner TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS delegate_transfers(target TEXT PRIMARY KEY, source TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS jobs(owner TEXT, id TEXT, pos INTEGER, data TEXT, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS notices(owner TEXT, id TEXT, pos INTEGER, pending INTEGER, data TEXT, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS results(owner TEXT, id TEXT, conversation TEXT, body TEXT, at INTEGER, PRIMARY KEY(owner,id));
@@ -261,6 +262,7 @@ export class DelegateStore {
         this.sql(`DELETE FROM ${table} WHERE owner=?`).run(owner);
       }
       this.sql('DELETE FROM grants WHERE target=?').run(owner);
+      this.sql('DELETE FROM delegate_transfers WHERE target=?').run(owner);
     });
   }
 
@@ -323,6 +325,44 @@ export class DelegateStore {
     return notices.every(n => grant.get(owner, target, n.conversationId, 'conversations') &&
       (n.resultId ? grant.get(owner, target, n.resultId, 'results') && this.hasResult(owner, n.resultId, n.conversationId, proof)
         : grant.get(owner, target, JSON.stringify([n.conversationId, n.toolUseId]), 'legacy-notice')));
+  }
+
+  receivedFrom(target: string, source: string): boolean {
+    return this.sql('SELECT source FROM delegate_transfers WHERE target=?').get(target)?.source === source;
+  }
+
+  /** 只移动本次快照的控制权。结果正文留在原位，逐项授权，避免搬运大正文或开放整个来源。 */
+  transfer(source: string, target: string, data: PersistedJobs): boolean {
+    if (!isSafeId(source) || !isSafeId(target) || source === target || data.controlled ||
+        this.deleted(source) || this.deleted(target) || this.blockedTarget(source) || this.blockedTarget(target)) {
+      throw new Error('委派交接归属无效');
+    }
+    if (this.receivedFrom(target, source)) return false;
+    this.transaction(() => {
+      if (this.sql('SELECT 1 FROM jobs WHERE owner=? UNION ALL SELECT 1 FROM notices WHERE owner=? LIMIT 1').get(target, target)) {
+        throw new Error('委派交接目标已占用');
+      }
+      this.sql('INSERT INTO delegate_transfers VALUES(?,?)').run(target, source);
+      const ids = new Set(data.jobs.map(j => j.conversationId));
+      const grant = this.sql(`INSERT INTO grants(target,source,id,kind)
+        SELECT ?,owner,id,'results' FROM results WHERE owner=? AND id=? AND conversation=?`);
+      for (const n of [...data.pendingNotifications, ...data.unreadNotifications ?? []]) {
+        ids.add(n.conversationId);
+        if (!n.resultId) continue;
+        const origin = this.resultSource(source, n.resultId, n.conversationId) ? source :
+          this.sql("SELECT source FROM grants WHERE target=? AND kind='results' AND id=?").get(source, n.resultId)?.source;
+        if (typeof origin !== 'string' || !grant.run(target, origin, n.resultId, n.conversationId).changes) {
+          throw new Error('委派结果归属无效');
+        }
+      }
+      const keys = JSON.stringify([...ids]);
+      this.sql('UPDATE conversations SET owner=? WHERE owner=? AND id IN (SELECT value FROM json_each(?))').run(target, source, keys);
+      this.sql("UPDATE grants SET target=? WHERE target=? AND kind='conversations' AND id IN (SELECT value FROM json_each(?))")
+        .run(target, source, keys);
+      this.save(target, data);
+      this.save(source, { jobs: [], pendingNotifications: [] });
+    });
+    return true;
   }
 
   save(owner: string, data: PersistedJobs, commit: DelegateCommit = {}, legacy = false): void {

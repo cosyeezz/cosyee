@@ -186,7 +186,7 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
         const prompt = normalize(resolved.systemPrompt ?? '');
         const [common, location, ...duplicates] = prompt.split('【本会话纪要】');
         expect(common).not.toContain('snap-session');
-        expect(common).not.toContain('直接编辑 notes.md');
+        expect(common).not.toMatch(/直接编辑 notes\.md|organize_decision|整理纪要/);
         expect(duplicates).toEqual([]);
         if (scenario.name === 'noNotes') {
           expect(location).toBeUndefined();

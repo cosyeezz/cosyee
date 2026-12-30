@@ -1218,16 +1218,20 @@ export class Session implements EngineSession {
         break;
       case 'compaction':
         if (event.data.phase === 'running') {
-          this.compaction.running(event.data.trigger);
-          if (this.compactBase === undefined) this.compactBase = this.current.context?.usedTokens ?? null;
+          if (!this.compaction.running(event.data.trigger, event.data.progressBytes, event.operationId)) return;
+          if (this.compactBase === undefined || this.current.compaction?.phase === 'failed') {
+            this.compactBase = this.current.context?.usedTokens ?? null;
+          }
         } else {
+          // 旧周期的终态不能结算新周期的用量，也不能撤掉它的计时器。
+          if (!this.compaction.matches(event.data.trigger, event.operationId)) return;
           const base = this.compactBase;
           this.compactBase = undefined;
           const { phase } = event.data;
           let { data } = event;
           // 有的引擎没有新用量时会把压缩前的数值当成压缩后的上报。
           if (phase === 'done' && base != null && data.afterTokens === base) data = { ...data, afterTokens: null };
-          if (this.compaction.terminal()) this.stream.publish('compaction', data, ts);
+          if (this.compaction.terminal(data.trigger, event.operationId)) this.stream.publish('compaction', data, ts);
           // 超时后才到的完成不再对外报告，但用量确实变了。
           if (phase === 'done') this.settleCompaction(base, data.afterTokens);
           return;

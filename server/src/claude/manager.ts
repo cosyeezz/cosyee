@@ -8,6 +8,7 @@ import { createCoordinator } from '../session/coordinator/index.js';
 import { ACCOUNT_UNAVAILABLE, SwitchAccount, type SwitchPorts, type AccountSwitchEvent, type SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 export type { AccountSwitchEvent, SwitchAccountResult } from '../session/coordinator/switchAccount.js';
 import type { DualApplication } from '../engine/host/application.js';
+import { buildDirectHandoff } from '../session/coordinator/directHandoff.js';
 import type { V2MainEngine } from '../engine/host/mainEngine.js';
 import { isDeepStrictEqual } from 'node:util';
 import { ApplicationPriority } from '../engine/host/applicationPriority.js';
@@ -25,7 +26,7 @@ import {
   UNUSABLE_CLOUD_SKILL_NAMES,
 } from '../capabilities/skillMode.js';
 import type { ConfigureResult, EngineSessionInfo, SharedSkillSelection, SkillPolicyView } from '@cosyee/shared';
-import { Handoff, activeDelegates, type ActiveHandoff, type HandoffOptions, type HandoffPorts } from '../session/coordinator/handoff.js';
+import { Handoff, type ActiveHandoff, type HandoffOptions, type HandoffPorts } from '../session/coordinator/handoff.js';
 import { isMainEngineId, setupIssueOf, type SetupIssue } from '@cosyee/shared';
 import { readSkillEffectiveFiles } from '../evolve/skillOpt.js';
 import { SKILL_DIR_BY_NAME, listUserSkills } from '../evolve/targets.js';
@@ -760,6 +761,20 @@ export class Manager {
       checkRunnerAccount: (...params) => this.checkRunnerAccount(...params),
       requireSessionBinding: (...params) => this.requireSessionBinding(...params),
       jobsFor: (...params) => this.jobsFor(...params),
+      buildDirectHandoff: async id => {
+        const cwd = this.cwdOf.get(id) ?? await this.sessions.findCwd(id);
+        if (!cwd) throw new Error('无法定位交接来源目录');
+        return buildDirectHandoff({
+          id, cwd, sessions: this.sessions, sessionStore: this.sessionStore, store: this.dual.local.store,
+          notes: this.handoffNotesText(id), delegates: this.jobsFor(id).delegateStatus(),
+        });
+      },
+      transferDelegates: (source, target) => this.jobsFor(source).transferDelegates(this.jobsFor(target)),
+      clearColdPrompts: id => {
+        this.promptStore?.clearPrompts(id);
+        this.dots.clearInflight(id);
+        this.dots.setAttention?.(id, false);
+      },
       flushPending: (...params) => this.flushPending(...params),
       validateHandoffChoice: (...params) => this.validateHandoffChoice(...params),
       performAccountSwitch: (id, account, opts) => this.coordinator.run({ type: 'switch-account', sessionId: id, account, ...opts },
@@ -1157,12 +1172,12 @@ export class Manager {
           source: message.source, auto: message.auto, machine: message.machine,
         });
       },
-      manual: async (id, focus, context) => {
+      manual: async (id, _focus, context) => {
         const cwd = context?.cwd ?? this.cwdOf.get(id) ?? this.runners.get(id)?.cwd ?? await this.sessions.findCwd(id);
         if (!cwd) throw new HttpError(404, '会话不存在');
         const config = context?.config ?? this.sessionStore.configOf(id) ?? this.runners.get(id)?.config;
         if (!config) throw new HttpError(409, '缺少原会话配置');
-        await this.submitInternal(id, cwd, context?.text ?? `/compact ${focus ?? ''}`.trim(), config, context ?? {}, true);
+        await this.submitInternal(id, cwd, '/compact', config, context ?? {}, true);
       },
       quota: (id, target, expected = this.stops?.get(id) ?? undefined) => expected
         ? this.executeQuotaCompact(id, expected, target) : Promise.resolve({ ok: false, error: '该会话没有停止记录' }),
@@ -1238,7 +1253,7 @@ export class Manager {
           const runner = this.recoveryRunner(id, cwd, config);
           runner.startCompactRecovery(record, epoch);
           this.compactFlows.add(id);
-          this.compression.apply(id, { origin: record.origin, phase: 'inject', startedAt: record.startedAt });
+          this.compression.apply(id, { origin: record.origin, phase: 'compact', startedAt: record.startedAt });
           return true;
         },
         dropWriter: (id, writer) => this.handoffs.dropHandoffTurn(id, writer), undelivered: id => this.coordinator.retry.undelivered(id),
@@ -1291,6 +1306,7 @@ export class Manager {
         return runner;
       },
       onQueueChange: id => {
+        this.handoffs.targetAccepted(id);
         this.changed(id);
         this.emitQueue(id);
         this.activeHandoffs.get(id)?.wake?.();
@@ -2961,15 +2977,6 @@ export class Manager {
         },
         onChange: (list) => {
           this.emit(id, { t: 'delegates', sessionId: id, jobs: list });
-          const handoff = this.activeHandoffs.get(id);
-          if (handoff?.info.state === 'wrapping') {
-            const remaining = activeDelegates(list);
-            if (remaining !== handoff.info.remaining) {
-              this.handoffs.updateHandoff(id, handoff, { ...handoff.info, total: Math.max(handoff.info.total ?? 0, remaining), remaining });
-              // endGen 在 changed 后同步保存完成通知，等本次回调返回再读取结果。
-              if (remaining === 0) handoff.wake?.();
-            }
-          }
           if (!this.dots) return;
           const active = list.filter((j) => j.state === 'running').length;
           const wasRunning = this.dots.isRunning(id);
@@ -3808,6 +3815,7 @@ export class Manager {
         this.emit(id, { t: 'error', message: reason });
         this.emitQueue(id);
       },
+      delegateStatus: () => this.peekJobs(id)?.delegateStatus() ?? '',
       onCompression: progress => {
         this.compression.apply(id, progress);
         if (progress.phase === 'done') this.advisors.get(id)?.observeCompact();
@@ -3825,7 +3833,7 @@ export class Manager {
             this.dual.local.mailbox.blocksOrdinary(id) || this.dual.local.mailbox.hasBlockedDelivery(id) ||
             !this.matchesMailbox(id, { machine: 'local', engine, accountId, cwd: init.cwd, isNew: false })) return false;
         const progress = this.compression.snapshot(id);
-        if (this.compactFlows.has(id) && (progress?.phase !== 'inject' || progress.startedAt !== record.startedAt ||
+        if (this.compactFlows.has(id) && (progress?.phase !== 'compact' || progress.startedAt !== record.startedAt ||
             progress.origin !== record.origin)) return false;
         return decide(this.coordinator.occupants(id).filter(held => held !== 'compact'), 'compact').action === 'allow';
       },
@@ -3850,10 +3858,6 @@ export class Manager {
         if (usedTokens === null || !windowTokens) return;
         this.engineContext.set(id, { used: usedTokens, window: windowTokens });
         this.advisors.get(id)?.observeContext(usedTokens, windowTokens);
-        if (usedTokens > 0 && !this.compactFlows.has(id)) {
-          const note = this.advisors.get(id)?.reminder();
-          if (note) this.runners.get(id)?.addPendingNote(note);
-        }
       },
     });
   }

@@ -524,6 +524,8 @@ export interface EngineSessionState {
 export interface EngineCompaction {
   phase: 'running' | 'done' | 'failed';
   trigger: 'manual' | 'auto';
+  /** running 时本次压缩已生成的摘要正文累计 UTF-8 字节数；无法观测时省略。 */
+  progressBytes?: number;
   /** 压缩来源；对齐旧 CompressionProgress.origin */
   origin?: 'manual' | 'request' | 'threshold' | 'idle' | 'presend' | 'native' | 'quota';
   /** 开始时间（毫秒时间戳）；对齐旧 CompressionProgress.startedAt */

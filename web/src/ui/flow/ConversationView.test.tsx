@@ -208,6 +208,13 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
 });
 
 describe('ConversationView：模型切换与上下文压缩分隔提示', () => {
+  it.each(['waiting', 'check', 'compact'] as const)('压缩进度 %s：只在安全点前显示等待', async phase => {
+    await mount({ turns: [], compression: { phase, origin: 'manual', startedAt: 1 }, waitingMessages: 2 });
+    const status = host!.querySelector('.cz-flow__compression')!;
+    expect(status.querySelector('strong')?.textContent).toBe(phase === 'waiting' ? '等待主会话到达安全点' : '压缩中');
+    expect(status.textContent).toContain('2 条消息等待发送');
+  });
+
   it('未传 meta 时不渲染任何分隔提示', async () => {
     await mount({ turns: [makeTurn('t0'), makeTurn('t1')] });
     expect(host!.querySelectorAll('[role="separator"]')).toHaveLength(0);

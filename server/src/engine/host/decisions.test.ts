@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { DecisionStore } from '../../claude/decisionStore.js';
-import { cleanCompactFocus, createDecisionHost } from './decisions.js';
+import { createDecisionHost } from './decisions.js';
 
 const accepted = '压缩请求已受理，将在安全点压缩。请结束本轮。';
 
@@ -27,6 +27,9 @@ beforeEach(() => {
   store = new DecisionStore(dir);
 });
 afterEach(() => {
+  vi.restoreAllMocks();
+  expect(path.dirname(dir)).toBe(os.tmpdir());
+  expect(path.basename(dir)).toMatch(/^cosyee-decision-host-/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
@@ -51,9 +54,11 @@ it('record_decision 只追加：校验类型、拒绝子代理，成功只回“
   expect(host.record_decision(call('record_decision', { text: '用 SQLite，单机免运维' }), SID))
     .toEqual({ content: [{ type: 'text', text: '已记录，继续' }] });
   expect(onChange).toHaveBeenLastCalledWith(SID, store.list(SID), 0);
-  expect(textOf(host.record_decision(call('record_decision', { text: '- 规则 A\n\n- 规则 B' }), SID))).toBe('已记录，继续');
-  expect(store.list(SID).map((x) => x.text)).toEqual(['用 SQLite，单机免运维', '规则 A', '规则 B']);
-  expect(onChange).toHaveBeenCalledTimes(2);
+  for (const text of ['- 规则 A\n\n- 规则 B', '先做甲。再做乙。', 'One. Two.']) {
+    expect(host.record_decision(call('record_decision', { text }), SID).isError).toBe(true);
+  }
+  expect(store.list(SID).map((x) => x.text)).toEqual(['用 SQLite，单机免运维']);
+  expect(onChange).toHaveBeenCalledTimes(1);
 });
 
 it('拒绝 all 和额外字段，不改纪要也不指引改文件', () => {
@@ -79,18 +84,81 @@ it('共享宿主拒绝工具调用冒用另一会话，不写入也不广播', (
   expect(onChange).not.toHaveBeenCalled();
 });
 
-it('跨过原来的字数阈值也只确认追加成功', () => {
-  const host = createDecisionHost({ store });
-  const record = (n: number) => textOf(host.record_decision(call('record_decision', { text: '字'.repeat(n) }), SID));
-  expect(record(1990)).toBe('已记录，继续');
-  expect(record(99)).toBe('已记录，继续');
-  expect(record(400)).toBe('已记录，继续');
-  expect(record(99)).toBe('已记录，继续');
+it('仅正文超过 2000 Unicode 字提醒一次，重启不重复，整理变短后可再次提醒', () => {
+  let host = createDecisionHost({ store });
+  const record = (n: number) => textOf(host.record_decision(call('record_decision', { text: '😀'.repeat(n) }), SID));
+  const reminder = '已记录，继续\n纪要已超过 2000 字，请使用 organize_decision 工具读取并整理纪要。';
+  expect(record(2000)).toBe('已记录，继续');
+  expect(record(1)).toBe(reminder);
+  host = createDecisionHost({ store: new DecisionStore(dir) });
+  expect(record(800)).toBe('已记录，继续');
+  host.organize_decision(call('organize_decision', { action: 'read' }), SID);
+  expect(host.organize_decision(call('organize_decision', { action: 'organize', text: '短' }), SID).isError).toBeFalsy();
+  expect(record(2000)).toBe(reminder);
 });
 
-it('cleanCompactFocus 折叠空白与换行', () => {
-  expect(cleanCompactFocus('  keep   plan\n\tnext:\r\nstep B  ')).toBe('keep plan next: step B');
-  expect(cleanCompactFocus('   \n\t  ')).toBe('');
+it('整理只替换本轮已读部分，保留并发追加，不要求保留历史编号或限制字数', () => {
+  const onChange = vi.fn();
+  const host = createDecisionHost({ store, onChange });
+  const run = (args: Record<string, unknown>, overrides = {}) => host.handlers.organize_decision(call('organize_decision', args, overrides), SID);
+  const read = { action: 'read' };
+  const save = { action: 'organize', text: '短\n- ' + '字'.repeat(2001) };
+  store.replaceAll(SID, '- 旧 #3');
+  expect(run(save).isError).toBe(true);
+  expect(run(read, { subagent: true }).isError).toBe(true);
+  expect(run(read, { sessionId: 'other' }).isError).toBe(true);
+  expect(textOf(run(read))).toBe('- 旧 #3\n');
+  expect(run(save, { turnId: 'other' }).isError).toBe(true);
+  expect(run({ action: 'organize', text: ' ' }).isError).toBe(true);
+  store.append(SID, '新\n标题：');
+  expect(run(save).isError).toBeFalsy();
+  expect(store.list(SID).map(item => item.text)).toEqual(['短', '字'.repeat(2001), '新', '标题：']);
+  expect(run(save).isError).toBe(true);
+  expect(onChange).toHaveBeenCalledTimes(1);
+});
+
+it.each([undefined, 'turn-1'])('同轮重读复用首次边界，不覆盖读取后追加的内容（%s）', turnId => {
+  const host = createDecisionHost({ store });
+  const run = (args: Record<string, unknown>) => host.organize_decision(call('organize_decision', args, { turnId }), SID);
+  store.append(SID, '甲😀');
+  const first = run({ action: 'read' });
+  expect(textOf(first)).toBe('- 甲😀\n');
+  store.append(SID, '乙');
+  expect(run({ action: 'read' })).toEqual(first);
+  store.append(SID, '丙');
+  expect(run({ action: 'organize', text: '整理甲' }).isError).toBeFalsy();
+  expect(store.notes.raw(SID)).toBe('- 整理甲\n- 乙\n- 丙\n');
+  expect(textOf(run({ action: 'read' }))).toBe(store.notes.raw(SID));
+});
+
+it('重读时原件被替换，拒绝续用或自动扩大旧边界', () => {
+  const host = createDecisionHost({ store });
+  const run = (args: Record<string, unknown>) => host.organize_decision(call('organize_decision', args), SID);
+  store.append(SID, '甲');
+  run({ action: 'read' });
+  store.replaceAll(SID, '- 甲\n- 乙');
+  expect(run({ action: 'read' }).isError).toBe(true);
+  expect(run({ action: 'organize', text: '整理甲' }).isError).toBe(true);
+  expect(textOf(run({ action: 'read' }))).toBe('- 甲\n- 乙\n');
+});
+
+it('拒绝过期边界，原子替换失败不改原件也不广播', () => {
+  const onChange = vi.fn();
+  const host = createDecisionHost({ store, onChange });
+  const read = () => host.organize_decision(call('organize_decision', { action: 'read' }), SID);
+  const save = () => host.organize_decision(call('organize_decision', { action: 'organize', text: '整理' }), SID);
+  store.append(SID, '旧');
+  read();
+  host.resetCycle(SID);
+  expect(save().isError).toBe(true);
+  read();
+  store.replaceAll(SID, '新');
+  expect(save().isError).toBe(true);
+  read();
+  vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw new Error('busy'); });
+  expect(save().isError).toBe(true);
+  expect(store.notes.raw(SID)).toBe('- 新\n');
+  expect(onChange).not.toHaveBeenCalled();
 });
 
 it('压缩前无清单，压缩后只给原件位置和先读指引，不附正文和归档', () => {
@@ -111,7 +179,7 @@ it('压缩前无清单，压缩后只给原件位置和先读指引，不附正�
   expect(hint).not.toMatch(/需求|细节 #3|第 1 版/);
 });
 
-it('request_compaction 每次只确认受理并清洗 focus，子代理被拒', () => {
+it('request_compaction 只登记无参请求，子代理被拒', () => {
   const host = createDecisionHost({ store, now: () => 100 });
   store.append(SID, '- 采用方案 A', 100);
   const subagent = host.request_compaction(call('request_compaction', { focus: 'x' }, { subagent: true }));
@@ -121,20 +189,11 @@ it('request_compaction 每次只确认受理并清洗 focus，子代理被拒', 
   });
   expect(host.takeCompactRequest(SID)).toBeNull();
 
-  const first = host.request_compaction(call('request_compaction', { focus: '  目标\n\t一   二  ' }));
-  expect(textOf(first)).toBe(accepted);
-  expect(host.takeCompactRequest(SID)).toBe('目标 一 二');
+  expect(host.request_compaction(call('request_compaction', { focus: '重点' })).isError).toBe(true);
   expect(host.takeCompactRequest(SID)).toBeNull();
-
-  const second = host.request_compaction(call('request_compaction', { focus: '第二轮' }));
-  expect(textOf(second)).toBe(accepted);
-  expect(host.takeCompactRequest(SID)).toBe('第二轮');
-
-  // focus 非字符串按空串处理
-  host.request_compaction(call('request_compaction', { focus: 42 }));
+  expect(textOf(host.request_compaction(call('request_compaction', {})))).toBe(accepted);
   expect(host.takeCompactRequest(SID)).toBe('');
-  host.request_compaction(call('request_compaction', {}));
-  expect(host.takeCompactRequest(SID)).toBe('');
+  expect(host.takeCompactRequest(SID)).toBeNull();
 });
 
 it('无纪要时只解析会话位置，不创建文件', () => {
@@ -147,9 +206,9 @@ it('无纪要时只解析会话位置，不创建文件', () => {
 
 it('resetCycle 不丢弃未取走的压缩请求，也不恢复旧清单', () => {
   const host = createDecisionHost({ store });
-  expect(textOf(host.request_compaction(call('request_compaction', { focus: '第一次' })))).toBe(accepted);
+  expect(textOf(host.request_compaction(call('request_compaction', {})))).toBe(accepted);
   host.resetCycle(SID);
-  expect(host.takeCompactRequest(SID)).toBe('第一次');
+  expect(host.takeCompactRequest(SID)).toBe('');
   expect(textOf(host.request_compaction(call('request_compaction', {})))).toBe(accepted);
 });
 

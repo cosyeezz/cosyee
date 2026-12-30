@@ -429,7 +429,7 @@ it('压缩过程崩溃报告失败，不能因已有边界误报完成', async (
   expect(order()).toEqual(['turn.start', 'running', 'failed', 'error', 'exit']);
 });
 
-it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上下文，压缩后 SessionStart 带回提醒', async () => {
+it('原生压缩直接放行，前后均不额外请求或注入指令', async () => {
   const calls: { op: string; payload: Json; sessionId?: string }[] = [];
   ctx.host.call = vi.fn(async (op: string, payload: unknown, o?: { sessionId?: string }) => {
     calls.push({ op, payload: payload as Json, sessionId: o?.sessionId });
@@ -452,39 +452,35 @@ it('压缩钩子取宿主提醒：压缩前清单暂缓一次并注入下次上�
 
   hook('pre1', 'before-compact', { trigger: 'auto' });
   await ready('pre1');
-  expect(reply('pre1')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
-  expect(calls[0]).toEqual({ op: 'compactContext',
-    payload: { phase: 'before' }, sessionId: spec.sessionId });
+  expect(reply('pre1')).toEqual({});
+  expect(calls).toHaveLength(0);
 
   hook('prompt1', 'prompt-context', { hook_event_name: 'UserPromptSubmit' });
-  expect(reply('prompt1')).toEqual({ hookSpecificOutput: {
-    hookEventName: 'UserPromptSubmit', additionalContext: '压缩前清单' } });
+  expect(reply('prompt1')).toEqual({});
   hook('prompt2', 'prompt-context', { hook_event_name: 'UserPromptSubmit' });
   expect(reply('prompt2')).toEqual({});
 
   hook('pre2', 'before-compact', { trigger: 'auto' });
   expect(reply('pre2')).toEqual({});
-  expect(calls).toHaveLength(1);
+  expect(calls).toHaveLength(0);
   expect(order()).toContain('running');
 
   proc.send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 10 } });
   hook('pre3', 'before-compact', { trigger: 'auto' });
   await ready('pre3');
-  expect(reply('pre3')).toEqual({ decision: 'block', reason: 'host will compact after checklist' });
-  expect(calls).toHaveLength(2);
+  expect(reply('pre3')).toEqual({});
+  expect(calls).toHaveLength(0);
 
   hook('tool1', 'tool-context', { hook_event_name: 'PostToolUse', parent_tool_use_id: 'sub' });
   expect(reply('tool1')).toEqual({});
   hook('tool2', 'tool-context', { hook_event_name: 'PostToolUse' });
-  expect(reply('tool2')).toEqual({ hookSpecificOutput: {
-    hookEventName: 'PostToolUse', additionalContext: '压缩前清单' } });
+  expect(reply('tool2')).toEqual({});
 
   hook('post1', 'after-compact', { hook_event_name: 'SessionStart', source: 'compact' });
   await ready('post1');
-  expect(calls.at(-1)).toEqual({ op: 'compactContext',
-    payload: { phase: 'after' }, sessionId: spec.sessionId });
-  expect(reply('post1')).toEqual({ hookSpecificOutput: {
-    hookEventName: 'SessionStart', additionalContext: '委派提醒' } });
+  expect(calls).toHaveLength(0);
+  expect(reply('post1')).toEqual({});
+  await session.close();
 });
 
 it('压缩钩子宿主失败时放行且不伪装提醒', async () => {
@@ -809,13 +805,13 @@ async function toolHooks(mode: '正常' | '缺失' | '禁用' | '异常') {
   return { proc, hook, post, toolResult };
 }
 
-it('PostToolUse 子代理只换结果，主代理同时拿到压缩清单，界面还原原文并保留图片', async () => {
+it('PostToolUse 主子代理都只换结果，不附压缩清单，界面还原原文并保留图片', async () => {
   const { proc, hook, post, toolResult } = await toolHooks('正常');
   await hook('pre', { trigger: 'auto' }, 'before-compact');
   const updated = { hookEventName: 'PostToolUse', updatedToolOutput: { ...largeBash, stdout: '摘要', stderr: '' } };
   expect(await post('sub', { agent_id: 'worker' })).toEqual({ hookSpecificOutput: updated });
   expect(toolResult.mock.calls[0][0]).toMatchObject({ subagent: 'worker', toolUseId: 'sub' });
-  expect(await post('main')).toEqual({ hookSpecificOutput: { ...updated, additionalContext: '清单' } });
+  expect(await post('main')).toEqual({ hookSpecificOutput: updated });
   const image = { type: 'image', source: { data: 'AA==' } };
   proc.send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'main', content: [{ type: 'text', text: '摘要' }, image] }] } });
   expect(events.at(-1)).toMatchObject({ kind: 'message', data: { type: 'user', message: { content: [

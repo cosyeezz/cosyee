@@ -66,7 +66,7 @@ export interface LocalDualContext {
   /** 每批工具执行完后要附带的提醒 */
   toolBatch?(calls: { name: string; input: unknown }[]): string | null;
   /** 模型请求压缩，本轮结束后执行 */
-  requestCompaction?(focus: string): string | undefined;
+  requestCompaction?(): string | undefined;
 }
 export interface LocalDualOptions {
   executionHost?: RunnerExecutionHost;

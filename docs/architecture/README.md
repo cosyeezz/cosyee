@@ -1,6 +1,6 @@
 # Cosyee 架构索引
 
-2026-12-28 更新。新会话先读[最新交接](handoff-current.md)，再读对应专题。**Engine V2 有七张图**：管家图看任务从分析到交付，总图看职责，时序图看同一会话如何更新，纪要生命周期图看追加与详情回查，[Context Fork](context-fork.md) 看独立请求、隔离与提交；提示词工程、委派机制两张专题图分别展开统一注入和异步协作。第三阶段旧图仅供追溯。图示不代表已接入或已验收。
+2026-12-30 更新。[压缩、纪要与交接定案](usage-and-context.md#压缩纪要与交接定案)取代旧图中的重点、压后注入、后台整理和按路径读纪要。新会话先读[最新交接](handoff-current.md)，再读对应专题。**Engine V2 有七张图**：管家图看任务从分析到交付，总图看职责，时序图看同一会话如何更新，纪要生命周期图看追加与详情回查，[Context Fork](context-fork.md) 看独立请求、隔离与提交；提示词工程、委派机制两张专题图分别展开统一注入和异步协作。第三阶段旧图仅供追溯。图示不代表已接入或已验收。
 
 | 要查什么 | 当前依据 |
 |---|---|
@@ -20,8 +20,8 @@
 | 原生与隔离两种网络模式、账号出口、回退保证 | [网络模式与隔离出口](network-isolation.md)（2026-12-23 定） |
 | v2 目标架构总图 | [可编辑 SVG](cosyee-engine-target-v2.svg) · [高清 PNG](cosyee-engine-target-v2.png) |
 | v2 上下文更新与主子协作 | [可编辑 SVG](cosyee-engine-target-v2-flow.svg) · [高清 PNG](cosyee-engine-target-v2-flow.png) |
-| [v2 后台整理](context-fork.md) · [提示词与设计思想](notes-prompts.md) | [可编辑 SVG](cosyee-engine-target-v2-fork.svg) · [高清 PNG](cosyee-engine-target-v2-fork.png) |
-| v2 纪要生命周期 | [可编辑 SVG](cosyee-engine-target-v2-notes.svg) · [高清 PNG](cosyee-engine-target-v2-notes.png) |
+| [旧后台整理（已取代）](context-fork.md) · [主会话提示词](notes-prompts.md#主会话) | [可编辑 SVG](cosyee-engine-target-v2-fork.svg) · [高清 PNG](cosyee-engine-target-v2-fork.png) |
+| 旧纪要生命周期（已取代） | [可编辑 SVG](cosyee-engine-target-v2-notes.svg) · [高清 PNG](cosyee-engine-target-v2-notes.png) |
 | v2 提示词工程 | [可编辑 SVG](cosyee-engine-target-v2-prompts.svg) · [高清 PNG](cosyee-engine-target-v2-prompts.png) |
 | v2 委派机制 | [可编辑 SVG](cosyee-engine-target-v2-delegation.svg) · [高清 PNG](cosyee-engine-target-v2-delegation.png) |
 | v2 实现对照与验收 | [目标清单模板](target-v2-checklist.md) · [实现记录与证据](../engine-v2/target/target-v2-checklist.md) |
@@ -37,7 +37,7 @@
 | L3 领域服务 | 上下文工程归组上下文感知、长程任务支持、提示词工程、上下文策略与上下文构建。主子委派、工具与技能目录、调用授权与审批、额度观测和请求计量各自独立。 |
 | L4 执行和持久化 | Agent Engine 经 Runtime、Driver 调用 CLI，主子会话与辅助模型生成都走这条执行路径。决策引擎独立通过 API 做结构化判断。Storage 与执行适配并列。可观测性跨层采集，不阻塞执行。 |
 
-**同号更新只换上下文。** 重建新开 CLI 会话，原生压缩在当前 CLI 会话内完成；两种方式都保留历史、信箱、纪要和子代理归属。接手模型按原路径先读核心纪要，程序按主会话 ID 自动带回在办委派，不依赖旧模型整理。独立子代理继续执行，同一子会话可先后接收多项委派。
+**同号更新只换上下文。** 重建新开 CLI 会话，原生压缩在当前 CLI 会话内完成；两种方式都保留历史、信箱、纪要和子代理归属。交接提供完整纪要、对话原文和历次历史文件路径，程序同步委派状态，不依赖旧模型总结。压缩不附纪要。独立子代理继续执行，同一子会话可先后接收多项委派。
 
 **只有成功交给不同 ID 才需转发。** 其他会话发往旧地址的消息由信箱直接投给最终接手方，不唤醒旧模型。普通新建任务和显式分支不建立转发关系。
 
@@ -45,7 +45,7 @@
 
 **容易混淆的职责**：工具与技能目录管有哪些工具、MCP 和技能，以及如何发现和加载；调用授权与审批管谁能在本轮使用、是否需要确认，执行前再次核实。目录可见不等于获准执行。额度观测看账号余量与重置时间，请求计量看实际消耗与费用，上下文感知看当前窗口占用。
 
-已有统一压缩、纪要、大结果截短和新用量账本。默认值切换的接入条件见[阶段方案](stage4-7-plan.md#上下文工程接入条件2026-12-28)。
+已有统一压缩、纪要、大结果截短和新用量账本。压缩与交接的接入条件见[阶段方案](stage4-7-plan.md#上下文工程接入条件2026-12-28)。
 
 ## 自动边界检查与例外清单
 

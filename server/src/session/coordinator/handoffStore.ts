@@ -10,7 +10,7 @@ const states = ['writing', 'prepared', 'delivering', 'delivered', 'done', 'faile
 type State = typeof states[number];
 type Target = HandoffChoice & { engine: NonNullable<HandoffChoice['engine']> };
 type Notice = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
-type Data = { description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; transferPending?: boolean; error?: string; dismissed?: boolean; notified?: boolean; reminder?: number };
+type Data = { direct?: boolean; description?: string; target?: Target; lastTurnId?: string; writer?: string; notifications?: Notice[]; transferPending?: boolean; error?: string; dismissed?: boolean; notified?: boolean; reminder?: number };
 type Mail = 'pending' | 'done' | { error: string } | undefined;
 
 /** 仅供旧 operations 未完成意图使用；没有说明可重投。 */
@@ -50,12 +50,12 @@ function decode(row: Row): HandoffRecord {
   const state = row.state as State;
   const data: Data = JSON.parse(String(row.data));
   const saved = state === 'prepared' || state === 'delivering' || state === 'delivered';
-  if (!states.includes(state) || !object(data) || !optionalText(data.writer) || !optionalText(data.error)
+  if (!states.includes(state) || !object(data) || (data.direct !== undefined && typeof data.direct !== 'boolean') || !optionalText(data.writer) || !optionalText(data.error)
       || (data.reminder !== undefined && (!Number.isSafeInteger(data.reminder) || data.reminder < 0))
       || (data.dismissed !== undefined && typeof data.dismissed !== 'boolean')
       || (data.notified !== undefined && typeof data.notified !== 'boolean') || !notices(data.notifications)
       // 旧版在受理时就删了说明，仍能按目标编号补登记。
-      || (saved && (!text(row.target_s) || !text(row.message_id) || !text(data.lastTurnId)
+      || (saved && (!text(row.target_s) || !text(row.message_id) || (!text(data.lastTurnId) && !(data.direct && data.lastTurnId === ''))
         || (state === 'delivered' ? !optionalText(data.description) : !text(data.description))
         || !object(data.target) || !isMainEngineId(data.target.engine) || !text(data.target.account)
         || !text(data.target.model) || !optionalText(data.target.effort)))) throw new DamagedRecord('交接记录损坏');
@@ -211,12 +211,12 @@ export class HandoffStore {
         AND (? IS NULL OR id <> ?)`).run(errors.interrupted, s, excludeId ?? null, excludeId ?? null));
   }
 
-  prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = []) {
+  prepare(expected: Expected, description: string, target: Target, lastTurnId: string, notifications: readonly Notice[] = [], direct = false) {
     if (expected.state !== 'writing') throw new Error('只能在整理中保存交接说明');
     if (!description.trim()) throw new Error('交接说明不能为空');
     // 待投队列可兼容旧空编号，但不能保存重启后无法解码的交接记录。
     if (!notices(notifications)) throw new Error('交接通知标识不完整');
-    return this.update(expected, 'prepared', { description, target: settings(target), lastTurnId,
+    return this.update(expected, 'prepared', { description, target: settings(target), lastTurnId, direct: direct || undefined,
       notifications: notifications.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId })) });
   }
 
@@ -245,15 +245,17 @@ export class HandoffStore {
   }
 
   advance(expected: HandoffRecord, next: 'delivering' | 'delivered' | 'done' | 'failed' | 'cancelled' | 'interrupted',
-    inspect?: () => 'missing' | 'damaged' | 'accepted') {
+    inspect?: () => 'missing' | 'damaged' | 'accepted', onAccepted?: () => void) {
     const { state } = expected;
     if (state === 'delivered' && next === 'done') {
       if (!inspect) throw new Error('交接确认缺少受理核对');
       return this.durable(() => {
         const result = inspect();
         if (result === 'missing') return this.withdraw(expected);
-        return this.write(expected, next, { description: result === 'damaged' ? undefined : null, error: null,
+        const saved = this.write(expected, next, { description: result === 'damaged' ? undefined : null, error: null,
           transferPending: expected.notifications?.length ? true : undefined });
+        if (saved && result === 'accepted') onAccepted?.();
+        return saved;
       });
     }
     if (state !== 'writing' && state !== 'prepared' && state !== 'delivering') throw new Error('交接已结束或等待确认');

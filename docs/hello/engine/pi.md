@@ -18,7 +18,7 @@ paths:
 
 - 启动前 `ensurePiAgentDir` / `ensurePiCustomCapabilities` 准备账号目录、写提示词文件与模型重载扩展，并记录账号 `models.json` 的 sha256 指纹；启动参数为 `--mode rpc --session-dir <目录> --session <文件> [-e <内置搜索扩展>] -e <扩展路径> --no-skills --no-extensions --no-mcp --no-approve --append-system-prompt <文件>`，并按 `effectiveDisabled` 对非锁定内置可选工具追加 `--exclude-tools`。启动后调 `get_state` 取 model / thinkingLevel / sessionFile，思考档位按 `none/off→off` 归一（engine/adapters/pi/driver.ts、engine/adapters/pi/extension.ts）。
 - 扩展在 `session_start` 通过本地 WS 拉取允许的工具清单并按启动顺序原位重排工具定义，保证运行期停用/恢复工具不破坏云端 Prompt Cache 前缀；`tool_call` 请求宿主 `gate` 固定拦截 `subagent`/`invoke_subagent`/`define_subagent` 并按实时禁用集、排空和常规权限判定，宿主失联时阻止执行。
-- 账号无额度查询，quota 为 null，仍按错误识别限流（accounts/pi.ts）。普通发送的 `/compact` 走 compact RPC，成功且未中止的 `compaction_end` 才触发压缩完成并排入决策纪要。
+- 账号无额度查询，quota 为 null，仍按错误识别限流（accounts/pi.ts）。普通发送的 `/compact` 走 compact RPC，成功且未中止的 `compaction_end` 才触发压缩完成，不回注纪要。
 - 思考强度与回读：把 Cosyee 档位经 `effortToPiLevel` 归一映射（`none/off→off`），基础档位优先取 RPC `get_available_thinking_levels`，旧版无该命令或失败回退模型元数据 `supportedPiLevels`，再与账号 `pi-capabilities.json` 经 `mergePiCapabilities` 取交集，未命中项进入 `unsupportedEfforts`（engine/adapters/pi/levels.ts、engine/adapters/pi/probe.ts）。模型或档位变化后调 `set_model` / `set_thinking_level` 并 `get_state` 回读确认。
 - 空闲模型配置热重载：Pi 1.10 的 `session.reload` 不会重读 `models.json`，主会话通过临时重载扩展注册 `/cosyee-reload-models` 命令调 `ctx.modelRegistry.refresh({allowNetwork:false})` 并写结果标记文件；空闲配置变化时经 `get_commands` 确认后重载，不重启进程，失败时提示重新打开会话（engine/adapters/pi/levels.ts）。
 - 模型探测（`engine/adapters/pi/probe.ts`、`engine/adapters/pi/levels.ts`）：探测前先 `ensurePiCustomCapabilities`（强刷绕过能力 TTL），并行请求 `get_available_models` 与 `get_state`，再短超时请求 `get_available_thinking_levels`，合并账号能力声明；空模型列表报错且不写缓存。
@@ -28,6 +28,7 @@ paths:
 ## 踩坑
 
 - 开启快速取消的委派正常结束时同时关闭 RPC 输入与工具扩展管道，避免扩展连接保活导致回退强杀；最多等 150ms 确认退出；未退出仍由进程管理器停止。取消中的 abort、挂起超时和账号释放边界不变。
+- **Pi 1.12.0 实测限制**：原生压缩只报告 `compaction_start` 和 `compaction_end`，不输出摘要正文增量。开始后满 600 秒仍未收到结束事件，即使引擎仍在压缩，也可能超时。普通回复和重复的 `running` 状态都不续期。
 - Pi 1.11 可在 `prompt` 回执和 `agent_start` 之前做自动压缩。仅对尚待确认且收到非手动 `compaction_start` 的 prompt 延长一次等待（10 分钟），不重发；用户主动取消不排在 prompt 后面。自发轮从非手动压缩（没写原因也算）开始占用，直到 `agent_settled`，交接排空在实际中断前复核压缩状态。
 - 溢出压缩成功后压缩状态一直停在进行中，换号和交接排空等不到停止，10 分钟后被误判超时并中断 → Pi 只发一次 `compaction_end`，同时带 `result` 和 `willRetry: true`，后者指接着续跑原回合 → 驱动仅在没有 `result` 时才把 `willRetry` 当作压缩未结束（engine/adapters/pi/driver.ts）。
 - 未授权的自动或手动压缩直接取消；扩展在核验后剥离请求凭证，只将实际焦点用于摘要（engine/adapters/pi/extension.ts）。

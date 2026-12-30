@@ -7,9 +7,7 @@ export const RECORDED_REPLY = '已记录，继续';
 /** 公共工作规则不包含会话路径；保留原装配入口的目录参数。 */
 export function notesPrompt(_dir: string): string {
   return `【纪要】记录静默进行，不向用户提及，不算交付，完成后继续当前任务。
-1. 记录：有新信息就用 record_decision 直接追加，一行一条，脱离对话也能看懂。无需先翻旧纪要、分类或去重，不拆文件、不加编号。
-2. 让接手者知道用户的要求和决定、否决的方案和原因、重要结论和依据、影响后续工作的进展、未解决的问题和下一步。决定变了就追加新决定，写明取代了什么。不记操作流水、冗长工具输出和密钥。
-3. 查详情：行尾有 #<id> 的，需要细节时读同目录的 <id>.md，只读用到的。`;
+用户提出要求、作出决定或有影响后续工作的进展时，用 record_decision 直接追加一句简短、独立可懂的自然语言。决定变了就写明取代了什么。不记操作流水、冗长工具输出和密钥。`;
 }
 
 /** 单独放在当前主会话末尾，路径不参与工具名替换。 */
@@ -22,7 +20,7 @@ export function tidyReminder(count: number): string {
 }
 
 export const PRECOMPACT_PROMPT =
-  '即将压缩：补记遗漏，整理纪要，再用 request_compaction 写接力重点（目标、进度、下一步、未解决的问题）。';
+  '即将压缩：补记遗漏，再无参调用 request_compaction 并结束本轮。';
 
 /** 压缩后带回的纪要段：原文照放，空纪要返回空串 */
 export function renderNotes(raw: string): string {
@@ -47,13 +45,29 @@ export const SAVE_UNCERTAIN = '无法确认纪要是否完整保存。不要重�
 /** 主会话与 MCP 共用的追加声明。 */
 export const RECORD_NOTE_TOOL = {
   name: 'record_decision',
-  description: '向当前任务的核心纪要追加新记录，不替换旧内容。成功表示追加已保存，不表示已整理。',
+  description: '用一句简短的自然语言向当前会话纪要追加一条新记录。',
   inputSchema: {
     type: 'object',
     properties: {
-      text: { type: 'string', description: '本次新增的事实，一行一条，脱离前文也能读懂。可一次追加多条，不传旧全文。' },
+      text: { type: 'string', description: '一句脱离对话也能读懂的新事实。' },
     },
     required: ['text'],
+    additionalProperties: false,
+  },
+} as const;
+
+export const ORGANIZE_NOTE_TOOL = {
+  name: 'organize_decision',
+  description: '整理当前会话纪要。先用 action=read 读取完整纪要，再在同一轮用 action=organize 提交精简后的完整纪要，每行一条，脱离对话也能看懂。合并重复内容，按最新明确决定更新过时信息，保留用户要求、否决的方案及原因、重要结论与依据、进展、未解决的问题和下一步。遇到冲突先重新读取。',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['read', 'organize'] },
+      text: { type: 'string', minLength: 1, description: '仅在 organize 时必填，填写整理后的完整纪要。' },
+    },
+    required: ['action'],
+    if: { properties: { action: { const: 'organize' } } },
+    then: { required: ['text'] },
     additionalProperties: false,
   },
 } as const;

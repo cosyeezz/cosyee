@@ -274,6 +274,10 @@ describe('ToolProfiles', () => {
 describe('lockedTools 与 catalog', () => {
   it('四引擎锁定工具、固定内置与宿主永久封禁判定及名称归一化', () => {
     // 名称归一化
+    for (const engine of ['claude', 'codex', 'pi', 'agy'] as const) {
+      expect(filterDisabledToolsForEngine(['organize_decision', 'mcp_cosyee_organize_decision'], engine))
+        .toEqual(['mcp__cosyee__organize_decision']);
+    }
     expect(canonicalCosyeeToolName('mcp_cosyee_record_decision')).toBe('mcp__cosyee__record_decision');
     expect(canonicalCosyeeToolName('vault_save')).toBe('mcp__cosyee__vault_save');
     expect(canonicalCosyeeToolName('mcp_cosyee_Skill')).toBe('Skill');

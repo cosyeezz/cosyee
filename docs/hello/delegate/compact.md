@@ -34,7 +34,7 @@ paths:
 
 ## 概要
 
-委派子代理统一由宿主控制自动压缩（等工具结束中断 → 交接轮 → 后端按需压缩 → 带交接笔记续接），各后端原生自动压缩退居窗口 90% 兜底。
+委派子代理统一由宿主控制自动压缩（等工具结束中断 → 交接轮 → 后端按需压缩 → 带交接笔记续接），各后端原生自动压缩按各自窗口策略兜底。这里的交接笔记只用于委派自身续接。[主会话压缩](../sessions/idle-compact.md)在安全点无参直调原生入口，不等委派整理，不附加纪要或重点，也不主动插话；仅在下一次正常投递时按需同步委派状态。
 
 - **阈值与提示词**（`server/src/engine/shared/compact.ts:4-34`）：`delegateCompactTokens()` 默认 `DELEGATE_AUTO_COMPACT_TOKENS = 190_000`，可用环境变量 `COSYEE_DELEGATE_COMPACT_TOKENS`（≥1000 整数，测试/验证用）覆盖；`nativeCompactTokens(window)` 返回 `max(190000, floor(window * 0.9))`；`COMPACT_HANDOFF_PROMPT` 与 `compactResumePrompt(note, compacted)` 定义交接与续接提示。
 - **宿主编排**（`server/src/delegate/turn.ts`）：

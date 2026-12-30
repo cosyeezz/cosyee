@@ -498,7 +498,6 @@ export class PiSession extends Session {
   }
 
   async interrupt(o?: { fastCancel?: boolean }) {
-    this.bridge.claimPiCompact = undefined;
     if (!this.turn || this.interrupted) return;
     this.interrupted = true;
     this.bridge.cancel();
@@ -522,7 +521,6 @@ export class PiSession extends Session {
   }
 
   protected override async shutdown() {
-    this.bridge.claimPiCompact = undefined;
     this.compactResult?.resolve();
     const probe = modelProbes.get(this.spec);
     const graceful = probe ? probe.complete && !this.levelsFailed : this.sessionSpec.launch.fastCancel;
@@ -551,19 +549,7 @@ export class PiSession extends Session {
       timer = setTimeout(() => resolve(undefined), COMPACT_WAIT_MS);
     });
     try {
-      // RPC 只把 customInstructions 透传到 hook；随机前缀区分同焦点的迟到请求。
-      const customInstructions = randomUUID() + (focus === undefined ? '' : ':' + focus);
-      let claimed = false;
-      const claim = (received: unknown, finish: boolean): boolean => {
-        if (this.bridge.claimPiCompact !== claim || received !== customInstructions || this.closed || this.interrupted || !this.compactResult ||
-            this.compactResult.phase === 'ended') return false;
-        if (claimed !== finish) return false;
-        if (finish) this.bridge.claimPiCompact = undefined;
-        else claimed = true;
-        return true;
-      };
-      this.bridge.claimPiCompact = claim;
-      const response = this.rpc.request('compact', { customInstructions }, COMPACT_WAIT_MS);
+      const response = this.rpc.request('compact', focus ? { customInstructions: focus } : {}, COMPACT_WAIT_MS);
       sent = true;
       void done.then(data => { failed = data?.phase === 'failed'; });
       await response;
@@ -579,7 +565,6 @@ export class PiSession extends Session {
       throw e;
     } finally {
       clearTimeout(timer);
-      this.bridge.claimPiCompact = undefined;
       this.compactResult = undefined;
       this.trigger = undefined;
       this.compacting = false;
@@ -758,7 +743,6 @@ export class PiSession extends Session {
           this.compacting = !!this.compactResult;
         }
         this.interrupted ||= !!e.aborted || this.stopReason === 'aborted';
-        if (this.interrupted) this.bridge.claimPiCompact = undefined;
         if (!this.error && /^\s*(?:⚠\s*|error[: ]+|HTTP )?(?:429\b|too many requests|quota exceeded|rate.?limit exceeded|usage limit reached)/i.test(this.text)) {
           this.error = cliError(this.text).error;
         } else if (!this.error && /^\s*(?:⚠\s*|error:\s+)/i.test(this.text) && isPiAuthError(this.text)) {

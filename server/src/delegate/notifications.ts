@@ -32,6 +32,7 @@ interface NotificationJob {
   agent: { name: string };
   state: DelegateJobState;
   background: boolean;
+  queuedForSlot?: boolean;
   lastResponse: string;
   tail: string;
   filesChanged: ReadonlySet<string>;
@@ -87,7 +88,10 @@ export class DelegateNotifications {
   }
 
   markRead(resultId: string): void {
-    if (this.unread.delete(resultId)) this.persistence.schedulePersist(true);
+    // 状态提示可能先于信箱补投被读完；迟到的签收不得复活这条未读。
+    const idx = this.pending.findIndex(p => p.n.resultId === resultId);
+    if (idx >= 0) this.pending.splice(idx, 1);
+    if (this.unread.delete(resultId) || idx >= 0) this.persistence.schedulePersist(true);
   }
 
   restartInterrupted(pj: PersistedJob, wasForeground: boolean, reason?: string): void {
@@ -153,6 +157,26 @@ export class DelegateNotifications {
   endWrapUp(): void {
     this.wrapTargets = undefined;
     this.wrapAcknowledged.clear();
+  }
+
+  /** 只给状态与续接编号，不把结果正文或已读历史重新写进上下文。 */
+  delegateStatus(jobs: readonly NotificationJob[]): string {
+    const lines = new Map<string, string>();
+    const brief = (text: string) => text.slice(0, 160).replace(/\s+/g, ' ').trim();
+    for (const j of jobs) {
+      if (!isUnfinishedDelegate(j.state)) continue;
+      const state = j.queuedForSlot ? '等待名额' : j.state === 'paused' ? '暂停待恢复' : j.state === 'resuming' ? '恢复中' : '运行中';
+      lines.set(j.conversationId, `conversation_id: ${j.conversationId}（${state}）${brief(j.description)}`);
+    }
+    const add = (n: DelegateNotification) => {
+      const key = n.resultId || JSON.stringify([n.conversationId, n.toolUseId]);
+      if (lines.has(key)) return;
+      const id = n.resultId ? ` result_id: ${n.resultId}` : '';
+      lines.set(key, `conversation_id: ${n.conversationId}${id}（${n.status}，未读）${brief(n.description)}`);
+    };
+    for (const { n } of this.pending.slice(-MAX_JOBS)) add(n);
+    for (const n of this.unread.values()) add(n);
+    return [...lines.values()].join('\n');
   }
 
   handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {

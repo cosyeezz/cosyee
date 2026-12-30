@@ -191,7 +191,7 @@ const fingerprint=(row:Metadata)=>digest([row.name,row.description]);
 const hostHints=new Map<string,string[]>([
   ['delegate',['委派','子代理']],['delegate_agents',['角色','子代理']],['delegate_result',['委派','结果']],
   ['delegate_send',['委派','续接']],['delegate_stop',['委派','停止']],['session_send',['跨会话','消息']],
-  ['record_decision',['纪要','选择']],['request_compaction',['上下文压缩','整理']],['confirm_intent',['意图确认']],
+  ['record_decision',['纪要','选择']],['organize_decision',['整理纪要','读取纪要','合并纪要']],['request_compaction',['上下文压缩','整理']],['confirm_intent',['意图确认']],
   ['vault_get',['隐私条目']],['vault_save',['保存','隐私条目']],['vault_search',['检索','隐私条目']],
   ['vault_request_secret',['敏感值','授权']],
 ]);

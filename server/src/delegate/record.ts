@@ -308,6 +308,7 @@ export class DelegateRecorder {
   private closing = false;
   private archiveTail = Promise.resolve();
   private readonly store: DelegateStore;
+  private readonly transferScope = {};
   readonly forkSrcOf?: DelegateRecorderOptions['forkSrcOf'];
   private readonly indexChains = new Map<string, Promise<void>>();
   /** 构造时启动的异步过期清理 Promise（便于测试等待） */
@@ -506,6 +507,12 @@ export class DelegateRecorder {
       persist: {
         save: (data: PersistedJobs, commit?: DelegateCommit) => this.saveJobs(sessionId, data, commit),
         load: () => this.readJobs(sessionId),
+        transferScope: this.transferScope,
+        receivedFrom: (source: string) => this.store.receivedFrom(sessionId, source),
+        transfer: (target: string, data: PersistedJobs) => {
+          if (this.closing) throw new Error('委派记录已关闭');
+          return this.store.transfer(sessionId, target, data);
+        },
         checkArchives: (refs: readonly ResultRef[]) => this.checkArchives(sessionId, refs),
         hasResult: (id: string, conversation: string, proof?: ArchiveProof) => this.store.hasResult(sessionId, id, conversation, proof),
         transferred: (target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[], proof?: ArchiveProof) =>

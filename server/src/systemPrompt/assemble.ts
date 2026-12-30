@@ -25,7 +25,7 @@ export const WORK_PROMPT = {
   intent:
     '- 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。',
   decision:
-    '- 留档：当场用 record_decision 只记用户的选择与要求、否决的方案、拿到的 id、实测结论等决定性信息，不记实现细节。一行一条，不嵌套、不单列标题。先记再写回复。',
+    '- 留档：有新的要求、决定或重要结论时，用 record_decision 直接追加一句简短、独立可懂的自然语言。',
 } as const;
 
 // renderGuidance 只按内置角色名选择分工段，磁盘同名覆盖不改变角色是否启用。

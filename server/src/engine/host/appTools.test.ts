@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createDecisionHost } from './decisions.js';
 import { notesPrompt, RECORD_NOTE_TOOL } from '../../notes/index.js';
-import { RECORD_DECISION_TOOL } from '../../delegate/mcp.js';
+import { ORGANIZE_DECISION_TOOL, RECORD_DECISION_TOOL } from '../../delegate/mcp.js';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { resolveSecretRequest } from '../../vault/mcp.js';
@@ -155,7 +155,7 @@ it('checks live restrictions before delivery and propagates failures without ret
   expect(send).toHaveBeenCalledWith('synthetic', {});
 });
 
-it.each(['claude', 'codex'] as const)('%s 普通 deny 为空时，纪要能力偏好同步控制登记、推荐和私有位置', async engine => {
+it.each(['claude', 'codex', 'pi'] as const)('%s 普通 deny 为空时，纪要能力偏好同步控制登记、推荐和私有位置', async engine => {
   const f = fixture(engine);
   const { init } = f.c;
   const { cwd, sessionId } = init;
@@ -186,7 +186,7 @@ it.each(['claude', 'codex'] as const)('%s 普通 deny 为空时，纪要能力�
     prepare.mockClear();
     const blocked = await f.resources.resolve(f.r);
     expect(session.toolMode(name)).toBe('disabled');
-    expect(blocked.resources.cosyeeTools.some(t => t.name === name)).toBe(false);
+    expect(blocked.resources.cosyeeTools.some(t => t.name === name || t.name === 'organize_decision')).toBe(false);
     expect(blocked.systemPrompt).not.toMatch(/record_decision|【纪要】|【本会话纪要】/);
     expect(blocked.systemPrompt).not.toContain(path);
     expect(prepare).not.toHaveBeenCalled();
@@ -201,6 +201,19 @@ it.each(['claude', 'codex'] as const)('%s 普通 deny 为空时，纪要能力�
     expect(f.recordAllowed(f.c)).toBe(true);
     expect(restored.systemPrompt).toContain(path);
     expect(restored.systemPrompt).toContain('record_decision 直接追加');
+    const organize = 'organize_decision';
+    expect(restored.resources.cosyeeTools.some(t => t.name === organize)).toBe(true);
+    if (engine === 'pi') {
+      expect(session.toolMode(organize)).toBe('deferred');
+      const found = await session.search({ query: '整理纪要' });
+      expect(session.activations(found.hits)).toContain('mcp__cosyee__organize_decision');
+    }
+    const organizeId = session.view().items.find(item => item.name === organize)!.id;
+    session.edit({ id: organizeId, revision: session.currentRevision(), mode: 'disabled' });
+    await expect(f.call(organize, { action: 'read' })).rejects.toThrow();
+    const appendOnly = await f.resources.resolve(f.r);
+    expect(appendOnly.resources.cosyeeTools.some(t => t.name === organize)).toBe(false);
+    expect(await f.call(name, { text: '字'.repeat(2001) })).toMatchObject({ content: [{ text: '已记录，继续' }] });
   } finally { f.off(); service.close(); }
 });
 
@@ -213,13 +226,13 @@ it.each(['store', 'host'])('%s 追加的尾行不被当成标题吞掉，回执�
   try {
     await resources.resolve(r);
     const facts = ['用户选择 SQLite', '\\#123 已确认无需迁移', '暂缓发布：'];
-    for (const text of ['- 用户选择 SQLite\n- #123 已确认无需迁移', '- 暂缓发布：']) {
+    for (const text of ['- 用户选择 SQLite', '- #123 已确认无需迁移', '- 暂缓发布：']) {
       expect(await call('record_decision', { text })).toMatchObject({ content: [{ text: '已记录，继续' }] });
     }
     const items = new DecisionStore(c.init.cwd).list(c.init.sessionId);
     expect(items.map(item => item.text)).toEqual(facts);
-    expect(onChange).toHaveBeenCalledTimes(2);
-    expect(onChange.mock.calls[1]![branch === 'host' ? 1 : 0]).toEqual(facts.map(text => expect.objectContaining({ text })));
+    expect(onChange).toHaveBeenCalledTimes(3);
+    expect(onChange.mock.calls[2]![branch === 'host' ? 1 : 0]).toEqual(facts.map(text => expect.objectContaining({ text })));
   } finally { off(); }
 });
 
@@ -237,9 +250,14 @@ it.each(['store', 'host'])('%s 与 MCP 共用仅追加声明，拒绝覆盖、�
   expect(RECORD_DECISION_TOOL).toEqual({ ...RECORD_NOTE_TOOL, _meta: { 'anthropic/alwaysLoad': true } });
   expect(tool.inputSchema).toMatchObject({ required: ['text'], additionalProperties: false });
   expect(Object.keys(tool.inputSchema.properties as object)).toEqual(['text']);
-  expect(tool.description).toContain('不表示已整理');
+  expect(tool.description).toContain('一句简短的自然语言');
+  expect(tool.description).not.toContain('整理');
+  expect(resolved.resources.cosyeeTools.some(t => t.name === 'organize_decision')).toBe(branch === 'host');
   expect(resolved.systemPrompt).not.toContain('直接编辑 notes.md');
-  expect(await call(name, { text: '原决定\n改用新方案，取代原决定' })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+  expect(await call(name, { text: '原决定\n改用新方案，取代原决定' })).toMatchObject({ isError: true });
+  for (const text of ['原决定', '改用新方案，取代原决定']) {
+    expect(await call(name, { text })).toMatchObject({ content: [{ text: '已记录，继续' }] });
+  }
   for (const args of [{ all: '' }, { all: '覆盖', text: '新增' }, { text: '新增', other: true }]) {
     expect(await call(name, args)).toMatchObject({ isError: true, content: [{ text: '仅支持用 text 追加新记录，不支持替换旧内容。' }] });
   }
@@ -253,10 +271,35 @@ it.each(['store', 'host'])('%s 与 MCP 共用仅追加声明，拒绝覆盖、�
   c.deny = () => ['mcp__cosyee__record_decision'];
   await expect(call(name, { text: '已撤权' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   expect(store.list(sessionId).map(item => item.text)).toEqual(['原决定', '改用新方案，取代原决定']);
-  expect(onChange).toHaveBeenCalledOnce();
+  expect(onChange).toHaveBeenCalledTimes(2);
 });
 
-it('主会话使用实际纪要目录、只追加，首次请求就登记压缩，再次请求更新接力重点', async () => {
+it('主会话按需读取和整理纪要，每次调用复核追加和整理权限', async () => {
+  const { c, r, resources, call, off } = fixture();
+  const store = c.init.decisionStore!;
+  c.init.decisions = createDecisionHost({ store });
+  const name = 'organize_decision';
+  try {
+    const resolved = await resources.resolve(r);
+    expect(resolved.resources.cosyeeTools.find(t => t.name === name)).toMatchObject(ORGANIZE_DECISION_TOOL);
+    expect(defaultCosyeeTools(r).find(t => t.name === name)).toMatchObject(ORGANIZE_DECISION_TOOL);
+    expect(ORGANIZE_DECISION_TOOL).not.toHaveProperty('_meta');
+    expect(ORGANIZE_DECISION_TOOL.description).not.toMatch(/2000|编号|详情引用/);
+    expect(resolved.systemPrompt).not.toContain(name);
+    await call('record_decision', { text: '旧决定' });
+    expect(await call(name, { action: 'read' })).toMatchObject({ content: [{ text: expect.stringContaining('旧决定') }] });
+    expect(await call(name, { action: 'organize' })).toMatchObject({ isError: true });
+    for (const denied of ['mcp_cosyee_organize_decision', 'record_decision']) {
+      c.deny = () => [denied];
+      await expect(call(name, { action: 'organize', text: '拒绝' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+    }
+    c.deny = () => [];
+    expect(await call(name, { action: 'organize', text: '新决定' })).toMatchObject({ content: [{ text: '已整理，继续' }] });
+    expect(store.list(c.init.sessionId)[0]?.text).toBe('新决定');
+  } finally { off(); }
+});
+
+it('主会话使用实际纪要目录，无参申请压缩，拒绝旧参数且不登记', async () => {
   const { c, r, resources, call } = fixture();
   const store = c.init.decisionStore!;
   const onChange = vi.fn(), request = vi.fn();
@@ -276,9 +319,12 @@ it('主会话使用实际纪要目录、只追加，首次请求就登记压缩�
   expect(onChange).toHaveBeenCalledOnce();
   const accepted = { content: [{ text: '压缩请求已受理，将在安全点压缩。请结束本轮。' }] };
   expect(await call('request_compaction')).toMatchObject(accepted);
-  expect(request.mock.calls).toEqual([['']]);
-  await call('request_compaction', { focus: '  下一步  ' });
-  expect(request.mock.calls).toEqual([[''], ['下一步']]);
+  const schema = { type: 'object', properties: {}, additionalProperties: false };
+  for (const tools of [resolved.resources.cosyeeTools, defaultCosyeeTools(r)]) {
+    expect(tools.find(t => t.name === 'request_compaction')?.inputSchema).toEqual(schema);
+  }
+  expect(await call('request_compaction', { focus: '下一步' })).toMatchObject({ isError: true });
+  expect(request.mock.calls).toEqual([[]]);
   request.mockReturnValueOnce('请先结束后台命令');
   expect(await call('request_compaction')).toMatchObject({ isError: true, content: [{ text: '请先结束后台命令' }] });
   expect(await call('request_compaction')).toMatchObject(accepted);
@@ -293,15 +339,14 @@ it('keeps decisions and compaction on the main thread and routes delegate calls'
   const job = vi.fn(async () => ({ content: [] }));
   c.init.delegateJobs = { callTool: job } as unknown as typeof c.init.delegateJobs;
   await resources.resolve(r);
-  for (const name of ['record_decision', 'request_compaction']) {
+  for (const name of ['record_decision', 'organize_decision', 'request_compaction']) {
     expect((await callTool({ sessionId: 'synthetic', subagent: true, name, args: { text: 'ignore' } })).isError).toBe(true);
   }
   expect(request).not.toHaveBeenCalled();
   await call('record_decision', { text: 'offline decision' });
   expect(c.init.hooks.onDecisions).toHaveBeenCalledOnce();
-  await call('request_compaction', { focus: 'summary' });
-  expect(request).toHaveBeenCalledOnce();
-  expect(request).toHaveBeenCalledWith('summary');
+  await call('request_compaction');
+  expect(request.mock.calls).toEqual([[]]);
   await call('delegate_agents');
   expect(job).toHaveBeenCalledWith('delegate_agents', {}, expect.objectContaining({ cwd: c.init.cwd }), '', expect.any(AbortSignal));
 });

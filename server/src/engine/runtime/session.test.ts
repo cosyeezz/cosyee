@@ -806,6 +806,30 @@ describe('压缩看门狗', () => {
     }
   }));
 
+  it('只有累计正文严格增长续时，超时后的迟到正文不重开压缩', () => persisted(async database => {
+    const { f, s, emit } = await recordingFixture(database);
+    const progress = (progressBytes: number) => emit({ kind: 'compaction', data: { phase: 'running', trigger: 'manual', progressBytes } });
+    try {
+      f.script([{ kind: 'gate', id: 'hold' }]);
+      await s.send(msg('one'));
+      emit(compaction('running'));
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS - 1);
+      progress(6);
+      expect(s.state().compaction?.progressBytes).toBe(6);
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS - 1);
+      for (const bytes of [6, 2, 6, -1, 7.5, Infinity, NaN]) progress(bytes);
+      expect(s.state().compaction).toMatchObject({ phase: 'running', progressBytes: 6 });
+      vi.advanceTimersByTime(1);
+      progress(12);
+      await flush();
+      expect(s.state().compaction?.error?.code).toBe('TIMEOUT');
+    } finally {
+      await s.close().catch(() => {});
+      f.release('hold');
+      await f.dispose();
+    }
+  }));
+
   it('done 与 failed 清除压缩计时，不再触发超时', () => persisted(async (database) => {
     const { f, s, emit } = await recordingFixture(database);
     try {
@@ -886,6 +910,26 @@ describe('压缩看门狗', () => {
     } finally {
       await s.close().catch(() => {});
       f.release('hold');
+      await f.dispose();
+    }
+  }));
+
+  it.each(['auto', 'manual'] as const)('手动超时后 %s 压缩启动，旧终态不能清除新计时器或结算用量', trigger => persisted(async database => {
+    const { f, s, emit } = await recordingFixture(database);
+    const old = trigger === 'manual' ? 'old' : undefined;
+    try {
+      emit({ ...compaction('running'), operationId: old });
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS);
+      emit({ ...compaction('running', trigger), operationId: trigger === 'manual' ? 'new' : undefined });
+      vi.advanceTimersByTime(COMPACT_TIMEOUT_MS - 1);
+      emit({ kind: 'compaction', operationId: old, data: { trigger: 'manual', phase: 'done', afterTokens: 33 } });
+      expect(s.state().context?.usedTokens).not.toBe(33);
+      expect(s.state().compaction).toMatchObject({ trigger, phase: 'running' });
+      vi.advanceTimersByTime(1);
+      expect(s.state().compaction).toMatchObject({ trigger, phase: 'failed', error: { code: 'TIMEOUT' } });
+      expect((await compactions(s)).map(c => c.phase)).toEqual(['running', 'failed', 'running', 'failed']);
+    } finally {
+      await s.close().catch(() => {});
       await f.dispose();
     }
   }));

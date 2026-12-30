@@ -3,13 +3,14 @@
 import { NotesPublisher, type NotesRequest, type NotesSnapshot, type NotesCandidate, type NotesGuard } from './publish.js';
 export type { NotesRequest, NotesSnapshot, NotesCandidate, NotesGuard, NotesOutcome } from './publish.js';
 import fs from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import type { Decision } from '@cosyee/shared';
 import { isSafeId } from '../engine/shared/pathIds.js';
 import { isRealDir, isRealFile, lstatOrNull, readTextOrNull, renameWithRetry, tmpSuffix, writeFileSynced, writeTextAtomicSync } from './files.js';
 import { canWriteNotesDir, createNotesDir, fallbackNotesDir, isRemovableNotesDir, NOTES_FILE, projectNotesDir } from './location.js';
 import { appendBullets, escapeTickets, parseDecisionsMarkdown, parseNotes, readLegacyJson, toBullets } from './markdown.js';
-import { countNoteChars, nextTidy, SAVED_UNVERIFIED, SAVE_UNCERTAIN } from './prompts.js';
+import { countNoteChars, TIDY_START, SAVED_UNVERIFIED, SAVE_UNCERTAIN } from './prompts.js';
 import { checkBundle, collectFiles, type NoteFile } from './transfer.js';
 
 export interface NotesStoreOptions {
@@ -27,6 +28,24 @@ interface NotesRecord {
 export type AppendNoteResult =
   | { ok: true; added: Decision[]; items: Decision[] }
   | { ok: false; error: string };
+
+const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+export interface OrganizationBoundary {
+  sessionId: string; file: string; identity: string; end: number; version: string;
+}
+
+function readCore(file: string) {
+  const stat = fs.lstatSync(file, { bigint: true });
+  if (!stat.isFile() || stat.nlink !== 1n) throw new Error('纪要路径不安全');
+  const bytes = fs.readFileSync(file);
+  const text = bytes.toString();
+  if (!text.trim() || !bytes.equals(Buffer.from(text))) throw new Error('纪要缺失或损坏');
+  return { text, identity: `${stat.dev}:${stat.ino}:${stat.birthtimeNs}` };
+}
+
+function bodyLength(items: readonly { text: string }[]): number {
+  return items.reduce((sum, item) => sum + (item.text === '已整理至此' ? 0 : countNoteChars(item.text)), 0);
+}
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -162,20 +181,81 @@ export class NotesStore {
     } catch { return null; /* 凭据不明时不能按猜测的编号回读 */ }
   }
 
-  /** 该提醒整理时返回当前字数，并记下这次提醒；否则返回 null。重启后不重复提醒 */
-  takeTidyReminder(sessionId: string): number | null {
+  /** 只数正文，不计列表前缀、分帧标记和整理分界。追加时复用已核实的列表。 */
+  takeTidyReminder(sessionId: string, items?: readonly Decision[]): number | null {
     if (!isSafeId(sessionId)) return null;
     const record = this.locate(sessionId);
     if (!record) return null;
-    const count = countNoteChars(this.raw(sessionId));
-    const next = nextTidy(count, record.remindedAt);
-    if (next.base !== record.remindedAt) {
-      // 内容已经记下，提醒状态写不进去最多多提醒一次，不能让记录报错
-      try {
-        this.saveRecord(sessionId, { ...record, remindedAt: next.base });
-      } catch { /* 下次再写 */ }
+    const count = bodyLength(items ?? this.list(sessionId));
+    const remindedAt = count <= TIDY_START ? 0 : record.remindedAt || count;
+    if (remindedAt === record.remindedAt) return null;
+    try {
+      this.saveRecord(sessionId, { ...record, remindedAt });
+    } catch { /* 提醒状态写不进去不能让已保存的记录报错 */ }
+    return remindedAt || null;
+  }
+
+  /** 主会话只整理正文，和需要固定编号详情的后台发布分开。 */
+  readForOrganization(sessionId: string, first?: OrganizationBoundary) {
+    const { file } = this.prepare(sessionId);
+    const { text, identity } = readCore(file);
+    // 提交不携带版本号，同轮重读不得把后来追加的内容纳入可替换范围。
+    if (first) {
+      const prefix = text.slice(0, first.end);
+      if (first.sessionId !== sessionId || first.file !== file || first.identity !== identity || digest(prefix) !== first.version) {
+        throw new Error('纪要已变化，请重新读取本任务纪要。');
+      }
+      return { text: prefix, boundary: first };
     }
-    return next.remind ? count : null;
+    return { text, boundary: { sessionId, file, identity, end: text.length, version: digest(text) } };
+  }
+
+  organize(sessionId: string, boundary: OrganizationBoundary, text: string, at = Date.now()): AppendNoteResult {
+    const conflict = { ok: false, error: '纪要已变化，请重新读取本任务纪要。' } as const;
+    if (sessionId !== boundary.sessionId || !isSafeId(sessionId)) return conflict;
+    const lines = text.split(/\r\n?|\n/).map(line => line.trim().replace(/^-\s+/, '')).filter(Boolean).map(escapeTickets);
+    if (!lines.length || text.includes('\0') || Buffer.from(text).toString() !== text) return { ok: false, error: '请提交完整简短纪要。' };
+    const { file, end } = boundary;
+    const tmp = `${file}.${randomUUID()}.tmp`;
+    let staged = false;
+    try {
+      const record = this.locate(sessionId);
+      if (!record || path.join(record.dir, NOTES_FILE) !== file) return conflict;
+      const current = readCore(file);
+      const before = current.text.slice(0, end);
+      const tail = current.text.slice(end);
+      if (current.identity !== boundary.identity || digest(before) !== boundary.version ||
+          (tail && !before.endsWith('\n') && !/^\r?\n/.test(tail))) return conflict;
+      const prior = parseDecisionsMarkdown(before);
+      const all = parseDecisionsMarkdown(current.text);
+      if (prior.some((item, i) => all[i] !== item)) return conflict;
+      const raw = appendBullets(false, lines) + tail;
+      const expected = [...lines, ...all.slice(prior.length)];
+      const merged = parseDecisionsMarkdown(raw);
+      if (expected.length !== merged.length || expected.some((item, i) => merged[i] !== item)) return conflict;
+      // 同一服务同步提交，临时文件落盘后再次核对，不能覆盖暂存期间的外部变化。
+      const fd = fs.openSync(tmp, 'wx');
+      staged = true;
+      try {
+        fs.writeFileSync(fd, raw, 'utf8');
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      const latest = readCore(file);
+      if (latest.identity !== current.identity || latest.text !== current.text || this.locate(sessionId)?.dir !== record.dir) return conflict;
+      fs.renameSync(tmp, file);
+      staged = false;
+      const items = this.itemsOf(sessionId, raw, at);
+      if (record.remindedAt && bodyLength(items) <= TIDY_START) {
+        try { this.saveRecord(sessionId, { ...record, remindedAt: 0 }); } catch { /* 不影响已发布的正文 */ }
+      }
+      return { ok: true, items, added: [] };
+    } catch {
+      return { ok: false, error: '整理失败，请重新读取本任务纪要。' };
+    } finally {
+      if (staged) try { fs.unlinkSync(tmp); } catch { /* 临时文件不参与正文读取 */ }
+    }
   }
 
   /** 会话的全部纪要文件，供跨机交接打包 */

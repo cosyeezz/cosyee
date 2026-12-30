@@ -56,9 +56,9 @@ paths:
 
 ## 概要
 
-主会话压缩：mainCompactPolicy 统一提醒阶梯、交接阈值与压后重新触发策略，CompactAdvisor 消费提醒策略。纪要调度见 notesSchedule，结算见 notesSettlement；屏障等待者取消不等于后台任务取消。
+主会话压缩：`CompactAdvisor` 跟踪用量和窗口，判断自动交接阈值，不再按阶梯向模型发送压缩建议。`session/coordinator/compaction.ts` 等安全点后无参直调引擎原生压缩入口，不传重点；连续 10 分钟无有效进度超时，不是总时限。成功后解扣、核对续接并清除压缩记录，不注入纪要或主动插话。仅在下一次正常投递时按需同步委派状态。Manager 不再调度纪要分叉或在交接前等结算。
 
-后台独立分叉（内部端口，未启用）：createNotesFork 按 S1 独占登记；contextFork 仅接受同点隔离发送，动作帧立即拒绝。默认正文前/后空闲分别为 300/120 秒，正文增长或可信非空思考增量可续期，不能延长 600 秒硬截止。只传 timeoutMs 沿用旧单窗口，思考不续期。超时或取消返回受限部分输出，不作候选；迟到用量经 forkMeter 核验原登记与实际请求键，修正不重计。缺发送前隔离或持久证明时禁用。
+后台独立分叉（内部端口，未启用）：createNotesFork 按 S1 独占登记；contextFork 仅接受同点隔离发送，动作帧立即拒绝。默认正文前/后空闲分别为 300/120 秒，正文增长或可信非空思考增量可续期，不能延长 600 秒硬截止。纪要准备端口省略两个计时参数时采用三段默认值；只传 timeoutMs 沿用旧单窗口，思考不续期。显式 clock 优先，登记前校验并冻结副本。Vitest 验证截止点时须同步模拟 performance 和定时器。超时或取消返回受限部分输出，不作候选；迟到用量经 forkMeter 核验原登记与实际请求键，修正不重计。缺发送前隔离或持久证明时禁用。
 
 - 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
 

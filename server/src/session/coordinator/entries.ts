@@ -145,9 +145,11 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
       if (creating && (p.handoff || p.notesBundle)) {
         const copied = port.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
-        port.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
-        // 整理指令在目标目录确定前发出；晚到的复制失败不能让新会话丢掉约束。
-        if (!copied && p.handoffFrom) {
+        // 直接交接原文已含完整纪要；仍复制独立文件，但不再附加旧提示或重复正文。
+        const record = p.handoffFrom && port.activeHandoffs.get(p.handoffFrom)?.record;
+        const direct = record && record.direct && record.targetS === p.toId && record.messageId === p.msgId;
+        if (!direct) port.queueInitNote(p.toId, copied ? HANDOFF_NOTES_COPIED_NOTE : HANDOFF_DECISIONS_NOTE);
+        if (!direct && !copied && p.handoffFrom) {
           const fallback = port.handoffNotesText(p.handoffFrom);
           if (fallback) port.queueInitNote(p.toId, fallback);
         }

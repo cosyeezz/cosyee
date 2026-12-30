@@ -25,11 +25,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('子代理完成后只等安全点，无倒计时或本地超时，失败原因由服务端推送', () => {
+it('即使旧快照带剩余人数也只等主会话安全点，无倒计时或本地超时，失败原因由服务端推送', () => {
   vi.useFakeTimers();
   const info = { state: 'wrapping', total: 3, remaining: 2 } as const;
   const { host, render } = mount(info);
-  expect(host.textContent).toContain('等待 2 个子代理完成');
+  expect(host.textContent).toContain('等待主会话到达安全点');
+  expect(host.textContent).not.toContain('子代理');
   expect(host.querySelector('[role="timer"]')).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
   render({ ...info, remaining: 0 });
@@ -65,13 +66,13 @@ it('双击仅取消一次，取消失败可重试，成功后等待推送且不�
   expect(host.textContent).toBe('');
 });
 
-it('整理阶段不能取消，完成后由用户打开新会话或关闭提示', () => {
+it('开始交接后不能取消，完成后由用户打开新会话或关闭提示', () => {
   vi.useFakeTimers();
   const { host, render, onOpen } = mount({ state: 'wrapping' });
-  expect(host.textContent).toContain('等待主会话和子代理就绪');
+  expect(host.textContent).toContain('等待主会话到达安全点');
   render({ state: 'preparing' });
   expect(vi.getTimerCount()).toBe(0);
-  expect(host.textContent).toBe('正在整理交接说明…');
+  expect(host.textContent).toBe('正在交给新会话…');
   expect(host.querySelector('button')).toBeNull();
   render({ state: 'done', newSessionId: 'next' });
   expect(onOpen).not.toHaveBeenCalled();

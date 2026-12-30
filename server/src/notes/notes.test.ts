@@ -32,7 +32,11 @@ beforeEach(() => {
   cwd = { [A]: project, [B]: project };
   store = reopen();
 });
-afterEach(() => fs.rmSync(root, { recursive: true, force: true }));
+afterEach(() => {
+  expect(path.dirname(root)).toBe(os.tmpdir());
+  expect(path.basename(root)).toMatch(/^cosyee-notes-/);
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 describe('位置', () => {
   it('写在 <项目>/.cosyee/notes/<会话 id>/notes.md，.gitignore 内容为 *', () => {
@@ -547,7 +551,8 @@ describe('整理提醒与提示语', () => {
 
   it('提醒状态落盘，重启不重复提醒', () => {
     store.append(A, '字'.repeat(2500));
-    expect(store.takeTidyReminder(A)).toBe(2501);
+    expect(store.takeTidyReminder(A)).toBe(2500);
+    store.append(A, '字'.repeat(501));
     expect(store.takeTidyReminder(A)).toBeNull();
     expect(reopen().takeTidyReminder(A)).toBeNull();
     expect(store.takeTidyReminder(B)).toBeNull();
@@ -558,7 +563,7 @@ describe('整理提醒与提示语', () => {
     const record = path.join(state, 'notes-index', `${A}.json`);
     fs.rmSync(record);
     write(path.join(record, 'x'), '');
-    expect(store.takeTidyReminder(A)).toBe(2501);
+    expect(store.takeTidyReminder(A)).toBe(2500);
   });
 
   it('压缩后带回的纪要不改首尾空白，空纪要不带', () => {

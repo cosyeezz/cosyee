@@ -27,7 +27,7 @@ it('Pi 自动压缩不领取手动标记，重试不收尾，应答前不放行�
   const first = session.compact!(options).catch(e => e.code);
   options.operationId = 'changed';
   const request = requests()[0];
-  expect(request).toEqual({ type: 'compact', id: expect.any(String), customInstructions: expect.stringMatching(/^[\da-f-]{36}:重点$/) });
+  expect(request).toEqual({ type: 'compact', id: expect.any(String), customInstructions: '重点' });
   c.send(start);
   c.send({ type: 'compaction_start', reason: 'threshold' });
   c.send({ ...end, result: { tokensBefore: 500, estimatedTokensAfter: 100 } });
@@ -50,6 +50,7 @@ it('Pi 自动压缩不领取手动标记，重试不收尾，应答前不放行�
   expect(JSON.stringify([c.input, c.args, c.env, f.events.map(e => e.data)])).not.toContain('private-pi');
   f.intercept = undefined;
   await session.compact!({ operationId: 'next' });
+  expect(requests()[1]).not.toHaveProperty('customInstructions');
   await session.compact!({});
   await session.prompt(turn('/compact 留下结论'));
   await vi.waitFor(() => expect(f.events.some(e => e.kind === 'turn.end')).toBe(true), { interval: 5 });

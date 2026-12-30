@@ -56,6 +56,7 @@ export const STATIC_DEFERRED_TOOLS: ReadonlySet<string> = new Set([
   'Workflow',
   // Cosyee 自带 MCP 懒加载工具
   'mcp__cosyee__delegate_agents',
+  'mcp__cosyee__organize_decision',
 ]);
 
 /** CLI 2.1.332 静态默认常驻表 */
@@ -83,6 +84,7 @@ export const STATIC_RESIDENT_TOOLS: ReadonlySet<string> = new Set([
   'mcp__cosyee__delegate_stop',
   'mcp__cosyee__delegate_result',
   'mcp__cosyee__request_compaction',
+  'mcp__cosyee__record_decision',
   'mcp__cosyee__session_send',
 ]);
 

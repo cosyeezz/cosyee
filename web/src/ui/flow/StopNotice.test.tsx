@@ -269,7 +269,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
   it('额度等待时选择压缩默认回写首项，切换模型按完整账号和模型分派立即执行，改选重试清除目标', async () => {
     const props = compactProps();
     await mount(props);
-    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '整理到新会话执行', '压缩后继续执行']);
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '交给新会话', '压缩后继续执行']);
     expect(props.onNeedCompactModels).not.toHaveBeenCalled();
     await pickSelect(resetTrig()!, 'compact');
     expect(props.onNeedCompactModels.mock.calls).toEqual([[first.account]]);
@@ -438,7 +438,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(host!.querySelector('.cz-flow__stop-reset-label')?.textContent).toBe('到点后');
     expect(selectValue(resetTrig()!)).toBe('retry');
     expect(texts()).toEqual(['立即执行', '取消']);
-    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '整理到新会话执行']);
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '交给新会话']);
     expect(host!.querySelector('.cz-flow__stop-sub')).toBeNull();
   });
 
@@ -496,7 +496,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(host!.querySelector('.cz-flow__stop-reset-label')).toBeNull();
     expect(selectValue(nextTrig()!)).toBe('retry');
     expect(texts()).toEqual(['立即执行']);
-    expect(await openSelect(nextTrig()!)).toEqual(['重试', '整理到新会话执行']);
+    expect(await openSelect(nextTrig()!)).toEqual(['重试', '交给新会话']);
     await pickSelect(nextTrig()!, 'handoff');
     expect(onResetAction).not.toHaveBeenCalled();
     expect(texts()).toEqual(['立即执行', '设置']);
@@ -543,7 +543,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
       switchSummary: '切换 个人 Pro·Sonnet 4.6',
       now,
     });
-    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '切换账号执行', '整理到新会话执行']);
+    expect(await openSelect(resetTrig()!)).toEqual(['自动重试', '切换账号执行', '交给新会话']);
     await pickSelect(resetTrig()!, 'switch');
     expect(onResetAction).toHaveBeenCalledWith('switch');
     expect(onSwitchNow).not.toHaveBeenCalled();
@@ -567,7 +567,7 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
       now,
     });
     onSwitchNow.mockClear();
-    expect(await openSelect(nextTrig()!)).toEqual(['重试', '切换账号执行', '整理到新会话执行']);
+    expect(await openSelect(nextTrig()!)).toEqual(['重试', '切换账号执行', '交给新会话']);
     expect(onSwitchNow).not.toHaveBeenCalled();
     await pickSelect(nextTrig()!, 'switch');
     // 选中「切换账号执行」直接打开切换账号框，按钮随之改成「切换账号…」

@@ -162,6 +162,13 @@ export abstract class Session implements DriverSession, Listener {
     this.emit({ kind: 'context', data: this.contextValue });
   }
 
+  protected compactProgress(progressBytes: number) {
+    if (!this.turn || !this.compacting || this.cancelled || this.failed) return;
+    this.timer?.refresh();
+    this.emit({ kind: 'compaction', ...this.operation, data: { phase: 'running', trigger: 'manual',
+      beforeTokens: this.before, progressBytes } });
+  }
+
   protected watch(phase: keyof Limits = this.activeTools.size ? 'tool' : 'idle') {
     if (!this.turn || (this.compacting && phase !== 'first' && phase !== 'cancel') ||
         ((this.cancelled || this.failed?.code === 'TIMEOUT') && phase !== 'cancel')) return;

@@ -5,7 +5,6 @@ import type { V2MainEngine } from '../../engine/host/mainEngine.js';
 import type { EngineId } from '../../engine/types.js';
 import type { TurnEndInfo } from '../../claude/runnerTypes.js';
 import { randomUUID } from 'node:crypto';
-import { buildHandoffInstruction } from './handoffInstruction.js';
 import { saveHandoffNote } from './handoffNote.js';
 import { legacyHandoffRecovery, type HandoffRecord } from './handoffStore.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
@@ -40,6 +39,8 @@ interface LegacyIntent {
 export type HandoffMail = 'pending' | 'done' | { error: string } | undefined;
 
 export interface ActiveHandoff {
+  delegatesTransferred?: boolean;
+  transferFailed?: boolean;
   stop?: StopInfo | null;
   info: HandoffProgress;
   jobs: DelegateJobs;
@@ -80,6 +81,9 @@ export interface HandoffPorts extends Pick<SwitchPorts, 'coordinator' | 'dual' |
   };
   publish(id: string, active: ActiveHandoff, info: HandoffProgress): void;
   remove(id: string, active: ActiveHandoff): void;
+  buildDirectHandoff?(id: string): Promise<string>;
+  transferDelegates?(sourceId: string, targetId: string): void;
+  clearColdPrompts?(id: string): void;
   handoffPrefOf?(account: string): HandoffPref | null;
   onHandoffStarted?(account: string, pref: HandoffPref): void;
   trackSessionWork(id: string): () => void;
@@ -459,6 +463,33 @@ export class Handoff {
     if (record) await sessionStore.idle();
   }
 
+  private readonly delivering = new Map<string, ActiveHandoff>();
+
+  /** 信箱受理事务提交后、唤醒目标前同步调用。普通队列变化只查一次内存表。 */
+  targetAccepted(to: string): void {
+    const active = this.delivering.get(to);
+    if (active && !active.transferFailed) this.transferAccepted(active, to);
+  }
+
+  private transferAccepted(active: ActiveHandoff, to: string): void {
+    const record = active.record;
+    if (active.transferFailed) throw new Error('委派归属转移失败');
+    if (!record?.direct || active.delegatesTransferred || !this.p.transferDelegates || active.historical ||
+        this.active.get(record.s) !== active || this.p.shuttingDown || active.jobs.controlled ||
+        this.p.dual.local.mailbox.blocksOrdinary(record.s) || this.p.dual.local.mailbox.blocksOrdinary(to) ||
+        !this.p.dual.local.handoffs.accepted(record)) return;
+    active.delegatesTransferred = true;
+    try { this.p.transferDelegates(record.s, to); }
+    catch (error) {
+      // 信箱隔离队列通知异常，单纯抛错不能阻止首轮启动。先暂扣原件，再让本次交接失败。
+      active.transferFailed = true;
+      this.p.dual.local.mailbox.applyHoldSync(to, 'handoff');
+      throw error;
+    }
+    const mailbox = this.p.dual.local.mailbox;
+    if (mailbox.holdReasons(to).includes('handoff')) mailbox.releaseSync(to, 'handoff');
+  }
+
   private async deliverSaved(id: string, active: ActiveHandoff): Promise<SwitchAccountResult> {
     const { handoffs } = this.p.dual.local;
     if (active.jobs.controlled) {
@@ -490,7 +521,7 @@ export class Handoff {
           this.failHandoff(id, active, error);
           return { ok: false, code: 409, error };
         }
-        if (record.lastTurnId !== handoffs.lastTurn(id)) {
+        if (record.lastTurnId !== (handoffs.lastTurn(id) ?? '')) {
           handoffs.advance(record, 'interrupted');
           throw new Error('原会话已有新回合');
         }
@@ -498,8 +529,11 @@ export class Handoff {
         if (!next) throw new Error('交接已取消');
         active.record = record = next;
         const text = this.format?.(id, record.description!, toId, msgId) ?? record.description!;
-        await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
-          createCwd: active.cwd, mode: 'next', source: 'peer' });
+        this.delivering.set(toId, active);
+        try {
+          await this.p.deliver({ toId, msgId, handoffFrom: id, handoff: record.target!, text,
+            createCwd: active.cwd, mode: 'next', source: 'peer' });
+        } finally { this.delivering.delete(toId); }
         if (!handoffs.accepted(record)) throw new Error('交接说明未送达');
       }
       if (record.state !== 'delivered') {
@@ -507,6 +541,7 @@ export class Handoff {
         if (!sent) throw new Error('交接已取消');
         active.record = record = sent;
       }
+      this.transferAccepted(active, toId);
       await this.registerTarget('handoff', id, toId, active.cwd, record.description, record);
       if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
       await this.confirm(id, active, toId);
@@ -545,7 +580,8 @@ export class Handoff {
     // 委派通知另库存储，落盘期间信箱和失败提示的消费版本都可能变化。
     const transfer = !active.jobs.controlled && (!record || handoffs.accepted(record));
     let savingLegacy = transfer && !!active.recovered && !record;
-    active.finishing = (transfer ? active.jobs.flushPersist(true) : Promise.resolve()).then(async () => {
+    // 直接交接随运行时整体转移通知；旧记录仍须按原编号逐项签收。
+    active.finishing = (transfer && !record?.direct ? active.jobs.flushPersist(true) : Promise.resolve()).then(async () => {
       savingLegacy = false;
       if (this.p.shuttingDown || this.active.get(id) !== active) return;
       const record = active.record;
@@ -557,6 +593,7 @@ export class Handoff {
         if (check && active.record !== record) throw new Error('交接记录已变更');
         const remaining = transfer && refs.length ? active.jobs.deliveredNotices(newSessionId, refs, proof) : [];
         if (!remaining) throw new Error('来源委派通知尚未落盘');
+        let closedColdTurn = false;
         const saved = handoffs.advance(record, 'done', () => {
           if (active.jobs.controlled || store.hasManagedSession(id) || store.hasManagedSession(newSessionId)) throw new Error(HANDOFF_BLOCKED);
           if (!handoffs.accepted(record)) return 'missing';
@@ -570,8 +607,19 @@ export class Handoff {
           }
           // 登记或通知落盘期间也可能隔离。即使原件完好，仍保留交接说明。
           return mailbox.isIsolated(newSessionId) ? 'damaged' : 'accepted';
+        }, () => {
+          // 重启后的旧卡片原先由整理开轮撤销。仅在同一笔确认提交时撤销对应的冷轮，不代答、不碰新轮。
+          if (!record.direct || active.historical || this.p.runners.has(id) || !record.lastTurnId ||
+              store.inflightTurnId(id) !== record.lastTurnId || handoffs.lastTurn(id) !== record.lastTurnId) return;
+          const row = store.get(id);
+          if (!row?.requests?.length) return;
+          if (!store.save({ ...row, requests: [] }, row, 'requests') || !store.finishInflight(id, record.lastTurnId)) {
+            throw new Error('交接来源待答状态已变更');
+          }
+          closedColdTurn = true;
         });
         if (!saved) throw new Error('交接已取消');
+        if (closedColdTurn) this.p.clearColdPrompts?.(id);
         if (saved.state !== 'done') {
           active.record = saved;
           active.finishing = undefined;
@@ -579,7 +627,7 @@ export class Handoff {
           return this.failHandoff(id, active, '交接已中断，请重新发起');
         }
         active.record = saved;
-        await this.transferDone(saved, active.jobs, remaining, proof);
+        if (!saved.direct) await this.transferDone(saved, active.jobs, remaining, proof);
       } else if (transfer) {
         if (active.jobs.controlled || store.hasManagedSession(newSessionId)) throw new Error(HANDOFF_BLOCKED);
         savingLegacy = !!active.recovered;
@@ -646,7 +694,7 @@ export class Handoff {
     return !!this.p.runners.get(id) && (box.hasBlockedDelivery(id) || box.queue(id).some(item => !item.held));
   }
 
-  /** 已经排队的消息留在原会话，可撤回，不能在整理前抢开下一轮。 */
+  /** 已经排队的消息留在原会话，可撤回，不能在交接前抢开下一轮。 */
   private holdHandoffQueue(id: string, active: ActiveHandoff): void {
     if (this.active.get(id) === active) this.p.coordinator.syncFlowHolds(id);
   }
@@ -657,7 +705,7 @@ export class Handoff {
     if (runner) this.p.coordinator.pauseHandoff(id, false);
   }
 
-  /** 等待两个独立事件：主轮停在工具边界、最后一个委派自然结束。不等空闲时长，不强停。 */
+  /** 只等主轮安全点，运行中的委派随交接转移。 */
   async waitForHandoff(id: string, active: ActiveHandoff, delivering = false): Promise<void> {
     while (this.active.get(id) === active) {
       const { transition, busy } = this.handoffSafety(id);
@@ -670,12 +718,9 @@ export class Handoff {
           // 复用引擎的安全点，不进入换号/重启的超时强制排空流程。
           this.p.coordinator.pauseHandoff(id, true);
         }
-        if (!activeDelegates(active.jobs.list())) {
-          r?.settleWaiting();
-          if (!r || r.status === 'exited' || !busy) {
-            this.releaseHandoffPause(id, active);
-            return;
-          }
+        if (!r || r.status === 'exited' || !busy) {
+          this.releaseHandoffPause(id, active);
+          return;
         }
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -697,7 +742,7 @@ export class Handoff {
     opts: HandoffOptions = {},
   ): Promise<SwitchAccountResult & { wrapping?: number }> {
     if (handoffBlocked(this.p.dual, id)) return { ok: false, code: 409, error: HANDOFF_BLOCKED };
-    // 重启遗留卡片必须先完成原生历史核验，再让整理轮接管。
+    // 重启遗留卡片必须先完成原生历史核验，再直接交接。
     const { mailbox, store } = this.p.dual.local;
     if (mailbox.gateClosed && store.get(id)?.requests?.length) {
       await this.p.coordinator.recovery.openMailbox();
@@ -724,9 +769,6 @@ export class Handoff {
     const engine = this.p.engineIdOf(id, cwd);
     const decision = this.p.coordinator.admit(id, 'handoff');
     if (decision.action === 'reject') return { ok: false, code: 409, error: decision.error };
-    if (req.organize.engine !== undefined && req.organize.engine !== engine) {
-      return { ok: false, error: '整理引擎必须与原会话一致', code: 400 };
-    }
     const runner = this.p.runners.get(id);
     const fromAccount = runner?.accountId ?? this.p.sessionAccount(id)?.id;
     if (!fromAccount) return { ok: false, code: 410, error: '原账号不可用' };
@@ -740,16 +782,15 @@ export class Handoff {
     // 在异步读模型表之前占位。校验失败也走同一条释放路径，不改变原主轮或子代理。
     const jobs = this.p.jobsFor(id);
     if (jobs.controlled) return { ok: false, code: 409, error: '管家委派不允许交接' };
-    const total = activeDelegates(jobs.list());
     const active: ActiveHandoff = {
       jobs, cwd, stop,
-      info: { state: 'wrapping', total, remaining: total },
+      info: { state: 'wrapping', total: 0, remaining: 0 },
     };
     jobs.beginWrapUp();
     this.active.set(id, active);
     this.p.changed(id, cwd);
     this.p.coordinator.syncFlowHolds(id);
-    const choices = [req.organize, req.target];
+    const choices = [req.target];
     const loaded = new Set<string>();
     const validate = (): SwitchAccountResult => {
       for (const choice of choices) {
@@ -797,7 +838,7 @@ export class Handoff {
         const current = this.p.runners.get(id);
         if (current && this.p.compactFlows.has(id)) await current.holdForHandoff(); // 压完不放行排队的消息
         if (this.p.shuttingDown || this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
-        if (active.info.remaining || this.handoffSafety(id).waiting) {
+        if (this.handoffSafety(id).waiting) {
           this.updateHandoff(id, active, active.info);
           await this.waitForHandoff(id, active);
           if (this.active.get(id) !== active) return { ok: false, code: 409, error: active.info.error ?? '交接已取消' };
@@ -812,11 +853,30 @@ export class Handoff {
             if (!target) throw new Error('交接已取消');
             active.record = target;
           }
-          active.writerEnded = true;
-          return this.deliverSaved(id, active);
+        } else {
+          if (!this.p.buildDirectHandoff) throw new Error('交接原文生成服务不可用');
+          const lastTurn = store.lastTurn(id) ?? '';
+          const text = await this.p.buildDirectHandoff(id);
+          if (this.p.shuttingDown || this.active.get(id) !== active) throw new Error('交接已取消');
+          if (active.jobs.controlled || handoffBlocked(this.p.dual, id)) throw new Error(HANDOFF_BLOCKED);
+          if (this.handoffSafety(id).waiting || lastTurn !== (store.lastTurn(id) ?? '')) throw new Error('原会话状态已变更');
+          const valid = validate();
+          if (!valid.ok) throw new Error(valid.error);
+          let prepared: HandoffRecord | null;
+          try { prepared = store.prepare(active.record!, text, this.settings(id, req.target), lastTurn, [], true); }
+          catch { throw new Error('交接说明未能保存，请重新发起交接。'); }
+          if (!prepared) throw new Error('交接已取消');
+          active.record = prepared;
         }
-        const result = await this.prepareHandoff(id, cwd, req, fromAccount, active, opts);
-        if (!result.ok) this.failHandoff(id, active, result.error);
+        const stopped = stop?.state === 'waiting' ? this.p.coordinator.retry.cancel(id, stop) : stop;
+        const result = await this.deliverSaved(id, active);
+        if (result.ok) {
+          if (stopped) this.p.stops?.replaceIfCurrent(id, stopped, null);
+          if (opts.record !== false) {
+            try { this.p.onHandoffStarted?.(handoffPrefKey(engine, fromAccount), { organize: { ...req.organize }, target: { ...req.target } }); }
+            catch { /* 记录失败不影响交接 */ }
+          }
+        }
         return result;
       } catch (e) {
         if (this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
@@ -827,45 +887,6 @@ export class Handoff {
     };
     const result = run();
     return opts.background && active.info.state === 'wrapping' ? { ok: true, wrapping: active.info.remaining ?? 0 } : result;
-  }
-
-  private async prepareHandoff(
-    id: string, cwd: string, req: HandoffPref, fromAccount: string, active: ActiveHandoff,
-    opts: HandoffOptions,
-  ): Promise<SwitchAccountResult> {
-    if (handoffBlocked(this.p.dual, id)) return { ok: false, code: 409, error: HANDOFF_BLOCKED };
-    const stop = active.stop?.state === 'waiting' ? this.p.coordinator.retry.cancel(id, active.stop) : active.stop;
-    const org = req.organize;
-    // 等待期间可能完成一次已在进行的换号。用实际账号决定是否还需切换。
-    const currentAccount = this.p.runners.get(id)?.accountId ?? this.p.sessionAccount(id)?.id;
-    if (org.account === currentAccount) {
-      this.p.applyModelToSession(id, org.account, org.model, org.effort);
-    } else {
-      const r = await this.p.performAccountSwitch(id, org.account, { model: org.model, ...(org.effort ? { effort: org.effort } : {}) });
-      if (!r.ok) return r;
-      if (this.active.get(id) !== active) return { ok: false, code: 409, error: '交接已取消' };
-    }
-    this.p.cwdOf.set(id, cwd);
-    active.pending = { ...req.target };
-    const config = this.p.sessionStore.configOf(id) ?? this.p.runners.get(id)?.config ?? this.p.sessionDefaults() ?? { model: org.model, effort: org.effort ?? 'medium' };
-    if (active.jobs.controlled) {
-      this.endHandoff(id, active);
-      return { ok: false, code: 409, error: '管家委派不允许交接' };
-    }
-    const digest = active.jobs.handoffDigest();
-    active.notifications = digest?.notifications;
-    // 整理结束后再复制纪要，避免漏掉本轮补记。
-    const items = this.p.decisionsOf(id);
-    const handoffText = buildHandoffInstruction(items, digest?.text, items.length ? { notesCopied: true } : undefined);
-    await this.p.sendInternal(id, cwd, handoffText, config, { source: 'system', handoff: active });
-    // 交接指令已发出：停止记录（原请求）不再需要，新一轮若再次失败会重新记录
-    if (stop) this.p.stops?.replaceIfCurrent(id, stop, null);
-    if (opts.record !== false) {
-      try {
-        this.p.onHandoffStarted?.(handoffPrefKey(this.p.engineIdOf(id), fromAccount), { organize: { ...req.organize }, target: { ...req.target } });
-      } catch { /* 记录失败不影响交接 */ }
-    }
-    return { ok: true };
   }
 
   /**

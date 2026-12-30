@@ -85,7 +85,6 @@ export class ToolBridge {
   turnId?: string;
   seen?: (tools: string[], active: string[]) => void;
   /** 返回文字表示拒绝，并把原因告诉模型 */
-  claimPiCompact?: (instructions: unknown, finish: boolean) => boolean;
   gate?: (name: string, input: Json) => boolean | string;
   /** 工具结果交给模型前换成截短版；null 表示用原结果 */
   shape?: (output: Json, signal: AbortSignal) => Promise<string | null>;
@@ -214,8 +213,6 @@ export class ToolBridge {
     const { method, params, id } = m;
     const reply = (result: unknown) => ({ jsonrpc: '2.0', id, result });
     switch (method) {
-      case 'finishPiCompact':
-      case 'claimPiCompact': return reply(!this.closed && !signal.aborted && this.claimPiCompact?.(params?.customInstructions, method === 'finishPiCompact') === true);
       case 'ready': this.seen?.(params.tools, params.activeTools ?? params.tools); return reply({});
       case 'activeTools': this.seen?.(params.names, params.names); return reply({});
       case 'toolResult': return reply(await this.shape?.(params, AbortSignal.any([signal, this.turn.signal])) ?? null);
@@ -286,7 +283,7 @@ export class ToolBridge {
     return { ok: true };
   }
 
-  cancel() { this.claimPiCompact = undefined; this.turn.abort(); this.turn = new AbortController(); }
+  cancel() { this.turn.abort(); this.turn = new AbortController(); }
 
   private async disconnect() {
     if (this.disconnected) return;

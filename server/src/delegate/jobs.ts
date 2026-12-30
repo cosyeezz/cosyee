@@ -3,6 +3,7 @@
 // 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
 import path from 'node:path';
 import {
+  isUnfinishedDelegate,
   type DelegateJobInfo,
   type DelegateNotification,
   type DelegateSendMode,
@@ -66,6 +67,9 @@ export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   persist?: {
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
+    transferScope?: object;
+    transfer?(target: string, data: PersistedJobs): boolean;
+    receivedFrom?(source: string): boolean;
     checkArchives?(refs: readonly NoticeRef[]): Promise<ArchiveProof> | undefined;
     hasResult?(id: string, conversation: string, proof?: ArchiveProof): boolean;
     transferred?(target: string, notices: readonly NoticeRef[], proof?: ArchiveProof): boolean;
@@ -181,7 +185,8 @@ export function helloMismatchNote(text: string): string {
   return HELLO_MISMATCH_RE.test(text) ? `\n\n${HELLO_MISMATCH_NOTE}` : '';
 }
 
-export class DelegateJobs {
+// 后端运行、排队和重试回调捕获的是运行体，不是会话入口。交接移动整个运行体，不重启执行循环。
+class DelegateRuntime {
   private boundAssignment?: import('../hub/assignmentRuntime.js').JobAuthority;
   get assignment() { return this.boundAssignment; }
   private persistedOwner = false;
@@ -195,16 +200,16 @@ export class DelegateJobs {
       if (this.assignment === authority) this.notifications.ackNotification(notice);
     };
   }
-  private readonly tools: DelegateTools;
-  private readonly table = new JobTable(job => this.persistence.upsertEvictedIndex(job));
-  private readonly notifications: DelegateNotifications;
-  private readonly persistence: DelegatePersistence;
+  readonly tools: DelegateTools;
+  readonly table = new JobTable(job => this.persistence.upsertEvictedIndex(job));
+  readonly notifications: DelegateNotifications;
+  readonly persistence: DelegatePersistence;
   /** forget() 之后：晚到的后端回调不再发事件 / 写磁盘（免得把删掉的会话目录又建出来） */
-  private disposed = false;
-  private readonly finish: DelegateFinish;
+  disposed = false;
+  readonly finish: DelegateFinish;
   private readonly resume: DelegateResume;
-  private readonly drainControl: DelegateDrain;
-  private readonly orphans: OrphanChecks;
+  readonly drainControl: DelegateDrain;
+  readonly orphans: OrphanChecks;
   private readonly now: () => number;
   private readonly execution: DelegateExecution;
   private readonly warnTokens: number;
@@ -213,11 +218,11 @@ export class DelegateJobs {
   private readonly longJobMs: number;
   private readonly silentJobMs: number;
   private readonly tailThrottleMs: number;
-  private readonly updates: RunUpdates;
+  readonly updates: RunUpdates;
   private readonly prevRunWaitMs: number;
-  private readonly routing: DelegateRouting;
+  readonly routing: DelegateRouting;
 
-  constructor(private readonly o: DelegateJobsOptions = {}) {
+  constructor(readonly o: DelegateJobsOptions) {
     this.now = o.now ?? Date.now;
     const cfg = evolveConfig();
     const limits = cfg.delegate;
@@ -243,7 +248,7 @@ export class DelegateJobs {
     this.persistence = new DelegatePersistence({
       controlled: () => this.controlled,
       authority: () => this.assignment,
-      storage: { results: o.results, ids: o.ids, persist: o.persist },
+      storage: o,
       persistDebounceMs: o.persistDebounceMs ?? 200,
       getJobs: () => this.table.all,
       getPending: () => this.notifications.pendingView(),
@@ -252,8 +257,8 @@ export class DelegateJobs {
         new Set(this.table.all.filter((j) => isActiveState(j.state) || j.state === 'paused').map((j) => j.conversationId)),
     });
     this.notifications = new DelegateNotifications(this.persistence, {
-      sessionId: o.sessionId,
-      onFinish: o.onFinish,
+      get sessionId() { return o.sessionId; },
+      get onFinish() { return o.onFinish; },
       isClosed: closed,
     });
     this.routing = new DelegateRouting(o, {
@@ -274,7 +279,7 @@ export class DelegateJobs {
     this.execution = new DelegateExecution(this.persistence, this.routing, {
       now: this.now,
       disposed: () => this.disposed,
-      onEvents: o.onEvents,
+      get onEvents() { return o.onEvents; },
       prevRunWaitMs: this.prevRunWaitMs,
       maxJobMs: o.maxJobMs ?? limits.maxJobMs,
       warnAfterMs: this.warnAfterMs,
@@ -313,7 +318,8 @@ export class DelegateJobs {
     });
     this.tools = new DelegateTools({
       draining: () => this.drainControl.active,
-      wrapping: () => this.wrapping,
+      wrapping: () => this.notifications.wrapping,
+      owner: () => o.sessionId,
       closing: () => this.finish.isClosing,
       now: this.now,
       skills: o,
@@ -335,7 +341,8 @@ export class DelegateJobs {
       statsOf,
       helloMismatchNote,
     });
-    this.resume = new DelegateResume({ ...o, markControlled: () => { this.persistedOwner = true; },
+    this.resume = new DelegateResume({ ...o, get resolveResumeCtx() { return o.resolveResumeCtx; },
+      get authorizeSkill() { return o.authorizeSkill; }, markControlled: () => { this.persistedOwner = true; },
       authority: () => this.assignment }, {
       now: this.now, closed, live: (job, gen) => this.finish.live(job, gen), changed: () => this.changed(), mkProgress,
       table: this.table, persistence: this.persistence, notifications: this.notifications,
@@ -344,13 +351,94 @@ export class DelegateJobs {
     this.resume.restore();
   }
 
+  changed(): void {
+    if (this.disposed || this.finish.isClosing) return;
+    this.o.onChange?.(this.table.list());
+  }
+
+  private tailChanged(job: Job): void {
+    if (!this.o.onChange) return;
+    const t = this.now();
+    const wait = job.lastTailEmit + this.tailThrottleMs - t;
+    if (wait <= 0) {
+      job.lastTailEmit = t;
+      this.changed();
+    } else if (!job.tailTimer) {
+      job.tailTimer = setTimeout(() => {
+        job.tailTimer = null;
+        job.lastTailEmit = this.now();
+        this.changed();
+      }, wait);
+      job.tailTimer.unref?.();
+    }
+  }
+}
+
+export class DelegateJobs {
+  private runtime: DelegateRuntime;
+  private receivedFrom?: string;
+  constructor(private readonly o: DelegateJobsOptions = {}) {
+    this.runtime = new DelegateRuntime({ ...o });
+  }
+  private get table() { return this.runtime.table; }
+  private get routing() { return this.runtime.routing; }
+  private get persistence() { return this.runtime.persistence; }
+  private get notifications() { return this.runtime.notifications; }
+  private get finish() { return this.runtime.finish; }
+  get assignment() { return this.runtime.assignment; }
+  get controlled() { return this.runtime.controlled; }
+  resumeAssignments(authority: import('../hub/assignmentRuntime.js').JobAuthority) { this.runtime.resumeAssignments(authority); }
+  bindAssignment(authority: import('../hub/assignmentRuntime.js').JobAuthority) { return this.runtime.bindAssignment(authority); }
+
+  /** 仅由协调器在同任务目标受理、首次唤醒前调用。重放不能带走来源后来新开的任务。 */
+  transferDelegates(target: DelegateJobs): void {
+    const from = this.o.sessionId, to = target.o.sessionId;
+    if (!from || !to || from === to || this.controlled || target.controlled || this.runtime.disposed || target.runtime.disposed ||
+        this.finish.isClosing || target.finish.isClosing) throw new Error('委派交接归属无效');
+    if (target.receivedFrom === from || target.o.persist?.receivedFrom?.(from)) return;
+    if (target.receivedFrom || target.table.all.length || target.notifications.pendingView().length ||
+        target.unreadResultIds(to).length || target.wrapping || this.handoffPending() || target.handoffPending()) {
+      throw new Error('委派交接目标已占用');
+    }
+    const data = this.persistence.snapshotPersisted();
+    for (const job of data.jobs) if (isUnfinishedDelegate(job.state)) job.background = true;
+    if (this.o.persist || target.o.persist) {
+      if (!this.o.persist?.transfer || !target.o.persist?.receivedFrom ||
+          this.o.persist.transferScope !== target.o.persist.transferScope) throw new Error('委派归属存储不可用');
+      if (!this.o.persist.transfer(to, data)) return;
+    }
+    this.persistence.retainTransferred(data);
+    const wrapping = this.wrapping;
+    this.endWrapUp();
+    for (const job of this.table.all) if (isUnfinishedDelegate(job.state)) job.background = true;
+    target.forget();
+    target.runtime = this.runtime;
+    target.receivedFrom = from;
+    // 保留后端、限流器和当前代次；后续事件、读写与恢复一律使用接收方端口。
+    Object.assign(target.runtime.o, {
+      sessionId: to, persist: target.o.persist, ids: target.o.ids, results: target.o.results,
+      onChange: target.o.onChange, onFinish: target.o.onFinish, onEvents: target.o.onEvents,
+      onProgress: target.o.onProgress, resolveResumeCtx: target.o.resolveResumeCtx,
+      onJobResult: target.o.onJobResult, onLongRun: target.o.onLongRun, onOrphans: target.o.onOrphans,
+      authorizeSkill: target.o.authorizeSkill, readRecord: target.o.readRecord,
+    });
+    this.runtime = new DelegateRuntime({ ...this.o });
+    if (wrapping) this.beginWrapUp();
+    this.runtime.changed();
+    target.runtime.changed();
+  }
+
+  delegateStatus(): string {
+    return this.controlled ? '' : this.notifications.delegateStatus(this.table.all);
+  }
+
   /** MCP tools/call：name 不带前缀；返回 MCP 工具结果 */
   async callTool(name: string, args: Json, ctx: DelegateCtx, toolUseId: string, signal: AbortSignal): Promise<Json> {
     if ((this.controlled || ctx.assignment) && (!this.assignment
       || ctx.assignment?.authority !== this.assignment || !ctx.assignment.valid())) {
       return { isError: true, content: [{ type: 'text', text: '委派未获授权' }] };
     }
-    return this.tools.callTool(name, args, ctx, toolUseId, signal);
+    return this.runtime.tools.callTool(name, args, ctx, toolUseId, signal);
   }
 
   /** 界面上用户点停止 */
@@ -367,7 +455,7 @@ export class DelegateJobs {
     const job = this.table.runningByToolUse(toolUseId);
     if (!job) return false;
     if (this.controlled) return false;
-    this.updates.append(job, text, mode);
+    this.runtime.updates.append(job, text, mode);
     return true;
   }
 
@@ -386,7 +474,7 @@ export class DelegateJobs {
     return this.notifications.wrapping;
   }
 
-  /** 交接只冻结新增、续跑和追加。保留已有任务及队列，等它们自然结束。 */
+  /** 交接只冻结新增、续跑和追加，保留已有任务及队列。 */
   beginWrapUp(): void {
     this.notifications.beginWrapUp(this.table.all);
   }
@@ -434,7 +522,7 @@ export class DelegateJobs {
   /** 两份队列按原引用逐项对应。已出队项须有精确授权；仍在队列的项即使已有授权也要签收。 */
   handoffRemaining(target: string, refs: readonly NoticeRef[], proof?: ArchiveProof): DelegateNotification[] | null {
     if (!refs.length) return [];
-    if (proof && (this.disposed || this.finish.isClosing || !proof.valid())) return null;
+    if (proof && (this.runtime.disposed || this.finish.isClosing || !proof.valid())) return null;
     const persist = this.o.persist;
     const live = resolveNotices(refs, this.pendingNotifications().map(p => p.n));
     if (!live) return null;
@@ -471,18 +559,18 @@ export class DelegateJobs {
   }
 
   drain(opts: { timeoutMs: number }): Promise<DrainDelegatesReport> {
-    return this.drainControl.begin(opts);
+    return this.runtime.drainControl.begin(opts);
   }
 
   cancelDrain(): void {
-    this.drainControl.cancel();
+    this.runtime.drainControl.cancel();
   }
 
   /** 全部停掉，不发通知，也不覆写内存与磁盘上的 running 状态（服务端关闭：下次启动据此续跑或报告中断） */
   abortAll(): void {
     this.beginClosing();
-    this.drainControl.cancel('closing');
-    this.orphans.cancelAll();
+    this.runtime.drainControl.cancel('closing');
+    this.runtime.orphans.cancelAll();
     for (const j of this.table.all) this.finish.stopJob(j, 'abort', true);
   }
 
@@ -490,30 +578,7 @@ export class DelegateJobs {
   forget(): void {
     this.notifications.clear();
     this.abortAll();
-    this.disposed = true;
+    this.runtime.disposed = true;
     this.persistence.dispose();
-  }
-
-  private changed(): void {
-    if (this.disposed || this.finish.isClosing) return;
-    this.o.onChange?.(this.list());
-  }
-
-  /** 尾部输出变化：节流（前沿 + 末尾补发） */
-  private tailChanged(job: Job): void {
-    if (!this.o.onChange) return;
-    const t = this.now();
-    const wait = job.lastTailEmit + this.tailThrottleMs - t;
-    if (wait <= 0) {
-      job.lastTailEmit = t;
-      this.changed();
-    } else if (!job.tailTimer) {
-      job.tailTimer = setTimeout(() => {
-        job.tailTimer = null;
-        job.lastTailEmit = this.now();
-        this.changed();
-      }, wait);
-      job.tailTimer.unref?.();
-    }
   }
 }

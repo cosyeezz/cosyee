@@ -258,7 +258,7 @@ export class FakeMain implements V2MainEngine {
     this.calls.push('holdForHandoff');
     if (this.prompts.length) this.setPrompts([]);
   }
-  requestCompaction(focus: string) { this.calls.push('requestCompaction:' + focus); return undefined; }
+  requestCompaction() { this.calls.push('requestCompaction'); return undefined; }
   compactContext() { return null; }
   toolGate() { return null; }
   toolBatch() { return null; }

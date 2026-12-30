@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
 import { ToolBridge } from '../acp/resources.js';
-import { PiSession } from './driver.js';
 import { Store } from '../../runtime/store.js';
 import { bindPiReminder, connectPiReminder, installPiReminder } from '../../shared/piReminder.js';
 import { extension } from './extension.js';
@@ -11,46 +10,17 @@ function harness() {
     turn: new AbortController(), turnId: 't', gate: () => true,
   });
   const hooks: Record<string, (...args: any[]) => Promise<any>> = {};
-  const compact = vi.fn(async () => ({ summary: 'ok', firstKeptEntryId: 'k', tokensBefore: 5 }));
   const load = new Function('send', extension.slice(extension.indexOf('const COSYEE_KIT_BARE'))
     .replace('export function reorderProviderPayload', 'function reorderProviderPayload')
     .replace('export default function extension', 'return function extension')
     .replace('function request(method, params = {}, signal) {', 'function request(method, params = {}, signal) { return send(method, params);'));
   load(async (method: string, params: object) => (await bridge.handle({ method, params }, new AbortController().signal)).result)(
-    { on: (name: string, fn: typeof hooks[string]) => { hooks[name] = fn; }, getAllTools: () => [] }, { compact });
-  return { hooks, bridge, compact };
+    { on: (name: string, fn: typeof hooks[string]) => { hooks[name] = fn; }, getAllTools: () => [] });
+  return { hooks, bridge };
 }
 
-it('Pi 只有宿主手动压缩可领取一次授权，成功和异常后都复位', async () => {
-  const { hooks, bridge, compact } = harness();
-  const before = (reason: string, customInstructions?: string) => hooks.session_before_compact!({ reason, customInstructions, signal: new AbortController().signal,
-    preparation: { firstKeptEntryId: 'k', tokensBefore: 5, messagesToSummarize: [{}] } }, {
-    model: {}, modelRegistry: { streamSimple() {}, getApiKeyAndHeaders: () => ({ ok: true }) },
-    sessionManager: { getSessionId: () => 's' },
-  });
-  const cancel = { cancel: true };
-  expect(await before('manual')).toEqual(cancel);
-  const session = Object.assign(Object.create(PiSession.prototype), { bridge, emit: vi.fn(), rpc: {
-    async request(_: string, { customInstructions }: { customInstructions: string }) {
-      expect(await before('threshold', customInstructions)).toEqual(cancel);
-      expect(await before('manual', 'other')).toEqual(cancel);
-      expect(await before('manual', customInstructions)).toMatchObject({ compaction: { summary: 'ok' } });
-      expect(await before('manual', customInstructions)).toEqual(cancel);
-      session.compactResult.resolve({ phase: 'done' });
-    },
-  } });
-  await session.runCompact({ focus: 'focus' });
-  expect(bridge.claimPiCompact).toBeUndefined();
-  session.rpc.request = async (_: string, { customInstructions }: { customInstructions: string }) => {
-    bridge.cancel();
-    expect(await before('manual', customInstructions)).toEqual(cancel);
-    session.compactResult.resolve({ phase: 'done' });
-  };
-  await session.runCompact({ focus: 'focus' });
-  session.rpc.request = async () => { throw Error('rpc'); };
-  await expect(session.runCompact({})).rejects.toThrow('rpc');
-  expect(await before('manual')).toEqual(cancel);
-  expect(compact).toHaveBeenCalledTimes(1);
+it('Pi 扩展不拦截原生自动或手动压缩', () => {
+  expect(harness().hooks.session_before_compact).toBeUndefined();
 });
 
 it('Pi 仅实际结果计数、跨轮去重隔离，错误阈值顺延至下一成功结果', async () => {

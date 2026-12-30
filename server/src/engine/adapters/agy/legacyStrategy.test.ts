@@ -67,7 +67,10 @@ it('无 Agent 记录的历史只回放，空工具摘要与工作会话隔离，
   expect(s.native).toEqual({ kind: 'session', id: active.id,
     extra: { agent: active.arg('--agent'), pendingSummary: '迁移摘要' } });
   expect(f.data('native')).toEqual([s.native]);
-  expect(f.data('compaction')).toMatchObject([{ phase: 'running', trigger: 'auto' }, { phase: 'done', trigger: 'auto' }]);
+  expect(f.data('compaction')).toMatchObject([
+    { phase: 'running', trigger: 'auto' }, { phase: 'running', progressBytes: 7 },
+    { phase: 'running', progressBytes: 14 }, { phase: 'done', trigger: 'auto' },
+  ]);
   expect(f.data('notice')).toEqual([]);
   expect(f.data('turn.start')).toEqual([]);
   expect(JSON.stringify(f.events)).not.toContain('保留目标');
@@ -91,7 +94,7 @@ it('无 Agent 记录的历史只回放，空工具摘要与工作会话隔离，
   ]);
   expect(restored.native?.extra).toEqual({ agent: saved.extra!.agent });
   expect(f.data('native').at(-1)).toEqual(restored.native);
-  expect(f.data('compaction')).toHaveLength(2);
+  expect(f.data('compaction')).toHaveLength(4);
   await restored.close();
   expect(await readdir(path.join(f.spec.cwd, 'config', 'cosyee-main-hooks'))).toEqual([]);
 });
@@ -197,7 +200,9 @@ it.each([
   const expected = /^[A-Z_]+$/.test(error) ? { code: error } : { message: expect.stringContaining(error) };
   await expect(f.start({ native: legacy })).rejects.toMatchObject(expected);
   expect(f.data('compaction')).toMatchObject([
-    { phase: 'running', trigger: 'auto' }, { phase: 'failed', trigger: 'auto', error: expected },
+    { phase: 'running', trigger: 'auto' },
+    ...(reason !== 'stderr' && text.trim() ? [{ phase: 'running', progressBytes: Buffer.byteLength(text) }] : []),
+    { phase: 'failed', trigger: 'auto', error: expected },
   ]);
   expect(f.data('native')).toEqual([]);
   expect(f.peers).toHaveLength(method === 'session/load' ? 1 : 2);
@@ -217,7 +222,7 @@ it('摘要成功但工作会话未能建立，不发布新绑定或成功事件'
   expect(f.peers).toHaveLength(3);
   expect(f.peers.every(p => p.stopped)).toBe(true);
   expect(f.data('native')).toEqual([]);
-  expect(f.data('compaction')).toMatchObject([{ phase: 'running' }, { phase: 'failed' }]);
+  expect(f.data('compaction')).toMatchObject([{ phase: 'running' }, { phase: 'running', progressBytes: 6 }, { phase: 'failed' }]);
 });
 
 it('从回放开始就独占原 id，摘要生成前的竞争恢复不能再启动 ACP', async () => {

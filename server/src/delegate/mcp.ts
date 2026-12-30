@@ -1,7 +1,7 @@
 // Cosyee 内置委派与控制工具的定义及覆盖辅助函数。
 // 工具逻辑与任务状态在 DelegateJobs（jobs.ts，由 Manager 持有，比 runner / CLI 进程活得久）。
 import { DELEGATE_ROUTE_SUBTYPE } from '@cosyee/shared';
-import { RECORD_NOTE_TOOL } from '../notes/prompts.js';
+import { ORGANIZE_NOTE_TOOL, RECORD_NOTE_TOOL } from '../notes/prompts.js';
 import {
   DELEGATE_HOST_TOOL_CANONICAL_NAMES,
   DELEGATE_HOST_TOOL_NAMES,
@@ -18,6 +18,7 @@ export const MCP_SERVER = 'cosyee';
 export const DELEGATE_TOOL_NAME = hostToolCanonicalName('delegate');
 export const REQUEST_COMPACTION_TOOL_NAME = hostToolCanonicalName('request_compaction');
 export const CONFIRM_INTENT_TOOL_NAME = hostToolCanonicalName('confirm_intent');
+export const ORGANIZE_DECISION_TOOL_NAME = hostToolCanonicalName('organize_decision');
 export const RECORD_DECISION_TOOL_NAME = hostToolCanonicalName('record_decision');
 
 /** 直接加载，不经 ToolSearch */
@@ -26,18 +27,8 @@ const READ_ONLY = { readOnlyHint: true };
 
 export const REQUEST_COMPACTION_TOOL = {
   name: 'request_compaction',
-  description:
-    'Compact this conversation into a summary to free context. Compaction runs when your turn ends; end your turn with a one-line status.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      focus: {
-        type: 'string',
-        description: 'What the summary must keep: goal, decisions, files changed, open problems, next steps.',
-      },
-    },
-    required: ['focus'],
-  },
+  description: '无参申请压缩当前会话上下文。受理后结束本轮，宿主会在安全点压缩。',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   _meta: ALWAYS_LOAD,
 };
 
@@ -58,6 +49,8 @@ export const CONFIRM_INTENT_TOOL = {
   },
   _meta: ALWAYS_LOAD,
 };
+
+export const ORGANIZE_DECISION_TOOL = ORGANIZE_NOTE_TOOL;
 
 export const RECORD_DECISION_TOOL = {
   ...RECORD_NOTE_TOOL,

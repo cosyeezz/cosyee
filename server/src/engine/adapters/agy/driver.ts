@@ -59,7 +59,7 @@ export class AgySession extends Session {
   private spontaneousIdle?: NodeJS.Timeout;
   private agent!: AgyAgent;
   private pendingSummary?: string;
-  private hostCompact?: { focus?: string; rotating?: boolean };
+  private hostCompact?: { progressBytes: number; rotating?: boolean };
   private watcher?: () => void;
   private lastUsageUsed: number | null = null;
   /** 占用突然减半，但可能只是摘要请求自身的小用量，等下一次请求再定 */
@@ -248,7 +248,9 @@ export class AgySession extends Session {
       let summary = '';
       if (transcript.trim()) {
         summary = await summarizeText(this.ctx, this.opts.cli, this.spec.account, this.spec, transcript, undefined,
-          this.pendingSummary, this.opts.autoCompactThreshold);
+          this.pendingSummary, this.opts.autoCompactThreshold, progressBytes => this.emit({
+            kind: 'compaction', data: { phase: 'running', trigger: 'auto', beforeTokens: null, progressBytes },
+          }));
       } else {
         this.emit({ kind: 'notice', data: { level: 'warn', message: '旧 Agy 会话未提供可回放历史，未能生成迁移摘要' } });
       }
@@ -389,7 +391,7 @@ export class AgySession extends Session {
         emit({ ...event, operationId });
       };
     }
-    this.hostCompact = { focus };
+    this.hostCompact = { progressBytes: 0 };
     this.run([{ type: 'text', text }]);
   }
 
@@ -689,7 +691,13 @@ export class AgySession extends Session {
     switch (u.sessionUpdate) {
       case 'agent_message_chunk': {
         if (typeof text !== 'string') return;
-        if (this.hostCompact) { this.answerText += text; break; }
+        if (this.hostCompact) {
+          if (!text || this.hostCompact.rotating || this.cancelled || this.failed) break;
+          this.answerText += text;
+          this.hostCompact.progressBytes += Buffer.byteLength(text);
+          if (text.trim()) this.compactProgress(this.hostCompact.progressBytes);
+          break;
+        }
         const check = !this.answerText || this.held;
         this.answerText += text;
         this.held = check && agyModelNotReadyPrefix(this.answerText);

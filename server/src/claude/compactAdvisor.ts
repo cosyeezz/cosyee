@@ -1,9 +1,7 @@
 // 主会话动态压缩顾问（纯逻辑，不做 IO）：
-// 跟踪上下文用量，按阶梯阈值生成提醒文案。
+// 跟踪上下文用量和窗口，判断是否达到自动交接阈值。
 
 import {
-  advisorStepTokens,
-  firstAdvisorThreshold,
   handoffThreshold,
   isPositiveTokenCount,
   type MainCompressionMode,
@@ -21,8 +19,6 @@ export class CompactAdvisor {
   private handoffDue = false;
   private _used = 0;
   private observedWindow = 0;
-  /** 已提醒过的最高档位（-1 表示自上次压缩以来尚未提醒） */
-  private maxReminded = -1;
 
   constructor(o: { limits: () => CompactLimits | null; mode?: () => MainCompressionMode }) {
     this.limits = o.limits;
@@ -69,53 +65,7 @@ export class CompactAdvisor {
   observeCompact(): void {
     this._used = 0;
     this.observedWindow = 0;
-    this.maxReminded = -1;
     this.resetHandoffDue();
-  }
-
-  /**
-   * 检查是否跨过新的提醒档位（首档封顶 15 万，后续步长封顶 2.5 万）。
-   * 若无法取得窗口上限、或未跨过新档位，返回 null。
-   */
-  reminder(): string | null {
-    if (this.mode?.() === 'handoff') return null;
-    const lim = this.currentLimits();
-    if (!lim) return null;
-    const base = lim.autoAt ?? lim.window;
-    const first = firstAdvisorThreshold(base);
-    const step = advisorStepTokens(base);
-    if (step <= 0 || this._used < first) return null;
-
-    // 直接定位跨过的最高档，再按原乘加顺序校正浮点边界。
-    let highest = Math.floor((this._used - first) / step);
-    if (this._used < first + step * highest) highest--;
-    else if (this._used >= first + step * (highest + 1)) highest++;
-    if (highest <= this.maxReminded) return null;
-
-    const isFirst = this.maxReminded < 0;
-    this.maxReminded = highest;
-
-    const usedK = Math.round(this._used / 1000);
-    const totalK = Math.round(lim.window / 1000);
-
-    if (isFirst) {
-      if (lim.autoAt !== null) {
-        const autoAtK = Math.round(lim.autoAt / 1000);
-        return (
-          `Context: ${usedK}k of ${totalK}k tokens used. You can compact now with request_compaction. ` +
-          `Good time: a phase of the work just finished and substantial work remains. ` +
-          `Not a good time: mid-edit, mid-debugging, or the task is nearly done; then just keep working, ` +
-          `since automatic compaction happens at ${autoAtK}k.`
-        );
-      }
-      return (
-        `Context: ${usedK}k of ${totalK}k tokens used. You can compact now with request_compaction. ` +
-        `Good time: a phase of the work just finished and substantial work remains. ` +
-        `Not a good time: mid-edit, mid-debugging, or the task is nearly done; then just keep working.`
-      );
-    }
-
-    return `Context: ${usedK}k of ${totalK}k tokens used. request_compaction remains available.`;
   }
 
   /** 当前上下文窗口与自动压缩线（可能为 null） */

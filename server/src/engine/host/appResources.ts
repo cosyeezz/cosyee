@@ -10,6 +10,7 @@ import {
   DELEGATE_TOOLS,
   delegateTool,
   NATIVE_SUBAGENT_TOOLS,
+  ORGANIZE_DECISION_TOOL,
   RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
 } from '../../delegate/mcp.js';
@@ -110,6 +111,7 @@ export function definitions(
   }
   if (init.sessionSend) add(SESSION_SEND_TOOL);
   if (init.decisions || init.decisionStore) add(RECORD_DECISION_TOOL);
+  if (init.decisions) add(ORGANIZE_DECISION_TOOL);
   if (init.decisions && c.requestCompaction) add(applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source }));
   if (recall) add(SEARCH_TOOL_SPEC);
   if (c.intent) add(CONFIRM_INTENT_TOOL);

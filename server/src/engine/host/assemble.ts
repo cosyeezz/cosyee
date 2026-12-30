@@ -278,11 +278,6 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       return old && { ...old, fallbackRoot: () => path.join(subagentAccountDir(old.accountId), 'projects') };
     },
     placement: () => registry.placement,
-    // 到线整理由压缩流程发起，压缩前不再拦截。
-    compactContext: async ({ sessionId, phase }) => {
-      const c = phase === 'after' && owners.get(sessionId)?.context;
-      return c ? c.compactContext?.(tools.recordAllowed(c)) ?? null : null;
-    },
     toolGate: sessionId => owners.get(sessionId)?.context.toolGate?.() ?? null,
     toolBatch: (sessionId, calls) => owners.get(sessionId)?.context.toolBatch?.(calls) ?? null,
     async rewriteCommand(sessionId, input) {

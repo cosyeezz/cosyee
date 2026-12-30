@@ -21,7 +21,7 @@ paths:
 - 桥按裸名注册，Codex 为工具加 `mcp__cosyee__` 前缀。启动后经 `mcpServerStatus/list` 展开外部 MCP 工具（`mcp__<server>__<tool>`）纳入目录与实时门控；重建时外部 MCP 停用项通过 `-c mcp_servers.<server>.disabled_tools=[...]` 真实卸载，Cosyee 桥停用项按 `bootProfile` 从 `tools/list` 卸载（`engine/adapters/codex/driver.ts`）。卡片阻塞等待回复，超时 1800 秒。原生审批和桥分发共用实时禁用、排空和工具权限检查。文件审批按 itemId 关联已收到的补丁，缺少补丁时拒绝。
 - turn/started 后可 turn/steer。图片通过 localImage 传绝对路径。隐藏消息先用 thread/inject_items，失败回退输入前缀，转录仅记用户原文。
 - 首次进展、流式空闲、工具执行分别等待 120、600、1800 秒。中断 5 秒无收尾时关闭本会话进程，异常退出后下次发送恢复原线程；压缩期间若在拿到 `turnId` 前取消，置挂起标记保留原 app-server 子进程，待 `turn/started` 后再发 `turn/interrupt`，避免误杀进程丢失压缩态（`engine/adapters/codex/driver.ts`）。
-- 用量与 Agy 共用 firstThreshold。宿主把手动和工具请求转为 /compact，若带非空重点则先经 thread/inject_items 注入 developer 消息，再发 thread/compact/start（不额外起模型轮次）；空重点跳过注入。注入失败时不触发压缩并按压缩失败收尾。只在对应压缩轮 completed、无错误且未中断时写边界、清用量并排入一次纪要。
+- 用量与 Agy 共用 firstThreshold。主会话手动和工具请求到安全点后直接走 `thread/compact/start`，不传重点。只在对应压缩轮 completed、无错误且未中断时写边界、清用量，不回注纪要。
 
 - historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。
 
@@ -32,7 +32,7 @@ paths:
 - Codex 0.177.3 在 untrusted 下会用 mcpServer/elicitation/request 审批未注解的 MCP 工具，decline 会导致 user rejected MCP tool call。仅给 cosyee 桥设置 default_tools_approval_mode = "approve"，由宿主 tools/call 执行权限检查。普通 elicitation 仍拒绝。
 - thread/fork 会加载新线程并占用写锁，thread/unsubscribe 有卸载宽限期。独立 app-server 按源 threadId 从磁盘分支，等进程退出再返回新 ID，避免立即恢复报 active writer。
 
-- thread/compact/start 仅接受 threadId、无原生 focus 字段；非空压缩重点通过前置 thread/inject_items（developer 消息）注入，不额外起模型轮次。依赖 app-server 支持 thread/inject_items，且实际压缩保留程度取决于服务端压缩模型对 developer 消息的遵循；若前置注入成功但后续 thread/compact/start 失败，该注入条目会留在原生线程中。
+- thread/compact/start 仅接受 threadId、无原生 focus 字段；驱动兼容分支（主会话不走）把非空压缩重点通过前置 thread/inject_items（developer 消息）注入，不额外起模型轮次。依赖 app-server 支持 thread/inject_items，且实际压缩保留程度取决于服务端压缩模型对 developer 消息的遵循；若前置注入成功但后续 thread/compact/start 失败，该注入条目会留在原生线程中。
 - contextCompaction 的协议只含 id/type，不能要求 item.status 为成功。额外收到 failed、declined 或错误一律拒绝，五分钟未完成关闭当前进程。
 - thread/fork 的 lastTurnId 包含指定轮，thread/revert 的 beforeTurnId 排除指定轮。插话不能单独截断，两种操作都返回 400。第一轮之前无内容不能分支。历史对不齐时拒绝操作，legacy 线程不支持原生回退。
 - Windows 上 `onGone` 早于进程释放工作目录。等待进程 `whenClosed` 后再发退出事件，避免清理临时目录时报 EPERM。

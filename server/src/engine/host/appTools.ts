@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { engineTools, canonicalCosyeeToolName, type EngineToolActivity, type MainEngineId, type SessionConfig } from '@cosyee/shared';
 import { isDelegateBackendId } from '@cosyee/shared';
-import { APPEND_ONLY_ERROR, RECORDED_REPLY } from '../../notes/prompts.js';
+import { RECORDED_REPLY } from '../../notes/prompts.js';
+import { createDecisionHost } from './decisions.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import { SEARCH_TOOL_SPEC, type ToolResults } from '../../toolResults/index.js';
 import { sessionSendOkText } from '../../collab/sessionMsg.js';
@@ -95,7 +96,7 @@ export interface AppToolContext {
   /** 拼好系统提示时上报所用的权限模式 */
   deny?(): readonly string[];
   intent?(text: string, toolUseId: string | undefined, signal: AbortSignal): ReturnType<SessionCards['intent']>;
-  requestCompaction?(focus: string): string | undefined;
+  requestCompaction?(): string | undefined;
 }
 
 export interface AppToolOptions {
@@ -159,25 +160,11 @@ async function intent(c: AppToolContext, call: CosyeeToolCall, signal: AbortSign
   } finally { signal.removeEventListener('abort', abort); }
 }
 
-function decision(init: RunnerInit, call: CosyeeToolCall) {
-  const sessionId = init.sessionId;
-  if (call.sessionId !== sessionId) throw fault('SESSION_CLOSED', '纪要会话归属不符');
-  const args = call.args ?? {};
-  if (Object.keys(args).some(key => key !== 'text')) return text(APPEND_ONLY_ERROR, true);
-  if (typeof args.text !== 'string') return text('text 必须是字符串', true);
-  if (init.decisions) return init.decisions.record_decision(call, sessionId);
-  const store = init.decisionStore;
-  if (!store) throw fault('UNSUPPORTED', '纪要存储不可用');
-  const result = store.append(sessionId, args.text, init.now?.() ?? Date.now());
-  if (!result.ok) return text(result.error, true);
-  init.hooks.onDecisions?.(result.items);
-  return text(RECORDED_REPLY);
-}
-
 export function createAppTools(options: AppToolOptions = {}) {
   const gate = options.gate ?? new RuntimeGate();
   type Entry = { execution?: ReturnType<typeof runnerTools>; context: AppToolContext; hub?: AppHubTools; stop: AbortController; request?: ResourceRequest; checklist: boolean;
     enabled?: Set<string>; only?: string[]; tools?: EngineTools; resolving?: ResourceRequest;
+    appendHost?: RunnerInit['decisions'];
     /** 进程/会话内冻结的 tools.json 覆盖与来源标记：首次解析读一次，会话中途改文件不破坏提示词缓存也不重复上报 */
     toolOverrides?: ToolOverridesSnapshot;
     accountId: string; engine: AppToolContext['engine']; cwd: string; dir?: string | null };
@@ -242,6 +229,11 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (!hub && caps && entry.resolving === r && r.spec.persistence === 'durable') {
       caps.offer(local.definitions, local.pluginDir ?? undefined);
       local.definitions = local.definitions.filter(d => caps.toolMode(d.name) !== 'disabled');
+    }
+    // 整理可以读写整份纪要，不能绕过追加工具的禁用或白名单。
+    if (!hub && (!local.definitions.some(d => d.name === 'record_decision') ||
+        !toolAllowed(local.policy.tools ?? {}, 'record_decision'))) {
+      local.definitions = local.definitions.filter(d => d.name !== 'organize_decision');
     }
     if (!defs) return local;
     defs.push(...local.definitions.map((spec): ToolDefinition => {
@@ -389,15 +381,28 @@ export function createAppTools(options: AppToolOptions = {}) {
         if (!options.recall) break;
         return options.recall(call, { signal });
       case 'record_decision':
-        return decision(init, call);
+      case 'organize_decision': {
+        if (sessionId !== init.sessionId || call.sessionId !== init.sessionId) throw fault('SESSION_CLOSED', '纪要会话归属不符');
+        if (name === 'organize_decision') {
+          if (!init.decisions || !recordAllowed(c)) throw fault('UNSUPPORTED', '纪要工具未启用');
+          return init.decisions.organize_decision(call, init.sessionId);
+        }
+        const host = init.decisions ?? (init.decisionStore && (entry.appendHost ??= createDecisionHost({
+          store: init.decisionStore, now: init.now, onChange: (_, items) => init.hooks.onDecisions?.(items),
+        })));
+        if (!host) throw fault('UNSUPPORTED', '纪要存储不可用');
+        const result = host.record_decision(call, init.sessionId);
+        // 仅有追加存储或整理已撤权时，不推荐不可用的工具。
+        return !result.isError && !noteAllowed(c, 'organize_decision') ? text(RECORDED_REPLY) : result;
+      }
       case 'request_compaction': {
         if (!init.decisions || !c.requestCompaction) break;
         const result = init.decisions.request_compaction(call);
-        // 首次调用即登记安全点压缩，后续调用更新重点。
-        const blocked = c.requestCompaction(init.decisions.takeCompactRequest(sessionId) ?? '');
+        if (result.isError) return result;
+        init.decisions.takeCompactRequest(sessionId);
+        const blocked = c.requestCompaction();
         if (!blocked) return result;
         // 登记被拒时返回实际原因，不回受理提示。
-        init.decisions.resetCycle(sessionId);
         return text(blocked, true);
       }
       case 'vault_save': case 'vault_get': case 'vault_search': case 'vault_request_secret':
@@ -452,12 +457,12 @@ export function createAppTools(options: AppToolOptions = {}) {
     if (sessions.get(sessionId)?.context !== expected) return;
     owner(sessionId).tools?.refreshPermissions();
   }
-  function recordAllowed(c: AppToolContext): boolean {
+  function recordAllowed(c: AppToolContext): boolean { return noteAllowed(c, 'record_decision'); }
+  function noteAllowed(c: AppToolContext, name: 'record_decision' | 'organize_decision'): boolean {
     const entry = sessions.get(c.init.sessionId);
-    if (!entry || entry.context !== c || entry.request?.spec.persistence !== 'durable' || !entry.enabled?.has('record_decision')) return false;
+    if (!entry || entry.context !== c || entry.request?.spec.persistence !== 'durable' || !entry.enabled?.has(name)) return false;
     try {
-      return toolAllowed({ disable: liveDeny(c) }, 'record_decision') &&
-        c.init.capabilities?.toolMode('record_decision') !== 'disabled';
+      return toolAllowed({ disable: liveDeny(c) }, name) && c.init.capabilities?.toolMode(name) !== 'disabled';
     } catch { return false; } // 已失效的能力会话不能提供原件位置。
   }
   return { resources, gate, callTool, api, register, inspect, refreshPermissions, recordAllowed };

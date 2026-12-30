@@ -154,7 +154,7 @@ describe('Claude 适配器的真实子代理标记仍能拒绝主会话专用工
       await cli.wait('r-confirm').entered;
       mcp('r-decision', 'record_decision', 'sub-decision', { text: '采用方案 A' });
       await cli.wait('r-decision').entered;
-      mcp('r-compact', 'request_compaction', 'sub-compact', { focus: '继续' });
+      mcp('r-compact', 'request_compaction', 'sub-compact', {});
       await cli.wait('r-compact').entered;
 
       // 生产 SDK 门禁先于工具处理器拒绝子代理；外部只返回脱敏的 MCP 错误。

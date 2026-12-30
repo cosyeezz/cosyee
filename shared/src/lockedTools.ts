@@ -15,6 +15,7 @@ const COSYEE_BRIDGE_BARE_TOOLS = new Set([
   'CapabilitySearch',
   'confirm_intent',
   'record_decision',
+  'organize_decision',
   'session_send',
   'tool_result_search',
   'vault_save',
@@ -141,6 +142,7 @@ export const HOST_BLOCKED_TOOLS: readonly string[] = Object.values(HOST_BLOCKED_
 const UNIVERSAL_OPTIONAL_BRIDGE_TOOLS = new Set([
   'mcp__cosyee__confirm_intent',
   'mcp__cosyee__record_decision',
+  'mcp__cosyee__organize_decision',
   'mcp__cosyee__session_send',
   'mcp__cosyee__vault_save',
   'mcp__cosyee__vault_search',

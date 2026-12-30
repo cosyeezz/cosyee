@@ -39,6 +39,7 @@ it('Agy 摘要轮内的用量回落仍属自动，换新会话只确认原手动
   expect(compactions()).toMatchObject([
     { operationId: 'private-agy', data: { phase: 'running', trigger: 'manual' } },
     { data: { phase: 'done', trigger: 'auto', beforeTokens: 800, afterTokens: 350 } },
+    { operationId: 'private-agy', data: { phase: 'running', trigger: 'manual', progressBytes: Buffer.byteLength('压缩摘要内容') } },
     { operationId: 'private-agy', data: { phase: 'done', trigger: 'manual', afterTokens: null } },
   ]);
   expect(compactions()[1]).not.toHaveProperty('operationId');
@@ -62,9 +63,10 @@ it('Agy 摘要失败、取消后不串给无标记和下一次压缩', async () 
   expect(compactions().map(e => [e.data.phase, e.operationId])).toEqual([
     ['running', 'compact-fail-empty'], ['failed', 'compact-fail-empty'],
     ['running', 'compact-fail-cancel'], ['failed', 'compact-fail-cancel'],
-    ['running', undefined], ['done', undefined], ['running', 'next'], ['done', 'next'],
+    ['running', undefined], ['running', undefined], ['done', undefined],
+    ['running', 'next'], ['running', 'next'], ['done', 'next'],
   ]);
-  for (const e of compactions().slice(4, 6)) expect(e).not.toHaveProperty('operationId');
+  for (const e of compactions().slice(4, 7)) expect(e).not.toHaveProperty('operationId');
 });
 
 it('Agy 基类超时收尾也保留标记，迟到的摘要不能产生第二份终态', async () => {

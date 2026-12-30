@@ -34,7 +34,7 @@ function fixture(engine: MainEngineId, awaited = false) {
   const start = vi.fn(async () => { trace.push('start'); return session.live; });
   const session = Object.assign(Object.create(Session.prototype), {
     sessionId, record: { ephemeral: true, native: { kind: 'session', id: 'old' } }, stream: { state },
-    registry: { mailbox: { queue: () => [], applyHoldSync() {}, finishCompact() {} } },
+    registry: { store: { bindingEpoch: () => 'epoch' }, mailbox: { queue: () => [], blocksOrdinary: () => false, applyHoldSync() {}, finishCompact() {} } },
     engine: { models: async () => { trace.push('models'); } },
     isTemporaryModeEvent: () => false,
     state: () => state, info: async () => ({ account: { type: engine, accountId }, cwd, model: 'old', effort: 'low' }),
@@ -66,7 +66,7 @@ it.each(matrix)('$engine：加载、投影、压缩与发送', async row => {
   expect(configure.mock.calls).toEqual(row.ultra ? [[{ ultracode: false }]] : row.preload ? [[{ model: 'desired' }]] : []);
   const text = '@"a.JPG" @"b.txt"';
   const render = (source: string) => session.renderInput({ messageId: 'msg', source, content: [{ type: 'text', text }] }).body.content;
-  const body = [...row.hook ? [] : [{ type: 'text', text: expect.stringContaining('【后台任务】') }], { type: 'text', text }];
+  const body = [{ type: 'text', text }];
   expect(render('system')).toEqual(body);
   expect(render('user')).toEqual([...body, ...row.image ? [{ type: 'image', path: 'a.JPG' }] : []]);
   const { io } = recover.mock.instances[0] as unknown as { io: CompactionIO };
@@ -82,14 +82,14 @@ it.each(matrix)('$engine：加载、投影、压缩与发送', async row => {
     session.record.native.extra = { pendingSummary: '摘要' };
     expect(io.rotation!.completed('old')).toBe(true);
   }
-  await io.compact('重点');
-  expect(invoke).toHaveBeenCalledWith('compact', 'start', row.focus ? { focus: '重点' } : {});
-  expect(!!session.compactionRecord).toBe(!row.hook);
+  await io.compact();
+  expect(invoke).toHaveBeenCalledWith('compact', 'start', {});
+  expect(session.compactionRecord).toBeFalsy();
   const blocked = `压缩会重启 ${row.restart}，请先结束正在运行的后台命令`;
-  expect(main.requestCompaction('')).toBe(row.restart ? blocked : undefined);
+  expect(main.requestCompaction()).toBe(row.restart ? blocked : undefined);
   const other = fixture(row.engine, true);
   await other.main.initInfo!();
-  expect(other.main.requestCompaction('')).toBe(row.awaited ? blocked : undefined);
+  expect(other.main.requestCompaction()).toBe(row.awaited ? blocked : undefined);
   if (!row.ultra) await expect(main.request('mcp_status')).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 

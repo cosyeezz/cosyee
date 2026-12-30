@@ -183,12 +183,7 @@ const DELEGATE_SCHEMA = {
 
 const COMPACT_SCHEMA = {
   type: 'object',
-  properties: {
-    focus: {
-      type: 'string',
-      description: '压缩摘要时优先保留的上下文重点说明',
-    },
-  },
+  properties: {},
 };
 
 const MOCK_USAGE: ContextUsage = {

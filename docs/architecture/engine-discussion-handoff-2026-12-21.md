@@ -74,6 +74,8 @@
 
 ### 4.4 纪要与上下文
 
+> 本节与第 5 节的旧目标已被[压缩、纪要与交接定案](usage-and-context.md#压缩纪要与交接定案)取代，仅保留当时讨论和证据。
+
 [DecisionStore](F:/Cosyee/server/src/claude/decisionStore.ts:208) 当前以每会话 Markdown 列表及 .archive.md 历史归档保存，支持原子写入、追加、整份替换和防误删。建议保留 record_decision(text) 与 record_decision(all) 和自由文本，业务名用 Session Memory 以区别决策推理。拟按 session_decisions 和 session_decision_versions 维护内容、顺序、版本和归档，兼容文件导入导出。讨论同会话压缩与换模型保留、换号授权、Fork 复制历史锚点版本、回退避免未来决定残留、交接筛选有效项、子代理默认独立等，均未定案。
 
 Context Service 应统一给出用量、剩余、窗口、最近压缩、缓存命中与 TTL，尽可能区分系统提示词、工具定义、Skill 正文、纪要的开销。真实、估算和未知必须区分。恢复、回退和交接要统一版本及投递边界。建议重启先核实会话绑定和未完操作，再恢复流程、子代理、权限、上下文，最后释放队列；禁止对不确定的写操作盲目重放。

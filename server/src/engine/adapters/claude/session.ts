@@ -65,14 +65,12 @@ export class ClaudeSession implements DriverSession {
   private exited = false;
   private terminal?: Extract<DriverEvent, { kind: 'exit' }>['data'];
   private replacing?: ClaudeCli;
-  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string };
+  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string; progressBytes: number };
   private rotating?: Promise<void>;
   private settingsRead = 0;
   private modelGeneration = 0;
   private reportedOverride?: string;
   private lastSkillOverrides?: Json;
-  private pendingCompact?: string;
-  private compactDeferred = false;
 
   constructor(private ctx: DriverContext, readonly spec: DriverStart, private emit: Emit,
     private readonly idleOptions: ClaudeIdleOptions = {}) {
@@ -103,8 +101,6 @@ export class ClaudeSession implements DriverSession {
         hooks: {
           PreToolUse: [{ hookCallbackIds: ['tool-policy'] }],
           PreCompact: [{ matcher: 'auto', hookCallbackIds: ['before-compact'] }],
-          SessionStart: [{ matcher: 'compact', hookCallbackIds: ['after-compact'] }],
-          UserPromptSubmit: [{ hookCallbackIds: ['prompt-context'] }],
           PostToolUse: [{ hookCallbackIds: ['tool-context'] }],
           PostToolBatch: [{ hookCallbackIds: ['tool-batch'] }],
         },
@@ -495,15 +491,8 @@ export class ClaudeSession implements DriverSession {
       case 'hook_callback': {
         const callback = req.callback_id;
         if (callback === 'before-compact') {
-          void this.beforeCompact(cli, id, input);
-          return;
-        }
-        if (callback === 'after-compact') {
-          void this.afterCompact(cli, id);
-          return;
-        }
-        if (callback === 'prompt-context') {
-          this.respondHook(cli, id, 'UserPromptSubmit', this.takePendingContext());
+          if (input.trigger !== 'manual') this.startCompaction('auto');
+          this.respondHook(cli, id, 'PreCompact');
           return;
         }
         if (callback === 'tool-context') {
@@ -592,74 +581,25 @@ export class ClaudeSession implements DriverSession {
     } catch { return null; } // 出错就照原样执行
   }
 
-  private async beforeCompact(cli: ClaudeCli, id: string, input: Json) {
-    if (input.trigger === 'manual' || this.compacting?.trigger === 'manual') {
-      cli.respond(id, {});
-      return;
-    }
-    if (this.compactDeferred || this.compacting) {
-      this.startCompaction('auto');
-      cli.respond(id, {});
-      return;
-    }
-    let text: string | null = null;
-    try {
-      const result = await this.ctx.host.call('compactContext',
-        { phase: 'before' }, { sessionId: this.spec.sessionId });
-      if (typeof result === 'string' && result) text = result;
-    } catch { /* 出错就放行 */ }
-    if (this.exited || this.stopping || this.cli !== cli) return;
-    if (text) {
-      this.compactDeferred = true;
-      this.pendingCompact = text;
-      try {
-        cli.respond(id, { decision: 'block', reason: 'host will compact after checklist' });
-      } catch { /* 进程已退出 */ }
-      return;
-    }
-    this.startCompaction('auto');
-    try {
-      cli.respond(id, {});
-    } catch { /* 进程已退出 */ }
-  }
-
-  private async afterCompact(cli: ClaudeCli, id: string) {
-    let text: string | null = null;
-    try {
-      const result = await this.ctx.host.call('compactContext',
-        { phase: 'after' }, { sessionId: this.spec.sessionId });
-      if (typeof result === 'string' && result) text = result;
-    } catch { /* 出错就不介入 */ }
-    try {
-      cli.respond(id, text ? { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: text } } : {});
-    } catch { /* 进程已退出 */ }
-  }
-
-  private takePendingContext() {
-    const additionalContext = this.pendingCompact;
-    this.pendingCompact = undefined;
-    return additionalContext ? { additionalContext } : undefined;
-  }
-
   private respondHook(cli: ClaudeCli, id: string, event: string, output?: Json) {
     try {
       cli.respond(id, output ? { hookSpecificOutput: { hookEventName: event, ...output } } : {});
     } catch { /* 进程已退出 */ }
   }
 
-  /** 工具执行完：过大的结果换成截短版；压缩后的内容和一次性说明只给主代理，不给引擎内的子代理。 */
+  /** 工具执行完：过大的结果换成截短版。 */
   private async afterTool(cli: ClaudeCli, id: string, input: Json) {
     const subagent = input.agent_id || !!input.parent_tool_use_id;
     const slot = this.ctx.host.toolResult && this.current.allows(RECALL_TOOL) ? outputSlot(input.tool_response) : null;
     const text = slot && await shorten(this.ctx.host, { sessionId: this.spec.sessionId, turnId: this.turn?.id,
       toolUseId: input.tool_use_id, subagent, toolName: String(input.tool_name), text: slot.text, storedPath: slot.storedPath });
     if (this.exited || this.cli !== cli) return;
-    const output = { ...(subagent ? undefined : this.takePendingContext()), ...(text && { updatedToolOutput: slot!.put(text) }) };
+    const output = text ? { updatedToolOutput: slot!.put(text) } : undefined;
     if (text && input.tool_use_id) {
       this.originals.set(input.tool_use_id, slot!.text);
       if (this.originals.size > 64) this.originals.delete(this.originals.keys().next().value!);
     }
-    this.respondHook(cli, id, 'PostToolUse', Object.keys(output).length ? output : undefined);
+    this.respondHook(cli, id, 'PostToolUse', output);
   }
 
   /** 一批工具执行完，宿主可附一句提醒。引擎内子代理的不算 */
@@ -741,7 +681,17 @@ export class ClaudeSession implements DriverSession {
       }
       if (e?.type === 'message_start') this.streamed = undefined;
       if (e?.type === 'message_delta') this.finalUsage(e.usage);
-      if (e?.delta?.type === 'text_delta') this.turn.text = (this.turn.text ?? '') + e.delta.text;
+      if (e?.delta?.type === 'text_delta') {
+        const text = e.delta.text;
+        this.turn.text = (this.turn.text ?? '') + text;
+        const compact = this.compacting;
+        if (compact && (compact.trigger === 'auto' || !this.turn.compacted) && !this.turn.interrupted && typeof text === 'string' && text) {
+          compact.progressBytes += Buffer.byteLength(text);
+          const { trigger, operationId, progressBytes } = compact;
+          if (text.trim()) this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
+            data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens, progressBytes } });
+        }
+      }
     }
     this.emit({ kind: 'message', data: msg.type === 'user' ? this.restoreOutput(msg) : msg });
     if (msg.type === 'result') this.result(msg);
@@ -829,8 +779,6 @@ export class ClaudeSession implements DriverSession {
       return;
     }
     if (msg.subtype === 'compact_boundary') {
-      this.compactDeferred = false;
-      this.pendingCompact = undefined;
       this.startCompaction('auto');
       if (this.turn) this.turn.compacted = true;
       const metadata = msg.compact_metadata ?? {};
@@ -939,7 +887,7 @@ export class ClaudeSession implements DriverSession {
 
   private startCompaction(trigger: 'manual' | 'auto', operationId?: string) {
     if (this.compacting) return;
-    this.compacting = { trigger, operationId };
+    this.compacting = { trigger, operationId, progressBytes: 0 };
     this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
       data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens } });
   }

@@ -18,6 +18,7 @@ import { groupLabel } from './routes.js';
 interface ToolHost {
   draining(): boolean;
   wrapping(): boolean;
+  owner?(): string | undefined;
   closing(): boolean;
   now(): number;
   skills: SkillOptions;
@@ -165,7 +166,9 @@ export class DelegateTools {
 
     let chosenRoute: DelegateRouteChoice | null | undefined;
     if (cid) {
+      const owner = this.host.owner?.();
       const rec = await this.host.persistence.resolveIdRecord(cid);
+      if (owner !== this.host.owner?.()) return toolError('委派已交接');
       if (!rec) return toolError(`Unknown conversation_id ${cid}`);
       // 等磁盘的这段时间里可能已被另一个调用续跑
       job = this.host.find(cid);
@@ -308,7 +311,7 @@ export class DelegateTools {
     // 主轮到达安全点时 CLI 可能关闭前台调用。保留这一轮，让结果走后台通知，
     // 这样即使随后取消交接，原会话也收得到结果。
     const onAbort = () => {
-      if (job.gen !== gen || !isActiveState(job.state)) return;
+      if (job.gen !== gen || job.background || !isActiveState(job.state)) return;
       if (!this.host.closing() && this.host.notifications.isWrapTarget(job)) {
         job.background = true;
         this.host.persistence.schedulePersist(true);
@@ -319,7 +322,8 @@ export class DelegateTools {
     try {
       const r = await this.waitGen(gen, signal);
       if (this.host.closing() || (r !== 'abort' && r.state === 'paused')) return toolText(FG_RESTART_PAUSE_TEXT);
-      if (r === 'abort') return job.background ? toolText('交接期间前台调用已结束，原委派仍在后台执行。') : toolError('已取消');
+      if (job.background) return toolText('交接期间前台调用已结束，原委派仍在后台执行。');
+      if (r === 'abort') return toolError('已取消');
       if (ctx.assignment && (!ctx.assignment.valid() || !ctx.assignment.authority.check({ step: 'result',
         conversationId: job.conversationId, cwd: job.cwd || ctx.cwd }))) return toolError('委派未获授权');
       return this.host.format(r);
@@ -351,7 +355,9 @@ export class DelegateTools {
     };
     let job = this.host.find(cid);
     if (job && isActiveState(job.state)) return toRunning(job);
+    const owner = this.host.owner?.();
     const rec = await this.host.persistence.resolveIdRecord(cid);
+    if (owner !== this.host.owner?.()) return toolError('委派已交接');
     // 等磁盘的这段时间里可能已被另一个调用续跑：改成追加
     if (this.host.wrapping()) return toolText(WRAPPING_REJECT_TEXT);
     job = this.host.find(cid);
@@ -412,8 +418,10 @@ export class DelegateTools {
     }
     if (a.offset !== undefined && (!Number.isInteger(a.offset) || a.offset < 0)) return toolError('参数错误：offset 必须是非负整数');
     if (ctx.assignment && !ctx.assignment.valid()) return toolError('委派未获授权');
+    const owner = this.host.owner?.();
     const cached = this.host.persistence.getCachedResult(a.result_id);
     const full = cached !== undefined ? cached : await this.host.persistence.readResult(a.result_id);
+    if (owner !== this.host.owner?.()) return toolError('委派已交接');
     if (ctx.assignment && !ctx.assignment.valid()) return toolError('委派未获授权');
     if (full === null) return toolError(`Unknown result_id ${a.result_id}`);
     const from: number = a.offset ?? 0;

@@ -15,7 +15,7 @@ export type ResetAction = StopResetAction;
 export const RESET_ACTION_LABELS: Record<ResetAction, string> = {
   retry: '自动重试',
   switch: '切换账号执行',
-  handoff: '整理到新会话执行',
+  handoff: '交给新会话',
   compact: '压缩后继续执行',
 };
 

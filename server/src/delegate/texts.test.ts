@@ -12,7 +12,7 @@ import type { ResourceRequest } from '../engine/contract.js';
 import { appResources, startInputs } from '../engine/host/appResources.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { toolCategory } from '../engine/resources/tools.js';
-import { RECORD_NOTE_TOOL } from '../notes/index.js';
+import { ORGANIZE_NOTE_TOOL, RECORD_NOTE_TOOL } from '../notes/prompts.js';
 import { mainPromptPreview } from '../systemPrompt/preview.js';
 import {
   agentPromptText,
@@ -451,14 +451,14 @@ describe('config.json', () => {
         monitor: { longContextTokens: 180_000, longJobMs: 300_000 },
       }),
     );
-    expect(new DelegateJobs()).toMatchObject({
+    expect(new DelegateJobs()['runtime']).toMatchObject({
       warnAfterMs: 120_000,
       warnTokens: 60_000,
       execution: { o: { maxJobMs: 900_000 } },
       longContextTokens: 180_000,
       longJobMs: 300_000,
     });
-    expect(new DelegateJobs({ warnTokens: 10, maxJobMs: 300, longContextTokens: 80_000 })).toMatchObject({
+    expect(new DelegateJobs({ warnTokens: 10, maxJobMs: 300, longContextTokens: 80_000 })['runtime']).toMatchObject({
       warnAfterMs: 120_000,
       warnTokens: 10,
       execution: { o: { maxJobMs: 300 } },
@@ -549,7 +549,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
   it('没有 tools.json 时，生产工具清单整对象与出厂定义逐字节一致', async () => {
     const s = openSession('claude', 'factory-exact');
     const resolved = await s.resolve();
-    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL].map((d) => ({
+    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL, ORGANIZE_NOTE_TOOL].map((d) => ({
       name: d.name,
       description: d.description,
       inputSchema: d.inputSchema,
@@ -598,7 +598,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
       expect(previewByName.get('request_compaction')).toBe(byName.get('request_compaction')!.description);
       expect(issues).toEqual([]);
       // 出厂常量未被就地修改
-      expect(REQUEST_COMPACTION_TOOL.description).toContain('Compact this conversation');
+      expect(REQUEST_COMPACTION_TOOL.description).toContain('无参申请压缩');
     },
   );
 
@@ -652,7 +652,7 @@ describe('生产工具定义覆盖与会话内冻结', () => {
     const s2 = openSession('claude', 'invalid-2');
     await s2.resolve();
 
-    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL].map((d) => ({
+    const expected = [delegateTool(BUILTIN_AGENTS), ...DELEGATE_TOOLS.slice(1), RECORD_NOTE_TOOL, REQUEST_COMPACTION_TOOL, ORGANIZE_NOTE_TOOL].map((d) => ({
       name: d.name,
       description: d.description,
       inputSchema: d.inputSchema,

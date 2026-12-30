@@ -23,6 +23,7 @@ export type ApplicationContext = LocalDualContext & {
   onContext?: V2MainOptions['onContext'];
   onConfigured?: V2MainOptions['onConfigured'];
   onCompression?: V2MainOptions['onCompression'];
+  delegateStatus?: V2MainOptions['delegateStatus'];
   compactPaused?: V2MainOptions['compactPaused'];
   compactAllowed?: V2MainOptions['compactAllowed'];
   compactRetryAllowed?: V2MainOptions['compactRetryAllowed'];
@@ -194,6 +195,7 @@ export class DualApplication {
       onDelivery,
       sendStop: context.sendStop, onSendFailed: context.onSendFailed,
       onCompression: context.onCompression,
+      delegateStatus: context.delegateStatus,
       onRewound: context.onRewound,
       compactPaused: context.compactPaused,
       compactAllowed: context.compactAllowed,

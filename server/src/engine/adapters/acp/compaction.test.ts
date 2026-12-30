@@ -132,7 +132,7 @@ it.each(['codebuddy', 'kirocli'] as const)('%s RPC 超时后不接收旧终态',
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   const result = session.compact!({ operationId: 'timeout' }).catch(e => e.code);
   await sent.wait;
-  await vi.advanceTimersByTimeAsync(120_001);
+  await vi.advanceTimersByTimeAsync(600_001);
   vi.useRealTimers();
   expect(await result).toBe('TIMEOUT');
   f.intercept = undefined;

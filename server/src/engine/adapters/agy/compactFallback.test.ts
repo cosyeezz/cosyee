@@ -64,6 +64,7 @@ interface Script {
   empty?: boolean;
   reason?: string;
   answer?: string;
+  slowSummary?: boolean;
 }
 
 function fixture() {
@@ -108,7 +109,7 @@ function fixture() {
           case 'stderr': stderr.write(fallback); break;
           case 'unknown': logs.set(file, Buffer.from('unknown component: tool "invalid" not found in registry')); break;
           case 'poll': logs.set(file, Buffer.from(fallback)); vi.advanceTimersByTime(50); break;
-          case 'timeout': vi.advanceTimersByTime(180000); break;
+          case 'timeout': vi.advanceTimersByTime(key === 'summary/session/prompt' ? 600_000 : 180_000); break;
           case 'rpc': case 'stopError': break;
           default: logs.set(file, Buffer.from(fallback));
         }
@@ -131,7 +132,9 @@ function fixture() {
           if (role === 'work') {
             for (const used of [100, 50]) update({ sessionUpdate: 'usage_update', used, size: 1000 });
           }
+          if (role === 'summary' && plan.slowSummary) vi.advanceTimersByTime(599_999);
           update({ sessionUpdate: 'agent_message_chunk', content: { text: plan.answer ?? role + ' text' } });
+          if (role === 'summary' && plan.slowSummary) vi.advanceTimersByTime(599_999);
           result.stopReason = plan.reason ?? 'end_turn';
         }
         const via = step(method);
@@ -196,7 +199,8 @@ function fixture() {
     if (!at.endsWith('/stop')) expected.push(at.split('/')[0] + '/stop');
     expect(trace).toEqual(expected);
     expect(events.filter(e => e.kind === 'native')).toHaveLength(0);
-    expect(events.filter(e => e.kind === 'compaction').map(e => e.data.phase)).toEqual(['running', 'failed']);
+    expect(events.filter(e => e.kind === 'compaction').filter(e => e.data.progressBytes === undefined)
+      .map(e => e.data.phase)).toEqual(['running', 'failed']);
     expect(JSON.stringify(events)).not.toMatch(/replay text|summary text/);
     released();
   }
@@ -255,6 +259,13 @@ it.each([undefined, '', '  ', 42])('摘要会话标识 %j 无效时只创建一�
   await f.start();
 });
 
+it('摘要正文刷新底层空闲时限，总时长可超过十分钟，纯空白不续时', async () => {
+  const f = fixture();
+  await expect(f.start({ slowSummary: true, answer: '   ' })).rejects.toMatchObject({ code: 'TIMEOUT' });
+  await f.start({ slowSummary: true, answer: '摘要' });
+  expect(f.events.filter(e => e.kind === 'compaction').at(-1)?.data.phase).toBe('done');
+});
+
 it.each(['replay/session/load', 'summary/session/prompt'])('%s 超时后迟到应答不能推进迁移', async at => {
   const f = fixture();
   await expect(f.start({ at, via: 'timeout' })).rejects.toMatchObject({ code: 'TIMEOUT' });
@@ -305,7 +316,7 @@ it.each([undefined, '', 'old'])('回放标识 %j 兼容，摘要只用一个无�
     prompt: [{ type: 'text', text: expect.stringContaining('<history>\n用户：replay text\n</history>') }] });
   expect(session.native?.extra?.pendingSummary).toBe('summary text');
   expect(f.events.filter(e => e.kind === 'native')).toHaveLength(1);
-  expect(f.events.filter(e => e.kind === 'compaction').map(e => e.data.phase)).toEqual(['running', 'done']);
+  expect(f.events.filter(e => e.kind === 'compaction').map(e => e.data.phase)).toEqual(['running', 'running', 'done']);
 });
 
 it('临时摘要回退不干扰在线工作会话、自动压缩观测和手动换会话', async () => {
