@@ -5,7 +5,7 @@
 - Pi、RPC、开轮压缩超时与交接、上下文用量、动态思考强度与 RPC 回读、管理模型与能力快照、鉴权、请求头同名键序与 authHeader/apiKey 环境指纹、压缩撤权、工具提醒去重、扩展、WS 代理、分支与压缩 → pi.md
 - Codex、shell 名、分支、回退、无重点压缩、MCP 桥、审批、线程续接、原生子代理禁用、强度档位 → codex.md
 - 前端选引擎、主会话模型目录与强度、系统健康开关 `/api/features`、按账号选择位置、引擎目录与会话 PATCH、换号推送与配置回滚、草稿模型就绪后单次提交、新会话主代理与账号记忆、useEngineData、引擎默认清单、拒发草稿恢复、模型与 MCP 面板刷新、caps 入口 → frontend.md
-- engine-v2 契约、主会话压缩策略与 10 分钟无进度超时、后台独立分叉与纪要三段计时兼容、主会话装配与订阅、Codex 与 DeepSeek 双位置登录、无会话清单的本机与主引擎限制、技能扫描隔离、Pi 双位置运行与旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与临时/正式账号共用的 forwardLogin 回传、attachBrowser、WSL2 资产与初始化、搜索基准与选择框手工脚本、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
+- engine-v2 契约、主会话压缩策略与 10 分钟无进度超时、主会话装配与订阅、Codex 与 DeepSeek 双位置登录、无会话清单的本机与主引擎限制、技能扫描隔离、Pi 双位置运行与旧会话认领、委派停滞看门狗、disabledSkills、游标、拓扑帧、登录与临时/正式账号共用的 forwardLogin 回传、attachBrowser、WSL2 资产与初始化、搜索基准与选择框手工脚本、engine-host 构建、夹具清理、开轮事务、插话补存、退出补存、Agy 白名单与压缩观测 → engine-v2.md
 - Windows 私有命名管道 → private-pipe.md
 - 网络出口、登录浏览器身份、Codex 虚拟机出口与授权回传、DeepSeek 登录端口 1455 与占用提示、directOnly、Namespace 绑定、拓扑预览与应用、只读降级与残留绑定、解绑排空、订阅节点、虚拟机停机确认（会话数未知）与空闲策略、后台沙箱 vmFetch、VmPolicyForm、kiro.rs 手动启停 → topology.md
 - 虚拟机技能接口授权与回环、外部 MCP 可达性诊断、虚拟机命令行安装、DeepSeek dshGuest 与主会话沙箱资源、CodeBuddy 客体安装描述与多挂载隔离根、accountVmIO 统一后台 vmFetch 与 vmProbe、旧版更新与回退、MAIN_ENGINES.vm、supportsVm、Codex、CodeBuddy 与 Pi 跨位置委派、Pi 原生会话头、客体分支来源与隔离出口（开发副本） → vm-delegates.md

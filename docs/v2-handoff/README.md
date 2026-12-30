@@ -11,7 +11,8 @@
 
 ## 开发接续点
 
-- `server/src/claude/manager.ts` 创建 CompactAdvisor 时只传 limits，未接 mode 和交接触发消费。`server/src/session/coordinator/notesFork.ts` 仍传 timeoutMs，走旧单窗口；纪要结算屏障和租约缺生产接线验证。
+- 当前工作树包含两项独立改动：阈值交接和旧纪要分叉清理。`COSYEE_CONTEXT_HANDOFF_SESSIONS` 默认关闭，仅按逗号分隔的会话编号授权。启用后仍记录用量，不触发宿主阈值压缩；达线后在当前运行器成功且未中断的轮末尝试交接，每段一次。失败或取消后从后续用量上报恢复普通阈值判断。
+- 交接不等待纪要整理或结算，正常会话分叉保留。清理前的混合测试结果不能作为当前验收依据；此前服务端类型检查有 `agyAccounts.test.ts:1171` 的 quota 字段报错。未验真实适配器及生产交接。
 - 本次离线定向测试：Pi/Mac 24 项、A1/A3/A5 150 项通过，部分使用替代加载与断言。隔离副本缺依赖，完整传递类型检查及原生 Vitest 未通过；不代表生产验收。
 
 ## 未启用或未合并

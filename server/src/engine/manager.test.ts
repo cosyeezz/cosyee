@@ -322,7 +322,7 @@ it('engineList 指定账号刷新失败仅回退该族该账号的缓存', async
   expect(cliModels).not.toHaveBeenCalled();
 });
 
-it('validateEngineModels 只加载待校验账号，交接仅加载整理和目标引擎', async () => {
+it('validateEngineModels 只加载待校验账号，交接只加载目标引擎、不再加载整理引擎', async () => {
   const { engineAccount, cliModels } = observeModelSources();
   await manager.validateEngineModels('pi', [{ account: 'b', model: 'provider/model' }]);
   expect(piModels.mock.calls).toEqual([['b', false]]);
@@ -336,7 +336,7 @@ it('validateEngineModels 只加载待校验账号，交接仅加载整理和目�
     target: { engine: 'pi', account: 'c', model: 'unsupported' },
   });
   expect(result).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
-  expect(codexModels.mock.calls).toEqual([['a', false]]);
+  expect(codexModels).not.toHaveBeenCalled();
   expect(piModels.mock.calls).toEqual([['b', false], ['c', false]]);
   expect(agyModels).not.toHaveBeenCalled();
   expect(cliModels).not.toHaveBeenCalled();
