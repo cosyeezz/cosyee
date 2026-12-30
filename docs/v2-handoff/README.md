@@ -9,6 +9,11 @@
 - `e76c4d62` Pi 七修；`696b42a5` Mac 组件及运行时清理、启动失败释放。未打通 Darwin 生产入口、工作盘发布、实际客体启动及原生签名验收。
 - `d16b612d` A1 v3、A3 v10、A5 v2。归档同名补丁用于追溯，不能再次叠加。合入内部接口不代表已接入生产。
 
+## 开发接续点
+
+- `server/src/claude/manager.ts` 创建 CompactAdvisor 时只传 limits，未接 mode 和交接触发消费。`server/src/session/coordinator/notesFork.ts` 仍传 timeoutMs，走旧单窗口；纪要结算屏障和租约缺生产接线验证。
+- 本次离线定向测试：Pi/Mac 24 项、A1/A3/A5 150 项通过，部分使用替代加载与断言。隔离副本缺依赖，完整传递类型检查及原生 Vitest 未通过；不代表生产验收。
+
 ## 未启用或未合并
 
 | 资料位置（相对 archive） | 状态与下一步 |
