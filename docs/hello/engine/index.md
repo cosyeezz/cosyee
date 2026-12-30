@@ -13,4 +13,5 @@
 - Skill 加载、同步、项目移除、prompt-engineering 提示词编写技能 → skills.md
 - Usage 计量、Pi 用量去重、旧账后台自动迁入、防重索引、组提交、汇总水位、月归档与冷批端口、源终局对账、健康快照 → usage-service.md
 - 决策 API、关键词 → decision-engine.md
+- 独立服务打包、本机源码编译、客户端选分支直启、暂存切换校验与通用发版 → vm-delegates.md
 - 工具权限、七引擎权限差异、委派调优、无人值守、工具注册、回执与 Codex 委派停止编号 → tooling.md

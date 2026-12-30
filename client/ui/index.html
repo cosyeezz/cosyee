@@ -2177,16 +2177,18 @@
     };
     return norm(a) === norm(b);
   }
-  /** 状态里附带的 SourceInfo 只在路径对得上时才算数（刚换了目录时它可能还是旧的） */
+  function sourceKey(s) {
+    return s ? JSON.stringify([s.path, s.repo, s.branch]) : '';
+  }
   function srcInfoOf(st) {
     var info = st && st.sourceInfo, path = st && st.source && st.source.path;
-    return info && samePath(info.path, path) ? info : null;
+    return info && st.sourceInfoKey === sourceKey(st.source) && samePath(info.path, path) ? info : null;
   }
   function modeOf(st) { return st && st.mode === 'source' ? 'source' : 'package'; }
   function jobRunningIn(st) { return !!(st && st.job && st.job.state === 'running'); }
   function checkKey(st, mode) {
     var s = (st && st.source) || {};
-    return mode === 'source' ? [mode, s.path, s.repo, s.branch].join('|') : mode + '|' + ((st && st.installed) || '');
+    return mode === 'source' ? mode + sourceKey(s) : mode + '|' + ((st && st.installed) || '');
   }
   /**
    * 版本行、提示与按钮的显示规则（本机卡片与远程面板共用）。
@@ -2213,8 +2215,12 @@
       if (!info) { v.text = installed || '正在读取源码目录…'; v.canStart = !!installed; v.newer = false; }
       else if (!info.isRepo) {
         v.newer = false;
-        if (!info.exists || info.empty) { v.text = '未下载'; v.tone = 'warn'; v.update = '下载'; }
+        if (!info.exists || info.empty) { v.text = '未下载'; v.tone = 'warn'; v.update = '下载'; v.canStart = !!(st.source && st.source.path); }
         else { v.text = '目录不可用'; v.tone = 'warn'; }
+      } else if (!info.isGit && !info.branch) {
+        v.isRepo = true; v.newer = false; v.update = '编译';
+        v.text = '手工源码 · 无法验证指定分支'; v.tone = 'warn';
+        note('只编译到 cosyee-server.next，不切换版本或重启服务。', 'info');
       } else {
         v.isRepo = v.check = v.canStart = true;
         var base = installed || ('源码' + (info.commit ? ' · ' + info.commit : ''));
@@ -2232,10 +2238,10 @@
       }
       // 没装 git 时后端对 GitHub 仓库改用源码压缩包（下载、检查、更新都能做）；git 目录和其它地址必须有 git
       if (!st.git) {
-        if (info && info.isGit) { v.update = ''; v.check = false; note('没找到 git，装好后才能检查和更新这个目录。', 'warn'); }
+        if (info && info.isGit) { v.update = ''; v.check = false; if (!info.built) v.canStart = false; note('没找到 git，装好后才能检查和更新这个目录。', 'warn'); }
         else if (v.update === '下载') {
           if (ghSlug(st.source && st.source.repo)) note('没找到 git，将改为下载源码压缩包（私有仓库需要先装 git）。', 'info');
-          else { v.update = ''; note('没找到 git，装好后才能下载这个仓库的源码。', 'warn'); }
+          else { v.update = ''; v.canStart = false; note('没找到 git，装好后才能下载这个仓库的源码。', 'warn'); }
         }
       }
       if (!st.npm) {
@@ -2309,7 +2315,7 @@
    * update(status, busy) 可反复调用：只改变了的地方动 DOM，不打断正在输入的框和打开着的下拉
    */
   function createSourcePanel(ctx) {
-    var st = null, busy = false, pending = null, saving = 0, error = '', inspecting = '', inspectErr = '', inspectedFor = '';
+    var st = null, busy = false, pending = null, saving = 0, error = '', epoch = 0, readSeq = 0, saveSeq = 0, inspectErr = '', inspectedFor = '';
     var repoEditing = false, repoCache = null, branchCache = {}, statusSig = null;
     // 控件一被 disabled 浏览器就把焦点丢给 body：锁定前记下来，解锁后还回去
     var held = null;
@@ -2400,38 +2406,48 @@
       if (el.offsetParent) el.focus({ preventScroll: true });
     }
     function source() { return pending || (st && st.source) || { path: '', repo: DEFAULT_REPO, branch: 'main' }; }
-    function info() { return st ? srcInfoOf({ sourceInfo: st.sourceInfo, source: source() }) : null; }
+    function info() { return st && !saving && sourceKey(st.source) === sourceKey(source()) ? srcInfoOf(st) : null; }
+    function invalidate() {
+      epoch++; readSeq++; inspectedFor = ''; inspectErr = '';
+    }
 
     function save(patch) {
+      var ticket = ++saveSeq;
       pending = Object.assign({}, source(), patch);
-      saving++;
+      invalidate();
+      saving = 1;
+      ctx.invalidateSource();
       error = '';
       render();
       return ctx.api('PUT', '/config', { source: patch }).then(function (res) {
-        if (!--saving) pending = null;
+        if (ticket !== saveSeq) throw new Error('源码设置已变化');
+        saving = 0; pending = null;
         ctx.apply(res);
         render();
       }, function (e) {
-        if (!--saving) pending = null;
+        if (ticket !== saveSeq) throw e;
+        saving = 0; pending = null;
         error = '保存失败：' + apiMsg(e);
+        ctx.apply({});
         render();
         throw e;
       });
     }
     function inspect(path) {
       path = path || source().path;
-      if (!path) return Promise.resolve();
-      inspecting = path;
-      inspectedFor = path;
+      if (saving || !path || !samePath(path, source().path)) return Promise.resolve();
+      var key = sourceKey(source()), ticket = ++readSeq;
+      function current() { return ticket === readSeq && key === sourceKey(source()); }
+      inspectedFor = key;
       inspectErr = '';
       render();
       return ctx.api('POST', '/source/inspect', { path: path }).then(function (res) {
-        if (inspecting === path) inspecting = '';
-        if (samePath(path, source().path)) ctx.setInfo(res);
+        if (!current()) return;
+        ctx.setInfo(res, key);
         render();
       }, function (e) {
-        if (inspecting === path) inspecting = '';
-        if (samePath(path, source().path)) inspectErr = apiMsg(e);
+        if (!current()) return;
+        inspectErr = apiMsg(e);
         render();
       });
     }
@@ -2441,7 +2457,7 @@
       closePop(false);
       ctx.pickDir(pickBtn, source().path).then(function (path) {
         if (!path) return;
-        return save({ path: path }).then(function () { return inspect(path); });
+        return save({ path: path });
       }).catch(function (e) { if (!error) { error = '选择目录失败：' + apiMsg(e); render(); } });
     };
 
@@ -2459,12 +2475,12 @@
       endRepoEdit(true);
       if (repo === source().repo) return;
       save({ repo: repo }).then(function () {
-        inspect();
         var slug = ghSlug(repo);
         if (!slug || !ctx.gh.ready()) return;
+        var at = epoch;
         // 换了仓库而原来的分支在新仓库里没有：换成它的默认分支
         return loadBranches(slug).then(function (r) {
-          if (source().repo === repo && r.default && r.branches.indexOf(source().branch) < 0) return save({ branch: r.default });
+          if (at === epoch && source().repo === repo && r.default && r.branches.indexOf(source().branch) < 0) return save({ branch: r.default });
         });
       }).catch(ignore);
     }
@@ -2575,7 +2591,7 @@
     function setBranch(name) {
       var branch = name.trim();
       if (!branch || branch === source().branch) { render(); return; }
-      save({ branch: branch }).then(function () { return inspect(); }).catch(ignore);
+      save({ branch: branch }).catch(ignore);
     }
     branchInput.onkeydown = function (e) {
       if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); setBranch(branchInput.value); }
@@ -2630,16 +2646,17 @@
     // ── 目录来源与填写地址不一致 ──
     useOrigin.onclick = function () {
       var i = info();
-      if (i && i.origin) save({ repo: i.origin }).then(function () { return inspect(); }).catch(ignore);
+      if (i && i.origin) save({ repo: i.origin }).catch(ignore);
     };
     setOrigin.onclick = function () {
       var path = source().path;
       holdFocus();
       setOrigin.disabled = useOrigin.disabled = true;
       error = '';
+      var ticket = ++readSeq, key = sourceKey(source());
       ctx.api('POST', '/source/origin', { path: path, repo: source().repo }).then(function (res) {
-        if (samePath(path, source().path)) ctx.setInfo(res);
-      }).catch(function (e) { error = '修改 origin 失败：' + apiMsg(e); }).then(function () {
+        if (ticket === readSeq && key === sourceKey(source())) ctx.setInfo(res, key);
+      }).catch(function (e) { if (ticket === readSeq) error = '修改 origin 失败：' + apiMsg(e); }).then(function () {
         setOrigin.disabled = useOrigin.disabled = busy;
         render();
       });
@@ -2671,7 +2688,7 @@
         statusEl.append(icon('alert'), h('span', '', '这个目录不是 Cosyee 源码，请换一个空目录或源码目录'));
       } else {
         var head = h('span', 'src-head');
-        var br = h('span', 'br', i.branch || '游离 HEAD');
+        var br = h('span', 'br', i.branch || (i.isGit ? '游离 HEAD' : '手工源码 · 分支未验证'));
         var subject = h('span', 'subj', i.subject || '');
         head.append(icon('branch'), br, h('span', 'sha', i.commit || ''), subject);
         head.title = [i.branch, i.commit, i.subject].filter(Boolean).join(' · ');
@@ -2710,7 +2727,10 @@
     var unsubscribe = ctx.gh.on(render);
     return {
       el: root,
+      isSaving: function () { return !!saving; },
+      invalidate: invalidate,
       update: function (next, isBusy) {
+        if (!st || sourceKey(next.source) !== sourceKey(st.source) || next.mode !== st.mode) invalidate();
         st = next;
         busy = !!isBusy;
         render();
@@ -2718,11 +2738,11 @@
         if (!ctx.gh.st && !ctx.gh.err) ctx.gh.load(false).catch(ignore);
         var path = source().path;
         // 状态里没带这个目录的检查结果：自己查一次
-        if (!saving && !info() && path && inspectedFor !== path) inspect(path);
+        if (!saving && !info() && path && inspectedFor !== sourceKey(source())) inspect(path);
       },
       /** 下载 / 编译之后目录内容变了：重新读一次 */
       refresh: function () { inspectErr = ''; if (st) inspect(); },
-      destroy: function () { unsubscribe(); },
+      destroy: function () { invalidate(); saveSeq++; unsubscribe(); },
     };
   }
 
@@ -3633,7 +3653,10 @@
         gh: ds.gh,
         pickDir: function (button, path) { return ds.pickDir(button, path, (st && st.host) || server.name); },
         apply: apply,
-        setInfo: function (info) { if (st) apply({ sourceInfo: info }); },
+        invalidateSource: invalidateSource,
+        setInfo: function (info, key) {
+          if (st && !dead && key === sourceKey(st.source)) apply({ sourceInfo: info, sourceInfoKey: key });
+        },
         gotoGh: function () {
           if (ds.gotoGh) ds.gotoGh();
           else if (gh) flashHighlight(gh.el);
@@ -3693,6 +3716,7 @@
       full.append(logRow, log);
 
       bStart.onclick = function () {
+        if (modeOf(st) === 'source' && src.isSaving()) { say('正在保存源码设置，请稍后再启动', true); return; }
         run('启动', function () {
           return ds.start(st, tail.checked).then(function (res) {
             if (res && Object.keys(res).length) apply(res);
@@ -3703,6 +3727,7 @@
       };
       bStop.onclick = function () { run('停止', function () { return ds.stop().then(function (res) { if (res && Object.keys(res).length) apply(res); }); }); };
       bUpdate.onclick = function () {
+        if (src.isSaving()) { say('正在保存源码设置，请稍后再编译', true); return; }
         var lbl = bUpdate.querySelector('span').textContent || '更新';
         run(lbl, function () {
           return ds.install(st, log).then(function (res) {
@@ -3769,7 +3794,13 @@
       ui.msg.textContent = text || '';
       ui.msg.className = 'local-msg' + (isError ? ' error' : '');
     }
+    function invalidateSource() {
+      gen++;
+      check = { key: null, checking: false, res: null, err: '' };
+      if (ui) ui.src.invalidate();
+    }
     function setMode(mode) {
+      invalidateSource();
       var my = ++modeSeq;
       pendingMode = mode;
       failed = null;
@@ -3789,6 +3820,7 @@
     }
     function apply(res) {
       gen++;
+      if (res.source && sourceKey(res.source) !== sourceKey(st && st.source)) invalidateSource();
       st = mergeStatus(st, res);
       offline = null;
       if (ds.onStatus) ds.onStatus(st);
@@ -3810,14 +3842,14 @@
       fn().catch(function (e) { if (!e || !e.job) say(label + '失败：' + apiMsg(e), true); }).then(function () {
         opBusy = false;
         opLabel = '';
-        check.key = null;
+        invalidateSource();
         if (dead) return;
         render();
         loadStatus().then(refreshSource);
       });
     }
     function doCheck(quiet) {
-      if (check.checking || !st) return;
+      if (check.checking || !st || pendingMode || ui.src.isSaving()) return;
       var mode = pendingMode || modeOf(st);
       var key = checkKey(st, mode);
       check = { key: key, checking: true, res: null, err: '' };
@@ -3826,7 +3858,7 @@
       render();
       ds.check(st, mode).then(function (res) { mine.res = res; }, function (e) { mine.err = apiMsg(e); }).then(function () {
         mine.checking = false;
-        if (dead || check !== mine) return;
+        if (dead || check !== mine || !st || key !== checkKey(st, modeOf(st))) return;
         render();
         if (!quiet && !mine.err && mine.res && !mine.res.error && !mine.res.updateAvailable) {
           say('已是最新版本。');
@@ -3882,7 +3914,8 @@
       if (showSrc) {
         var srcCfg = st.source || {};
         var info = srcInfoOf(st);
-        var br = (info && info.branch) || srcCfg.branch || 'main';
+        var br = info && info.isRepo && !info.isGit && !info.branch ? '分支未验证' : srcCfg.branch || 'main';
+        if (info && info.branch && info.branch !== br) br = info.branch + ' → ' + br;
         setText(ui.srcPath, (srcCfg.path || '未设置目录') + ' · ' + br);
         ui.src.update(Object.assign({}, st, { mode: mode }), busy);
       }
@@ -3931,13 +3964,13 @@
       }
 
       if (jobRunningIn(st) && !opBusy && !ui.job.active()) {
-        ui.job.watch().then(function () { check.key = null; loadStatus().then(refreshSource); }, function () {});
+        ui.job.watch().then(function () { invalidateSource(); loadStatus().then(refreshSource); }, function () {});
       }
-      var checkable = mode === 'package' ? !!st.installed : !!(srcInfoOf(st) && srcInfoOf(st).isRepo);
+      var checkable = view.check && !ui.src.isSaving();
       if (!busy && !pendingMode && checkable && check.key !== checkKey(st, mode) && !check.checking) doCheck(true);
     }
     function loadStatus() {
-      if (loading || dead) return Promise.resolve();
+      if (loading || dead || (ui && ui.src.isSaving())) return Promise.resolve();
       loading = true;
       var at = gen;
       return ds.getStatus().then(function (res) {
@@ -3945,6 +3978,7 @@
         if (dead || at !== gen) return;
         var wasOffline = !!offline;
         offline = null;
+        if (st && (modeOf(st) !== modeOf(res) || sourceKey(res.source) !== sourceKey(st.source))) invalidateSource();
         st = mergeStatus(st, res);
         if (ds.onStatus) ds.onStatus(st);
         render();
@@ -4392,8 +4426,10 @@
   }
   function mergeStatus(prev, next) {
     var merged = Object.assign({}, prev, next);
-    var old = prev && prev.sourceInfo;
-    if (!srcInfoOf(merged) && old && merged.source && samePath(old.path, merged.source.path)) merged.sourceInfo = old;
+    var key = sourceKey(merged.source);
+    if (next.sourceInfo) merged.sourceInfoKey = next.sourceInfoKey || sourceKey(next.source);
+    if (!srcInfoOf(merged)) merged.sourceInfo = null;
+    if (prev && key !== sourceKey(prev.source) && !('installed' in next) && modeOf(merged) === 'source') merged.installed = null;
     return merged;
   }
   function ensureLocalEntry(auto) {
