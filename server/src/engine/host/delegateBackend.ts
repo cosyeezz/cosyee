@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { abortCodexDelegate } from '../adapters/codex/driver.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
 import { withOpenSignal } from '../runtime/openSignal.js';
+import { piDelegateModel } from '../shared/piDelegateModel.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
@@ -798,7 +799,7 @@ function compactResultOf(compaction: EngineCompaction): BackendCompactResult {
   const after = typeof compaction.afterTokens === 'number' ? compaction.afterTokens : undefined;
   const tokens = {
     ...(before !== undefined ? { before } : {}),
-    ...(after !== undefined ? { after } : {}),
+    ...(after !== undefined ? { after, ...(compaction.afterEstimated ? { afterEstimated: true } : {}) } : {}),
   };
   if (compaction.phase === 'done') return { ok: true, ...tokens };
   return { ok: false, detail: compaction.error?.message || '上下文压缩失败', ...tokens };
@@ -1272,7 +1273,7 @@ export class GenericDelegateBackend implements DelegateBackend {
                 sessionUpdate: 'compact_boundary',
                 ...(event.data.trigger ? { trigger: event.data.trigger } : {}),
                 ...(typeof event.data.beforeTokens === 'number' ? { before: event.data.beforeTokens } : {}),
-                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens } : {}),
+                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens, ...(event.data.afterEstimated ? { afterEstimated: true } : {}) } : {}),
               });
             }
             return compactResultOf(event.data);
@@ -1546,7 +1547,17 @@ export class GenericDelegateBackend implements DelegateBackend {
         const patch: ConfigureSession = {};
         if (resources) patch.resources = resources;
         if (o.systemPrompt !== undefined) patch.systemPrompt = o.systemPrompt;
-        if (o.resume?.model) patch.model = o.resume.model;
+        if (o.resume?.model) {
+          patch.model = o.resume.model;
+          if (this.id === 'pi') {
+            // configure 在目录不可用时允许暂存选择；委派必须先确认绑定账号的完整 ID。
+            const engine = await this.registry.get(this.id, info.account.machine);
+            if (o.signal.aborted) throw cancelled();
+            const models = await raceAbort(engine.models({ account: info.account, startVm: true }), o.signal, cancelled);
+            this.requireAvailable(generation);
+            patch.model = piDelegateModel(models, patch.model).id;
+          }
+        }
         if (o.resume?.effort) patch.effort = o.resume.effort;
         // 先记下再配置，配置写入标记后报错也能还原。
         readOnlyChanged = (prevReadOnly === true) !== nextReadOnly;
@@ -1642,7 +1653,7 @@ export class GenericDelegateBackend implements DelegateBackend {
                 sessionUpdate: 'compact_boundary',
                 ...(event.data.trigger ? { trigger: event.data.trigger } : {}),
                 ...(typeof event.data.beforeTokens === 'number' ? { before: event.data.beforeTokens } : {}),
-                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens } : {}),
+                ...(typeof event.data.afterTokens === 'number' ? { after: event.data.afterTokens, ...(event.data.afterEstimated ? { afterEstimated: true } : {}) } : {}),
               });
             }
             break;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CachePoint, CompactMark, SessionMeta, Turn } from '@cosyee/shared';
+import { compactMarkOf } from '../../core/reducer/cacheHit';
 import { buildDividers, placeDividers } from './dividers';
 import { isHiddenTurn } from './format';
 import { groupSteered } from './mergeSteer';
@@ -88,11 +89,11 @@ describe('buildDividers', () => {
       cache: [pt('m0', 0, 'claude-sonnet-4-6'), pt('m1', 2, 'claude-sonnet-4-6')],
       compactions: [
         // 会话开头（after: null）→ before 0
-        cmp('c0', { turn: 0, trigger: 'auto', pre: 182_400, post: 24_100, durationMs: 12_000, after: null }),
+        compactMarkOf({ uuid: 'c0', compactMetadata: { trigger: 'auto', preTokens: 182_400, postTokens: 24_100, afterEstimated: true, durationMs: 12_000 } }, 0, null, 1_700_000_000_000)!,
         // 隐藏轮手动 /compact（after 在上一轮 0 < 1）→ before 1
         cmp('c1', { turn: 1, trigger: 'manual', pre: 95_600, post: null, durationMs: null, after: 'm0' }),
         // 轮中途自动压缩（after 在本轮 2 === 2）→ after 2
-        cmp('c2', { turn: 2, trigger: 'auto', pre: 150_000, post: 30_000, durationMs: 65_000, after: 'm1' }),
+        compactMarkOf({ uuid: 'c2', compact_metadata: { trigger: 'auto', pre_tokens: 150_000, post_tokens: 30_000, after_estimated: false, duration_ms: 65_000 } }, 2, 'm1', 1_700_000_000_000)!,
       ],
     };
 
@@ -102,10 +103,11 @@ describe('buildDividers', () => {
     expect(res[0]).toMatchObject({
       key: 'compact:c0',
       kind: 'compact',
-      text: '已自动压缩上下文 · 182k → 24k · 12 秒',
+      text: '已自动压缩上下文 · 182k → 约 24k · 12 秒',
       anchor: { turn: 0, pos: 'before' },
     });
-    expect(res[0]!.title).toContain('182,400 → 24,100 tokens');
+    expect(meta.compactions?.[0]).toMatchObject({ afterEstimated: true });
+    expect(res[0]!.title).toContain('182,400 → 约 24,100 tokens');
 
     expect(res[1]).toMatchObject({
       key: 'compact:c1',

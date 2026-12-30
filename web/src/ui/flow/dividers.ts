@@ -48,14 +48,16 @@ const formatExact = (tokens: number): string => Math.max(0, Math.round(tokens)).
 
 function formatCompact(mark: CompactMark): { text: string; title: string } {
   const head = mark.trigger === 'auto' ? '已自动压缩上下文' : '已压缩上下文';
-  const kRange = mark.post != null ? `${formatK(mark.pre)} → ${formatK(mark.post)}` : formatK(mark.pre);
+  // 旧记录缺来源，不能把压后值当成实测数。
+  const prefix = 'afterEstimated' in mark && mark.afterEstimated === false ? '' : '约 ';
+  const kRange = mark.post != null ? `${formatK(mark.pre)} → ${prefix}${formatK(mark.post)}` : formatK(mark.pre);
   const hasDur = mark.durationMs != null && Number.isFinite(mark.durationMs);
   const durText = hasDur ? formatDuration(mark.durationMs!) : '';
 
   const textParts = [head, kRange];
   if (durText) textParts.push(durText);
 
-  const exactRange = mark.post != null ? `${formatExact(mark.pre)} → ${formatExact(mark.post)} tokens` : `${formatExact(mark.pre)} tokens`;
+  const exactRange = mark.post != null ? `${formatExact(mark.pre)} → ${prefix}${formatExact(mark.post)} tokens` : `${formatExact(mark.pre)} tokens`;
   const titleParts = [`${head}：${exactRange}`];
   if (durText) titleParts.push(`耗时 ${durText}`);
   if (mark.at > 0 && Number.isFinite(mark.at)) titleParts.push(formatStamp(mark.at));

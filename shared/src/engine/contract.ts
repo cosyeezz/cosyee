@@ -536,6 +536,8 @@ export interface EngineCompaction {
   attempt?: number;
   beforeTokens?: number | null;
   afterTokens?: number | null;
+  /** 压缩引擎返回估算值，而非下一轮的实测用量。 */
+  afterEstimated?: boolean;
   error?: EngineError;
 }
 

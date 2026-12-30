@@ -11,6 +11,7 @@ import { accountKey, asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
 import type { RuntimeRegistry } from './index.js';
 import { starts } from '../shared/startScope.js';
+import { piDelegateModel } from '../shared/piDelegateModel.js';
 import { currentOpenSignal, withoutOpenSignal } from './openSignal.js';
 import { raceAbort, trackCleanup } from './cancellation.js';
 
@@ -347,13 +348,16 @@ export class LocalEngine implements Engine {
         } else {
           const epoch = this.syncTarget(accountKey(account), this.registry.placement.resolve(account));
           const models = await sharedModels(this.registry, driver, site, epoch, signal);
-          const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0] : models.find(m => m.id === o.model);
+          const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0]
+            : this.type === 'pi' && o.kind === 'delegate' && o.account?.accountId
+              ? piDelegateModel(models, o.model)
+              : models.find(m => m.id === o.model);
           if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
           if (o.effort) supported(model.efforts.includes(o.effort));
           modelId = model.id;
         }
         if (o.effort) supported(this.has('effort'));
-        const request = this.request({ ...o, account });
+        const request = this.request({ ...o, account, model: o.model === undefined ? undefined : modelId });
         const { mounts } = await resolveResources(this.registry.resources, { ...request, paths });
         if (signal?.aborted) throw cancelled();
         this.registry.placement.check(account);

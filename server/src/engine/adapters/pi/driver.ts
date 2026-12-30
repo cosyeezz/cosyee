@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
-import { fault, notSent, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { fault, notSent, type EngineFault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
@@ -11,7 +11,7 @@ import { effectivePolicy } from '../../resources/tools.js';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
-import { bounded, cliError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
+import { bounded, cliError, piCompactError, spawnRpc, type Cli, type Json } from '../acp/rpc.js';
 import { createDriver, environment, modelProbes, number, Session, type Emit, type Turn } from '../acp/session.js';
 import {
   effortToPiLevel, effortsForLevels, isPiAuthError, mergePiCapabilities, normalizePiLevel, parsePiModelList,
@@ -87,7 +87,13 @@ export class PiSession extends Session {
   private rawAuthError?: string;
   private stopReason = 'stop';
   private trigger?: 'manual' | 'auto';
-  private compactResult?: { operationId?: string; phase?: 'running' | 'ended'; resolve(data?: EngineCompaction): void };
+  private compactResult?: {
+    operationId?: string;
+    phase?: 'running' | 'ended';
+    failed?: boolean;
+    error?: EngineFault;
+    resolve(data?: EngineCompaction): void;
+  };
   private compactBlocked = false;
   private provider?: string;
   private seq = 0;
@@ -542,7 +548,7 @@ export class PiSession extends Session {
     this.compacting = true;
     // 旧调用兼容只给 end 的 CLI。私有标记必须等到可识别的手动 start。
     this.trigger = operationId === undefined ? 'manual' : undefined;
-    let sent = false, replied = false, failed = false;
+    let sent = false, replied = false;
     let timer: NodeJS.Timeout | undefined;
     const done = new Promise<EngineCompaction | undefined>(resolve => {
       this.compactResult = { operationId, resolve };
@@ -551,7 +557,6 @@ export class PiSession extends Session {
     try {
       const response = this.rpc.request('compact', focus ? { customInstructions: focus } : {}, COMPACT_WAIT_MS);
       sent = true;
-      void done.then(data => { failed = data?.phase === 'failed'; });
       await response;
       replied = true;
       const data = await done;
@@ -561,8 +566,8 @@ export class PiSession extends Session {
     } catch (e) {
       // 只有应答有请求号。发出后失败，旧进程迟到的 start/end 无法和下次压缩区分。
       // 事件和应答都已明确失败时不会再有迟到回执，可以重试。
-      if (sent && (replied || !failed)) this.compactBlocked = true;
-      throw e;
+      if (sent && (replied || !this.compactResult?.failed)) this.compactBlocked = true;
+      throw this.compactResult?.error ?? e;
     } finally {
       clearTimeout(timer);
       this.compactResult = undefined;
@@ -721,6 +726,13 @@ export class PiSession extends Session {
         this.record(e.result?.usage);
         const data: EngineCompaction = { phase: ok ? 'done' : 'failed', trigger,
           beforeTokens: number(e.result?.tokensBefore), afterTokens: number(e.result?.estimatedTokensAfter) };
+        if (data.afterTokens != null) data.afterEstimated = true;
+        if (!ok && owner) {
+          // 同一批 stdout 中应答可能在前，不能等 Promise 回调才登记失败。
+          owner.failed = true;
+          if (!e.aborted) owner.error = piCompactError(e.errorMessage);
+          if (owner.error) data.error = owner.error.error;
+        }
         if (!ok || !owner) {
           this.emit({ kind: 'compaction', ...(owner?.operationId !== undefined && { operationId: owner.operationId }), data });
         }

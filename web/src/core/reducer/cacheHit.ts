@@ -109,12 +109,14 @@ export function compactMarkOf(raw: Record<string, unknown>, turn: number, after:
   if (!id || !md) return null;
   const pre = optNum(md.preTokens ?? md.pre_tokens);
   if (pre === null) return null;
+  const afterEstimated = md.afterEstimated ?? md.after_estimated;
   return {
     id,
     turn,
     trigger: md.trigger === 'manual' ? 'manual' : 'auto',
     pre,
     post: optNum(md.postTokens ?? md.post_tokens),
+    ...(typeof afterEstimated === 'boolean' ? { afterEstimated } : {}),
     durationMs: optNum(md.durationMs ?? md.duration_ms),
     after,
     at,

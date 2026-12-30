@@ -22,6 +22,14 @@ export function cliError(raw: unknown, code = 'ENGINE_UNAVAILABLE'): EngineFault
   return fault(code, code === 'MODEL_UNAVAILABLE' ? '无法选择指定模型' : '引擎命令失败，请检查 CLI 版本和账号状态');
 }
 
+// Pi 1.12 的 RPC 返回原句，手动压缩结束事件另加固定前缀。只匹配完整消息。
+export function piCompactError(raw: unknown): EngineFault | undefined {
+  if (raw === 'Nothing to compact (session too small)' || raw === 'Compaction failed: Nothing to compact (session too small)')
+    return fault('ENGINE_UNAVAILABLE', '当前没有可压缩的历史内容');
+  if (raw === 'Already compacted' || raw === 'Compaction failed: Already compacted')
+    return fault('ENGINE_UNAVAILABLE', '当前历史已压缩，无需重复压缩');
+}
+
 const RPC_REQUEST_MS = 30_000;
 // 新增的单步收尾等待上限沿用 RPC 默认请求时长，不限制整个关闭流程。
 const CLOSE_STEP_MS = RPC_REQUEST_MS;
@@ -41,6 +49,7 @@ interface Pending {
   reject(error: EngineFault): void;
   timer: NodeJS.Timeout;
   extend?: () => void;
+  piCompact?: boolean;
 }
 
 /** ACP 与 Pi 都按行传 JSON。反向请求不能卡住 stdout 的读取。 */
@@ -114,7 +123,7 @@ export class Rpc {
       if (!p) return;
       clearTimeout(p.timer);
       this.pending.delete(id);
-      if (m.error || m.success === false) p.reject(cliError(m.error));
+      if (m.error || m.success === false) p.reject((p.piCompact ? piCompactError(m.error) : undefined) ?? cliError(m.error));
       else p.resolve((this.pi ? m.data : m.result) ?? {});
     } else {
       if (this.pi && m.type === 'compaction_start' && m.reason !== 'manual') {
@@ -177,7 +186,7 @@ export class Rpc {
         clearTimeout(timer);
         this.pending.set(id, { resolve, reject, timer: arm(preflightMs) });
       } : undefined;
-      this.pending.set(id, { resolve, reject, timer, extend });
+      this.pending.set(id, { resolve, reject, timer, extend, piCompact: this.pi && method === 'compact' });
     });
     try {
       this.write(this.pi ? { type: method, id, ...params } : { jsonrpc: '2.0', id, method, params });

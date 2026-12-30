@@ -13,6 +13,8 @@ export interface CompactionRecord {
   userFocus?: string;
   /** 压缩后自动续接原来的工作 */
   resume: boolean;
+  /** 手动等待期间模型也明确请求了压缩续接。 */
+  requested?: true;
   startedAt: number;
   /** 本次压缩命令的发出时间，查完成证据用 */
   callAt?: number;
@@ -34,6 +36,7 @@ export interface CompactionRecord {
   };
   before?: number;
   after?: number;
+  afterEstimated?: boolean;
 }
 
 /** 只存业务身份，不存回调、许可或队列副本。首次调用前必须先提交消息编号。 */
@@ -112,6 +115,7 @@ export interface CompactionTurnEnd {
   interrupted: boolean;
   compacted: boolean;
   code?: EngineErrorCode;
+  error?: string;
 }
 
 export const COMPACT_ATTEMPTS = 3;
@@ -130,6 +134,9 @@ export function compactLine(window: number, compactAt?: number | null): number {
 /** 这些错误重试也不会好，直接放弃 */
 const hopeless = (code?: EngineErrorCode) =>
   code === 'QUOTA_EXCEEDED' || code === 'RATE_LIMITED' || code === 'AUTH_REQUIRED';
+
+const noPiHistory = (error?: string) =>
+  error === '当前没有可压缩的历史内容' || error === '当前历史已压缩，无需重复压缩';
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)) || '未知错误';
 
@@ -186,7 +193,12 @@ export class Compaction {
   /** 模型调用 request_compaction。本轮结束后再压缩 */
   request(_focus?: string): boolean {
     if (this.closed || this.retry || this.delivering || !this.io.allowed('request')) return false;
-    if (this.record) return this.active;
+    if (this.record) {
+      if (this.record.origin === 'manual' && this.record.stage === 'waiting' && !this.record.requested) {
+        this.save({ requested: true, resume: true });
+      }
+      return this.active;
+    }
     const running = this.io.running();
     if (!this.open('request', { resume: true }, running)) return false;
     if (!running) this.advance(() => this.compact());
@@ -215,7 +227,7 @@ export class Compaction {
         this.progressBytes = data.progressBytes;
         this.timer?.refresh();
       }
-      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined);
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated);
       else if (data.phase === 'failed') {
         this.failure = data.error?.message;
         if (!this.io.running()) this.advance(() => this.settle());
@@ -225,7 +237,7 @@ export class Compaction {
     // 等待安全点时引擎先压了：不再压第二次。
     if (record) {
       if (data.phase === 'running') this.notify({ origin: record.origin, phase: 'compact', startedAt: at, before: record.before });
-      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined);
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated);
       return;
     }
     if (data.phase === 'running') {
@@ -237,7 +249,7 @@ export class Compaction {
       return;
     }
     this.notify({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
-      after: data.afterTokens ?? undefined });
+      after: data.afterTokens ?? undefined, afterEstimated: data.afterEstimated });
     this.io.packed?.();
   }
 
@@ -245,26 +257,35 @@ export class Compaction {
   turnEnd(info: CompactionTurnEnd): boolean {
     const { record } = this;
     if (!record || this.closed) return false;
+    // 只撤销原轮已自然结束的隐式续接；引擎也可能在等安全点时抢先压完。
+    const completedManual = record.origin === 'manual' && record.resume && !record.requested && info.ok && !info.interrupted &&
+      (record.stage === 'waiting' || (record.stage === 'inject' && this.finishing && !record.attempt));
+    const resume = record.resume && !completedManual;
     if (this.io.suspended()) {
-      if (info.compacted && record.stage !== 'inject') this.save({ stage: 'inject' });
+      if (info.compacted && record.stage !== 'inject') this.save({ stage: 'inject', resume });
+      else if (completedManual) this.save({ resume });
       return false;
     }
     if (record.stage === 'inject') {
       if (!this.finishing) return false;
+      if (completedManual) this.save({ resume });
       this.advance(() => this.inject());
       return true;
     }
-    if (info.compacted) { this.compacted(); return true; }
+    if (info.compacted) { this.compacted(undefined, undefined, resume); return true; }
     if (record.stage === 'compact') {
       if (hopeless(info.code)) this.abandon('账号额度或登录状态不允许压缩');
-      else this.advance(() => this.settle());
+      else {
+        if (record.callBinding?.engine === 'pi' && noPiHistory(info.error)) this.failure ??= info.error;
+        this.advance(() => this.settle());
+      }
       return true;
     }
     if (hopeless(info.code) || !info.ok) {
       this.abandon('回合出错，未压缩');
       return false;
     }
-    this.advance(() => this.compact());
+    this.advance(() => this.compact(resume));
     return true;
   }
 
@@ -436,8 +457,9 @@ export class Compaction {
   }
 
   private report(): void {
-    const { origin, stage, attempt, startedAt, before, after } = this.record!;
-    this.notify({ origin, phase: stage === 'check' ? 'waiting' : stage, startedAt, before, after, ...(attempt > 1 ? { attempt } : {}) });
+    const { origin, stage, attempt, startedAt, before, after, afterEstimated } = this.record!;
+    this.notify({ origin, phase: stage === 'check' ? 'waiting' : stage, startedAt, before, after, afterEstimated,
+      ...(attempt > 1 ? { attempt } : {}) });
   }
 
   private wait(ms: number, work: () => Promise<void>): void {
@@ -457,13 +479,13 @@ export class Compaction {
     });
   }
 
-  private async compact(): Promise<void> {
+  private async compact(resume = this.record!.resume): Promise<void> {
     clearTimeout(this.timer);
     const attempt = this.record!.attempt + 1;
     this.settling = 0;
     this.failure = undefined;
     this.progressBytes = 0;
-    if (!this.save({ stage: 'compact', attempt, callBinding: this.io.binding(), callAt: this.io.now(),
+    if (!this.save({ stage: 'compact', resume, attempt, callBinding: this.io.binding(), callAt: this.io.now(),
       ...(this.io.rotation && { previousNativeId: this.io.rotation.current() }) }, true)) return;
     this.report();
     const { id } = this.record!;
@@ -492,10 +514,14 @@ export class Compaction {
 
   /** 一次尝试没有收到完成信号：先查证据，确实没压成才重试 */
   private async settle(): Promise<void> {
-    const { id, attempt, callAt } = this.record!;
+    const { id, attempt, callAt, callBinding } = this.record!;
     if (this.settling === attempt && attempt) return;
     this.settling = attempt;
     clearTimeout(this.timer);
+    if (callBinding?.engine === 'pi' && this.failure && noPiHistory(this.failure)) {
+      this.abandon(this.failure);
+      return;
+    }
     const done = !!callAt && await this.completed(callAt);
     if (this.closed || this.record?.id !== id || this.record.attempt !== attempt || this.record.stage !== 'compact') return;
     if (this.io.suspended()) return;
@@ -505,10 +531,11 @@ export class Compaction {
   }
 
   /** 已压完。先记下，等回合结束再解扣 */
-  private compacted(after?: number): void {
+  private compacted(after?: number, afterEstimated?: boolean, resume = this.record!.resume): void {
     if (this.record?.stage === 'inject') return;
     clearTimeout(this.timer);
-    this.save({ stage: 'inject', ...(after !== undefined ? { after } : {}) });
+    this.save({ stage: 'inject', resume, ...(after !== undefined ? { after } : {}),
+      ...(afterEstimated !== undefined ? { afterEstimated } : {}) });
     this.finishing = true;
     if (!this.io.running()) this.advance(() => this.inject());
   }
@@ -600,10 +627,10 @@ export class Compaction {
 
   private done(more: boolean, record = this.record!): void {
     if (record.terminalClaimed) return;
-    const { origin, startedAt, before, after } = record;
+    const { origin, startedAt, before, after, afterEstimated } = record;
     if (this.record === record && !this.clear(record)) return;
     if (this.pendingClear === record) this.retryTerminal(record, 0);
-    this.notify({ origin, phase: 'done', startedAt, before, after });
+    this.notify({ origin, phase: 'done', startedAt, before, after, afterEstimated });
     if (!more) this.settled(true, origin);
   }
 

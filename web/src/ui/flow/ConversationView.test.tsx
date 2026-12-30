@@ -208,11 +208,24 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
 });
 
 describe('ConversationView：模型切换与上下文压缩分隔提示', () => {
-  it.each(['waiting', 'check', 'compact'] as const)('压缩进度 %s：只在安全点前显示等待', async phase => {
-    await mount({ turns: [], compression: { phase, origin: 'manual', startedAt: 1 }, waitingMessages: 2 });
+  it.each([
+    ['waiting', '等待主会话到达安全点'], ['check', '正在做压缩前检查'], ['compact', '正在压缩上下文'],
+    ['restore', '正在恢复上下文'], ['inject', '正在带回纪要'],
+  ] as const)('压缩进度 %s：阶段、累计等待和停止含义', async (phase, label) => {
+    await mount({ turns: [], compression: { phase, origin: 'manual', startedAt: Date.now() - 141_000 }, waitingMessages: 2 });
     const status = host!.querySelector('.cz-flow__compression')!;
-    expect(status.querySelector('strong')?.textContent).toBe(phase === 'waiting' ? '等待主会话到达安全点' : '压缩中');
+    expect(status.querySelector('strong')?.textContent).toBe(label);
+    expect(status.querySelector('[role="timer"]')?.textContent).toContain('已等待 2 分');
+    expect(status.textContent).toContain('不保证取消压缩');
     expect(status.textContent).toContain('2 条消息等待发送');
+  });
+
+  it('完成后显示估算值，不再显示计时和停止说明', async () => {
+    await mount({ turns: [], compression: { phase: 'done', origin: 'manual', startedAt: 1, before: 9000, after: 1234, afterEstimated: true } });
+    const status = host!.querySelector('.cz-flow__compression')!;
+    expect(status.textContent).toContain('9,000 → 约 1,234 tokens');
+    expect(status.querySelector('[role="timer"]')).toBeNull();
+    expect(status.textContent).not.toContain('停止');
   });
 
   it('未传 meta 时不渲染任何分隔提示', async () => {
@@ -272,7 +285,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
 
     expect(seq).toEqual([
       'turn:t0',
-      'sep:已压缩上下文 · 120k → 18k · 9 秒',
+      'sep:已压缩上下文 · 120k → 约 18k · 9 秒',
       'sep:已切换到 Sonnet 4.6',
       'turn:t2',
       'sep:已压缩上下文 · 80k',
@@ -322,7 +335,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     const stepsEl = turnEl.querySelector('.cz-flow__steps')!;
     const seq = Array.from(stepsEl.children).map((el) => (el.getAttribute('role') === 'separator' ? 'sep' : el.textContent?.includes('Bash: a') ? 'a' : el.textContent?.includes('Bash: b') ? 'b' : '?'));
     expect(seq).toEqual(['a', 'sep', 'b']);
-    expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('已自动压缩上下文 · 182k → 24k · 12 秒');
+    expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('已自动压缩上下文 · 182k → 约 24k · 12 秒');
   });
 
   it('进行中的压缩轮显示「正在压缩上下文…」/「压缩 2/2：生成摘要」；compact-check 与 continue 轮渲染系统提示而非用户气泡', async () => {

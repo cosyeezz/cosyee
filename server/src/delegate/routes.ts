@@ -133,10 +133,12 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
  * - route.model 为 null → 返回 null
  * - 拿不到该账号的已缓存模型列表（或列表为空）→ 原样返回 route.model
  * - route.model 在该账号可用模型列表里 → 返回 route.model
- * - 不在列表里（例如 pi / api 类型下不同账号是不同提供方）→ 返回 null（使用该账号默认模型）
+ * - Pi 显式模型保留原请求，由执行时绑定账号的正式目录校验，避免缓存把歧义或缺失变成默认模型
+ * - 其他后端不在列表里 → 返回 null（使用该账号默认模型）
  */
 export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
   if (!route.model) return null;
+  if (route.backend === 'pi') return route.model;
   const d = deps ?? defaultRoutes.at(-1)?.deps;
   if (!d) return route.model;
   const list = d.cachedModels
@@ -513,7 +515,7 @@ export function routeBackendIds(cfg: SubagentConfig): string[] {
  * 把路线换成后端认的默认值：
  * - 类型自己的路线：放进 agents[类型名]，优先于智能体定义里的 model / effort；
  * - 跟随默认：放在 model / effort，排在智能体定义之后。
- * 路线 model 在首选账号上不可用时自动降为 null（使用该账号默认模型）。
+ * 除 Pi 外，路线 model 在首选账号上不可用时自动降为 null（使用该账号默认模型）。
  * Claude 后端另带主会话当前的模型 / 强度（路线为 null 时跟随主会话）。
  */
 export function routeDefaults(

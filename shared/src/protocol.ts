@@ -3247,6 +3247,7 @@ export interface DelegateCompactEvent {
   before?: number;
   /** 压缩后上下文 token */
   after?: number;
+  afterEstimated?: boolean;
   /** 原因或补充说明 */
   detail?: string;
   /** 交接笔记全文（phase='handoff'） */
@@ -3261,6 +3262,7 @@ export function delegateCompactEvent(
     tokens?: number;
     before?: number;
     after?: number;
+    afterEstimated?: boolean;
     detail?: string;
     note?: string;
     at?: number;
@@ -3273,7 +3275,7 @@ export function delegateCompactEvent(
     phase: info.phase,
     ...(info.tokens !== undefined ? { tokens: info.tokens } : {}),
     ...(info.before !== undefined ? { before: info.before } : {}),
-    ...(info.after !== undefined ? { after: info.after } : {}),
+    ...(info.after !== undefined ? { after: info.after, ...(info.afterEstimated ? { afterEstimated: true } : {}) } : {}),
     ...(info.detail !== undefined && info.detail !== '' ? { detail: info.detail } : {}),
     ...(info.note !== undefined && info.note !== '' ? { note: info.note } : {}),
     ...(info.at !== undefined ? { at: info.at } : {}),
@@ -3316,12 +3318,10 @@ export function formatDelegateCompactStep(e: DelegateCompactEvent): string {
       line = '上下文压缩：正在压缩会话…';
       break;
     case 'compacted': {
-      const range =
-        e.before !== undefined && e.after !== undefined
-          ? `（${fmtCompactTokens(e.before)} → ${fmtCompactTokens(e.after)}）`
-          : e.after !== undefined
-            ? `（压缩后 ${fmtCompactTokens(e.after)}）`
-            : '';
+      const after = e.after === undefined ? '' : `${e.afterEstimated ? '约 ' : ''}${fmtCompactTokens(e.after)}`;
+      const range = !after ? '' : e.before !== undefined
+        ? `（${fmtCompactTokens(e.before)} → ${after}）`
+        : `（压缩后 ${after}）`;
       line = `上下文压缩：已完成${range}`;
       break;
     }
@@ -3870,5 +3870,7 @@ export interface CompressionProgress {
   startedAt: number;
   before?: number;
   after?: number;
+  /** 仅估算来源置 true，缺失不代表已实测。 */
+  afterEstimated?: boolean;
   error?: string;
 }
