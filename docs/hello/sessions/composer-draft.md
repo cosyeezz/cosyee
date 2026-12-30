@@ -1,5 +1,6 @@
 ---
 paths:
+  - server/src/pastes.ts
   - web/src/ui/composer/draft.ts
   - web/src/ui/composer/draftWrites.ts
   - web/src/ui/composer/dictationRange.ts
@@ -13,6 +14,7 @@ paths:
 ---
 
 ## 概要
+- 输入框粘贴图片随请求带上会话与项目，服务端核对会话目录或已打开的工作空间，保存到项目 `.cosyee-attachments/`。不要命名为 `pastes`，否则历史缩略图会误走全局按名读取接口。无项目调用与旧图仍用全局目录；自动标题只识别当前项目受管图片和原有全局附件。
 
 - 输入框草稿按会话存：`web/src/ui/composer/draft.ts`，键 `cosyee.draft.<会话id>`，值含正文与引用卡片，不按条数淘汰，也不在每次保存时扫描整个存储。配额不足时仅在本页保留，刷新前应另存。
 - 待确认发送按会话和消息编号保存，不与恢复原文共用容量。引擎接收事件、重放、撤回成功或单发给原连接的 `send.settled` 释放记录；断线只保留 Socket 尚未发出的请求。只有明确拒发恢复原文，按应答顺序追加。同目录新草稿已换编号时，首条拒发退回现有草稿。

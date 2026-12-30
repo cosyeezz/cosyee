@@ -3955,7 +3955,7 @@ export function MainApp() {
           getSttContext={getSttContext}
           sessionKey={sel?.id ?? null}
           pick={pickFiles}
-          paste={api.paste}
+          paste={(blob, progress) => api.paste(blob, progress, selCwd, sel?.id)}
           upload={api.upload}
           remote={remote}
           supportsMixed={boot.supportsMixedPick}

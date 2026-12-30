@@ -890,8 +890,10 @@ export const api = {
   browse: (path?: string) => req<BrowseDir>('GET', `/api/browse${path ? `?${q({ path })}` : ''}`),
   pickPaths: (paths: string[]) => req<{ items: PickedItem[]; supportsMixed: boolean }>('POST', '/api/pick/paths', { paths }),
   /** 粘贴的图片：原始字节上传，返回与「+」选出的文件同形的项（带预览令牌） */
-  paste: (blob: Blob, onProgress?: (ratio: number) => void) =>
-    uploadBytes('/api/pastes', blob, blob.type || 'application/octet-stream', onProgress),
+  paste: (blob: Blob, onProgress?: (ratio: number) => void, cwd?: string | null, session?: string) => {
+    const query = cwd ? `?${q({ cwd, ...(session && { session }) })}` : '';
+    return uploadBytes(`/api/pastes${query}`, blob, blob.type || 'application/octet-stream', onProgress);
+  },
   /** 按文件名读粘贴的图片（会话流里历史图片标签用，没有预览令牌）；名字见 pasteName */
   pasteInfo: (name: string) => req<PreviewInfo>('GET', `/api/pastes/${encodeURIComponent(name)}/info`),
   pasteRawUrl: (name: string) => `/api/pastes/${encodeURIComponent(name)}/raw`,

@@ -21,6 +21,7 @@ import { VaultCardStore } from './vault/cards.js';
 import { abortSessionSecretWaiters, vaultTools } from './vault/mcp.js';
 import { BUILTIN_TYPES } from './vault/types.js';
 import { HttpError } from './workspaces.js';
+import { titleMaterial } from './claude/autotitle.js';
 import { testSessions } from './session/sessionFixture.js';
 import { LocalEngine } from './engine/runtime/engine.js';
 
@@ -471,6 +472,37 @@ describe('粘贴图片 /api/pastes', () => {
   const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(16, 1)]);
   const post = (body: Buffer, type = 'image/png') =>
     fetch(`${base}/api/pastes`, { method: 'POST', headers: { 'content-type': type }, body: new Uint8Array(body) });
+
+  it('按发起粘贴的项目保存，拒绝未注册路径和指向项目外的目录链接', async () => {
+    const dirs = ['paste A', 'paste B'].map(name => path.join(tmp, name));
+    const paste = (cwd: string, session?: string) => fetch(`${base}/api/pastes?${new URLSearchParams({ cwd, ...(session && { session }) })}`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'image/png' }, body: new Uint8Array(PNG),
+    });
+    for (const dir of dirs) {
+      fs.mkdirSync(dir);
+      await registerSkillWorkspace(base, dir);
+    }
+    const files: string[] = [];
+    for (const dir of dirs) {
+      const res = await paste(dir, files.length ? '00000000-1111-4222-8333-444444444444' : undefined);
+      expect(res.status).toBe(200);
+      const { item } = await res.json() as any;
+      expect(path.dirname(item.path)).toBe(path.join(dir, '.cosyee-attachments'));
+      expect(fs.readFileSync(item.path)).toEqual(PNG);
+      files.push(item.path);
+    }
+    const material = await titleMaterial(files.map(file => `@"${file}"`).join(' '), async () => undefined, dirs[0]);
+    expect(material.images).toHaveLength(1);
+    const outside = path.join(tmp, 'paste outside');
+    fs.mkdirSync(outside);
+    expect((await paste(outside)).status).toBe(400);
+    const linked = path.join(tmp, 'paste linked');
+    fs.mkdirSync(linked);
+    await registerSkillWorkspace(base, linked);
+    fs.symlinkSync(outside, path.join(linked, '.cosyee-attachments'), 'junction');
+    expect((await paste(linked)).status).toBe(403);
+    expect(fs.readdirSync(outside)).toEqual([]);
+  });
 
   it('png 存入 pastes 目录，返回带预览令牌的图片项，且能读回', async () => {
     const r = await post(PNG);

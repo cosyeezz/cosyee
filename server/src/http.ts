@@ -3917,7 +3917,18 @@ export function createHandler(deps: HttpDeps) {
       const data = await readRaw(req, PASTE_LIMIT);
       let file: string;
       try {
-        file = await savePaste(data, req.headers['content-type']);
+        const session = q.get('session');
+        const hint = q.get('cwd');
+        let cwd: string | undefined;
+        if (session) {
+          cwd = await sessionCwd(session, hint);
+          if (hint && pathKey(normalizeDir(hint)) !== pathKey(cwd)) throw new HttpError(409, '图片目录与会话不匹配');
+        } else if (hint !== null) {
+          const ws = deps.workspaces.find(hint);
+          if (!ws) throw new HttpError(400, '图片目录不是已打开的工作空间');
+          cwd = ws.path;
+        }
+        file = await savePaste(data, req.headers['content-type'], cwd);
       } catch (e) {
         if (e instanceof PasteTypeError) throw new HttpError(415, e.message);
         throw e;

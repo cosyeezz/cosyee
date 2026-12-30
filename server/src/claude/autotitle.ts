@@ -1,7 +1,7 @@
 import { parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE, SESSION_MSG_HANDOFF_NOTE_LEGACY } from '@cosyee/shared';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { pastesDir, sniffImage, PASTE_LIMIT } from '../pastes.js';
+import { pastesDir, projectPasteRoot, sniffImage, PASTE_LIMIT, PASTE_NAME_RE } from '../pastes.js';
 import { uploadsDir } from '../uploads.js';
 import { skillMentions } from '../engine/shared/skillMention.js';
 import { pathKey } from '../paths.js';
@@ -86,7 +86,7 @@ export interface AutoTitleDeps {
 
 // Only dereference attachments managed by the composer. A path quoted inside
 // a message must never grant the title model arbitrary file access.
-export async function titleMaterial(text: string, describe: (name: string) => Promise<string | undefined>) {
+export async function titleMaterial(text: string, describe: (name: string) => Promise<string | undefined>, cwd?: string) {
   const skills = [];
   for (const name of skillMentions(text, true)) skills.push({ name, description: await describe(name) });
   const images: Image[] = [];
@@ -98,11 +98,13 @@ export async function titleMaterial(text: string, describe: (name: string) => Pr
     const dir = path.dirname(file);
     const pasted = pathKey(dir) === pathKey(pastesDir());
     const uploaded = pathKey(path.dirname(dir)) === pathKey(uploadsDir());
-    if (!pasted && !uploaded) {
+    const projectPaste = cwd && PASTE_NAME_RE.test(name) && pathKey(dir) === pathKey(pastesDir(cwd));
+    if (!pasted && !uploaded && !projectPaste) {
       attachments.push({ name });
       continue;
     }
-    const root = await fs.realpath(pasted ? pastesDir() : uploadsDir());
+    const root = projectPaste ? await projectPasteRoot(cwd!) : await fs.realpath(pasted ? pastesDir() : uploadsDir());
+    if (projectPaste && !(await fs.lstat(file)).isFile()) throw Error('attachment-path');
     const resolved = await fs.realpath(file);
     const rel = path.relative(root, resolved);
     if (rel.startsWith('..') || path.isAbsolute(rel)) throw Error('attachment-path');
@@ -111,6 +113,7 @@ export async function titleMaterial(text: string, describe: (name: string) => Pr
     if (!stat.isFile() || total > PASTE_LIMIT) throw Error('attachment-size');
     const data = await fs.readFile(resolved);
     const kind = sniffImage(data);
+    if (projectPaste && (!kind || kind.ext !== path.extname(name))) throw Error('attachment-format');
     if (kind) {
       images.push({ mimeType: kind.mime, data: data.toString('base64') });
       attachments.push({ name, image: images.length });
@@ -195,7 +198,7 @@ export class AutoTitle {
     let stage = 'material';
     try {
       if (row.state === 'pending' && isEnabled() && store.get(id, cwd)?.state === 'pending') {
-        const { description, images } = await titleMaterial(row.prompt, name => describe(id, name, cwd));
+        const { description, images } = await titleMaterial(row.prompt, name => describe(id, name, cwd), cwd);
         if (this.stopped || !visible(id)) return;
         stage = images.length ? 'vision' : 'model';
         const raw = await generateTitle(description, { sessionId: id, cwd, images, timeoutMs: TITLE_TIMEOUT_MS });

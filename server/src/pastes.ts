@@ -1,4 +1,4 @@
-// 粘贴的图片：存到 <COSYEE_HOME 或 ~/.cosyee>/pastes/。
+// 会话图片保存在项目内；无项目的调用和历史图片沿用全局 pastes。
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,8 +21,25 @@ const KINDS: PasteKind[] = [
   { mime: 'image/webp', ext: '.webp' },
 ];
 
-export function pastesDir(): string {
-  return path.join(cosyeeHome(), 'pastes');
+export function pastesDir(cwd?: string): string {
+  return cwd ? path.join(cwd, '.cosyee-attachments') : path.join(cosyeeHome(), 'pastes');
+}
+
+/** 只创建项目的直接子目录，不重建已删除的项目，也不跟随附件目录链接。 */
+export async function projectPasteRoot(cwd: string, create = false): Promise<string> {
+  const root = await fs.promises.realpath(cwd);
+  const dir = pastesDir(root);
+  if (create) {
+    try {
+      await fs.promises.mkdir(dir, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  if (!(await fs.promises.lstat(dir)).isDirectory() || await fs.promises.realpath(dir) !== dir) {
+    throw new HttpError(403, '项目附件目录无效');
+  }
+  return dir;
 }
 
 /** 按文件头判断图片类型；不是四种之一返回 null。 */
@@ -71,15 +88,15 @@ export async function pasteTarget(name: string): Promise<{ file: string; type: s
 export class PasteTypeError extends Error {}
 
 /** 校验并保存。类型以文件头为准；请求头声明了具体图片类型时必须与文件头一致。返回写入文件的绝对路径。 */
-export async function savePaste(data: Buffer, declared?: string): Promise<string> {
+export async function savePaste(data: Buffer, declared?: string, cwd?: string): Promise<string> {
   const kind = sniffImage(data);
   if (!kind) throw new PasteTypeError('只支持 png / jpeg / gif / webp 图片');
   const d = declared?.split(';')[0]?.trim().toLowerCase();
   if (d && d !== 'application/octet-stream' && d !== kind.mime) throw new PasteTypeError('图片类型与内容不一致');
-  const dir = pastesDir();
-  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const dir = cwd ? await projectPasteRoot(cwd, true) : pastesDir();
+  if (!cwd) await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
   const name = `paste-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${kind.ext}`;
   const file = path.join(dir, name);
   await fs.promises.writeFile(file, data, { flag: 'wx', mode: 0o600 });
-  return file;
+  return path.join(pastesDir(cwd), name);
 }
