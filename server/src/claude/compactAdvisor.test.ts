@@ -1,6 +1,25 @@
 import { expect, it } from 'vitest';
 import { CompactAdvisor } from './compactAdvisor.js';
 
+it('自动交接每段只触发一次，压缩后可重新触发', () => {
+  let active = false;
+  const advisor = new CompactAdvisor({ limits: () => null, mode: () => 'handoff', activeHandoff: () => active });
+  advisor.observeContext(103_424, 128_000);
+  expect(advisor.takeHandoff()).toBe(true);
+  active = true;
+  advisor.observeContext(110_000, 128_000);
+  expect(advisor.used).toBe(110_000);
+  expect(advisor.usesHandoff()).toBe(true);
+  expect(advisor.takeHandoff()).toBe(false);
+  active = false;
+  advisor.observeContext(115_000, 128_000);
+  expect(advisor.takeHandoff()).toBe(false);
+  expect(advisor.usesHandoff()).toBe(false);
+  advisor.observeCompact();
+  advisor.observeContext(103_424, 128_000);
+  expect(advisor.takeHandoff()).toBe(true);
+});
+
 it('回放不改变用量，真实达线后锁存到显式清除或压缩完成', () => {
   const advisor = new CompactAdvisor({
     limits: () => ({ window: 1_000_000, autoAt: 100_000 }),

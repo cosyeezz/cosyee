@@ -511,6 +511,18 @@ describe('正常流程', () => {
     expect(t.io.deliver).toHaveBeenCalledWith(expect.objectContaining({ resume: true }));
   });
 
+  it('交接期间只记录用量，拒绝后下一帧仍在线上就压缩一次', async () => {
+    const t = setup();
+    t.flow.usage(95, 100, null, false);
+    expect(t.box.saved).toBeUndefined();
+    expect(t.io.compact).not.toHaveBeenCalled();
+    t.flow.usage(96, 100, null, true);
+    expect(t.box.saved).toMatchObject({ origin: 'threshold', before: 96 });
+    t.flow.usage(97, 100, null, true);
+    expect(t.io.compact).toHaveBeenCalledOnce();
+    await t.end(packed);
+  });
+
   it('空闲到线：直接压缩，不续接', async () => {
     const t = setup();
     t.flow.usage(95, 100);

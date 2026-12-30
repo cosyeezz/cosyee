@@ -20,7 +20,10 @@ export class CompactAdvisor {
   private _used = 0;
   private observedWindow = 0;
 
-  constructor(o: { limits: () => CompactLimits | null; mode?: () => MainCompressionMode }) {
+  private readonly activeHandoff?: () => boolean;
+
+  constructor(o: { limits: () => CompactLimits | null; mode?: () => MainCompressionMode; activeHandoff?: () => boolean }) {
+    this.activeHandoff = o.activeHandoff;
     this.limits = o.limits;
     this.mode = o.mode;
   }
@@ -46,15 +49,29 @@ export class CompactAdvisor {
 
   private recordUsed(used: number): void {
     this._used = used;
-    if (this.mode?.() !== 'handoff' || this.handoffDue) return;
+    if (this.handedOff || !this.usesHandoff() || this.handoffDue) return;
     const lim = this.currentLimits();
     if (!lim) return;
     const threshold = handoffThreshold(lim.window, { hostManaged: true, compactAt: lim.autoAt });
     this.handoffDue = threshold > 0 && used >= threshold;
   }
 
+  private handedOff = false;
+
+  usesHandoff(): boolean {
+    return this.mode?.() === 'handoff' && (!this.handedOff || this.activeHandoff?.() === true);
+  }
+
+  /** 每段只自动发起一次。拒绝或用户取消后恢复普通压缩，不自动重试。 */
+  takeHandoff(): boolean {
+    if (!this.isHandoffDue()) return false;
+    this.handedOff = true;
+    this.resetHandoffDue();
+    return true;
+  }
+
   isHandoffDue(): boolean {
-    return this.handoffDue && this.mode?.() === 'handoff';
+    return this.handoffDue && this.usesHandoff();
   }
 
   resetHandoffDue(): void {
@@ -65,6 +82,7 @@ export class CompactAdvisor {
   observeCompact(): void {
     this._used = 0;
     this.observedWindow = 0;
+    this.handedOff = false;
     this.resetHandoffDue();
   }
 

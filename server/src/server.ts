@@ -1212,7 +1212,11 @@ async function assembleServer(
     routes: scope => keywordRoutes.forScope(scope),
     succeeded: (scope, model) => keywordRoutes.succeeded(scope, model),
   });
+  // 只接受逐会话明确授权；空值、通配符和交接偏好均不代表自动交接授权。
+  const handoffIds = new Set((process.env.COSYEE_CONTEXT_HANDOFF_SESSIONS ?? '')
+    .split(',').map(id => id.trim()).filter(id => id && id !== '*'));
   const manager = new Manager({
+    contextHandoff: handoffIds.size ? id => handoffIds.has(id) : undefined,
     capabilities,
     dual,
     deferRecover: true,

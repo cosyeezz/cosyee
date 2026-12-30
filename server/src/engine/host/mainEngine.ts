@@ -702,7 +702,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       if (usedTokens === null || !windowSource || triggerWindowSources.includes(windowSource)) {
         options.onContext?.(state.context);
         if (ran && usedTokens !== null && windowTokens) {
-          compaction.usage(usedTokens, windowTokens, state.context.compactAt);
+          compaction.usage(usedTokens, windowTokens, state.context.compactAt, !init.advisor?.usesHandoff?.());
         }
       }
     }

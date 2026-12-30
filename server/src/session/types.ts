@@ -60,7 +60,7 @@ export type Trigger =
   | { by: 'tool'; sessionId: string }
   | { by: 'schedule'; jobId: string; machine?: string }
   | { by: 'peer'; machine: string }
-  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'quota' | 'shutdown' | 'notification' | 'delegate-result' | 'evolve' | 'tab-search' | 'browser' | 'restart' };
+  | { by: 'system'; reason: 'recovery' | 'retry' | 'idle' | 'context-threshold' | 'quota' | 'shutdown' | 'notification' | 'delegate-result' | 'evolve' | 'tab-search' | 'browser' | 'restart' };
 
 export type { SessionPatch, ConfigReceipt };
 

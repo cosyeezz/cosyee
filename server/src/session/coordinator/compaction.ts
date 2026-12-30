@@ -193,9 +193,9 @@ export class Compaction {
     return true;
   }
 
-  usage(used: number, window: number, compactAt?: number | null): void {
+  usage(used: number, window: number, compactAt?: number | null, allowThreshold = true): void {
     this.used = used;
-    if (this.active || window <= 0) return;
+    if (this.active || window <= 0 || !allowThreshold) return;
     if (used < compactLine(window, compactAt)) { this.armed = true; return; }
     // 压完仍在线上时不反复压，等用量降下来再说。
     if (!this.armed) return;

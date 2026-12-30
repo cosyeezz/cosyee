@@ -231,6 +231,7 @@ type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
 type ScheduledAccount = { accountId: string; bound: string | null; generation?: number };
 
 export interface ManagerOptions {
+  contextHandoff?: (id: string) => boolean;
   dual: DualApplication;
   capabilities?: CapabilityService;
   claudeGeneration?: (accountId: string) => number | undefined;
@@ -695,6 +696,7 @@ export class Manager {
     this.activeHandoffs.get(id)?.wake?.();
   });
   private readonly advisors = new Map<string, CompactAdvisor>();
+  private readonly contextHandoff?: ManagerOptions['contextHandoff'];
   /** 按会话记录 CLI 曾报告过的 MCP 工具 token 数（运行中停用后 CLI 不再计，用它补回） */
   private learnedToolTokens = new Map<string, Map<string, number>>();
   /** 按会话持有的上次已向模型通告的工具/子代理状态（跨进程重建保留） */
@@ -1069,6 +1071,7 @@ export class Manager {
     this.sessionDefaults = opts.sessionDefaults ?? (() => null);
     this.onSessionCreated = opts.onSessionCreated;
     this.handoffPrefOf = opts.handoffPrefOf;
+    this.contextHandoff = opts.contextHandoff;
     this.onHandoffStarted = opts.onHandoffStarted;
     this.evolve = opts.evolve;
     if (opts.resumeExtras) this.resumeExtrasProviders.push(opts.resumeExtras);
@@ -2819,10 +2822,22 @@ export class Manager {
     if (!a) {
       a = new CompactAdvisor({
         limits: () => this.advisorLimits(id),
+        mode: () => this.contextHandoff?.(id) === true && !!this.accounts ? 'handoff' : 'legacy',
+        activeHandoff: () => this.activeHandoffs.has(id),
       });
       this.advisors.set(id, a);
     }
     return a;
+  }
+
+  private async afterContextTurn(id: string, runner: V2MainEngine) {
+    if (this.shuttingDown || this.runners.get(id) !== runner || this.activeHandoffs.has(id) ||
+        this.compactFlows.has(id) || this.isQuotaCompactActive(id) || this.activeAccountSwitches.has(id)) return;
+    if (!runner.accountId || !this.advisors.get(id)?.takeHandoff()) return;
+    const choice = this.handoffs.resetHandoffRequest(id, runner.accountId);
+    const result = await this.coordinator.run({ type: 'handoff', sessionId: id, choice },
+      { by: 'system', reason: 'context-threshold' }, { record: false, background: true });
+    if (!result.ok) this.emit(id, { t: 'error', message: `自动交接未启动：${result.error}` });
   }
 
   /** 从会话最近一次采集的上下文用量推导压缩顾问的阈值上限 */
@@ -4177,6 +4192,11 @@ export class Manager {
           capabilities?.endTurn();
           if (this.runners.get(id) === runner) this.refreshDecisions(id, info);
           this.onRunnerTurnEnd(id, runner, cwd, info);
+          if (info?.ok && !info.interrupted && this.contextHandoff) {
+            void this.afterContextTurn(id, runner).catch(() => {
+              if (!this.shuttingDown) this.emit(id, { t: 'error', message: '自动交接失败，请检查会话状态。' });
+            });
+          }
           this.handoffs.handoffTurnEnded(id, runner, info);
         },
         onStopped: (ev) => {

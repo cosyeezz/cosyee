@@ -57,6 +57,8 @@ function reloadSessionStore() {
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-engine-'));
   vi.stubEnv('COSYEE_HOME', root);
+  vi.stubEnv('COSYEE_ACCOUNTS_DIR', path.join(root, 'accounts'));
+  vi.stubEnv('COSYEE_SUBAGENT_ACCOUNTS_DIR', path.join(root, 'subagents'));
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(root, 'claude'));
   stateStore = new StateStore(path.join(root, 'state.json'));
   sessionStore = new SessionStore({ state: stateStore });
@@ -80,6 +82,38 @@ afterEach(() => {
   vi.unstubAllEnvs();
   if (path.dirname(fs.realpathSync.native(root)) !== fs.realpathSync.native(os.tmpdir()) || !path.basename(root).startsWith('cosyee-engine-')) throw new Error('临时目录不合法');
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+it('逐会话交接只消费当前运行器的阈值一次，压缩后才重新开放', async () => {
+  const advisor = manager['advisorFor'](id);
+  advisor.observeContext(160_000, 200_000);
+  expect(advisor.isHandoffDue()).toBe(false);
+  Object.assign(manager, { accounts: {}, contextHandoff: (key: string) => key === id });
+  expect(manager['advisorFor']('other').usesHandoff()).toBe(false);
+  engines.set(id, { engine: 'agy', accountId: 'a', nativeId: 'native' });
+  const runner = manager['createEngine'](id, root, false, config, false);
+  manager['runners'].set(id, runner);
+  const choice = { account: 'a', model: 'model' };
+  vi.spyOn(manager.handoffs, 'resetHandoffRequest').mockReturnValue({ organize: choice, target: choice });
+  const run = vi.fn().mockResolvedValueOnce({ ok: false, error: '拒绝交接' }).mockResolvedValue({ ok: true });
+  Object.assign(manager['coordinator'], { run });
+  advisor.observeContext(160_000, 200_000);
+  expect(advisor.isHandoffDue()).toBe(true);
+  await manager['afterContextTurn'](id, {} as never);
+  host.last(id).finish({ ok: true, interrupted: true });
+  expect(run).not.toHaveBeenCalled();
+  host.last(id).finish();
+  expect(run).toHaveBeenCalledOnce();
+  await run.mock.results[0].value;
+  advisor.observeContext(170_000, 200_000);
+  expect(advisor.usesHandoff()).toBe(false);
+  await manager['afterContextTurn'](id, runner);
+  expect(run).toHaveBeenCalledOnce();
+  expect(run.mock.calls[0][0]).toMatchObject({ type: 'handoff', sessionId: id });
+  advisor.observeCompact();
+  advisor.observeContext(160_000, 200_000);
+  await manager['afterContextTurn'](id, runner);
+  expect(run).toHaveBeenCalledTimes(2);
 });
 
 it('vault_cards 按会话广播并在重新订阅时补发快照', async () => {

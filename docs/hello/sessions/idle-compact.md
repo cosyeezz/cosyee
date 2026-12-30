@@ -30,8 +30,9 @@ paths:
 ## 概要
 - 未接生产：`shouldPrepareIdle` 要求一小时缓存证据、空闲满 50 分钟未满一小时和未尝试等条件；`shouldRemindExpired` 独立看缓存最后写入时间。`ForwardingStore.resolve` 用户解除转交，系统不转交，链成环、目标已删除或绑定打不开时留在原会话。接线时在同一写事务内先跨会话判重，再解析关系。
 - 主会话压缩由 `CompressionHost`（`claude/compressionHost.ts`）、`session/coordinator/compaction.ts` 与 `engine/host/mainEngine.ts` 协同管理，内置委派子代理另走自己的压缩机制。
-- 手动 `/compact`、模型调用 `request_compaction` 和上下文阈值入口共用原生压缩与收尾，不触发、不等待纪要整理，也不为整理调用旧模型。七引擎（含 Pi）都可按 `triggerWindowSources` 认可的用量来源触发阈值压缩，原生自压缩另行上报。Claude 保留 `PreCompact`。
-- `mainEngine.ts` 的 `compactBlocked` 检查 Claude 常驻后台任务、Agy 和 DSH 活跃后台任务。手动压缩会提示先结束后台命令，模型和阈值入口由 `allowed` 拦截。
+- 手动 `/compact`、模型调用 `request_compaction` 和普通宿主阈值压缩共用原生压缩与收尾，不触发、不等待纪要整理，也不为整理调用旧模型。七引擎（含 Pi）都可按 `triggerWindowSources` 认可的用量来源触发阈值压缩，原生自压缩另行上报。Claude 保留 `PreCompact`。
+- 阈值例外：`COSYEE_CONTEXT_HANDOFF_SESSIONS` 默认关闭，只认逗号分隔的会话编号，`*` 和交接偏好不算授权。显式授权且账号服务可用时，`mainEngine.ts` 仍记录用量，但暂停宿主阈值压缩。达到交接线后，Manager 在当前运行器成功且未中断的轮末、无冲突且有绑定账号时经协调器发起交接。每段只尝试一次；失败、拒绝或取消后，后续用量上报恢复普通阈值判断，不立即补压或重试交接。
+- `mainEngine.ts` 的 `compactBlocked` 检查 Claude 常驻后台任务、Agy 和 DSH 活跃后台任务。手动压缩会提示先结束后台命令，模型和普通阈值压缩入口由 `allowed` 拦截。
 - 闲置预压缩看门狗与 `claude/idleCompact.ts` 已移除，缓存过期预压缩与发送前三选一压缩卡也已去掉。全局设置 `state.json` 的 `idleCompact`（`shared/src/idleCompact.ts`、`POST /api/idle-compact`、`ContextPanel.tsx` 的 `IdleCompactRow`）暂时保留，当前不生效。
 - 等待安全点期间原生抢先压完，进入 `inject`，有在跑回合时等轮末再续接，不重复发命令。`mainEngine.deliver` 优先放行原队列或已有续接；没有接手方、记录要求 `resume` 且未暂挂或排空时，才尝试发送「继续」。
 - WS queue 快照附 compression，含触发来源、阶段、可用的用量或错误。会话重连随队列恢复，已有历史压缩分隔线时省略重复的完成提示。调试页 `?dev=compression`。
