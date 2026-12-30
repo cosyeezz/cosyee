@@ -45,7 +45,7 @@ const schemas: Record<string, Record<string, unknown>> = {
   organize_decision: ORGANIZE_NOTE_TOOL.inputSchema,
   confirm_intent: schema({ understanding: string }, ['understanding']),
   tool_result_search: SEARCH_TOOL_SPEC.inputSchema,
-  session_send: schema({ session_id: string, machine: string, cwd: string, message: string, mode }, ['message']),
+  session_send: schema({ session_id: string, machine: string, cwd: string, account_id: string, engine: { type: 'string', enum: ['pi'] }, model: string, message: string, mode }, ['message']),
 };
 
 function legacyEngine(type: string) {

@@ -1,14 +1,13 @@
-import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type HandoffChoice } from '@cosyee/shared';
+import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type SessionConfig } from '@cosyee/shared';
 import type { Manager, PeerTurnStartParams } from '../../claude/manager.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
 import { effortAllowedForEngine, pickPiEffort } from '../../engine/validate.js';
 import { isAcpEngine } from '../../engine/types.js';
-import type { NoteFile } from '../../notes/index.js';
+import type { SessionMsgDelivery } from '../../collab/sessionMsg.js';
 import { isExistingDir, normalizeDir } from '../../paths.js';
 import { proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { HttpError } from '../../workspaces.js';
 import type { SessionEngineBinding } from '../store.js';
-import type { Trigger } from '../types.js';
 import { HANDOFF_DECISIONS_NOTE, HANDOFF_NOTES_COPIED_NOTE } from './handoffInstruction.js';
 import { ACCOUNT_UNAVAILABLE } from './switchAccount.js';
 
@@ -70,28 +69,17 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
      * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
      * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。
      */
-    async session(p: {
-      toId: string;
-      text: string;
-      msgId: string;
-      mode: 'next' | 'later';
-      source?: 'peer' | 'system';
-      /** 新建会话的目录；目标已存在时忽略 */
-      createCwd?: string;
-      /** 交接任务：新建会话时绑定到该账号并用指定模型 / 思考程度（校验不过退回服务端默认配置） */
-      handoff?: HandoffChoice;
-      notesBundle?: NoteFile[];
-      trigger?: Trigger;
-      /** 交接的原会话 id：新建且带 handoff 时记为新会话的来源 */
-      handoffFrom?: string;
-      /** 普通本机新建的发送方会话 id */
-      sendFrom?: string;
+    async session(p: SessionMsgDelivery & {
       /** 持久化定时任务使用 auto，并在查找目录期间响应取消。 */
       permissionMode?: 'auto';
       signal?: AbortSignal;
-    }): Promise<'ok' | 'not_found' | 'bad_cwd'> {
+    }): Promise<'ok' | 'not_found' | 'bad_cwd' | 'bad_binding'> {
       port.validateId(p.toId);
       port.validateMessageId(p.msgId);
+      const { bound } = p;
+      if (bound !== undefined && (!bound || bound.engine !== 'pi' || typeof bound.accountId !== 'string' || !bound.accountId.trim() ||
+          typeof bound.model !== 'string' || !bound.model.trim() || p.handoff !== undefined || p.handoffFrom !== undefined ||
+          p.notesBundle !== undefined || p.permissionMode !== undefined || (p.source && p.source !== 'peer'))) return 'bad_binding';
       const replay = () => {
         if (!port.replayExternal(p.toId, p.msgId)) return false;
         if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);
@@ -104,12 +92,26 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         if (replay()) return 'ok';
       }
       p.signal?.throwIfAborted();
-      const creating = !cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '';
+      let explicit: SessionConfig | undefined;
+      if (bound) {
+        if (cwd || !port.canCreateBound(p.toId)) return 'bad_binding';
+        const workspace = port.openWorkspace(p.createCwd);
+        if (!workspace) return 'bad_cwd';
+        // 模型查询会让出执行权；同号已受理优先，其他请求不能接管已有会话。
+        explicit = await port.boundPiConfig(bound.accountId, bound.model);
+        if (replay()) return 'ok';
+        p.signal?.throwIfAborted();
+        if (!explicit || !port.canCreateBound(p.toId)) return 'bad_binding';
+        if (port.openWorkspace(p.createCwd) !== workspace) return 'bad_cwd';
+        if (!port.bindPiOpening(p.toId, bound.accountId, explicit)) return 'bad_binding';
+        cwd = workspace;
+      }
+      const creating = !!bound || (!cwd && typeof p.createCwd === 'string' && p.createCwd.trim() !== '');
       if (!cwd && !creating) {
         if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话缺少工作目录');
         return 'not_found';
       }
-      if (creating) {
+      if (creating && !bound) {
         const target = normalizeDir(p.createCwd!);
         if (!isExistingDir(target)) {
           if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId, '新会话工作目录不可用');
@@ -117,7 +119,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         }
         cwd = target;
       }
-      let config = creating ? port.defaultFallbackConfig(p.toId) : port.sessionConfigOf(p.toId);
+      let config = explicit ?? (creating ? port.defaultFallbackConfig(p.toId) : port.sessionConfigOf(p.toId));
       if (!config) {
         // 只有异步读取历史模型才会让出执行权，需要再核对同号受理。
         config = await port.resolveConfig(p.toId, cwd!);
@@ -156,11 +158,14 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       }
       p.signal?.throwIfAborted();
       const result = await port.send(p.toId, cwd!, p.text, config, {
-        isNew: creating,
+        isNew: creating, bound,
         msgId: p.msgId,
         mode: p.mode,
         source: p.source ?? 'peer', external: 'session',
         trigger: p.trigger ?? (p.handoffFrom ? { by: 'tool', sessionId: p.handoffFrom } : { by: 'system', reason: 'notification' }),
+      }).catch(error => {
+        if (bound) port.releaseUnacceptedOpening(p.toId, p.msgId, bound.accountId);
+        throw error;
       });
       if (result?.duplicate) {
         if (p.handoff && p.handoffFrom) port.handoffs.handoffDelivery(p.handoffFrom, p.msgId, p.toId);

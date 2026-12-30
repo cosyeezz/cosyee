@@ -19,6 +19,8 @@ export interface IncomingMessage {
   text: string;
   mode: QueueMode;
   opening?: { cwd: string; engine: MainEngineId; machine: string; accountId: string; isNew: boolean };
+  /** 显式首发的不可改派目标，与可编辑的 config 分开保存。 */
+  bound?: import('../collab/sessionMsg.js').SessionMsgDelivery['bound'];
   /** 发送时的会话配置 */
   config?: SessionConfig;
   origin?: CosyeeUserEvent['origin'];

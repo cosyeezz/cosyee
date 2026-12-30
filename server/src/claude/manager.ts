@@ -102,7 +102,7 @@ import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from '../delegate/mcp.js'
 import { delegateQuota } from '../delegate/quota.js';
 import { accountCandidates, fallbackRoute, groupLabel, nextChainGroup, resolveRoute, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from '../delegate/routes.js';
 import type { DelegateIndexEntry, DelegateRecorder, PersistedJob } from '../delegate/record.js';
-import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, normalizeDir } from '../paths.js';
+import { baseClaudeHome, claudeJsonPath, cosyeeHome, isExistingDir, normalizeDir, pathKey } from '../paths.js';
 import { isSafeId, isSessionUuid, sessionEntry } from '../engine/shared/pathIds.js';
 import { BROWSER_CALLER_ENV, registerBrowserCaller, releaseBrowserCallerId, sessionCallerOf, unregisterBrowserCaller } from '../browser/caller.js';
 import type { SessionSendResult } from '../collab/sessionMsg.js';
@@ -111,7 +111,7 @@ import { sanitizeReplySources } from '../replies.js';
 import type { Sessions } from '../session/index.js';
 import { SessionChanges } from '../session/changes.js';
 import { stopMessage } from '../engine/consumers/turn.js';
-import type { TranscriptWrites } from '../session/types.js';
+import type { IncomingMessage, TranscriptWrites } from '../session/types.js';
 import { type DiskSkill, listDiskAgentDescriptions, listDiskSkills, readSkillContent, removeDiskSkill, skillDescription } from '../skillsDisk.js';
 import { readSkillDetail as readSkillDetailFromDisk, saveSkillDetail, type ReadSkillDetailOptions } from '../skillDetail.js';
 import { type MentionedSkill, appendSkills } from '../engine/shared/skillMention.js';
@@ -785,7 +785,11 @@ export class Manager {
       defaultFallbackConfig: (...params) => this.defaultFallbackConfig(...params),
       defaultConfigForAccount: (...params) => this.defaultConfigForAccount(...params),
       decisionsOf: (...params) => this.decisionsOf(...params),
-      deliver: params => this.entries.session(params),
+      deliver: async params => {
+        const outcome = await this.entries.session(params);
+        if (outcome === 'bad_binding') throw new Error(ACCOUNT_UNAVAILABLE);
+        return outcome;
+      },
       inherit: (from, to, cwd) => this.inheritStageSession(from, to, cwd, true),
       title: (id, cwd, text) => this.autoTitle?.first(id, cwd, titleSeedText(text, true)),
       created: (id, cwd) => this.onSessionCreated?.(id, cwd),
@@ -859,6 +863,28 @@ export class Manager {
       sessionConfigOf: this.sessionConfigOf.bind(this),
       resolveConfig: this.resolveConfig.bind(this),
       replayExternal: this.replayExternal.bind(this),
+      openWorkspace: (raw?: string) => {
+        if (!raw || typeof raw !== 'string' || !path.isAbsolute(raw) || (process.platform === 'win32' && path.parse(raw).root.length < 3)) return;
+        const key = pathKey(normalizeDir(raw));
+        const cwd = this.store?.state.workspaces.find(w => pathKey(w.path) === key)?.path;
+        return cwd && isExistingDir(cwd) ? cwd : undefined;
+      },
+      canCreateBound: (id: string) => isSessionUuid(id) && !this.purging.has(id) && !sessionEntry(this.store?.state.deleted, id) &&
+        !this.cwdOf.has(id) && !this.runners.has(id) && !this.drafts.has(id) && !this.profiles.isBound(id) &&
+        !this.sessionStore.hasEngineBinding(id) && !this.sessionStore.boundClaudeAccount(id) && !this.sessionStore.configOf(id) &&
+        !this.dual.record(id) && !this.dual.hasOwner(id) && !this.dual.local.mailbox.opening(id) && !this.dual.local.store.hasManagedSession(id),
+      boundPiConfig: this.boundPiConfig.bind(this),
+      bindPiOpening: (id: string, account: string, config: SessionConfig) => {
+        if (!this.engineLoggedIn?.('pi', account) || !this.modelLists.get('pi:' + account)?.some(m => m.id === config.model)) return false;
+        this.validateSessionConfig(id, config, true, account);
+        const saved = this.sessionStore.binding(id);
+        return saved.engine === 'pi' && saved.accountId === account;
+      },
+      releaseUnacceptedOpening: (id: string, msgId: string, account: string) => {
+        const saved = this.sessionStore.binding(id);
+        if (saved.engine === 'pi' && saved.accountId === account && !saved.nativeId && !this.cwdOf.has(id) && !this.dual.record(id) &&
+            !this.dual.local.mailbox.opening(id) && this.dual.local.mailbox.messageState(id, msgId) === 'absent') this.sessionStore.unbind(id, 'engine');
+      },
       get handoffs() { return host.handoffs; },
       defaultFallbackConfig: this.defaultFallbackConfig.bind(this),
       engineIdOf: this.engineIdOf.bind(this),
@@ -900,6 +926,7 @@ export class Manager {
   private readonly agyModels: ManagerOptions['agyModels'];
   private readonly codexModels: ManagerOptions['codexModels'];
   private readonly modelRequests = new Map<string, number>();
+  private readonly boundPiLoads = new Map<string, Promise<EngineListEntry[]>>();
   private readonly piModels: ManagerOptions['piModels'];
   private readonly acpModels: ManagerOptions['acpModels'];
   private readonly engineDefaults: ManagerOptions['engineDefaults'];
@@ -2539,7 +2566,7 @@ export class Manager {
     cwd: string,
     text: string,
     config: SessionConfig,
-    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; machine?: string; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
+    opts: { isNew?: boolean; msgId?: string; mode?: QueueMode; origin?: CosyeeUserEvent['origin']; source?: CosyeeUserEvent['source']; handoff?: ActiveHandoff; resume?: boolean; auto?: boolean; preserveBinding?: boolean; bound?: IncomingMessage['bound']; machine?: string; external?: 'peer' | 'session' | 'scheduled' | 'notice' } = {},
     compact = false, owner = false,
   ) {
     this.checkNotPurging(id);
@@ -2572,7 +2599,11 @@ export class Manager {
     }
     const accountId = this.deliveryAccount(id, engine);
     if (!accountId) throw new Error(ACCOUNT_UNAVAILABLE);
-    if (quota) config = this.quotaCompacts.get(id)?.snapshot.originalConfig ?? this.stops?.get(id)?.quotaCompact?.originalConfig ?? config;
+    if (opts.bound) {
+      if (!opts.isNew || quota || handoff || engine !== 'pi' || accountId !== opts.bound.accountId || config.model !== opts.bound.model) {
+        throw new HttpError(409, '指定的新会话绑定已变更');
+      }
+    } else if (quota) config = this.quotaCompacts.get(id)?.snapshot.originalConfig ?? this.stops?.get(id)?.quotaCompact?.originalConfig ?? config;
     else config = this.alignedForSend(id, config);
     const isNew = mailbox.opening(id)?.isNew ?? (!!opts.isNew || this.drafts.has(id));
     const existing = this.runners.get(id);
@@ -2608,7 +2639,7 @@ export class Manager {
     this.coordinator.syncFlowHolds(id);
     const accept = owner ? mailbox.acceptOwner.bind(mailbox) : mailbox.accept.bind(mailbox);
     const accepted = await accept({ sessionId: id, messageId, text, mode: opts.mode ?? 'next',
-      opening: { engine, accountId, cwd, machine: 'local', isNew }, config, origin: opts.origin, source: opts.source,
+      opening: { engine, accountId, cwd, machine: 'local', isNew }, config, bound: opts.bound, origin: opts.origin, source: opts.source,
       ...(opts.auto && { auto: true }), ...(opts.external && { external: true }), ...(opts.machine && { machine: opts.machine }) }, opts.resume ? 'resume' : 'message');
     if (accepted.duplicate) {
       if (opts.external) this.coordinator.recovery.resumeExternal(id);
@@ -3383,7 +3414,23 @@ export class Manager {
     else this.modelBlocks.delete(key);
   }
 
-  async engineList(account?: string, refresh = false, engine?: EngineId): Promise<EngineListEntry[]> {
+  private async boundPiConfig(accountId: string, model: string): Promise<SessionConfig | undefined> {
+    const account = this.engineAccount?.('pi', accountId);
+    if (!account?.dir || account.id !== accountId || !this.engineLoggedIn?.('pi', accountId)) return;
+    // 显式新建不能使用展示用的旧目录，也不向跨机调用方开放强刷。
+    // 同账号并发首发共用一次查询，避免各自递增目录序号、使先发请求失效。
+    let load = this.boundPiLoads.get(accountId);
+    if (!load) {
+      load = this.engineList(accountId, false, 'pi', true).finally(() => this.boundPiLoads.delete(accountId));
+      this.boundPiLoads.set(accountId, load);
+    }
+    const [list] = await load;
+    const meta = list?.models.find(m => m.id === model);
+    if (!meta || this.engineAccount?.('pi', accountId)?.dir !== account.dir) return;
+    return { engine: 'pi', model, effort: pickPiEffort(meta) };
+  }
+
+  async engineList(account?: string, refresh = false, engine?: EngineId, strictPi = false): Promise<EngineListEntry[]> {
     const selected: readonly EngineId[] = engine === undefined ? MAIN_ENGINE_IDS : [engine];
     const acp = (id: AcpEngineId, name: string) => ({ name, caps: mainCaps(id), load: async () => {
       const row = this.engineAccount?.(id, account);
@@ -3450,6 +3497,7 @@ export class Manager {
           if (refresh && mgmt) throw new HttpError(502, mgmt.message);
         }
         if (this.engineAccount?.('pi', account)?.id !== pi.id) return [];
+        if (strictPi && (!models || this.modelRequests.get(key) !== seq)) return [];
         if (models && this.modelRequests.get(key) === seq) this.modelLists.set(key, normalizePiModels(models));
         return this.modelLists.get(key) ?? [];
       } },

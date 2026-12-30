@@ -28,11 +28,13 @@ paths:
 会话 A 调 `mcp__cosyee__session_send` 把一段文字发给本机或其他机器上的会话 B，立即返回 `消息 id：<msgId>`，不等对方处理。**不传 `session_id` 时新建会话**：发送方预生成新会话 UUID，作为 `toSession` 随 `create: true` 信令发过去，返回文本里给出新会话 id（`消息 id：…；已新建会话，sessionId：…`）。
 
 - **工具注册**：`server/src/engine/host/appTools.ts` 的宿主工具通道（与 `request_compaction` 同结构、常驻加载），回调 `RunnerInit.sessionSend` 由 `Manager.buildRunner` 注入，发送方 sessionId 绑定当前主会话。只有主会话与跨机执行方会话有这个工具；委派子代理不挂编排工具，`DELEGATE_TOOL_NAMES` 里也没有它。`toolLoad.ts` always-load 名单与 `context.ts` 的 `COSYEE_DEFS` 同步加入。
-- **参数**：`message`（必填）、`session_id`、`machine`、`cwd`、`mode`。`required` 只有 `message`。
+- **参数**：`message`（必填）、`session_id`、`machine`、`cwd`、`mode`。`required` 只有 `message`。另有显式绑定新建参数 `account_id`、`model`、`engine`。
+- **显式新建 Pi 会话**：给出任一绑定参数即要求 `machine`（本机也填）、目标机器绝对路径 `cwd`、非空 `account_id` 和 `model`，`engine` 只接受 `pi`，省略默认 `pi`。禁止同时给 `session_id` 或 `handoff`。只返回请求入箱和预分配的 sessionId，不代表目标已受理。普通新建和已有会话的返回文本不变。
+- **绑定与回执**：使用独立信封 `session.create.bound`，旧端不识别会拒收，不能降级为普通新建。收件沿用 `session.msg` 的规范来源、失败通知和同号重放，复核新建、绝对目录与 `bound: {accountId, model, engine:'pi'}` 后交给 `entries.session`。`bad_binding` 永久失败，不回退默认账号或模型。仅 `ok` 后给来源发系统通知，本机直接通知，跨机用 `session.create.accepted` 回传 msgId；来源按原发件核对机器并定位会话。回执重放按稳定通知编号去重。受理仅指首条消息进目标会话信箱，不代表已经运行或运行成功。
 - **新建会话的目录（cwd）**：调用方显式给 `cwd` 就用它；不给时——本机目标用**发送方会话的工作目录**（`cwdOfSession`，内存或磁盘记录），跨机目标不填、交给对端用**协作工作空间**。本机新建时找不到发送方目录则直接报错「新建会话需要工作目录」；本机目录不存在报「工作目录不可用」。目标会话已存在时 `cwd` 被忽略。
 - **发送**（`SessionMessenger.send`，`server/src/collab/sessionMsg.ts`）：同步校验（session_id、message、mode、发给自己、本机目标不存在、未知机器）失败直接返回 isError 文本，不进信箱。通过后生成 msgId（UUID，同时作为邮件 id 和 task_id），本机走 `Mailbox.receiveLocal`（与远端收件同一个 `mail_in INSERT OR IGNORE`），跨机走 `Mailbox.enqueue(..., fixedId)` 进 `mail_out`。写盘成功才返回。
 - **邮件类型**：`session.msg`（msgId、fromSession、fromMachine、fromTitle、toSession、`create?`、`cwd?`、text、mode）与失败回执 `session.msg.failed`（msgId、toSession、reason、fromSession）。
-- **接收**（`handleMsg`）：先写 `collab.db` 的 `local_turn`（msg_id 主键，历史接口经 `peerMsgIdsOf` 合并它标 fromPeer），再调 `Manager.entries.session`。新建（`create: true`）且 payload 缺 `cwd` 时用 `SessionMessengerOptions.collabWorkspace()` 兜底（显式给了不可用的 `cwd` 仍按 `bad_cwd` 永久失败），带 `createCwd` 建**普通会话**（不进 peerSessions / peers），并回调 `onSessionCreated(id, cwd)` 通知侧栏（若 `cwd` 非协作工作空间还会加入工作空间列表）；若来源是其他机器（非本机），新建成功后经 `onRemoteSessionCreated` 在 `StateStore.sessionCreatedBy` 持久化 `sessionId → 来源机器名`（永久删除时由 `Trash.purge` 清理），并随 `SessionSummary.createdBy` 下发。已有会话走 `sendInternal(toId, cwd, 正文+来源行, config, { isNew:false, msgId, mode: steer→next / queue→later, source:'peer' })`。会话模型 / 强度一律用服务端默认（`sessionDefaults` → `store.state.defaults`），调用方不能指定。投递遇到临时故障时处理器返回 `'retry'`，信箱保留未处理，30s 后或下次分发/启动时重试；格式无效、目标不存在、目录不可用和明确拒绝的交接在通知后返回 `{error}`，信箱登记永久失败；未捕获的数据库异常则保留来信退避重试。
+- **接收**（`handleMsg`）：先写 `collab.db` 的 `local_turn`（msg_id 主键，历史接口经 `peerMsgIdsOf` 合并它标 fromPeer），再调 `Manager.entries.session`。新建（`create: true`）且 payload 缺 `cwd` 时用 `SessionMessengerOptions.collabWorkspace()` 兜底（显式给了不可用的 `cwd` 仍按 `bad_cwd` 永久失败），带 `createCwd` 建**普通会话**（不进 peerSessions / peers），并回调 `onSessionCreated(id, cwd)` 通知侧栏（若 `cwd` 非协作工作空间还会加入工作空间列表）；若来源是其他机器（非本机），新建成功后经 `onRemoteSessionCreated` 在 `StateStore.sessionCreatedBy` 持久化 `sessionId → 来源机器名`（永久删除时由 `Trash.purge` 清理），并随 `SessionSummary.createdBy` 下发。已有会话走 `sendInternal(toId, cwd, 正文+来源行, config, { isNew:false, msgId, mode: steer→next / queue→later, source:'peer' })`。普通新建使用服务端默认配置，显式绑定新建除外。投递遇到临时故障时处理器返回 `'retry'`，信箱保留未处理，30s 后或下次分发/启动时重试；格式无效、目标不存在、目录不可用和明确拒绝的交接在通知后返回 `{error}`，信箱登记永久失败；未捕获的数据库异常则保留来信退避重试。
 - **来源机器**：跨机 `session.msg` 的 `mail.peer` 是信箱校验 IP 时确定的规范机器名。来源行、`local_turn`、触发方和 `createdBy` 均以它为准，不采信正文 `fromMachine`。远端别名与本机名相同也不授予本机交接权限。
 - **本机新建来源**：`receiveLocal` 直接以本机名入箱，不解析别名。`handleMsg` 按信箱的 `mail.peer` 判断本机。新建且 `fromSession` 为合法 id 时，`Manager.entries.session` 在新建成功后、通知侧栏前写入 `sendOrigins`。交接分支写 `handoffOrigins`，优先于普通 send。服务端以 `SessionSummary.origin` 下发，侧栏在来源会话空闲后归并。跨机新建仍只记录来源机器，已有会话和旧记录不补写 send 来源。
 - **失败通知**：按发送方会话和原消息编号派生稳定通知编号，来信重放由主信箱去重。本机来源直接给发送方会话以 `next`、`source:'system'` 插入 `⟦会话间消息送达失败｜…⟧`；跨机来源回发 `session.msg.failed`，来源机器收到后同样插入。发件箱 404 / 400（对端版本过旧，400 是有信箱但不认识 session.msg 的旧版）由 `onDeliveryFailed` 生成失败通知。发送方会话也不在时只记日志。
@@ -68,7 +70,7 @@ paths:
 
 - 新做一个工具，不扩展 `delegate_send`：会话 id 是 UUID 形状，会被 `jobs.ts` 的 `LEGACY_CONV_RE`（:345，:2001 处使用）当成旧版 agy 会话 id 解析。
 - 默认 `steer`（并入对方当前这一轮）：主要用途是纠正或补充对方手上的任务；交给对方独立的事用 `queue`。
-- 经信箱保证送达：对端离线一直退避重试，不算失败、不设超时；只有 404 / 400 和接收方永久失败才通知发送方。
+- 经信箱保证送达：对端离线一直退避重试，不算失败、不设超时；404 / 400、413、发件超限和接收方永久失败会通知发送方。
 - 消息发送方随每条消息记录。普通会话不写 `peers` 或 `peerSessions`，Pins 的 isPeer 因此不受影响。本机新建时的接续来源独立用于侧栏归并。
 - 跨机执行方会话不特殊处理。已知并接受的边角：若会话间消息那一轮失败，而其后正排着一条跨机追问，`CollabExecutor` 会把这次失败记到该追问上。
 - **新建会话而不是扩展 delegate**：`session_send` 不传 `session_id` 即可新建会话，否则调用方只能借 `delegate` 跑到协作工作空间里。新建走预生成 UUID + `create: true` 信令，接收方按普通会话建，保留每条消息的发送方。

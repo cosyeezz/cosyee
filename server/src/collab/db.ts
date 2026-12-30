@@ -11,6 +11,8 @@ export type MailType =
   | 'task.status'
   | 'task.result'
   | 'session.msg'
+  | 'session.create.bound'
+  | 'session.create.accepted'
   | 'session.msg.failed'
   | 'vault.change'
   | 'vault.key.request'

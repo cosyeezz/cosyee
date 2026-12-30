@@ -23,6 +23,7 @@ interface SendContext {
   handoff?: ActiveHandoff;
   resume?: boolean;
   preserveBinding?: boolean;
+  bound?: import('../types.js').IncomingMessage['bound'];
   external?: 'peer' | 'session' | 'scheduled' | 'notice';
 }
 

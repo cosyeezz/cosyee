@@ -35,6 +35,8 @@ const VALID_MAIL_TYPES: ReadonlySet<string> = new Set<MailType>([
   'task.status',
   'task.result',
   'session.msg',
+  'session.create.bound',
+  'session.create.accepted',
   'session.msg.failed',
   'vault.change',
   'vault.key.request',
@@ -283,14 +285,15 @@ export class Mailbox {
    * 接收一封入站邮件：INSERT OR IGNORE 落盘（写盘成功才返回），重复邮件返回 dup: true，新邮件异步分发。
    */
   receive(envelope: MailEnvelope, verifiedPeer?: string): { ok: true; dup: boolean } {
-    if (!envelope.type.startsWith('task.') && envelope.type !== 'session.msg') return this.storeIncoming(envelope, envelope.from);
+    const sessionMail = envelope.type === 'session.msg' || envelope.type.startsWith('session.create.');
+    if (!envelope.type.startsWith('task.') && !sessionMail) return this.storeIncoming(envelope, envelope.from);
     const peer = verifiedPeer ?? this.peers.resolve(envelope.from)?.name ?? envelope.from.trim();
     // 远端别名可以恰好等于本机名，但解析后的机器不能冒充自投。
     if (this.isSelfPeer(peer)) {
       return this.db.transaction(() => {
         const result = this.storeIncoming(envelope, peer);
         if (!result.dup) this.db.markMailInProcessed(envelope.id, this.now(),
-          envelope.type === 'session.msg' ? '远端消息来源与本机同名' : '远端任务来源与本机同名');
+          sessionMail ? '远端消息来源与本机同名' : '远端任务来源与本机同名');
         return result;
       });
     }

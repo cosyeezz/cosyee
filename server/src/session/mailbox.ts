@@ -220,6 +220,18 @@ function bindingOf(store: Store, sessionId: string): string | undefined {
   return JSON.stringify([JSON.stringify([machine, type, accountId]), record.cwd]);
 }
 
+// 只有引擎准备完成后才能核对实际模型。换号或改配置不能改写显式首发的约束。
+function checkBoundOpening(store: Store, id: string, item: EngineQueueItem) {
+  const bound = item.meta?.boundOpening;
+  if (bound === undefined) return;
+  const row = store.get(id);
+  if (!object(bound) || bound.engine !== 'pi' || !text(bound.accountId) || !text(bound.model) || !text(bound.cwd) ||
+      row?.account?.machine !== 'local' || row.account.type !== 'pi' || row.account.accountId !== bound.accountId ||
+      row.cwd !== bound.cwd || row.model !== bound.model) {
+    throw fault('CONFLICT', '实际账号、模型或工作目录与指定的新会话绑定不符，已暂停投递');
+  }
+}
+
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
@@ -585,6 +597,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     try {
       const prepared = await port.prepare(item, !!urgent);
       if (!prepared || this.preparing.get(id) !== token || !available() || !prepared.ready() || !available()) return;
+      checkBoundOpening(this.store, id, item);
       const steer = prepared.steer;
       if (onlyTurn && !steer) return;
       if (!steer && this.store.receipts.hasPending(id)) return;
@@ -935,6 +948,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
       meta.configBoot = boot;
       meta.configOrder = configOrder.next();
     }
+    if (m.bound) meta.boundOpening = { ...m.bound, cwd: m.opening?.cwd };
     if (m.origin !== undefined) meta.origin = m.origin;
     if (m.auto === true) meta.auto = true;
     if (m.external === true) meta.external = true;
@@ -1673,6 +1687,7 @@ export class SessionMailbox extends DeliveryLane implements Mailbox {
     try {
       prepared = await this.delivery.prepare(sessionId, item, owner ? { urgent, bind: owner.bind } : urgent ? { urgent: true } : undefined);
       if (this.generations.get(sessionId) !== token) return 'disposed';
+      if (prepared.status === 'ready') checkBoundOpening(this.store, sessionId, item);
     } catch (e) {
       const msg = errorText(e);
       prepared = { status: 'deferred', error: msg, cause: e };
