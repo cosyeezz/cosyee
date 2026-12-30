@@ -184,6 +184,57 @@ it.each(['tool_call', 'approval', 'native', 'write', 'message', 'side_effect'] a
     expect(f.release).toHaveBeenCalledOnce();
   });
 
+it('数字槽和策略槽分别校验，非法值不得获取租约', async () => {
+  const f = controlled(async () => 'unexpected');
+  const acquire = vi.fn(f.port.acquire);
+  const clock = { preTextIdleMs: 10, postTextIdleMs: 5, hardLimitMs: 20 };
+  const invalid = { status: 'restricted', reason: 'invalid' };
+  for (const value of [clock, { startupMs: 100, idleMs: 50, totalMs: 200 }, NaN, Infinity, 0, -1, '10', null]) {
+    for (const policy of [undefined, clock]) {
+      await expect(contextFork({ ...f.request, timeoutMs: value as never, clock: policy }, { ...f.port, acquire }))
+        .resolves.toEqual(invalid);
+    }
+    for (const key of Object.keys(clock)) {
+      await expect(contextFork({ ...f.request, clock: { ...clock, [key]: value } }, { ...f.port, acquire }))
+        .resolves.toEqual(invalid);
+    }
+  }
+  for (const value of [null, 10, {}, Object.assign([], clock), Object.assign(new Date(), clock), Object.create(clock)]) {
+    await expect(contextFork({ ...f.request, clock: value }, { ...f.port, acquire })).resolves.toEqual(invalid);
+  }
+  expect(acquire).not.toHaveBeenCalled();
+});
+
+it('分阶段模式计量排空撤空闲钟但保留绝对硬限', async () => {
+  vi.useFakeTimers();
+  try {
+    const f = controlled(async (_, host) => {
+      host.event({ kind: 'text', snapshot: '答' });
+      host.usage(usage);
+      return 'candidate';
+    });
+    f.onUsage.mockReturnValue(new Promise<void>(() => {}));
+    const clock = { preTextIdleMs: 8, postTextIdleMs: 3, hardLimitMs: 10 };
+    const pending = contextFork({ ...f.request, clock }, f.port);
+    clock.hardLimitMs = 100;
+    await vi.advanceTimersByTimeAsync(9);
+    expect(f.release).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    await expect(pending).resolves.toEqual({ status: 'timeout', partial: { text: '答', totalChars: 1, truncated: false } });
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each([point.requestId, point.attemptId])('业务号 %s 不得充当实际模型请求号', async requestId => {
+  const f = controlled(async (_, host) => {
+    host.usage({ ...usage, requestId });
+    return 'ignored';
+  });
+  await expect(contextFork(f.request, f.port)).resolves.toEqual({ status: 'unknown' });
+  expect(f.onUsage).not.toHaveBeenCalled();
+});
+
 it.each(['cancel', 'drain'] as const)('候选生成后排空跨多个空闲期：%s', async mode => {
   vi.useFakeTimers();
   try {

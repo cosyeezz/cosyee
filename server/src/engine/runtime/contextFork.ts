@@ -1,5 +1,6 @@
 import type { EngineUsage } from '@cosyee/shared';
-import { emptyOutput, forkProgress, type PartialOutput } from './forkProgress.js';
+import { DEFAULT_FORK_CLOCK, emptyOutput, forkProgress, type ForkClock, type PartialOutput } from './forkProgress.js';
+export { DEFAULT_FORK_CLOCK, type ForkClock } from './forkProgress.js';
 
 export type ContextForkSource = Readonly<{
   sessionId: string;
@@ -15,7 +16,9 @@ export type ContextForkSource = Readonly<{
 export type ContextForkRequest = ContextForkSource & Readonly<{
   tail: string;
   signal: AbortSignal;
-  timeoutMs: number;
+  /** 仅传 timeoutMs 沿用旧单窗口；clock 优先，两者均省略使用标准三段时钟。 */
+  timeoutMs?: number;
+  clock?: ForkClock;
 }>;
 
 // requestId 是实际模型请求键，独立于外层分叉身份；修正仍用同一键，不能累加快照。
@@ -23,7 +26,9 @@ export type ContextForkUsage = Omit<EngineUsage, 'scope' | 'turnId' | 'toolUseId
 
 export type ForkEvent =
   | { kind: 'text'; snapshot: string }
-  | { kind: 'thinking' | 'heartbeat' | 'tool_args' | 'tool_result' | 'control'; snapshot?: string }
+  /** 仅受信的新增思考内容可续期，旧 snapshot 不是增量证明。 */
+  | { kind: 'thinking'; delta?: string; snapshot?: string }
+  | { kind: 'heartbeat' | 'tool_args' | 'tool_result' | 'control'; snapshot?: string }
   | { kind: 'tool_call' | 'approval' | 'native' | 'write' | 'message' | 'side_effect'; snapshot?: string };
 
 export interface ContextForkHost {
@@ -63,12 +68,35 @@ function present(value: string) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
+export function freezeForkSource(value: ContextForkSource): ContextForkSource | null {
+  const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId } = value;
+  if (![sessionId, turnId, segmentId, contextRef, requestId, attemptId].every(present)
+    || requestId === attemptId || !Number.isSafeInteger(generation) || generation < 0) return null;
+  return Object.freeze({ sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId });
+}
+
+function validMs(ms: unknown): ms is number {
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0;
+}
+
+function readClock(clock: ForkClock): ForkClock | null {
+  if (!clock || typeof clock !== 'object') return null;
+  const proto = Object.getPrototypeOf(clock);
+  if ((proto !== Object.prototype && proto !== null) || Reflect.ownKeys(clock).length !== 3) return null;
+  const { preTextIdleMs, postTextIdleMs, hardLimitMs } = Object.getOwnPropertyDescriptors(clock);
+  if (!validMs(preTextIdleMs?.value) || !validMs(postTextIdleMs?.value) || !validMs(hardLimitMs?.value)) return null;
+  return { preTextIdleMs: preTextIdleMs.value, postTextIdleMs: postTextIdleMs.value, hardLimitMs: hardLimitMs.value };
+}
+
 export async function contextFork(request: ContextForkRequest, port?: ContextForkPort): Promise<ContextForkResult> {
-  const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId, tail, signal, timeoutMs } = request;
-  const source = Object.freeze({ sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId });
-  if (![sessionId, turnId, segmentId, contextRef, requestId, attemptId, tail].every(present)
-    || requestId === attemptId || !Number.isSafeInteger(generation) || generation < 0
-    || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647 || !signal) {
+  const started = performance.now();
+  const { tail, signal, timeoutMs, clock } = request;
+  const source = freezeForkSource(request);
+  if (!source || !present(tail) || !signal || (timeoutMs !== undefined && !validMs(timeoutMs))) {
+    return { status: 'restricted', reason: 'invalid' };
+  }
+  const policy = clock === undefined ? timeoutMs ?? DEFAULT_FORK_CLOCK : readClock(clock);
+  if (policy === null) {
     return { status: 'restricted', reason: 'invalid' };
   }
   if (signal.aborted) return { status: 'cancelled', partial: emptyOutput };
@@ -84,7 +112,7 @@ export async function contextFork(request: ContextForkRequest, port?: ContextFor
 
   let result: ContextForkResult;
   try {
-    result = await run(lease, source, tail, signal, timeoutMs, port);
+    result = await run(lease, source, tail, signal, policy, started, port);
   } catch {
     result = { status: 'failed' };
   }
@@ -95,7 +123,7 @@ export async function contextFork(request: ContextForkRequest, port?: ContextFor
 }
 
 async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, source: ContextForkSource,
-  tail: string, signal: AbortSignal, timeoutMs: number, port: ContextForkPort): Promise<ContextForkResult> {
+  tail: string, signal: AbortSignal, clock: ForkClock | number, started: number, port: ContextForkPort): Promise<ContextForkResult> {
   const { sessionId, turnId, segmentId, generation, contextRef, requestId, attemptId } = source;
   const controller = new AbortController();
   let finish!: (result: ContextForkResult) => void;
@@ -107,7 +135,7 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
     controller.abort();
   }
   const cancel = () => stop('cancelled');
-  const progress = forkProgress(timeoutMs, () => stop('timeout'), delta => port.onProgress?.(source, delta));
+  const progress = forkProgress(clock, () => stop('timeout'), delta => port.onProgress?.(source, delta), started);
   try {
     if (lease.mode !== 'same-point-isolated-text' || typeof lease.send !== 'function') {
       return { status: 'restricted', reason: 'unsupported' };
@@ -134,7 +162,8 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
         if (controller.signal.aborted) return;
         switch (frame?.kind) {
           case 'text': return progress.output(frame.snapshot);
-          case 'thinking': case 'heartbeat': case 'tool_args': case 'tool_result': case 'control': return;
+          case 'thinking': return progress.thinking(frame.delta);
+          case 'heartbeat': case 'tool_args': case 'tool_result': case 'control': return;
           // 含工具调用、审批、原生动作及任何未识别的新事件，禁止退化为普通文本。
           default: return stop('denied');
         }
@@ -142,7 +171,7 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
       usage(value) {
         try {
           const { requestId, at, model, input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, amounts, estimated, final } = value;
-          if (!present(requestId)) return stop('unknown');
+          if (!present(requestId) || requestId === source.requestId || requestId === source.attemptId) return stop('unknown');
           const receipt = report(source, { requestId, at, model, input, output, cacheRead, cacheWrite, cacheWrite1h, reasoning, amounts, estimated, final });
           if (receipt !== undefined) {
             if (writing++ === 0) drained = new Promise<void>(resolve => { drain = resolve; });
@@ -160,15 +189,17 @@ async function run(lease: NonNullable<ReturnType<ContextForkPort['acquire']>>, s
     } catch { return { status: 'restricted', reason: 'unauthorized' }; }
     if (signal.aborted) return { status: 'cancelled', partial: emptyOutput };
     if (!sameSource()) return { status: 'restricted', reason: 'source' };
+    if (progress.expired()) return stopped;
     const sent = send(tail, host).then<ContextForkResult>(async candidate => {
-      progress.close(); // 排空不再受正文空闲时限约束，仍可独立取消。
+      if (controller.signal.aborted || progress.expired()) return stopped;
+      progress.endText(); // 排空不再受正文空闲时限约束，仍可独立取消。
       while (writing && !controller.signal.aborted) await Promise.race([drained, stopped]);
       return typeof candidate === 'string' ? { status: 'ok', candidate } : { status: 'failed' };
     });
     const result = await Promise.race([stopped, sent]);
-    return controller.signal.aborted ? await stopped : result;
+    return controller.signal.aborted || progress.expired() ? await stopped : result;
   } catch {
-    return controller.signal.aborted ? await stopped : { status: 'failed' };
+    return controller.signal.aborted || progress.expired() ? await stopped : { status: 'failed' };
   } finally {
     progress.close();
     signal.removeEventListener('abort', cancel);

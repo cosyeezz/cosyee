@@ -16,9 +16,11 @@ export interface ForkRegistryPorts {
   execution(source: Source): Proof<Execution>;
   publication(source: Source): Proof<{ status: 'committed' | 'aborted' }>;
   meter(source: Source): Proof<Meter>;
+  /** 同一事务中以当前绑定和代次为条件更新，过期或重复的提交返回 false。 */
+  saveWatermark?(source: Source, tokens: number): boolean;
 }
 
-type Registry = Pick<NotesForkIO, 'register' | 'reconcile'> & {
+type Registry = Pick<NotesForkIO, 'register' | 'reconcile' | 'saveWatermark'> & {
   /** 仅供计量核对原身份；不能据此授权发送或认定结算。 */
   lookup(requestId: string): Source | undefined;
 };
@@ -74,6 +76,19 @@ export function createNotesForkRegistry(db: DatabaseSync, durable: Durable,
       AND session_id=? AND turn_id=? AND segment_id=? AND generation=? AND context_ref=? AND request_id=? AND attempt_id=?`);
     const values = (s: Source) => [s.sessionId, s.turnId, s.segmentId, s.generation, s.contextRef, s.requestId, s.attemptId];
     return {
+      ...(ports.saveWatermark && {
+        saveWatermark(raw: Source, tokens: number) {
+          if (!Number.isSafeInteger(tokens) || tokens <= 0) return false;
+          try {
+            const source = freeze(raw);
+            return durable(() => {
+              const row = byId.get(source.requestId);
+              return row?.state === 'committed' && same(source, freeze(row as Source))
+                && proof.guard(source) === true && ports.saveWatermark?.(source, tokens) === true;
+            });
+          } catch { return false; }
+        },
+      }),
       lookup(requestId) {
         if (!id(requestId)) return;
         const row = byId.get(requestId);

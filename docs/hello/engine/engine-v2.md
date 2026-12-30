@@ -2,6 +2,10 @@
 paths:
   - server/src/engine/runtime/contextFork.ts
   - server/src/engine/runtime/forkProgress.ts
+  - server/src/engine/shared/mainCompactPolicy.ts
+  - server/src/claude/compactAdvisor.ts
+  - server/src/session/coordinator/notesSchedule.ts
+  - server/src/session/coordinator/notesSettlement.ts
   - server/src/session/coordinator/notesFork.ts
   - server/src/session/coordinator/notesForkRegistry.ts
   - server/src/usageService/forkMeter.ts
@@ -52,7 +56,9 @@ paths:
 
 ## 概要
 
-后台独立分叉（内部端口，未启用）：createNotesFork 按 S1 独占登记；contextFork 仅接受同点隔离发送，动作帧立即拒绝。仅累计正文有效增长刷新空闲时限，计量排空独立取消。超时或取消返回受限部分输出，不作候选；迟到用量经 forkMeter 核验原登记与实际请求键，修正不重计。缺发送前隔离或持久证明时禁用。
+主会话压缩：mainCompactPolicy 统一提醒阶梯、交接阈值与压后重新触发策略，CompactAdvisor 消费提醒策略。纪要调度见 notesSchedule，结算见 notesSettlement；屏障等待者取消不等于后台任务取消。
+
+后台独立分叉（内部端口，未启用）：createNotesFork 按 S1 独占登记；contextFork 仅接受同点隔离发送，动作帧立即拒绝。默认正文前/后空闲分别为 300/120 秒，正文增长或可信非空思考增量可续期，不能延长 600 秒硬截止。只传 timeoutMs 沿用旧单窗口，思考不续期。超时或取消返回受限部分输出，不作候选；迟到用量经 forkMeter 核验原登记与实际请求键，修正不重计。缺发送前隔离或持久证明时禁用。
 
 - 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
 

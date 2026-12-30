@@ -1,15 +1,13 @@
 // 主会话动态压缩顾问（纯逻辑，不做 IO）：
 // 跟踪上下文用量，按阶梯阈值生成提醒文案。
 
-const FIRST_THRESHOLD_PCT = 65;
-/** 首档上限：大窗口（如 1M）按比例算会到几十万才提醒，封顶到 15 万 */
-const FIRST_THRESHOLD_MAX = 150_000;
-const STEP_THRESHOLD_PCT = 13;
-
-/** 首档阈值：min(基准的 65%, 15 万) */
-function firstThreshold(base: number): number {
-  return Math.min((FIRST_THRESHOLD_PCT / 100) * base, FIRST_THRESHOLD_MAX);
-}
+import {
+  advisorStepTokens,
+  firstAdvisorThreshold,
+  handoffThreshold,
+  isPositiveTokenCount,
+  type MainCompressionMode,
+} from '../engine/shared/mainCompactPolicy.js';
 
 export interface CompactLimits {
   autoAt: number | null;
@@ -19,57 +17,79 @@ export interface CompactLimits {
 export class CompactAdvisor {
   private readonly limits: () => CompactLimits | null;
 
+  private readonly mode?: () => MainCompressionMode;
+  private handoffDue = false;
   private _used = 0;
   private observedWindow = 0;
   /** 已提醒过的最高档位（-1 表示自上次压缩以来尚未提醒） */
   private maxReminded = -1;
 
-  constructor(o: { limits: () => CompactLimits | null }) {
+  constructor(o: { limits: () => CompactLimits | null; mode?: () => MainCompressionMode }) {
     this.limits = o.limits;
+    this.mode = o.mode;
   }
 
   /** 引擎报告的真实用量与窗口 */
   observeContext(used: number, window: number): void {
-    if (!Number.isFinite(used) || used <= 0 || !Number.isFinite(window) || window <= 0) return;
+    if (!isPositiveTokenCount(used) || !isPositiveTokenCount(window)) return;
     this.observedWindow = window;
-    this._used = used;
+    this.recordUsed(used);
   }
 
   /** 记录主线程一条 assistant 消息的 usage */
-  observeAssistant(usage: Record<string, any>): void {
-    if (!usage || typeof usage !== 'object') return;
+  observeAssistant(usage: Record<string, any>, options?: { isReplay?: boolean }): void {
+    if (!usage || typeof usage !== 'object' || options?.isReplay || usage.isReplay === true || usage.replay === true) return;
     const input = toNum(usage.input_tokens);
     const cacheRead = toNum(usage.cache_read_input_tokens);
     const cacheCreate = toNum(usage.cache_creation_input_tokens);
     const output = toNum(usage.output_tokens);
     const total = input + cacheRead + cacheCreate + output;
-    if (total <= 0) return;
-
-    this._used = total;
+    if (!isPositiveTokenCount(total)) return;
+    this.recordUsed(total);
   }
 
-  /** 收到压缩边界后重置计数与已提醒档位 */
+  private recordUsed(used: number): void {
+    this._used = used;
+    if (this.mode?.() !== 'handoff' || this.handoffDue) return;
+    const lim = this.currentLimits();
+    if (!lim) return;
+    const threshold = handoffThreshold(lim.window, { hostManaged: true, compactAt: lim.autoAt });
+    this.handoffDue = threshold > 0 && used >= threshold;
+  }
+
+  isHandoffDue(): boolean {
+    return this.handoffDue && this.mode?.() === 'handoff';
+  }
+
+  resetHandoffDue(): void {
+    this.handoffDue = false;
+  }
+
+  /** 新段尚未上报窗口时只采用配置，不沿用旧段的实测窗口。 */
   observeCompact(): void {
     this._used = 0;
+    this.observedWindow = 0;
     this.maxReminded = -1;
+    this.resetHandoffDue();
   }
 
   /**
-   * 检查是否跨过新的提醒档位（k=0,1,2... 对应 min(0.65 × base, 15 万) + 0.13k × base）。
+   * 检查是否跨过新的提醒档位（首档封顶 15 万，后续步长封顶 2.5 万）。
    * 若无法取得窗口上限、或未跨过新档位，返回 null。
    */
   reminder(): string | null {
+    if (this.mode?.() === 'handoff') return null;
     const lim = this.currentLimits();
     if (!lim) return null;
     const base = lim.autoAt ?? lim.window;
-    if (base <= 0) return null;
+    const first = firstAdvisorThreshold(base);
+    const step = advisorStepTokens(base);
+    if (step <= 0 || this._used < first) return null;
 
-    let highest = -1;
-    for (let k = 0; ; k++) {
-      const threshold = firstThreshold(base) + (STEP_THRESHOLD_PCT / 100) * base * k;
-      if (this._used >= threshold) highest = k;
-      else break;
-    }
+    // 直接定位跨过的最高档，再按原乘加顺序校正浮点边界。
+    let highest = Math.floor((this._used - first) / step);
+    if (this._used < first + step * highest) highest--;
+    else if (this._used >= first + step * (highest + 1)) highest++;
     if (highest <= this.maxReminded) return null;
 
     const isFirst = this.maxReminded < 0;
@@ -101,8 +121,10 @@ export class CompactAdvisor {
   /** 当前上下文窗口与自动压缩线（可能为 null） */
   currentLimits(): CompactLimits | null {
     const lim = this.limits();
-    if (lim && lim.autoAt !== null) return lim;
-    return this.observedWindow ? { window: this.observedWindow, autoAt: null } : lim;
+    if (lim && isPositiveTokenCount(lim.window) && isPositiveTokenCount(lim.autoAt)) return lim;
+    if (this.observedWindow) return { window: this.observedWindow, autoAt: null };
+    if (!lim || !isPositiveTokenCount(lim.window) || lim.autoAt !== null) return null;
+    return lim;
   }
 
   get used(): number {
@@ -112,5 +134,7 @@ export class CompactAdvisor {
 }
 
 function toNum(v: unknown): number {
-  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0;
+  // 缺项或零不计；有损数值使整帧失效，不能仅凭剩余分量锁存交接。
+  if (v == null || v === 0) return 0;
+  return isPositiveTokenCount(v) ? v : NaN;
 }
