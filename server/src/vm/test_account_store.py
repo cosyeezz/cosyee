@@ -184,13 +184,25 @@ class StoreTests(unittest.TestCase):
         outside = self.s.ROOT / 'outside'
         name = self.s.AUTH['codebuddy']['files'][0].removeprefix('.local/')
         (outside / name).parent.mkdir(parents=True)
-        (outside / name).write_text('unchanged')
+        marker = outside / (name + '.logged-out')
+        for p in (outside / name, marker):
+            p.write_text('unchanged')
         self.call('begin')
         (self.stage / '.local').symlink_to(outside)
         self.call('commit')
+        # Re-login starts empty, so the link is only met, and must be refused, when publishing.
+        self.call('begin', 'next', relogin=True)
+        stage = self.store.staging / 'next'
+        self.assertEqual(list(stage.iterdir()), [])
+        fresh = stage / '.local' / name
+        fresh.parent.mkdir(parents=True)
+        fresh.write_text('new')
         with self.assertRaises(OSError):
-            self.call('begin', 'next', relogin=True)
-        self.assertEqual((outside / name).read_text(), 'unchanged')
+            self.call('commit', 'next')
+        for p in (outside / name, marker):
+            self.assertEqual(p.read_text(), 'unchanged')
+        self.assertTrue((self.s.Account(**self.ref).live / '.local').is_symlink())
+        self.assertEqual(self.call('inspect')['generation'], 1)
 
     def test_mount_boundary(self):
         self.call('begin')
