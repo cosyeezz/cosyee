@@ -438,7 +438,7 @@ export function AccountsPage({
               account.maxRuns != null && account.maxRuns !== DEFAULT_DELEGATE_MAX_RUNS && `并发 ${account.maxRuns}`].filter(Boolean).join(' · ') || undefined,
             onRefresh: async () => { await runTask(`refresh-${kind}-${account.id}`, () => client.refresh(kind, account.id), { success: '账号已刷新' }); },
             onRename: canRename ? () => setEditing(account.id) : undefined,
-            editing: editing === account.id && <AccountEdit initial={label || title} close={() => setEditing(undefined)}
+            editing: editing !== account.id ? undefined : <AccountEdit initial={label || title} close={() => setEditing(undefined)}
               save={async value => { await client.setLabel(kind, account.id, value); reload(); }} />,
             detail: detailNode,
             menu,

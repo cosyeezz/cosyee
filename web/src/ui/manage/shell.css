@@ -4,7 +4,11 @@
   width: min(1120px, calc(100vw - 48px));
   height: min(780px, calc(100dvh - 48px));
   flex-direction: row;
+  /* 弹窗内的操作按钮统一紧凑一号，和 28px 的图标按钮同高。 */
+  --ui-btn-sm-height: var(--ctl-md);
+  --ui-btn-sm-fs: var(--fs-xs);
 }
+.cz-mc .ui-btn--sm { font-weight: 500; }
 .cz-mc-nav { flex: none; width: 176px; display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) var(--sp-2); background: color-mix(in srgb, var(--text) 3%, transparent); }
 .cz-mc-nav__title { margin: 0; padding: var(--sp-1) 10px; font-size: var(--fs-lg); font-weight: 600; }
 .cz-mc-nav__list { display: flex; flex-direction: column; gap: 2px; }
@@ -17,8 +21,8 @@
   font: inherit; font-size: var(--fs-sm); text-align: left; cursor: pointer;
   transition: background-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
 }
-.cz-mc-item > :is(svg, img) { flex: none; }
-.cz-mc-item > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cz-mc-item > :is(svg, img, .ui-status-dot) { flex: none; }
+.cz-mc-item > span:not(.ui-status-dot) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cz-mc-item > small { flex: none; color: var(--text-3); font-size: var(--fs-2xs); font-weight: 400; font-variant-numeric: tabular-nums; }
 .cz-mc-item:hover { background: var(--bg-hover); color: var(--text); }
 .cz-mc-item:is([aria-selected="true"], [aria-current]) { background: var(--am-on); color: var(--text); font-weight: 600; }
@@ -31,7 +35,7 @@
 .cz-mc-head { flex: none; display: flex; align-items: center; gap: var(--sp-2); height: 52px; padding: 0 52px 0 var(--sp-4); }
 .cz-mc-head__back { flex: none; display: grid; place-items: center; width: var(--ctl-md); height: var(--ctl-md); margin-left: -6px; padding: 0; border: 0; border-radius: var(--r-sm); background: transparent; color: var(--text-2); cursor: pointer; }
 .cz-mc-head__back:hover { background: var(--bg-hover); color: var(--text); }
-.cz-mc-head__title { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-md); font-weight: 600; }
+.cz-mc-head__title { min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: var(--fs-md); font-weight: 600; }
 .cz-mc-head__meta { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-mc-head__acts { flex: none; margin-left: auto; display: flex; align-items: center; gap: var(--sp-1); }
 

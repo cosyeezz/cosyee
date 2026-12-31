@@ -1,6 +1,7 @@
 import type { GitHubAccount, VaultStatus } from '@cosyee/shared';
 import { mockLedgerSummary } from '../ledger-summary-mock';
 import { linesMock } from './linesMock';
+import { vmMock } from './vmMock';
 
 export function githubMock(scene = '') {
   let state: GitHubAccount['state'] = scene === 'env' || scene === 'missing-cli' || scene === 'signed-in' ? scene : 'signed-out';
@@ -33,6 +34,7 @@ export function installManageMocks() {
   const query = new URLSearchParams(location.search);
   const lines = linesMock(query.get('lines') ?? query.get('scene') ?? '');
   const github = githubMock(query.get('github') ?? '');
+  const vm = vmMock(query.get('scene') ?? '');
   const original = window.fetch;
   window.fetch = (resource, init) => {
     const url = new URL(resource instanceof Request ? resource.url : resource.toString(), location.href);
@@ -43,6 +45,10 @@ export function installManageMocks() {
       const range = url.searchParams.get('range');
       return Promise.resolve(Response.json(mockLedgerSummary(range === '1d' || range === '30d' ? range : '7d', Date.now(), query.get('scene') === 'empty')));
     }
+    const machine = vm(url, init);
+    if (machine) return Promise.resolve(machine);
+    // 预览不得落到代理后面的真实服务上。
+    if (path.startsWith('/api/')) return Promise.resolve(Response.json({ error: `预览没有模拟 ${path}` }, { status: 501 }));
     return original(resource, init);
   };
   return () => { window.fetch = original; };

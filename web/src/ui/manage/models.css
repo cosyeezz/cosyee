@@ -1,0 +1,21 @@
+/* 模型配置：左侧提供方，右侧地址、密钥、模型。只用底色和间距分组，不画框线。 */
+.models-page { flex: 1; min-height: 0; display: flex; flex-direction: column; font-size: var(--fs-sm); color: var(--text-2); }
+.models-page .cz-mc-split__list .cz-mc-head { padding-inline: var(--sp-2); }
+.models-page .cz-mc-split__list > .ui-btn { margin-top: auto; }
+.models-page .cz-mc-split__list > p { margin: 0; padding: 0 var(--sp-2); color: var(--text-3); }
+.models-page .cz-mg-notice { margin: 0 var(--sp-4) var(--sp-2); }
+
+.models-row { display: flex; align-items: center; gap: var(--sp-3); min-height: var(--ctl-xl); }
+.models-row > span { flex: none; width: 84px; color: var(--text-3); }
+.models-row > b { flex: 1; min-width: 0; color: var(--text); font-weight: 500; overflow-wrap: anywhere; }
+.models-row > .ui-input { flex: 1; min-width: 0; }
+
+.models-body h4 { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--ctl-md); margin: var(--sp-5) 0 var(--sp-1); color: var(--text); font-size: var(--fs-sm); font-weight: 600; }
+.models-body h4 > span { flex: 1; min-width: 0; }
+.models-body h4 small { margin-left: var(--sp-2); color: var(--text-3); font-size: var(--fs-xs); font-weight: 400; font-variant-numeric: tabular-nums; }
+.models-body > p { display: flex; align-items: center; gap: var(--sp-2); margin: 0; min-height: var(--ctl-xl); color: var(--text-3); }
+.models-body ul { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 2px var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.models-body li { min-width: 0; padding: 6px 10px; border-radius: var(--r-sm); background: color-mix(in srgb, var(--text) 4%, transparent); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.models-aliases { display: grid; gap: var(--sp-1); }
+.models-aliases > p { margin: 0; color: var(--danger-text); }
+@container cz-am (min-width: 760px) { .models-page .cz-mc-split__detail .cz-mc-head__back { display: none; } }

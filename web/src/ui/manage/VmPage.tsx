@@ -133,7 +133,7 @@ export function VmPage({ env, notice, busyKeys, runTask, target }: {
           : vm.needs === 'wsl' ? <p>安装时需要管理员确认，装完可能需要重启电脑。</p> : vm.reason && <p>{vm.reason}</p>}
         {moving(current) && vm.progress != null && <progress aria-label="进度" value={vm.progress} max={1} />}
         {!vmUnavailable(vm) && <>
-          <VmCliInstall key={`${revision}:${vm.state}`} client={service} locked={disabled || moving(current)} />
+          <VmCliInstall key={`${revision}:${vm.state}`} client={service} running={vm.state === 'running'} locked={disabled || moving(current)} />
           <h4>休眠策略</h4><VmPolicyForm service={service} />
         </>}
         <Directories key={JSON.stringify(current.directories)} initial={current.directories} disabled={disabled} save={directories => apply(current.id, 'directories', { directories })} />

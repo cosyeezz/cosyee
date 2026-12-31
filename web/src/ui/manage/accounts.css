@@ -18,7 +18,9 @@
 .cz-am-actions { margin-left: auto; }
 .cz-am-plan, .cz-am-sub, .mc-accounts .cz-acctq__reset, .mc-accounts .cz-acctq__cap { font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
 .cz-am-problem, .cz-am-flag, .mc-editor [role=alert] { font-size: var(--fs-xs); color: var(--danger-text); overflow-wrap: anywhere; }
-.mc-accounts .cz-acctq-lines { gap: var(--sp-1); color: var(--text-2); font-size: var(--fs-xs); }
+.mc-accounts .cz-mg-row-wrap + .cz-mg-row-wrap { border: 0; }
+.cz-mg .mc-accounts .cz-am-problem, .cz-mg .mc-accounts .cz-am-problem > span { align-items: center; }
+.mc-accounts .cz-acctq-lines { gap: var(--sp-1); padding: 0; background: none; color: var(--text-2); font-size: var(--fs-xs); }
 .mc-accounts .cz-acctq-lines .cz-acctq__line { grid-template-columns: 5em minmax(24px, 1fr) 7em 11em; gap: var(--sp-2); min-height: var(--ctl-xs); }
 .mc-accounts .cz-acctq__line.is-normal { --meter: var(--text-2); }
 .mc-accounts .cz-acctq__name, .mc-accounts .cz-acctq__reset { white-space: normal; overflow-wrap: anywhere; }

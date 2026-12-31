@@ -14,7 +14,7 @@
 .vm-overview h4 { margin: var(--sp-5) 0 var(--sp-1); color: var(--text); padding: 0; font-size: var(--fs-sm); display: flex; align-items: center; justify-content: space-between; }
 .vm-overview .cz-am-install, .vm-overview .setting, .vm-mapping, .vm-overview form { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--ctl-xl); padding: 0; }
 .vm-overview .cz-am-install { flex-wrap: nowrap; font-size: var(--fs-xs); }
-.vm-overview .cz-am-install strong { min-width: 7rem; font-weight: 500; color: var(--text); font-size: var(--fs-sm); }
+.vm-overview .cz-am-install strong { min-width: 9rem; font-weight: 500; color: var(--text); font-size: var(--fs-sm); }
 .vm-overview .cz-am-install [role="status"] { flex: 1; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .vm-overview .cz-am-install .ui-btn { flex: none; }
 .vm-overview form, .vm-mapping { flex-wrap: wrap; gap: var(--sp-3); }

@@ -135,7 +135,7 @@ export function NodesPage(_props: {
   const removing = editor && 'users' in editor ? editor : undefined;
   return <section className="cz-lines" aria-label="代理节点">
     <PageHead title="代理节点" meta={view && `${view.nodes.length} 个节点`}>
-      <Button ref={addButton} variant="primary" size="sm" disabled={disabled || !view} onClick={() => { trigger.current = addButton.current; open({ kind: 'add' }); }}><Icon name="plus" size={14} />添加节点</Button>
+      <Button ref={addButton} size="sm" disabled={disabled || !view} onClick={() => { trigger.current = addButton.current; open({ kind: 'add' }); }}><Icon name="plus" size={14} />添加节点</Button>
     </PageHead>
     <div className="cz-mc-body">
       {!editor && message}

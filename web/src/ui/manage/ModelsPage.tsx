@@ -4,7 +4,7 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Switch, TextField } from '../kit';
 import { PiModelsDialog } from '../sidebar/PiModelsDialog';
-import { AccountModelsDialog } from './AccountModelsDialog';
+import { AccountCatalog } from './AccountModelsDialog';
 import { accountFacts } from './accountFacts';
 import type { ManageClient } from './client';
 import { kindTitle } from './logic';
@@ -45,7 +45,7 @@ export function ModelsPage(props: ModelsPageProps) {
       </DropdownMenu>
     </>} detail={account && <>
       <PageHead title={nameOf(account)} meta={kindTitle(account.kind)} onBack={() => show(false)}>
-        {account.disabled ? '已停用' : '已启用'}<Switch aria-label="启用提供方" checked={!account.disabled} disabled={props.busyKeys.has(keyOf(account))}
+        <Switch aria-label="启用提供方" checked={!account.disabled} disabled={props.busyKeys.has(keyOf(account))}
           onCheckedChange={enabled => void props.runTask(keyOf(account), () => props.client.setDisabled(account.kind, account.id, !enabled))} />
       </PageHead>
       {notice}
@@ -82,11 +82,11 @@ function Provider({ client, account, onEdit, runTask, busyKeys }: ModelsPageProp
   }, [client, kind, id, family, custom, canMap, account.place, revision]);
   const close = () => open(undefined);
   return <div className="cz-mc-body models-body">
-    <div><span>API 地址</span><b>{origin || (source?.api ? 'https://api.anthropic.com' : '由提供方管理')}</b></div>
-    <div><span>API 密钥</span><b>{account.loggedIn ? '已保存' : '未登录'}</b>
+    <div className="models-row"><span>API 地址</span><b>{origin || (source?.api ? 'https://api.anthropic.com' : '由提供方管理')}</b></div>
+    <div className="models-row"><span>API 密钥</span><b>{account.loggedIn ? '已保存' : '未登录'}</b>
       {onEdit && capabilities.supportsRelogin && !account.reloginProblem && <Button size="sm" onClick={() => onEdit(account)}>替换密钥</Button>}
     </div>
-    <h4>模型{models && ` · ${models.length}`}
+    <h4><span>模型{models && <small>{models.length}</small>}</span>
       {capabilities.supportsTest && canTest && <Button size="sm" disabled={busy || account.disabled} onClick={() => void runTask(keyOf(account), async () => {
         const result = await client.testAccount(kind, id);
         if (!result.ok) throw new Error('连接测试失败，请检查地址和密钥');
@@ -94,12 +94,14 @@ function Provider({ client, account, onEdit, runTask, busyKeys }: ModelsPageProp
       }, { pending: '正在测试连接…', success: r => `${r.model} 连接正常 · ${r.ms} ms` })}>测试连接</Button>}
       <Button size="sm" onClick={() => open(custom ? 'custom' : 'catalog')}>{custom ? '管理模型' : '模型与别名'}</Button>
     </h4>
-    {failed ? <p>读取模型失败 <Button size="sm" onClick={() => reload(v => v + 1)}>重试</Button></p> : !models ? '正在读取…' :
-      !models.length ? '暂无模型' : <ul>{models.map(model => <li key={model}>{model}</li>)}</ul>}
-    {canMap && <><h4>别名映射<Button size="sm" onClick={() => open('aliases')}>修改映射</Button></h4>
-      {MODEL_ALIASES.map(alias => <div key={alias}><span>{alias}</span><b>{map.alias?.[alias]?.id || '—'}</b></div>)}
+    {failed ? <p>读取模型失败 <Button size="sm" onClick={() => reload(v => v + 1)}>重试</Button></p> : !models ? <p role="status">正在读取…</p> :
+      !models.length ? <p>暂无模型</p> : <ul>{models.map(model => <li key={model} title={model}>{model}</li>)}</ul>}
+    {canMap && <><h4><span>别名映射</span><Button size="sm" onClick={() => open('aliases')}>修改映射</Button></h4>
+      {MODEL_ALIASES.map(alias => <div key={alias} className="models-row"><span>{alias}</span><b>{map.alias?.[alias]?.id || '—'}</b></div>)}
     </>}
-    {dialog === 'catalog' && <AccountModelsDialog client={client} backend={family} account={id} label={nameOf(account)} close={() => { close(); reload(v => v + 1); }} />}
+    {dialog === 'catalog' && <Dialog title={`${nameOf(account)} · 模型与别名`} dismiss="outside" onClose={() => { close(); reload(v => v + 1); }}>
+      <AccountCatalog client={client} backend={family} account={id} />
+    </Dialog>}
     {dialog === 'custom' && <PiModelsDialog id={id} title={nameOf(account)} onClose={close} load={async body => {
       if (body.action !== 'save') return await client.runAction(kind, id, 'models-view', { preview: body.action === 'preview' }) as { range: 'auto' | 'specified'; models: string[] };
       await client.runAction(kind, id, 'manage-models', body.range === 'specified' ? { mode: 'list', models: body.models ?? [] } : { mode: 'auto' });
@@ -118,10 +120,10 @@ function Aliases({ initial, busy, save, close }: { initial: ApiModelMap; busy: b
   const [base] = useState(initial);
   const [edits, edit] = useState<Partial<Record<ModelAlias, string>>>({});
   const [error, fail] = useState(false);
-  return <Dialog open title="修改别名映射" onClose={close} footer={<>
+  return <Dialog title="修改别名映射" dismiss="form" busy={busy} onClose={close} footer={<>
     <Button onClick={close}>取消</Button><Button variant="primary" disabled={busy || !Object.keys(edits).length} onClick={async () => fail(!await save(mergeAliases(base, edits)))}>保存</Button>
   </>}>
-    <div className="models-body">{MODEL_ALIASES.map(key => <label key={key}><span>{key}</span>
+    <div className="models-aliases">{MODEL_ALIASES.map(key => <label key={key} className="models-row"><span>{key}</span>
       <TextField aria-label={key} placeholder="实际模型 ID" value={edits[key] ?? base.alias?.[key]?.id ?? ''} onChange={e => edit({ ...edits, [key]: e.target.value })} />
     </label>)}{error && <p role="alert">映射保存失败，请检查模型 ID 后重试。</p>}</div>
   </Dialog>;

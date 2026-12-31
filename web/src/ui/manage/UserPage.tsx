@@ -20,7 +20,7 @@ function Avatar({ account }: { account: GitHubAccount }) {
     : account.login?.slice(0, 1).toUpperCase() || <Icon name="github" size={24} />}</div>;
 }
 
-function Sync() {
+function Sync({ signedOut }: { signedOut: boolean }) {
   const vault = useVaultStatus();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -40,11 +40,11 @@ function Sync() {
   return <section>
     <h4>隐私库同步</h4>
     <p>数据在本机加密后存入 GitHub 私有仓库，密钥不上传。</p>
-    <div className="cz-user-row"><strong>{label}</strong>
+    {!signedOut && <div className="cz-user-row"><strong>{label}</strong>
       {vault?.lastSyncAt && <span>上次同步：{new Date(vault.lastSyncAt).toLocaleString('zh-CN')}</span>}
-    </div>
+    </div>}
     <div className="cz-user-row">
-      <Button size="sm" disabled={vault?.state !== 'enabled' || vault.syncing} loading={busy} onClick={sync}>立即同步</Button>
+      {!signedOut && <Button size="sm" disabled={vault?.state !== 'enabled' || vault.syncing} loading={busy} onClick={sync}>立即同步</Button>}
       <Button size="sm" variant="ghost" onClick={openVaultDialog}>前往隐私库</Button>
     </div>
     {error && <p role="alert">{error}</p>}
@@ -156,7 +156,7 @@ export function UserPage(_props: UserPageProps) {
           </div>}
         {error && <p role="alert">{error}</p>}
       </section>
-      <Sync />
+      <Sync signedOut={account?.state === 'signed-out' || account?.state === 'missing-cli'} />
     </div>
   </>;
 }

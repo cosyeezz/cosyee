@@ -57,10 +57,10 @@ function Row({ client, type, locked }: { client: Pick<ManageClient, 'vmCli'>; ty
   </div>;
 }
 
-export function VmCliInstall({ client, locked }: { client: Pick<ManageClient, 'vmCli'>; locked: boolean }) {
+export function VmCliInstall({ client, locked, running }: { client: Pick<ManageClient, 'vmCli'>; locked: boolean; running: boolean }) {
   return <>
-    <h4 className="cz-mg-sub">虚拟机命令行</h4>
-    {MAIN_ENGINE_IDS.map(type => supportsVm(type)
+    <h4 className="cz-mg-sub">命令行</h4>
+    {!running ? <p>启动虚拟机后可查看版本和安装。</p> : MAIN_ENGINE_IDS.map(type => supportsVm(type)
       ? <Row key={type} client={client} type={type} locked={locked} />
       : <div key={type} className="cz-am-install"><BrandIcon kind={type} size={16} /><strong>{ENGINE_LABELS[type]}</strong>暂不支持虚拟机，仅可在本机使用</div>)}
   </>;
