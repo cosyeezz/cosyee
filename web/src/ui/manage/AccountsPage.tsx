@@ -309,8 +309,6 @@ export function AccountsPage({
     const { quota: showQuota, actions, canRename, canTest } = accountFacts(account, row);
     const hasProbe = actions.some(a => a.name === 'reset-probe');
     const probe = hasProbe && row && 'resetProbe' in row ? row.resetProbe : undefined;
-    const tag = row && 'apiTag' in row ? row.apiTag ?? '' : '';
-    const canTag = actions.some(a => a.name === 'api-tag');
     const locked = flows.some(f => f.family === account.family && isFlowActive(f.status)
       && (!(f.targetAccountId || f.accountId)?.trim() || f.targetAccountId === account.id || f.accountId === account.id));
     const removeReason = !row || !account.id.trim() || row.family !== account.family || row.id !== account.id || typeof row.isDefault !== 'boolean' || !['loggedIn', 'loggedOut', 'invalid'].includes(row.login?.status)
@@ -343,11 +341,10 @@ export function AccountsPage({
     const visibleActions = actions.filter(act => isVoidAccountAction(act.name)
       && !(act.name === 'reset-probe' && account.capabilities.supportsTest));
 
-    const editor = (field: '备注' | '并发上限' | '类型', initial: string): RowMenuItem => ({
-      key: field, label: field, icon: field === '并发上限' ? 'settings' : field === '类型' ? 'bookmark' : 'note',
+    const editor = (field: '备注' | '并发上限', initial: string): RowMenuItem => ({
+      key: field, label: field, icon: field === '并发上限' ? 'settings' : 'note',
       editor: close => <AccountEdit field={field} initial={initial} close={close} save={async value => {
         if (field === '并发上限') await client.setMaxRuns(kind, account.id, value ? +value : null);
-        else if (field === '类型') await client.runAction(kind, account.id, 'api-tag', { tag: value || null });
         else await client.setLabel(kind, account.id, value);
         reload();
       }} />,
@@ -386,8 +383,6 @@ export function AccountsPage({
         label: account.disabled ? '启用账号' : '停用账号',
         onSelect: () => onToggleDisabled(account),
       },
-      ...(ui.showRenew && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', icon: 'refresh' as const, label: '续期', onSelect: () => onRelogin(account) }] : []),
-      ...(canTag ? [editor('类型', tag)] : []),
       ...(actions.some(a => a.name === 'reset-probe-enabled') ? [{ key: 'auto', icon: 'refresh' as const,
         label: probe?.enabled ? '关闭自动重置探测' : '开启自动重置探测',
         onSelect: () => void runTask('probe', () => client.runAction(kind, account.id, 'reset-probe-enabled', { enabled: !probe?.enabled })) }] : []),

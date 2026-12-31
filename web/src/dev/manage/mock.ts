@@ -154,7 +154,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
             { value: 'authToken', label: 'Bearer（多数兼容服务）' },
           ] },
           { name: 'label', label: '备注名', type: 'text', required: false },
-          { name: 'tag', label: '分组标签', type: 'text', required: false },
           { name: 'models', label: '模型映射', type: 'json', required: false },
         ],
       },
@@ -1066,8 +1065,6 @@ export function createMockManageClient(
       return data;
     },
     async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
-    async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
-    async saveGroupModelMap() {},
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },
     async vmCli(type, method) {
       if (method === 'POST') cliReady.set(type, Date.now() + 2000);

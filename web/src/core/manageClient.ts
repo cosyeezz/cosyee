@@ -167,8 +167,6 @@ export function createManageClient(): ManageClient {
     models: (kind, id, refresh) => request(`${account(kind, id)}/models?refresh=${refresh ? 1 : 0}`),
     accountModels: api.accountModels,
     modelMap: (kind, id) => request(`model-map?kind=${kind}&id=${encode(id)}`),
-    groupModelMap: tag => request(`model-map?tag=${encode(tag)}`),
-    saveGroupModelMap: (tag, models) => request('model-map', { tag, models }),
     async previewApiModels(input) {
       if (!input.id && !input.apiKey && input.baseUrl === undefined) throw new Error('缺少 Base URL');
       return request<Awaited<ReturnType<ManageClient['previewApiModels']>>>('api-models', input);
