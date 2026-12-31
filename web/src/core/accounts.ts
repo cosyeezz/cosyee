@@ -87,5 +87,5 @@ export async function refreshAccount({ family, id }: AccountKey): Promise<void> 
   const result = await api.refreshAccount({ family, id });
   if (generation !== accountStore.getGeneration()) throw new Error('账号缓存已清空');
   mergeAccountReceipt(result, generation);
-  if (result.refreshed === false) throw new Error('本次未能刷新，请稍后重试');
+  if (result.refreshed === false) throw new Error(result.refreshError === 'vm_not_running' ? '虚拟机未运行' : '本次未能刷新，请稍后重试');
 }

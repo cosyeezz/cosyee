@@ -252,6 +252,7 @@ export interface AccountMutationResult {
   /** 仅 refresh 未能更新时返回 false（暂停、退避、采样失败或取消）。先应用有效增量再提示，
    * 保留失败观察的 checkedAt 和上次成功的 fetchedAt。旧响应可省略此字段。 */
   refreshed?: false;
+  refreshError?: 'vm_not_running';
 }
 
 /** 保留 ServerMsg 的 t 路由键。HTTP 和 WS 同一提交的 delta 按 revision 去重。 */

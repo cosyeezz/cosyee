@@ -833,7 +833,10 @@ export class Accounts {
     if (!row || row.directoryPlace || row.disabled || row.generation !== generation) return false;
     if (this.guestAccount(id)) {
       if (!row.guest || !this.deps.guestStatus) return false;
-      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(() => null);
+      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(error => {
+        if (error instanceof EngineFault && error.code === 'vm_not_running') throw error;
+        return null;
+      });
       if (!status || signal.aborted || !this.current(id, generation)) return false;
       const valid = status.loggedIn === true && (row.api || status.identityHash === row.identityHash);
       this.db.write([{ op: 'observe', key: claudeKey(id), generation, value: {

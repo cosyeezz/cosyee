@@ -1549,20 +1549,19 @@ async function assembleServer(
       store.setLastDraftAccount(account);
     },
     onSessionCreated,
-    suggestAccount: (exclude, engine, model, update) => {
+    suggestAccount: (exclude, engine, model) => {
       if (!routesReady() || !accounts) return null;
       const list = hasAccountCatalog(engine)
         ? accounts.subscriptionCandidates().map(id => ({ backend: engine, id }))
         : accountSnapshots.subagentAccounts(true);
-      const verify = hasAccountCatalog(engine) ? list.filter(a => a.id !== exclude).map(a => a.id) : [];
-      return quotaService.advice(verify, peek => suggestSessionAccount(exclude, engine, model, list, key => {
+      return suggestSessionAccount(exclude, engine, model, list, key => {
         const { id } = key;
         if (!canRun(engine, id) || !(environment[engine].installed || isVmAccount(engine)(id))) return;
         if (hasAccountCatalog(engine)) return {};
         const row = accountSnapshots.quotaSource(key)?.row;
         if (!row || row.disabled || row.login.status !== 'loggedIn' || sources[key.family].isLoggingIn(id)) return;
         return 'provider' in row ? { provider: row.provider } : {};
-      }, peek), update);
+      }, key => quotaService.peek(key));
     },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();
