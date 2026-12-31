@@ -105,6 +105,44 @@ it('全局占用、脱敏、强删断网与停机测速', async () => {
   } finally { lines.close(); await root.close(); await other.close(); }
 });
 
+it('认不出国家的节点等虚拟机运行后自动实测一次，结果重启后仍在', async () => {
+  const a = await home();
+  const store = new TopologyStore(a, 'global');
+  const config: Configuration = { version: 1, bindings: [], namespaces: [], subscriptions: [], nodes: ['x', 'y'].map((id, i) => ({
+    id, name: '线路' + i, source: 'manual' as const, proxy: { type: 'socks5', server: '192.0.2.' + (i + 1), port: 1080 } })) };
+  await store.write(config);
+  let lines: LineService | undefined;
+  const { topology } = await openProcessTopology(a, { instanceHost: blockedVm('stopped') }, true,
+    new TopologyStore(a, () => lines?.config ?? config));
+  const create = () => new LineService(store, lines?.config ?? config, topology, () => new Map([['legacy', topology]]), () => true);
+  const regions = async () => (await lines!.view()).nodes.map(n => n.region);
+  lines = topology.lines = create();
+  const test = vi.spyOn(topology, 'test').mockImplementation(async id => {
+    if (id === 'y') throw Error('offline');
+    return { id, name: '线路0', source: 'manual', protocol: 'socks5', state: 'ok', region: 'SG', exit: { ip: '192.0.2.9', country: 'SG', checkedAt: 1 } };
+  });
+  try {
+    expect(await regions()).toEqual([undefined, undefined]);
+    expect(test).not.toHaveBeenCalled();
+    const status = vi.spyOn(topology.lifecycle, 'status').mockReturnValue({ kind: 'wsl2', state: 'running' });
+    await regions();
+    await vi.waitFor(() => expect(test).toHaveBeenCalledTimes(2));
+    expect(await regions()).toEqual(['SG', undefined]);
+    await regions();
+    expect(test).toHaveBeenCalledTimes(2);
+
+    lines.close();
+    status.mockReturnValue({ kind: 'wsl2', state: 'stopped' });
+    lines = topology.lines = create();
+    expect(await regions()).toEqual(['SG', undefined]);
+    expect((await topology.view()).nodes[0].region).toBe('SG');
+
+    const request: LinesRequest = { version: lines.config.version, changes: [{ op: 'node.remove', id: 'x' }] };
+    await lines.apply({ ...request, token: (await lines.preview(request)).token });
+    expect(JSON.parse(await readFile(join(a, 'line-regions.json'), 'utf8'))).toEqual({});
+  } finally { lines.close(); await topology.close(); }
+});
+
 it('按国旗、名称、城市和独立代码识别，避免英文误判', () => {
   for (const code of 'US JP SG HK TW KR GB DE FR NL CA AU IN TR BR RU TH VN MY PH ID AR CH SE IT ES PL FI NO IE AE ZA UA'.split(' ')) {
     expect(regionOf(`[${code}] 01`)).toBe(code);

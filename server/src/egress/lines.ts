@@ -1,9 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { LINES_ROUTES as routes, topologyMemberKey, type LineTest, type LineUse, type LinesApply,
   type LinesRequest, type LinesView, type TopologyImpact, type TopologyNode } from '@cosyee/shared';
 import { EngineFault, fault } from '../engine/contract.js';
+import { writeJsonAtomicSync } from '../state.js';
 import { plan } from './changes.js';
-import { publicNode, publicSubscription } from './nodes.js';
+import { publicNode, publicSubscription, type NodeEntry } from './nodes.js';
 import { check, memberOf, type Configuration, type TopologyStore } from './store.js';
 import type { TopologyService } from './topology.js';
 
@@ -16,13 +19,40 @@ export class LineService {
   readonly results = new Map<string, TopologyNode>();
   private previews = new Map<string, Preview>();
   private pending = new Set<string>();
+  /** 实测出口国家；名称里的国家只是猜测，实测过就以它为准 */
+  private regions: Map<string, string>;
+  private regionFile: string;
+  /** 本进程自动实测过的节点，失败也不反复重试 */
+  private tried = new Set<string>();
   private testing = false;
   private writing = false;
   get applying() { return this.writing; }
   private closed = false;
   private abort = new AbortController();
   constructor(private store: TopologyStore, public config: Configuration, private root: TopologyService,
-    private instances: () => Map<string, TopologyService>, private available: () => boolean) {}
+    private instances: () => Map<string, TopologyService>, private available: () => boolean) {
+    this.regionFile = path.join(path.dirname(store.file), 'line-regions.json');
+    this.regions = new Map();
+    try {
+      const saved = JSON.parse(readFileSync(this.regionFile, 'utf8'));
+      const live = new Set(config.nodes.map(n => n.id));
+      for (const [id, code] of Object.entries(saved)) {
+        if (live.has(id) && typeof code === 'string' && /^[A-Z]{2}$/.test(code)) this.regions.set(id, code);
+      }
+    } catch { /* 没有或读不出时重新实测 */ }
+  }
+
+  node(n: NodeEntry): TopologyNode {
+    const row = this.results.get(n.id) ?? publicNode(n);
+    const region = this.regions.get(n.id);
+    return region ? { ...row, region } : row;
+  }
+
+  private saveRegions() {
+    // 只是展示用的缓存，写不进去不影响线路操作。
+    try { writeJsonAtomicSync(this.regionFile, Object.fromEntries(this.regions), 'lines'); }
+    catch { console.warn('[lines] 节点国家保存失败'); }
+  }
 
   private async snapshot() {
     const units = this.instances();
@@ -62,12 +92,16 @@ export class LineService {
   async view(): Promise<LinesView> {
     const { used } = await this.snapshot();
     const { version, nodes, subscriptions } = this.config;
+    if (this.running()) {
+      for (const n of nodes) if (!this.tried.has(n.id) && !this.node(n).region) this.pending.add(n.id);
+      if (this.pending.size) void this.drain();
+    }
     const subs = new Map(subscriptions.map(s => [s.id, { ...publicSubscription(s), usedBy: [] as LineUse[] }]));
     return { version, nodes: nodes.map(n => {
       const usedBy = used.get(n.id) ?? [];
       const sub = n.subscriptionId ? subs.get(n.subscriptionId) : undefined;
       sub?.usedBy.push(...usedBy);
-      return { ...(this.results.get(n.id) ?? publicNode(n)), stale: n.stale, expiresAt: sub?.expiresAt, usedBy };
+      return { ...this.node(n), stale: n.stale, expiresAt: sub?.expiresAt, usedBy };
     }), subscriptions: [...subs.values()], ...(!this.available() && { readOnly: true, blocked: '虚拟机拓扑不可用或正在维护' }) };
   }
 
@@ -128,6 +162,13 @@ export class LineService {
             if (!live.has(id) || digest(previous.get(id)) !== digest(live.get(id))) this.results.delete(id);
           }
           for (const id of this.pending) if (!live.has(id)) this.pending.delete(id);
+          let moved = false;
+          for (const [id, old] of previous) {
+            if (live.has(id) && digest(old.proxy) === digest(live.get(id)!.proxy)) continue;
+            this.tried.delete(id);
+            moved = this.regions.delete(id) || moved;
+          }
+          if (moved) this.saveRegions();
           for (const fn of publish) fn();
         };
         await enter(0);
@@ -152,6 +193,7 @@ export class LineService {
       for (const nodeId of this.pending) {
         this.pending.delete(nodeId);
         if (this.closed || !this.running()) { this.pending.clear(); break; }
+        this.tried.add(nodeId);
         await this.test({ nodeId }, true).catch(() => {});
         if (Date.now() - lastPush >= 2000) { this.root.changed(); lastPush = Date.now(); }
       }
@@ -167,6 +209,8 @@ export class LineService {
     const result = await vm.test(nodeId, this.abort.signal, background);
     if (before !== this.config || this.closed) throw conflict();
     this.results.set(nodeId, result);
+    const country = result.exit?.country;
+    if (country && this.regions.get(nodeId) !== country) { this.regions.set(nodeId, country); this.saveRegions(); }
     if (!background) this.root.changed();
     return result;
   }

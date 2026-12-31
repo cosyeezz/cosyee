@@ -507,7 +507,7 @@ export class TopologyService {
       manuallyStopped: this.lifecycle.manuallyStopped(),
       vmUses: this.lifecycle.occupants(),
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
-      nodes: c.nodes.map(n => this.lines?.results.get(n.id) ?? this.tests.get(n.id) ?? publicNode(n)),
+      nodes: c.nodes.map(n => this.lines?.results.has(n.id) || !this.tests.has(n.id) ? this.lines?.node(n) ?? publicNode(n) : this.tests.get(n.id)!),
       subscriptions: c.subscriptions.map(publicSubscription),
       importable: { subscriptions: legacy.length, nodes: legacy.reduce((count, row) => count + row.nodes.length, 0) },
     };
