@@ -40,6 +40,7 @@ paths:
 ---
 
 ## 概要
+- [客体 Claude 订阅](guest-credentials.md)的采样绑定使用 VM、账号 ID 和仓库代次，不采宿主凭据文件时间戳。停机时不为刷新启动虚拟机。
 
 - 统一额度窗口类型与唯一严重度规则在 `shared/src/quota.ts`：`UnifiedQuotaWindow` / `UnifiedQuotaSnapshot` 统一承载 `kind`、`label`、`usedPercent`、`resetsAt`、`sampledAt`、`severity`、`rejected`、`unavailableReason`；严重度全仓库只算一处（`quotaSeverity` / `quotaRemainTone`：`usedPercent >= 75` 为 `warning`/黄、`>= 90` 为 `critical`/红，即剩余 `<= 25%` 黄、`<= 10%` 红），同时集中提供 Codex/Agy 窗口分类、过期过滤与看板窗口筛选。七类账号（Claude、Kiro、Antigravity、Codex、CodeBuddy、DeepSeek、Pi）原始额度转统一窗口的纯函数在 `server/src/accounts/quota.ts`（`usage.ts`、`agy-status.ts`、账本采集与前端展示均共用此口径）。 上游明确给出的状态（`rejected`、`allowed_warning`、限额自带的 `severity`）作为 `quotaSeverity` 第二个参数传入，只加重颜色、不减轻。已到重置时间的窗口保留并在该窗口标 `expired`，隐藏还是提示「重置待确认」由使用方决定。Claude、Agy、Codex 的本机和 VM 窗口用 `quotaRejected` 识别明确拒绝，明确允许用 `quotaAllowed`，转换及观测白名单保留 `rejected`，不能由红色反推。Agy 本机和 VM、Codex 查询与推送遇到明确拒绝但无百分比时保留 null，显示「上游拒绝」，不以旧值回填；任一有效窗口被拒绝，换号就显示「上游拒绝」且不推荐。
 - `AccountSnapshotIndex` 在整帧和增量行上投影 `unifiedQuota`。圆环、换号、看板和菜单详情共用窗口；Kiro 原始计数、CodeBuddy 积分与 DeepSeek 钱包明细放在 `detail`。公开的 `quota`、`credits` 仅含状态和时间，不含原始值；管理页、侧栏与 `accountView` 的额度数值也来自统一投影。换号和圆环过滤到点窗口，看板保留并显示「待确认」。整行和圆环颜色由 `worstQuotaSeverity` 取有效窗口中最严重的，数字仍取剩余最少的，两者可以来自不同窗口。两端用共享 `quotaAdviceUntil` 判断推荐期限，按采样时间老化；`failed`、`expired`、没有完整成功或完整失败后只有局部更新（保留 `fullFailureAt`）不参与，`resetPending` 只排除已到点的窗口。网页在推荐时复核截止时间。

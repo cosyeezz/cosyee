@@ -13,6 +13,7 @@ paths:
   - web/src/ui/sidebar/accountParts.tsx
 ---
 ## 概要
+- `kind=api` 的虚拟机账号走[客体仓库](guest-credentials.md)，密钥不写宿主配置；编辑留空沿用旧值，改地址需重填。下文普通 API 宿主文件流程仅适用于本机。
 - 普通 API、Kiro、CodeBuddy 主账号都登记在 Claude 族。[账号库](account-snapshot.md)管类型、认证方式、安全 `origin`、关联标识、标签和映射。完整地址、密钥和托管绑定细节留在指定目录的 `cosyee-api.json`，不进展示快照或迁移备份。前端按 `claudeKind(a)` 分：有 `a.api` → `api`（普通 API 与 CodeBuddy 主账号），有 `a.kiro` → `kiro`。管理账号面板里 Kiro 是和 Antigravity、CodeBuddy 同级的独立「Kiro」分区，kiro.rs / Kiro CLI 引擎状态（`KiroEngineNote`）、登录入口和重复账号计数 都在这个分区；「API」分区只剩普通 API 与 CodeBuddy 主账号和「添加 API 账号」。悬浮卡片的组名同样区分（`AccountCard` 的 `group`）。
 - 虚拟机 Kiro 的同步、异步列表均从账号库投影 `kiro.vm`，不读隔离目录。重登期间不把旧登录观测展示成已登录；Claude 的 `AccountSites` 靠此标记排除仅供 Kiro CLI 使用的账号。
 - 添加 Kiro 和普通 API 账号都用 `LoginDialog`，按门面提供的登录方式和字段显示表单。
