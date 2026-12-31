@@ -855,6 +855,17 @@ export class CodeBuddyAccounts {
     return out;
   }
 
+  checkinSources() {
+    const { kept } = this.partition();
+    return kept.flatMap((entry): import('../checkin/types.js').CheckinAccountSource[] => {
+      const row = this.db.get({ family: 'codebuddy', id: entry.id });
+      if (!row || row.removedAt !== null || row.hiddenIdentity) return [];
+      const { id, label, nickname, loggedIn } = entry;
+      if (row.guest) return row.disabled ? [] : [{ id, label, nickname, loggedIn: !!loggedIn, place: 'vm', dir: '', guestBinding: quotaBinding(row) }];
+      return row.place === 'host' && row.dir ? [{ id, label, nickname, place: 'host', dir: row.dir }] : [];
+    });
+  }
+
   private shouldProbe(c: StatusCache | undefined, dir: string): boolean {
     if (!c) return true;
     if (c.credKey !== this.credKey(dir)) return true;
