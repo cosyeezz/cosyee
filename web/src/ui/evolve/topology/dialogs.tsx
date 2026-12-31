@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ChangeEvent, type ClipboardEvent, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import {
   DIRECT_NAMESPACE_ID, topologyMemberKey,
-  type VmPolicyView, type EngineVmStatus, type TopologyChange, type TopologyImpact, type TopologyMemberInfo,
+  type VmPolicyView, type EngineVmStatus, type TopologyImpact, type TopologyMemberInfo,
   type TopologyNamespace, type TopologyNode, type TopologySubscription, type TopologyView,
 } from '@cosyee/shared';
 import { uuid } from '../../../core/browser';
@@ -9,7 +9,7 @@ import { groupKeyOf, groupLabelOf, nodePlaceText } from './layout';
 import { api, ApiError } from '../../../core/api';
 import { Button, Switch, TextField } from '../../kit';
 import { NodePicker } from './NodePicker';
-import { namespaceName, plainText, vmStopWarning, type Review, type VmAction } from './topology';
+import { namespaceName, plainText, vmStopWarning, type Review, type TopologyChange, type VmAction } from './topology';
 
 export function namespaceStateLabel(ns: TopologyNamespace) {
   switch (ns.state) {

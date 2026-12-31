@@ -18,6 +18,7 @@ it.each([
 ] as const)('%s 账号行与登录规则', (kind, rename, expired, renew, hostProbe, vmProbe, vmMap, install) => {
   const ui = KIND_UI[kind];
   const account: ManagedAccountView = {
+    authClass: kind === 'api' ? 'api' : 'oauth',
     id: 'default', label: '', kind, family: familyOfKind(kind), place: 'host', loggedIn: true,
     disabled: false, isDefault: true, delegateDefaults: [], route: null, displayGroup: null,
     maxRuns: null, shown: true, movedTo: null, reloginProblem: null,

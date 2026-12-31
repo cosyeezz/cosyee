@@ -5,7 +5,7 @@ import { Button, Dialog, StatusDot, Switch, TextField } from '../kit';
 import type { ManageClient } from './client';
 import { VmCliInstall } from './VmCliInstall';
 import { listVms, vmAction } from './vmApi';
-import type { AccountDisplayMeta, ManageEnvironment, PageNotice, RunManageTask, SnapshotState } from './types';
+import type { AccountDisplayMeta, ManageEnvironment, PageNotice, RunManageTask, SnapshotState, VmTarget } from './types';
 import { vmServices } from './vmServices';
 import './vm-instances.css';
 
@@ -28,6 +28,7 @@ export function VmPage({ env, client, notice, busyKeys, runTask }: {
   snapshotState?: SnapshotState;
   snapshotError?: string | null;
   onRetrySnapshot?: () => void;
+  target?: VmTarget | null;
 }) {
   const [instances, setInstances] = useState<VmInstanceView[]>();
   const [selected, select] = useState<string>();

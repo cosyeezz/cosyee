@@ -435,7 +435,7 @@ function makeInitialSubs(): TopologySubscription[] {
 function makeInitialAccounts(
   getCapFor: (kind: AccountKind) => AccountCapabilities,
 ): { accounts: ManagedAccountView[]; meta: Record<string, AccountDisplayMeta> } {
-  const accounts: Omit<ManagedAccountView, 'reloginProblem'>[] = [
+  const accounts: Omit<ManagedAccountView, 'reloginProblem' | 'authClass'>[] = [
     {
       id: 'default',
       family: 'claude',
@@ -611,7 +611,7 @@ function makeInitialAccounts(
     },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
   };
-  return { accounts: accounts.map(a => ({ ...a, reloginProblem: null })), meta };
+  return { accounts: accounts.map(a => ({ ...a, authClass: a.kind === 'api' ? 'api' : 'oauth', reloginProblem: null })), meta };
 }
 
 function isTerminal(status: LoginFlowStatus): boolean {
@@ -660,6 +660,7 @@ function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
 function buildPresetFlow(scene: MockScene): LoginFlowView | null {
   const now = Date.now();
   const base = {
+    authClass: 'oauth' as const,
     flowId: `flow-preset-${scene}`,
     stopping: false,
     kind: 'claude' as AccountKind,
@@ -849,7 +850,7 @@ export function createMockManageClient(
   if (options.snapshot) {
     for (const row of options.snapshot.rows) {
       const kind = groupOf(row);
-      accounts.push({ kind, family: row.family, id: row.id, label: row.label, place: row.place,
+      accounts.push({ kind, authClass: kind === 'api' ? 'api' : 'oauth', family: row.family, id: row.id, label: row.label, place: row.place,
         route: row.place === 'vm' ? { place: 'vm', via: 'unset' } : row.place ? { place: 'host' } : null,
         disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
         delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
@@ -877,7 +878,7 @@ export function createMockManageClient(
         label: `超长演示账号名称第${idx + 1}号-用于380窄屏溢出压力测试`,
         place: isRouteErr ? 'vm' : 'host',
         route: isRouteErr ? { place: 'vm', via: 'node', nodeId: 'node-sg' } : { place: 'host' },
-        routeProblem: longErr,
+        authClass: 'oauth', routeProblem: longErr,
         disabled: idx % 7 === 0,
         loggedIn: !isRouteErr && idx % 5 !== 0,
         isDefault: idx === 0,
@@ -974,6 +975,7 @@ export function createMockManageClient(
     const label = inputLabel?.trim() || `${kindTitle(flow.kind)} 新账号 ${seq - 1}`;
     const hasSameKind = accounts.some((a) => a.kind === flow.kind);
     const created: ManagedAccountView = {
+      authClass: flow.authClass,
       id,
       family: ACCOUNT_KIND_FAMILY[flow.kind],
       kind: flow.kind,
@@ -1097,6 +1099,7 @@ export function createMockManageClient(
         }
       }
 
+      const authClass = input.kind === 'api' || input.method === 'apiKey' || input.method === 'custom' ? 'api' : 'oauth';
       const cap = getCapFor(input.kind);
       const methodSpec = cap.loginMethods.find((m) => m.id === input.method);
       const flowId = `flow-${seq++}`;
@@ -1106,6 +1109,7 @@ export function createMockManageClient(
 
       if (options.forceStartStatus) {
         const forced: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1140,6 +1144,7 @@ export function createMockManageClient(
 
       if (route.place === 'vm' && vm.state === 'missing') {
         const needVm: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1162,6 +1167,7 @@ export function createMockManageClient(
       if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         const node = nodes.find((n) => n.id === route.nodeId);
         const downFlow: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1185,6 +1191,7 @@ export function createMockManageClient(
       const isDirectImport = input.method === 'importLocal';
       if (hasSecretField || isDirectImport) {
         const doneFlow: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1207,6 +1214,7 @@ export function createMockManageClient(
 
       const isDevice = input.method === 'deviceAuth';
       const waitingFlow: LoginFlowView = {
+        authClass,
         stopping: false,
         flowId,
         kind: input.kind,
@@ -1523,6 +1531,7 @@ export function createMockManageClient(
         error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
       }
       const relocateFlow: LoginFlowView = {
+        authClass: 'oauth',
         stopping: false,
         flowId,
         kind: target.kind,

@@ -1,5 +1,5 @@
 // 统一配置页外框：账号 / 代理节点 / 虚拟机。所有数据经 ManageClient 访问，登录流程经 useLoginFlow 统一管理。
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AuthProfileProvider, clearAccountAuthProfile, finishProfileBinding, getAccountAuthProfile, markProfileOpened } from '../sidebar/authProfile';
 import { isFlowActive } from './logic';
@@ -40,7 +40,7 @@ import type {
   RenderLoginView,
   RunManageTask,
   SnapshotState,
-} from './types';
+ VmTarget } from './types';
 import { useLoginFlow } from './useLoginFlow';
 import { VmPage } from './VmPage';
 import { ManageNav } from './shell';
@@ -51,6 +51,7 @@ import '../sidebar/Sidebar.css';
 import '../sidebar/AccountRows.css';
 import '../sidebar/accountDialogParts.css';
 import '../evolve/topology/config-page.css';
+import type { UsageOverviewTarget } from '../ledger/UsageOverview';
 import './manage.css';
 import './shell.css';
 
@@ -68,7 +69,6 @@ function errorText(error: unknown, fallback = '操作失败，请重试'): strin
 const LOGIN_BUSY_TEXT = '上一个登录操作还没完成，请稍后再试';
 
 /** 去代理节点页之前在做什么 */
-const AdvancedNetwork = lazy(async () => ({ default: (await import('../evolve/topology/NetworkTopology')).NetworkTopology }));
 
 
 
@@ -108,7 +108,8 @@ export function ManageDialog({
   initialAccount,
   initialFlowId,
 }: ManageDialogProps) {
-  const [advanced, setAdvanced] = useState(false);
+  const [vmTarget, setVmTarget] = useState<VmTarget | null>(null);
+  const [usageTarget, setUsageTarget] = useState<UsageOverviewTarget | null>(null);
   const [tab, setTab] = useState<ManageTab>(initialTab);
   const [kind, setKind] = useState<AccountKind>(initialKind ?? 'claude');
   const [mapId, setMapId] = useState<string | null>(null);
@@ -605,7 +606,7 @@ export function ManageDialog({
           >
             <ManageNav
               value={tab}
-              onChange={(next) => { setAdvanced(false); setTab(next); }}
+              onChange={(next) => { setVmTarget(null); setUsageTarget(null); setTab(next); }}
               footer={onEnterDebug && (
                 <button type="button" className="cz-mc-item" onClick={() => requestClose(() => { onClose(); onEnterDebug(); })}>
                   <Icon name="bug" size={16} />
@@ -618,8 +619,17 @@ export function ManageDialog({
             </button>
             <div id="cz-mc-panel" className="cz-mc-panel" role="tabpanel" aria-labelledby={`cz-mc-tab-${tab}`}>
             {tab === 'user' && <UserPage client={client} />}
-            {tab === 'models' && <ModelsPage client={client} />}
-            {tab === 'usage' && <UsagePage client={client} />}
+            {tab === 'models' && (
+              <ModelsPage
+                accounts={accounts}
+                client={client}
+                busyKeys={busyKeys}
+                runTask={runTask}
+                notice={pageNotice}
+                onAdd={(next) => { setKind(next); setTab('accounts'); setChooseRoute(true); }}
+              />
+            )}
+            {tab === 'usage' && <UsagePage target={usageTarget} />}
             {tab === 'accounts' && (
               <AccountsPage
                 client={client}
@@ -707,17 +717,8 @@ export function ManageDialog({
                 }}
               />
             )}
-            {tab === 'nodes' && advanced && client.topology && (
-              <section className="cz-mg-advanced" aria-label="高级网络设置">
-                <Button size="sm" onClick={() => setAdvanced(false)}>返回代理节点</Button>
-                <Suspense fallback={<span>正在加载网络设置…</span>}>
-                  <AdvancedNetwork active connectedModel={client.topology} />
-                </Suspense>
-              </section>
-            )}
-            {tab === 'nodes' && !advanced && (
+            {tab === 'nodes' && (
               <NodesPage
-                onAdvanced={() => setAdvanced(true)}
                 accounts={accounts}
                 env={env}
                 client={client}
@@ -734,6 +735,7 @@ export function ManageDialog({
             )}
             {tab === 'vm' && (
               <VmPage
+                target={vmTarget}
                 accounts={accounts}
                 env={env}
                 client={client}
@@ -752,7 +754,7 @@ export function ManageDialog({
         document.body,
       )}
 
-      {!advanced && client.topology && <NetworkReview model={client.topology} />}
+      {client.topology && <NetworkReview model={client.topology} />}
       {loginDialogOpen && (
         <AuthProfileProvider value={browserProfile}>
         <LoginDialog

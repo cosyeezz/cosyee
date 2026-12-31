@@ -438,7 +438,7 @@ describe('登录流程生命周期与防错', () => {
 
     await act(async () => {
       resolveStart({
-        flowId: 'flow-manual', stopping: false,
+        flowId: 'flow-manual', stopping: false, authClass: 'api',
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -620,7 +620,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 先前的 submitLoginCode 晚到返回 done，不得再改界面或重新弹出登录窗口
     await act(async () => {
       pendingSubmit.resolve({
-        flowId: client.initialFlowId!, stopping: false,
+        flowId: client.initialFlowId!, stopping: false, authClass: 'oauth',
         kind: 'codex',
         family: 'codex',
         route: { place: 'host' },
@@ -683,7 +683,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     // 此时较早发出的 getLogin 晚到返回旧状态 node-down，以及较早发出的 listLogins 返回空列表
     await act(async () => {
       slowOldGet.resolve({
-        flowId, stopping: false,
+        flowId, stopping: false, authClass: 'oauth',
         kind: 'claude',
         family: 'claude',
         route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
@@ -744,7 +744,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
         waiting: { authCode: 'none', url: 'https://auth.example.test/bg', input: 'none', openIn: null, progress: '后台等待授权' },
       });
       pendingStart.resolve(flow ?? {
-        flowId: 'flow-bg', stopping: false,
+        flowId: 'flow-bg', stopping: false, authClass: 'api',
         kind: 'api',
         family: 'claude',
         route: { place: 'host' },
@@ -1770,20 +1770,6 @@ describe('管理操作接线', () => {
     expect(bodyText()).toContain('运行中');
     expect(bodyText()).not.toContain('打开虚拟机内部');
   });
-
-  it('代理节点进入高级网络设置复用已连接模型，返回后不重复连接', async () => {
-    const topology = new TopologyModel();
-    const connect = vi.spyOn(topology, 'connect').mockReturnValue(() => {});
-    await mountWithClient({ ...createMockManageClient(), topology }, { initialTab: 'nodes' });
-    await act(async () => {
-      findButton('高级网络设置').click();
-      await import('../evolve/topology/NetworkTopology');
-    });
-    expect(document.querySelector('.cz-mg-advanced .ntc')).not.toBeNull();
-    await clickButton('返回代理节点');
-    expect(document.querySelector('.cz-mg-advanced')).toBeNull();
-    expect(connect).not.toHaveBeenCalled();
-  });
 });
 
 describe('接口账号编辑', () => {
@@ -2029,7 +2015,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 取消前发出的旧 getLogin 晚到，不得自动弹窗或覆盖状态
     await act(async () => {
       staleGet.resolve({
-        flowId: 'flow-resume', stopping: false,
+        flowId: 'flow-resume', stopping: false, authClass: 'oauth',
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -2264,7 +2250,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 此时草稿 A 的 startLogin 晚到返回
     await act(async () => {
       firstStart.resolve({
-        flowId: 'flow-draft-a', stopping: false,
+        flowId: 'flow-draft-a', stopping: false, authClass: 'api',
         kind: 'api',
         family: 'claude',
         mode: 'add',
@@ -2307,7 +2293,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 旧重登 start 晚到返回
     await act(async () => {
       reloginStart.resolve({
-        flowId: 'flow-relogin-late', stopping: false,
+        flowId: 'flow-relogin-late', stopping: false, authClass: 'oauth',
         kind: 'claude',
         family: 'claude',
         mode: 'relogin',
@@ -2424,7 +2410,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       startLogin: async (input) => {
         startedInputs.push(input);
         return {
-          flowId: 'flow-api-relogin', stopping: false,
+          flowId: 'flow-api-relogin', stopping: false, authClass: 'api',
           kind: input.kind,
           family: 'claude',
           mode: 'relogin',
@@ -2506,7 +2492,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     const client: ManageClient = {
       ...base,
       getLogin: async () => ({
-        flowId: 'flow-code-check', stopping: false,
+        flowId: 'flow-code-check', stopping: false, authClass: 'oauth',
         kind: 'claude',
         family: 'claude',
         mode: 'add',
@@ -2734,7 +2720,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const base = createMockManageClient('default');
     const pendingRelogin = deferred<LoginFlowView>();
     const lateFlow: LoginFlowView = {
-      flowId: 'flow-late-relogin', stopping: false,
+      flowId: 'flow-late-relogin', stopping: false, authClass: 'oauth',
       kind: 'claude',
       family: 'claude',
       mode: 'relogin',
@@ -2878,7 +2864,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
       // 上一个操作结束后，忙碌提示必须消失
       await act(async () => {
         p.resolve({
-          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`, stopping: false,
+          flowId: `flow-busy-${fromDraft ? 'draft' : 'direct'}`, stopping: false, authClass: 'oauth',
           kind: 'claude',
           family: 'claude',
           mode: fromDraft ? 'add' : 'relogin',

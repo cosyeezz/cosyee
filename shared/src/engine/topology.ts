@@ -172,13 +172,28 @@ export type TopologyChange =
   /** uri 为分享链接或一段 Clash 节点 YAML；只写不读 */
   | { op: 'node.add'; id: string; uri: string; name?: string }
   | { op: 'node.rename'; id: string; name: string }
-  /** 还有 Namespace 在用时必须给 replaceWith：换成别的节点，或 null 明确断开 */
-  | { op: 'node.remove'; id: string; replaceWith?: string | null }
+  | { op: 'node.remove'; id: string; force?: boolean }
   | { op: 'subscription.add'; id: string; url: string; name?: string }
   | { op: 'subscription.refresh'; id: string }
-  | { op: 'subscription.remove'; id: string; replaceWith?: string | null }
+  | { op: 'subscription.remove'; id: string; force?: boolean }
   /** 只读导入旧内置代理的节点和订阅，不改原文件 */
   | { op: 'legacy.import' };
+
+export interface LineUse { vmId: string; vmName: string; member: TopologyMember; label: string }
+export interface LineNode extends TopologyNode { expiresAt?: number; stale?: boolean; usedBy: LineUse[] }
+export interface LineSubscription extends TopologySubscription { usedBy: LineUse[] }
+export interface LinesView {
+  version: number; nodes: LineNode[]; subscriptions: LineSubscription[]; readOnly?: boolean; blocked?: string;
+}
+export type LineChange = Extract<TopologyChange, { op: `node.${string}` | `subscription.${string}` | 'legacy.import' }>;
+export interface LinesRequest extends TopologyRequest { changes: LineChange[] }
+export interface LinesApply extends LinesRequest { token: string }
+export interface LineTest { nodeId: string; vmId?: string }
+export interface LinesConflict { error: EngineError; usedBy?: LineUse[]; view?: LinesView }
+export const LINES_ROUTES = {
+  view: '/api/engine/lines', preview: '/api/engine/lines/preview',
+  apply: '/api/engine/lines/apply', test: '/api/engine/lines/test',
+} as const;
 
 export interface TopologyRequest {
   /** 页面看到的版本；已过期返回 CONFLICT 和最新的 TopologyView */
