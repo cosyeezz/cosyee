@@ -1026,6 +1026,14 @@ async function assembleServer(
   /** 翻译、标题、邮件等文本任务。指定 pin 时只用这个账号 */
   const textFactory = (pin?: string) => createEngineTextFactory({
     registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
+    backgroundAvailable: (type, accountId) => {
+      const ref = { machine: 'local', type, accountId };
+      try {
+        if (placement.routing.route.routeOf(ref).place !== 'vm') return true;
+        const lifecycle = owned?.fleet ? owned.fleet.forAccount(ref).vmLifecycle : owned?.vmLifecycle;
+        return lifecycle?.status().state === 'running';
+      } catch { return false; }
+    },
     executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
     // Claude 由 Runtime 按实际账号检查 CLI。
     cliInstalled: b => b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
