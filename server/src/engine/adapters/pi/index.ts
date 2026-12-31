@@ -63,15 +63,15 @@ export function createPiAdapter(o: AdapterOptions & {
   };
   pi.compactedAfter = async ({ native, accountId, since }) => {
     if (native.kind !== 'file' || path.basename(native.id) !== native.id) throw fault('SESSION_NOT_FOUND', '未找到 Pi 会话记录');
-    const { home } = await pi.site(accountId, 'host');
+    const home = await pi.sessionHome(accountId);
     return compactedIn(path.join(home, 'sessions', native.id), since, '"compaction"', e => e.type === 'compaction');
   };
   const adopt = pi.adopt!;
   pi.adopt = async id => {
     const old = await adopt(id);
     if (old && old.native.kind === 'file' && o.legacySessions) {
-      const site = await pi.site(old.accountId, 'host');
-      return { ...old, native: await importPiFile(o.legacySessions, site.home, old.native.id) };
+      const home = await pi.sessionHome(old.accountId);
+      return { ...old, native: await importPiFile(o.legacySessions, home, old.native.id) };
     }
     return old;
   };

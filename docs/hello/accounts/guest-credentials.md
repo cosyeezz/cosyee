@@ -60,8 +60,8 @@ paths:
 - Agy：已接入，仅 OAuth，见[虚拟机账号](../engine/agy.md)。重登时不带旧 ACP 状态，避免新令牌配旧状态。
 - CodeBuddy：网页登录只在空事务中运行，避免 authenticate 登出原账号。客体校验深层 info 和登出标记，`project.identity` 仅放行登录状态、UID 摘要、昵称和类型。登录不挂宿主目录，运行仅挂 `.codebuddy/projects`；旧账号重登成功后按宿主平台清理 info 及两个登出标记。宿主网关只枚举本机账号。验证见 `managerLogin.codebuddy.test.ts` 和 `vmCodeBuddy.test.ts`。
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
-- Pi：API 和自定义接口通过 `put(pi-login.json)` 传单个提供方的补丁，登录探测在暂存区合并并删除补丁；OAuth 助手写入当前提供方。`auth.json`、可能含请求头的 `models.json` 及备份、能力快照只进客体。运行只挂 `sessions`，模型管理走 `vmProbe`，不在宿主准备配置。
-- DSH：仅允许 API Key 登录，`.credentials.yaml` 与 `cosyee-account.json` 在同一暂存区提交；不开放本机浏览器回调。只有官方接口在客体读取余额，`guestQuota` 返回币种和金额，宿主按账号代次复核。自定义接口不请求官方余额。会话只挂 `sessions`。
+- Pi：API 和自定义接口通过 `put(pi-login.json)` 传单个提供方的补丁，登录探测在暂存区合并并删除补丁；OAuth 助手写入当前提供方。`auth.json`、可能含请求头的 `models.json` 及备份、能力快照只进客体。运行只挂 `sessions`，历史导入和压缩检查取 `sessionHome` 而非宿主执行位置。模型管理走 `vmProbe`，不在宿主准备配置。
+- DSH：仅允许 API Key 登录，`.credentials.yaml` 与 `cosyee-account.json` 在同一暂存区提交；不开放本机浏览器回调。只有官方接口在客体读取余额，`guestQuota` 返回币种和金额，宿主按账号代次复核。自定义接口不请求官方余额。余额失败沿用旧样本并按失败期限退避，停机不写失败。没有客体引用的旧 VM 行不展示已登录或余额。会话只挂 `sessions`。
 
 ## 验证入口
 

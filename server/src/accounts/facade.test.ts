@@ -1529,7 +1529,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     expect(acquire).not.toHaveBeenCalled();
     expect(driver.logins).toHaveLength(0);
     for (const [kind, method] of cases) {
-      const input = { kind, method, route, apiKey: kind === 'dsh' ? SYNTH_API_KEY : undefined };
+      const input = { kind, method, route, ...(kind === 'pi' && { provider: 'anthropic' }), apiKey: kind === 'dsh' ? SYNTH_API_KEY : undefined };
       const declaration = guestEngines[kind];
       const put = declaration?.method(input).login === 'put';
       const gate = createManualDeferred<void>();
@@ -2921,7 +2921,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     activeFacades.push(facade);
     const route = { place: 'vm', vmId, via: 'node', nodeId: 'one' } as const;
     const start = (accountId?: string, kind: AccountKind = 'claude') => facade.startLogin({ kind, accountId, route,
-      method: vmMethods.find(([k]) => k === kind)?.[1] }).flowId;
+      ...(kind === 'pi' && { provider: 'anthropic' }), method: vmMethods.find(([k]) => k === kind)?.[1] }).flowId;
     const terminal = (id: string) => waitFor(() => {
       const v = facade.getLogin(id);
       return v?.status === 'done' || v?.status === 'failed' ? v : null;
@@ -3035,7 +3035,7 @@ describe('返工 5：独立复核必修项与补测', () => {
 
   const interactive = vmMethods.filter(([kind, method]) => {
     const engine = guestEngines[kind];
-    return engine && engine.method({ kind, method, route: { place: 'vm', vmId: 'legacy', via: 'direct' } }).login !== 'put';
+    return engine && engine.method({ kind, method, ...(kind === 'pi' && { provider: 'anthropic' }), route: { place: 'vm', vmId: 'legacy', via: 'direct' } }).login !== 'put';
   }).map(([kind]) => kind);
   describe.each(interactive)('客体账号 %s', kind => {
     it.each(['cancel', 'timeout', 'dispose', 'stop', 'write', 'binding', 'duplicate'])('客体重登 %s：回滚并保留原代次、绑定，释放占用', async step => {

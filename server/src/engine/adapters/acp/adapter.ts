@@ -58,7 +58,7 @@ export function unsetIdentity() {
 export function adapter(type: Family, o: AdapterOptions,
   makeSite: (account: Account, sandbox: boolean) => AccountSite,
   driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
-  call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
+  call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter & { sessionHome(id: string): Promise<string> } {
   const label = ENGINE_LABELS[type];
   const { optional, history } = ADAPTER_DECLARATIONS[type];
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
@@ -109,6 +109,8 @@ export function adapter(type: Family, o: AdapterOptions,
       return (list.find(a => a.isDefault) ?? list[0])?.id ?? null;
     },
     watchAccounts: o.watchAccounts,
+    // 历史操作只需要会话根；不得为此创建宿主执行位置。
+    async sessionHome(id) { return (await account(id)).home; },
     async site(id, where) {
       const a = await account(id, where === 'sandbox');
       const site = a.guest ? await guestRuntimeSite(type, id, a.guest, !!a.api, where === 'sandbox') : makeSite(a, where === 'sandbox');
