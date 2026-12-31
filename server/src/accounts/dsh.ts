@@ -484,7 +484,7 @@ export class DshAccounts {
       return {
         idx,
         createdAt: a.createdAt,
-        hash: a.identityHash ? `${this.place(a.id)}:${a.identityHash}` : null,
+        hash: authMode !== 'apiKey' && a.identityHash ? `${this.place(a.id)}:${a.identityHash}` : null,
         entry: {
           id: a.id,
           label: a.label,
@@ -619,7 +619,7 @@ export class DshAccounts {
         return false;
       }
       if ((current.observation?.login.checkedAt ?? -1) > at || (current.observation?.quota.checkedAt ?? -1) > at) return false;
-      if (confirmed && this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place)) return false;
+      if (authMode !== 'apiKey' && confirmed && this.db.byIdentity('dsh', confirmed).some(a => a.id !== id && this.place(a.id) === row.place)) return false;
       if (ok && res.loggedIn && !confirmed) return false;
       // 平台未确认身份时不写新余额；已登记的客体账号仍记录失败时间。
       if (!ok && authMode === 'account' && (!vm || !row.identityHash)) return false;
@@ -1037,7 +1037,7 @@ export class DshAccounts {
       canCompareIdentity: method === 'account' && (!target || (readDshCredentials(target.dir)?.authMode
         ?? this.db.get({ family: 'dsh', id: target.id })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: contact?.includes('@') ? contact : null, label,
-      sameIdentity: (id: string) => !!hash && this.db.get({ family: 'dsh', id })?.identityHash === hash,
+      sameIdentity: (id: string) => method !== 'apiKey' && !!hash && this.db.get({ family: 'dsh', id })?.identityHash === hash,
       afterCommit: () => {
         if (target) {
           this.probing.delete(id);

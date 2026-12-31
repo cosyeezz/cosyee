@@ -421,7 +421,7 @@ it('官方地址校验失败不写账号、观测、默认或通知', async () =
   expect(fs.existsSync(s.context().dir)).toBe(false);
 });
 
-it('自定义地址不验证或查余额；重复待确认不占位；原账号优先且整批回滚', async () => {
+it('自定义地址不验证或查余额；跨位置登录不覆盖原账号', async () => {
   const s = setup();
   s.release();
   const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
@@ -434,8 +434,11 @@ it('自定义地址不验证或查余额；重复待确认不占位；原账号�
   expect(s.db.get(key)).toMatchObject({ label: 'A', observation: { authMode: 'apiKey' } });
   s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  await s.wait(flow, 'duplicate');
-  expect(s.facade.getLogin(flow)?.duplicate).toMatchObject({ existingAccountId: key.id, existingPlace: 'vm' });
+  await s.wait(flow, 'done');
+  const id2 = s.facade.getLogin(flow)!.accountId!;
+  expect(id2).not.toBe(key.id);
+  expect(s.facade.list(family).map(row => row.authClass)).toEqual(['api', 'api']);
+  expect(s.db.get(key)?.dir).not.toBe(s.db.get({ family, id: id2 })?.dir);
   expect(s.request).not.toHaveBeenCalled();
   const concurrent = await s.start();
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
@@ -445,12 +448,5 @@ it('自定义地址不验证或查余额；重复待确认不占位；原账号�
   expect(result.label).toBe('A');
   expect(readDshAccountMeta(result.dir)?.baseUrl).toBe(options.baseUrl);
   expect((await s.manager.inspectAccountDir(result.dir, 'host')).identityHash).toBe(result.identityHash);
-  const id = path.basename(result.dir);
-  const commit = (second: string) => result.commitAccount({ id, dir: result.dir, place: 'host', label: 'B', identityHash: result.identityHash,
-    replaces: [{ key }, { key: { family, id: second } }] });
-  const before = s.db.snapshot();
-  expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
-  commit('other001');
-  expect(s.db.get({ family, id })?.maxRuns).toBe(3);
+  expect(s.db.get(key)?.maxRuns).toBe(3);
 });

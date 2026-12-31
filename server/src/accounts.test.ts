@@ -76,6 +76,7 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-acc-')) throw new Error('测试目录越界');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -857,20 +858,19 @@ describe('Accounts', () => {
     await expect(accounts.saveApi({ baseUrl, apiKey })).resolves.not.toBe(first);
   });
 
-  it('等待停止期间另一连接登记同一 API，提交前重新检查候选', async () => {
+  it('等待停止期间另一连接登记同一 API，两个账号各自保存', async () => {
     const next = { baseUrl: 'https://example.test/alternate', apiKey: 'second' };
+    let otherId = '';
     const a = makeAccounts({ extraDeps: { processes: () => 1, stop: async () => {
-      await other.accounts.saveApi(next);
+      otherId = await other.accounts.saveApi(next);
     } } });
     const id = await a.accounts.saveApi({ baseUrl: 'https://example.test/original', apiKey: 'first' });
     const other = makeAccounts();
-    const key = { family: 'claude' as const, id };
-    const before = a.store.accountDb.get(key)!;
-    const byOrigin = vi.spyOn(a.store.accountDb, 'byApiOrigin');
-    await expect(a.accounts.saveApi({ id, ...next })).rejects.toMatchObject({ status: 409 });
-    expect(byOrigin).toHaveBeenCalledTimes(2);
-    expect(a.store.accountDb.get(key)).toEqual(before);
-    expect(readApiConfig(before.dir)?.apiKey === 'first').toBe(true);
+    await expect(a.accounts.saveApi({ id, ...next })).resolves.toBe(id);
+    expect(otherId).not.toBe(id);
+    for (const saved of [id, otherId]) {
+      expect(readApiConfig(a.store.accountDb.get({ family: 'claude', id: saved })!.dir)).toMatchObject(next);
+    }
   });
 
   it('旧 API 账号省略地址时沿用文件中的完整路径，模型列表及账号列表不回显路径', async () => {
@@ -2303,14 +2303,18 @@ describe('Accounts', () => {
     process.env.ANTHROPIC_API_KEY = 'outer-key';
     process.env.ANTHROPIC_BASE_URL = 'https://outer.test';
     try {
-      const { accounts, events } = makeAccounts();
+      const { accounts, events, store } = makeAccounts();
       await expect(accounts.saveApi({ baseUrl: 'ftp://x', apiKey: 'k' })).rejects.toThrow(/Base URL/);
       await expect(accounts.saveApi({ baseUrl: '' })).rejects.toThrow(/API Key/);
       const id = await accounts.saveApi({ label: '代理', baseUrl: ' https://proxy.test/api/ ', apiKey: 'sk-secret-123456', authType: 'authToken' });
-      await expect(accounts.saveApi({ baseUrl: 'https://proxy.test/api', apiKey: 'sk-secret-123456' })).rejects.toThrow(/已经添加过/);
+      const other = await accounts.saveApi({ baseUrl: 'https://proxy.test/api', apiKey: 'sk-secret-123456' });
+      expect(other).not.toBe(id);
+      store.accountDb.seedPlaces([id, other].map(id => ({ key: { family: 'claude', id }, place: 'host' })));
+      expect(accounts.dirFor(other)).not.toBe(accounts.dirFor(id));
 
       const list = accounts.list();
       expect(JSON.stringify(list)).not.toContain('sk-secret');
+      expect(list.list.map(a => a.id)).toEqual(expect.arrayContaining([id, other]));
       const e = list.list.find((a) => a.id === id)!;
       expect(e).toMatchObject({ name: '代理', plan: 'API', loggedIn: true, api: { baseUrl: 'https://proxy.test', authType: 'authToken', keyHint: '3456' } });
       expect(accounts.displayName(id)).toBe('代理');
@@ -2340,7 +2344,7 @@ describe('Accounts', () => {
       expect(claudeEnv().ANTHROPIC_API_KEY).toBe('outer-key');
       await expect(accounts.saveApi({ id: DEFAULT_ID, apiKey: 'x' })).rejects.toThrow(/默认账号/);
       await accounts.remove(id);
-      expect(accounts.list().list).toHaveLength(1);
+      expect(accounts.list().list.map(a => a.id)).toEqual([DEFAULT_ID, other]);
     } finally {
       if (saved.key === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = saved.key;
@@ -2398,7 +2402,7 @@ describe('Accounts', () => {
     proc().exit(0);
 
     const st = await a.h.wait(relogin, 'failed');
-    expect(st.error).toBe('登录的不是同一个账号');
+    expect(st).toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED', details: { accountId: DEFAULT_ID } });
     // 原凭据与 oauthAccount 均已恢复，customKeep 保留
     expect(readJson(path.join(work.dir, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(workJsonPath).oauthAccount.accountUuid).toBe('u-work');
@@ -2412,7 +2416,7 @@ describe('Accounts', () => {
     writeJson(path.join(base, '.claude.json'), { oauthAccount: { accountUuid: 'u-work', displayName: 'Work', emailAddress: 'Work@x.test' } });
     proc().exit(0);
 
-    expect((await a.h.wait(defRelogin, 'failed')).error).toBe('登录的不是同一个账号');
+    expect(await a.h.wait(defRelogin, 'failed')).toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED', details: { accountId: work.id } });
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(path.join(base, '.claude.json')).oauthAccount.accountUuid).toBe('u-default');
     expect(accounts.list().list).toHaveLength(2);
@@ -2456,11 +2460,11 @@ describe('Accounts', () => {
     expect(fs.existsSync(dirOld)).toBe(true);
   });
 
-  it('API 账号：修改为与其它 API 账号相同的 Base URL + Key 时拒绝（409）', async () => {
+  it('API 账号：修改为与其它 API 账号相同的 Base URL + Key 时保留各自 ID', async () => {
     const { accounts } = makeAccounts();
     const id1 = await accounts.saveApi({ label: 'A', baseUrl: 'https://a.test', apiKey: 'sk-aaa' });
     const id2 = await accounts.saveApi({ label: 'B', baseUrl: 'https://b.test', apiKey: 'sk-bbb' });
-    await expect(accounts.saveApi({ id: id2, baseUrl: 'https://a.test', apiKey: 'sk-aaa' })).rejects.toThrow(/已经添加过/);
+    await expect(accounts.saveApi({ id: id2, baseUrl: 'https://a.test', apiKey: 'sk-aaa' })).resolves.toBe(id2);
     // 改自己的备注名不受影响
     await expect(accounts.saveApi({ id: id1, label: 'A2', baseUrl: 'https://a.test', apiKey: '' })).resolves.toBe(id1);
   });

@@ -18,7 +18,7 @@ import { accountNetwork } from './egress/accountNetwork.js';
 import type { TopologyService } from './egress/topology.js';
 import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
 
-const vm = { place: 'vm', via: 'direct' } as const;
+const vm = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
 const owner = 'x'.repeat(32);
 const other = 'y'.repeat(32);
 const key = { family: 'claude', id: 'sample01' } as const;
@@ -35,8 +35,9 @@ function setup(online = true) {
   const change = vi.fn();
   const network = { loginTargets: new LoginTargets(change), checkRoute: vi.fn(() => ({ ok: true })),
     readNetworkBinding: vi.fn(() => expected), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() };
-  const topology = online ? network as unknown as TopologyService : undefined;
   const cancel = vi.fn(), cleanup = vi.fn(), release = vi.fn();
+  const lifecycle = { acquire: async () => ({ release }), start: async () => {}, status: () => ({ state: 'running' as const, kind: 'wsl2' as const }) };
+  const topology = online ? { ...network, forVm: () => ({ ...network, lifecycle }) } as unknown as TopologyService : undefined;
   const openLogin = vi.fn(async () => ({ profile: 'login', name: 'login', targetId: 'tab' }));
   const runningCount = vi.fn(() => 0);
   const accountUsage = vi.fn(() => ({ running: 0, isDefault: false, delegateDefault: [] }));
@@ -64,7 +65,7 @@ function setup(online = true) {
     sources: { accounts: { beginClaudeLogin, runningCount, testAccount, runResetProbe, ...manager },
       pi: manager, agy: manager, kiro, codex: manager, dsh: manager, codebuddy,
       accountDb: db, accountSnapshots: { accountUsage, revision: () => db.revision, result: () => ({ revision: db.revision, delta: null }) } } as never,
-    vmLifecycle: { acquire: async () => ({ release }), start: async () => {}, status: () => ({ state: 'running', kind: 'wsl2' }) },
+    vmLifecycle: lifecycle,
     routeResolver: createRouteResolver({ placeOf: r => db.placeOf({ family: key.family, id: r.accountId }) }),
     boundSessionCount: () => 0, onDelegateDefaultChanged, broadcast: msg => messages.push(msg), openLogin,
   });
@@ -103,11 +104,9 @@ it('无拓扑仍能通过管理路由在本机登录、写库、列出；虚拟�
   expect((await h.call('accounts')).value).toContainEqual(expect.objectContaining({ id }));
   const before = h.db.snapshot();
   const attempt = await h.call('logins', { ...input, route: vm });
-  await vi.waitFor(() => expect(h.facade.getLogin(attempt.value.flowId)?.status).toBe('node-down'));
-  await h.facade.cancelLogin(attempt.value.flowId);
-  const move = await h.facade.setRoute(id, vm, 'claude');
-  if (move.status !== 'login-started') throw new Error('应先校验登录出口');
-  await vi.waitFor(() => expect(h.facade.getLogin(move.flow.flowId)?.status).toBe('node-down'));
+  expect(attempt.status).not.toBe(200);
+  expect(attempt.value.flowId).toBeUndefined();
+  await expect(h.facade.setRoute(id, vm, 'claude')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
   expect(h.beginClaudeLogin).toHaveBeenCalledOnce();
   expect(h.db.snapshot()).toEqual(before);
   const net = accountNetwork(undefined);

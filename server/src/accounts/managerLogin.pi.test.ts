@@ -203,30 +203,29 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
   expect(s.facade.listLogins()).toHaveLength(0);
 });
 
-it('提交后通知一次；重复待确认不占登录位；迁移按原账号优先且整批回滚', async () => {
+it.each(['apiKey', 'custom'])('提交后通知一次；%s 相同密钥可独立使用', async method => {
   const s = setup(); s.release();
+  const options = { method, provider: 'anthropic', apiKey: 'synthetic', label: 'A',
+    ...(method === 'custom' ? { baseUrl: 'https://example.invalid/v1' } : {}) };
   const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
   await s.wait(first, 'done');
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: s.facade.getLogin(first)!.accountId! } as const;
-  expect(s.db.get(key)).toMatchObject({ label: 'A', provider: 'anthropic', authType: 'apiKey' });
+  expect(s.db.get(key)).toMatchObject({ label: 'A', authType: method });
+  if (method === 'apiKey') expect(s.db.get(key)?.provider).toBe('anthropic');
   s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  await s.wait(flow, 'duplicate');
+  await s.wait(flow, 'done');
+  const id2 = s.facade.getLogin(flow)!.accountId!;
+  expect(id2).not.toBe(key.id);
+  expect(s.facade.list(family).map(row => row.authClass)).toEqual(['api', 'api']);
+  expect(s.db.get(key)?.dir).not.toBe(s.db.get({ family, id: id2 })?.dir);
   const another = s.start();
   await s.wait(another, 'waiting');
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
   s.children[0]!.close(1);
   await s.wait(another, 'failed');
-  const result = s.prepared()!;
-  const id = path.basename(result.dir);
-  const commit = (second: string) => result.commitAccount({ id, dir: result.dir, place: 'host', label: 'B', identityHash: result.identityHash,
-    replaces: [{ key }, { key: { family, id: second } }] });
-  const before = s.db.snapshot();
-  expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1, provider: 'anthropic', authType: 'apiKey' } }]);
-  commit('other001');
-  expect(s.db.get({ family, id })?.maxRuns).toBe(3);
+  expect(s.db.get(key)?.maxRuns).toBe(3);
 });
 
 it.each(['apiKey', 'custom'])('%s 更换密钥更新身份但保留账号编号，清空默认通知一次', async method => {

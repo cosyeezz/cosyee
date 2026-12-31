@@ -128,7 +128,7 @@ function setup(timeout = 5000) {
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
   };
   const start = (place: AccountPlace, accountId?: string, method = 'builderId') => facade.startLogin({ kind: 'kiro', method, label: '\tnote\n', accountId,
-    route: place === 'host' ? { place } : { place, via: 'direct' }, apiKey: method === 'apiKey' ? 'ksk_fake' : undefined,
+    route: place === 'host' ? { place } : { place, vmId: 'legacy', via: 'direct' }, apiKey: method === 'apiKey' ? 'ksk_fake' : undefined,
     extra: { region: 'us-west-2', startUrl: 'https://example.awsapps.com/start' } });
   const wait = async (flowId: string, status: string) => {
     if (status === 'waiting') await vi.waitFor(() => expect(!!facade.getLogin(flowId)?.waiting?.userCode).toBe(true), { interval: 5 });
@@ -215,42 +215,23 @@ it.each(['google', 'github'])('Kiro 本机 %s 授权完成后关闭回调端口'
   const id = await h.wait(flowId, 'done');
   expect(h.row(id)?.api?.kiroMethod).toBe(method);
   expect(await fetch(callback.origin).then(() => false, () => true)).toBe(true);
-  const move = await h.facade.setRoute(id, { place: 'vm', via: 'direct' }, 'kiro');
-  if (move.status !== 'login-started') throw new Error('需要登录');
-  await h.wait(move.flow.flowId, 'waiting');
-  expect(h.cli.mock.calls.some(call => call[2].includes(method))).toBe(true);
-  await h.finish();
-  const next = await h.wait(move.flow.flowId, 'done');
-  expect(h.row(next)?.api?.kiroMethod).toBe(method);
+  await expect(h.facade.setRoute(id, { place: 'vm', vmId: 'legacy', via: 'direct' }, 'kiro')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
 });
 
-it('Kiro 换位置拒绝不支持的旧方式和缺少信息的企业登录，允许显式改用设备授权', async () => {
+it('Kiro 同一密钥可添加多个独立账号', async () => {
   const h = setup();
-  const id = await h.wait(h.start('host', undefined, 'apiKey').flowId, 'done');
-  const route = { place: 'vm', via: 'direct' } as const;
-  for (const method of [undefined, 'idc', 'builderId']) {
-    const move = await h.facade.setRoute(id, route, 'kiro', { login: { method } });
-    if (move.status !== 'login-started') throw new Error('需要登录');
-    const { flowId } = move.flow;
-    if (method === 'builderId') {
-      await h.wait(flowId, 'waiting'); await h.finish();
-      expect(h.row(await h.wait(flowId, 'done'))?.api?.kiroMethod).toBe(method);
-    } else {
-      await h.wait(flowId, 'failed');
-      expect(h.facade.getLogin(flowId)?.error).toContain(method ? '企业地址和地区' : 'Google');
-      expect(h.cli).not.toHaveBeenCalled();
-    }
-  }
+  const add = () => h.wait(h.start('host', undefined, 'apiKey').flowId, 'done');
+  const first = await add(), second = await add();
+  expect(first).not.toBe(second);
+  expect(h.row(first)?.dir).not.toBe(h.row(second)?.dir);
+  expect(h.facade.list('kiro').map(row => row.authClass)).toEqual(['api', 'api']);
 });
 
-it('Kiro 从虚拟机换到密钥登录必须重新填写密钥', async () => {
+it('Kiro 从虚拟机换到本机密钥登录也被拒绝', async () => {
   const h = setup();
   const first = h.start('vm'); await h.wait(first.flowId, 'waiting'); await h.finish();
   const id = await h.wait(first.flowId, 'done');
-  const move = await h.facade.setRoute(id, { place: 'host' }, 'kiro', { login: { method: 'apiKey' } });
-  if (move.status !== 'login-started') throw new Error('需要登录');
-  await h.wait(move.flow.flowId, 'failed');
-  expect(h.facade.getLogin(move.flow.flowId)?.error).toContain('重新填写');
+  await expect(h.facade.setRoute(id, { place: 'host' }, 'kiro', { login: { method: 'apiKey' } })).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
 });
 
 it.each([
@@ -286,7 +267,7 @@ it.each(['host', 'vm'] as const)('Kiro %s 设备授权读不到邮箱时可更�
   expect(h.row(id)?.identityHash).toBeFalsy();
 });
 
-it('Kiro 本机放弃重复登录后回收新建的服务凭据', async () => {
+it('Kiro 本机拒绝重复登录后回收新建的服务凭据', async () => {
   const h = setup();
   const first = h.start('vm');
   await h.wait(first.flowId, 'waiting'); await h.finish();
@@ -294,10 +275,9 @@ it('Kiro 本机放弃重复登录后回收新建的服务凭据', async () => {
   const before = h.db.snapshot();
   const { flowId } = h.start('host');
   await h.wait(flowId, 'waiting'); await h.finish();
-  await h.wait(flowId, 'duplicate');
-  expect(h.creds.length).toBe(1);
+  await h.wait(flowId, 'failed');
+  expect(h.facade.getLogin(flowId)?.code).toBe('ACCOUNT_ALREADY_AUTHORIZED');
   expect(h.db.snapshot()).toEqual(before);
-  await h.facade.resolveDuplicate(flowId, 'discard');
   await vi.waitFor(() => expect(h.resources()).toEqual([0, 0, 0]));
   expect(h.changed).toHaveBeenCalledTimes(1);
   expect(fs.existsSync(h.ctx.dir)).toBe(false);
@@ -356,7 +336,7 @@ for (const place of ['host', 'vm'] as const) {
       expect(h.changed).toHaveBeenCalledTimes(mode === '成功' ? 2 : 1);
     }
   });
-  it.each(['空', '重复', '回滚'])('Kiro 从 ' + place + ' 换位置：%s', async mode => {
+  it('Kiro 从 ' + place + ' 换位置被拒绝', async () => {
     const h = setup();
     const first = h.start(place, undefined, 'idc');
     await h.wait(first.flowId, 'waiting'); await h.finish();
@@ -365,44 +345,8 @@ for (const place of ['host', 'vm'] as const) {
     h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
     const to = place === 'vm' ? 'host' : 'vm';
     expect(h.facade.previewRemove(id, 'kiro').usage.boundSessions).toBe(1);
-    const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'kiro');
-    if (result.status !== 'login-started') throw new Error('需要登录');
-    const { flowId } = result.flow;
-    await h.wait(flowId, 'waiting');
-    expect((await h.service.inspectAccountDir(h.row(id)!.dir!, place)).loggedIn).toBe(true);
-    const params = to === 'vm' ? h.cli.mock.calls.flatMap(call => call[2]).join(' ') : JSON.stringify(h.request.mock.calls);
-    expect(params.includes('us-west-2') && params.includes('example.awsapps.com')).toBe(true);
-    if (mode !== '空') {
-      fs.mkdirSync(h.ctx.dir + 'other', { recursive: true });
-      fs.copyFileSync(path.join(h.row(id)!.dir!, API_FILE), path.join(h.ctx.dir + 'other', API_FILE));
-    }
-    if (mode !== '空') h.db.write([{ op: 'add', place: to, family: 'claude', api: h.row(id)!.api!, account: { id: 'duplicate1', dir: h.ctx.dir + 'other',
-      label: 'other', createdAt: 1, identityHash: h.row(id)!.identityHash } }]);
-    const before = h.db.snapshot();
-    await h.finish();
-    if (mode !== '空') {
-      await h.wait(flowId, 'duplicate');
-      const probe = h.start('host');
-      await h.wait(probe.flowId, 'waiting');
-      await h.facade.cancelLogin(probe.flowId);
-      if (mode === '回滚') {
-        const write = h.db.write.bind(h.db);
-        vi.spyOn(h.db, 'write').mockImplementationOnce(changes => write([...changes, { op: 'invalidate', key: { ...key, id: 'missing1' } }]));
-      }
-      await h.facade.resolveDuplicate(flowId, 'use-new').catch(() => {});
-    }
-    const next = await h.wait(flowId, mode === '回滚' ? 'failed' : 'done');
-    if (mode === '回滚') {
-      expect(h.db.snapshot()).toEqual(before);
-      expect(h.db.resolveMovedTo(key).id).toBe(id);
-      if (to === 'host') await vi.waitFor(() => expect(h.resources()).toEqual([0, 0, 0]));
-    } else {
-      expect(h.row(id)?.movedTo).toBe(next);
-      expect(h.db.resolveMovedTo(key).id).toBe(next);
-      expect(h.facade.list('kiro').map(row => row.id)).toEqual([next]);
-      expect(h.row(next)?.api?.kiroMethod).toBe('idc');
-      expect(h.row(next)?.maxRuns).toBe(3);
-      if (mode === '重复') expect(h.row('duplicate1')?.movedTo).toBe(next);
-    }
+    const original = h.db.snapshot();
+    await expect(h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'kiro')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+    expect(h.db.snapshot()).toEqual(original);
   });
 }

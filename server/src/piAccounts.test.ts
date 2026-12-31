@@ -96,6 +96,7 @@ afterEach(async () => {
     store.closeAccounts();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-pi-acc-')) throw new Error('测试目录越界');
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
@@ -322,18 +323,18 @@ describe('PiAccounts', () => {
     expect(JSON.stringify(acc.list())).not.toContain('sk-ant-secret');
   });
 
-  it('同一个 Key 不能重复添加；不同 Key 同提供方自动编号', async () => {
+  it('同一个 Key 可重复添加；同提供方自动编号', async () => {
     const { acc } = setup();
     await addKey(acc, 'deepseek', 'sk-d1');
     const { start, wait } = instances.get(acc)!;
     const dup = start({ method: 'apiKey', provider: 'deepseek', apiKey: 'sk-d1' });
-    expect((await wait(dup, 'failed')).error).toBe('这个账号已经添加过了');
+    expect((await wait(dup, 'done')).authClass).toBe('api');
     await addKey(acc, 'deepseek', 'sk-d2');
     const labels = acc.list().list.map((a) => a.label);
-    expect(labels).toEqual(['', 'DeepSeek 2']);
+    expect(labels).toEqual(['', 'DeepSeek 2', 'DeepSeek 3']);
     // 失败的临时目录被清掉
     await tick(50);
-    expect(fs.readdirSync(path.join(tmp, 'pi-accounts'))).toHaveLength(2);
+    expect(fs.readdirSync(path.join(tmp, 'pi-accounts'))).toHaveLength(3);
   });
 
   it('参数校验：登录方式 / 提供方 / 订阅支持 / Key 格式', async () => {
@@ -670,7 +671,7 @@ describe('PiAccounts', () => {
     expect(acc.list().list.map(a => a.id)).toEqual([id]);
   });
 
-  it('去重：同身份的重复账号隐藏并可一键清理', async () => {
+  it('去重：同密钥的历史 API 账号均可使用且不被清理', async () => {
     const { acc, store } = setup();
     await addKey(acc, 'anthropic', 'sk-1');
     await addKey(acc, 'openai', 'sk-2');
@@ -680,18 +681,18 @@ describe('PiAccounts', () => {
     fs.mkdirSync(dupDir, { recursive: true });
     fs.copyFileSync(path.join(first.dir, 'auth.json'), path.join(dupDir, 'auth.json'));
     const credential = fs.readFileSync(path.join(dupDir, 'auth.json'));
-    store.accountDb.write([{ op: 'add', family: 'pi', directoryPlace: 'host', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
-    expect(acc.list().list).toHaveLength(2);
-    expect(acc.list().duplicates).toBe(1);
-    expect(acc.accountFor('dupdup01')).toBeNull();
-    expect(acc.captureAccount('dupdup01')()).toBe(false);
+    store.accountDb.write([{ op: 'add', family: 'pi', place: 'host', directoryPlace: 'host', account: { ...first, id: 'dupdup01', dir: dupDir, createdAt: first.createdAt + 1 } }]);
+    expect(acc.list().list).toHaveLength(3);
+    expect(acc.list().duplicates ?? 0).toBe(0);
+    expect(acc.accountFor('dupdup01')?.id).toBe('dupdup01');
+    expect(acc.captureAccount('dupdup01')()).toBe(true);
     expect(acc.accountFor(first.id)?.id).toBe(first.id);
     store.accountDb.write([{ op: 'active', family: 'pi', id: null }]);
     expect(acc.activeId()).toBe(first.id);
     store.accountDb.write([{ op: 'active', family: 'pi', id: first.id }]);
-    expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
-    expect(store.state.piAccounts.list.map((a) => a.id)).not.toContain('dupdup01');
-    expectRemoved('dupdup01', dupDir, credential);
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 0 });
+    expect(store.state.piAccounts.list.map((a) => a.id)).toContain('dupdup01');
+    expect(fs.readFileSync(path.join(dupDir, 'auth.json')).equals(credential)).toBe(true);
     expect(store.accountDb.get({ family: 'pi', id: first.id })?.removedAt).toBeNull();
     expect(fs.readFileSync(path.join(first.dir, 'auth.json')).equals(credential)).toBe(true);
   });

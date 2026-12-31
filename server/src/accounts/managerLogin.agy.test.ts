@@ -162,7 +162,7 @@ it('agy 只在提交后设为默认，重登换入失败恢复文件', async () 
 it('agy 未指定虚拟机时阻断登录，不写账号', () => {
   const h = setup();
   const before = h.db.snapshot();
-  expect(() => h.start(undefined, { place: 'vm', via: 'direct' })).toThrow('请先指定虚拟机');
+  expect(() => h.start(undefined, { place: 'vm', via: 'direct' })).toThrow('请明确选择虚拟机和线路或直连');
   expect(h.db.snapshot()).toEqual(before);
 });
 
@@ -226,7 +226,7 @@ it('agy 取消后可再登录，新句柄仍拒绝并发启动', async () => {
   expect(h.changed).toHaveBeenCalledTimes(1);
 });
 
-for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚'])('agy 从 ' + place + ' 换位置：%s', async mode => {
+for (const place of ['host', 'vm'] as const) it('agy 从 ' + place + ' 换位置被拒绝', async () => {
   const h = setup();
   const to = place === 'host' ? 'vm' : 'host';
   const first = h.start(undefined, place === 'host' ? { place } : { place, vmId: 'legacy', via: 'direct' });
@@ -235,36 +235,7 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   const key = { family: 'agy', id } as const;
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
   expect(h.facade.previewRemove(id, 'agy').usage.boundSessions).toBe(1);
-  const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'agy');
-  if (result.status !== 'login-started') throw new Error('需要登录');
-  const { flowId } = result.flow;
-  await h.wait(flowId, 'waiting');
-  expect((await h.manager.inspectAccountDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
-  if (mode !== '空') h.db.write([{ op: 'add', place: to, vmId: to === 'vm' ? 'legacy' : undefined, directoryPlace: to, family: 'agy', account: { id: 'duplicate1', dir: h.dir + 'other',
-    label: 'other', createdAt: 1, identityHash: h.db.get(key)!.identityHash } }]);
-  const before = h.db.snapshot();
-  h.finish();
-  if (mode !== '空') {
-    await h.wait(flowId, 'duplicate');
-    const other = h.start();
-    await h.wait(other.flowId, 'waiting');
-    await h.facade.cancelLogin(other.flowId);
-    await new Promise(resolve => setImmediate(resolve));
-    if (mode === '回滚') {
-      const write = h.db.write.bind(h.db);
-      vi.spyOn(h.db, 'write').mockImplementationOnce(changes => write([...changes, { op: 'invalidate', key: { ...key, id: 'missing1' } }]));
-    }
-    await h.facade.resolveDuplicate(flowId, 'use-new').catch(() => {});
-  }
-  const next = await h.wait(flowId, mode === '回滚' ? 'failed' : 'done');
-  if (mode === '回滚') {
-    expect(h.db.snapshot()).toEqual(before);
-    expect(h.db.resolveMovedTo(key).id).toBe(id);
-  } else {
-    expect(h.db.get(key)?.movedTo).toBe(next);
-    expect(h.db.resolveMovedTo(key).id).toBe(next);
-    expect(h.facade.list('agy').filter(row => row.id !== 'default').map(row => row.id)).toEqual([next]);
-    expect(h.db.get({ ...key, id: next })?.maxRuns).toBe(3);
-    if (mode === '重复') expect(h.db.get({ ...key, id: 'duplicate1' })?.movedTo).toBe(next);
-  }
+  const original = h.db.snapshot();
+  await expect(h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'agy')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+  expect(h.db.snapshot()).toEqual(original);
 });

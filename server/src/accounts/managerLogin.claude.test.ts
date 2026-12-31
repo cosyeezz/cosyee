@@ -116,7 +116,7 @@ it.each(['缺失', '过期', '缺编号'])('Claude 登记身份%s时复核当前
   expect(list).not.toHaveBeenCalled();
 });
 
-it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])('Claude 跨位置替换本机默认账号：%s', async mode => {
+it.each(['缺失', '过期'])('Claude 登记%s时跨位置拒绝替换本机默认账号', async mode => {
   const h = setup();
   const key = { family: 'claude', id: 'default' } as const;
   const base = process.env.CLAUDE_CONFIG_DIR!;
@@ -125,35 +125,17 @@ it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])(
   if (mode === '过期') h.db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
   const { flowId } = h.start(undefined, { place: 'vm', vmId: 'legacy', via: 'direct' });
   await h.wait(flowId, 'waiting'); h.finish();
-  await h.wait(flowId, 'duplicate');
-  if (mode === '确认前登记变化') h.db.write([{ op: 'patch', key, patch: { identityHash: 'b'.repeat(64) } }]);
-  if (mode === '确认前凭据变化') subscription(base, 'two');
-  if (mode.startsWith('确认前')) {
-    await expect(h.facade.resolveDuplicate(flowId, 'use-new')).rejects.toThrow(/身份已变更/);
-    await h.wait(flowId, 'failed');
-    expect(h.db.get(key)?.hiddenIdentity).toBeUndefined();
-    expect(fs.existsSync(h.dir)).toBe(false);
-    return;
-  }
-  await h.facade.resolveDuplicate(flowId, 'use-new');
-  const id = await h.wait(flowId, 'done');
-  expect(h.db.get(key)?.hiddenIdentity).toBe(h.db.get({ ...key, id })!.identityHash);
-  expect(h.manager.isDefaultVisible()).toBe(false);
-  expect(h.facade.list('claude').some(row => row.id === 'default')).toBe(false);
+  await h.wait(flowId, 'failed');
+  expect(h.facade.getLogin(flowId)?.code).toBe('ACCOUNT_ALREADY_AUTHORIZED');
+  expect(h.db.get(key)?.hiddenIdentity).toBeUndefined();
+  expect(fs.existsSync(h.dir)).toBe(false);
+  expect(h.manager.isDefaultVisible()).toBe(true);
 });
 
-it.each(['取消', '关闭', '同名并发', '移除原账号'])('Claude 核验暂存目录期间%s回滚网络绑定、暂存和登记', async mode => {
+it.each(['取消', '关闭', '同名并发'])('Claude 核验暂存目录期间%s回滚网络绑定、暂存和登记', async mode => {
   const h = setup();
   const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
-  let origin: string | undefined;
-  if (mode === '移除原账号') {
-    const first = h.start();
-    await h.wait(first.flowId, 'waiting'); h.finish();
-    origin = await h.wait(first.flowId, 'done');
-  }
-  const move = origin && await h.facade.setRoute(origin, route, 'claude');
-  if (move && move.status !== 'login-started') throw new Error('需要登录');
-  const { flowId } = move ? move.flow : h.start(undefined, route);
+  const { flowId } = h.start(undefined, route);
   await h.wait(flowId, 'waiting');
   const original = fs.promises.realpath;
   let release!: (dir: string) => void;
@@ -167,7 +149,6 @@ it.each(['取消', '关闭', '同名并发', '移除原账号'])('Claude 核验�
     h.finish();
     await vi.waitFor(() => expect(entered).toHaveBeenCalled());
     expect(h.setNetworkBinding).toHaveBeenCalledOnce();
-    if (origin) h.db.write([{ op: 'remove', key: { family: 'claude', id: origin }, at: Date.now() }]);
     if (mode === '同名并发') {
       const dir = h.dir + 'other';
       subscription(dir, 'one');
@@ -307,7 +288,7 @@ it('Claude 取消后可再登录，执行中阻止并发句柄' , async () => {
   expect(h.onChanged).toHaveBeenCalledWith({ notify: 'refresh' });
 });
 
-for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚'])('Claude 从 ' + place + ' 换位置：%s', async mode => {
+for (const place of ['host', 'vm'] as const) it('Claude 从 ' + place + ' 换位置被拒绝', async () => {
   const h = setup();
   const to = place === 'host' ? 'vm' : 'host';
   const first = h.start(undefined, place === 'host' ? { place } : { place, vmId: 'legacy', via: 'direct' });
@@ -319,38 +300,7 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   expect(h.db.placeOf(key)).toBe(place);
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
   expect(h.facade.previewRemove(id, 'claude').usage.boundSessions).toBe(1);
-  const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'claude');
-  if (result.status !== 'login-started') throw new Error('需要登录');
-  const { flowId } = result.flow;
-  await h.wait(flowId, 'waiting');
-  expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
-  if (mode !== '空') {
-    subscription(h.dir + 'other', 'one');
-    h.db.write([{ op: 'add', place: to, vmId: to === 'vm' ? 'legacy' : undefined, directoryPlace: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
-      label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
-  }
-  const before = h.db.snapshot();
-  h.finish();
-  if (mode !== '空') {
-    await h.wait(flowId, 'duplicate');
-    const other = h.start();
-    await h.wait(other.flowId, 'waiting');
-    await h.facade.cancelLogin(other.flowId);
-    if (mode === '回滚') {
-      const write = h.db.write.bind(h.db);
-      vi.spyOn(h.db, 'write').mockImplementationOnce(changes => write([...changes, { op: 'invalidate', key: { ...key, id: 'missing1' } }]));
-    }
-    await h.facade.resolveDuplicate(flowId, 'use-new').catch(() => {});
-  }
-  const next = await h.wait(flowId, mode === '回滚' ? 'failed' : 'done');
-  if (mode === '回滚') {
-    expect(h.db.snapshot()).toEqual(before);
-    expect(h.db.resolveMovedTo(key).id).toBe(id);
-  } else {
-    expect(h.db.get(key)?.movedTo).toBe(next);
-    expect(h.db.resolveMovedTo(key).id).toBe(next);
-    expect(h.facade.list('claude').filter(row => row.id !== 'default').map(row => row.id)).toEqual([next]);
-    expect(h.db.get({ ...key, id: next })?.maxRuns).toBe(3);
-    if (mode === '重复') expect(h.db.get({ ...key, id: 'duplicate1' })?.movedTo).toBe(next);
-  }
+  const original = h.db.snapshot();
+  await expect(h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'claude')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+  expect(h.db.snapshot()).toEqual(original);
 });

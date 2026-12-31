@@ -7,7 +7,7 @@ import {
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
-import { kindOfRecord } from './record-kind.js';
+import { kindOfRecord, recordAuthClass } from './record-kind.js';
 import type { TopologyAccount } from '../egress/topology.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
@@ -39,6 +39,7 @@ export function groupOf(a: AccountRecord): DelegateAccountGroup {
 }
 const perPlace = ACCOUNT_FAMILIES.filter(family => accountSource(family).perPlace);
 function identity(a: AccountRecord) {
+  if (!a.api?.codebuddyAccountId && recordAuthClass(kindOfRecord(a), a) === 'api') return keyOf(a);
   const ref = credentialAlias(a);
   const place = accountSource(a.family).perPlace ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
   return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
@@ -123,7 +124,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
     disabled: a.disabled === true, shown: a.shown === true,
     maxRuns: maxRuns && maxRuns <= DELEGATE_MAX_RUNS_LIMIT ? maxRuns : undefined,
     displayGroup: validId(a.displayGroup) ? a.displayGroup : undefined,
-    provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth') ?? 'custom',
+    provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth'),
     source: choice(a.source, 'browser', 'importLocal'),
     api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
     observation: a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined,
