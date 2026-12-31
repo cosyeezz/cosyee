@@ -174,12 +174,6 @@
 
 .cz-mg-progress { display: flex; align-items: center; gap: var(--sp-3); color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .cz-mg-progress > .ui-progress { flex: 1; min-width: 0; }
-.cz-mg-dup { display: flex; flex-direction: column; gap: var(--sp-2); }
-.cz-mg-dup__hint {
-  margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-  color: var(--text); font-size: var(--fs-xs); font-weight: 500;
-}
 .cz-mg-done { display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); padding: var(--sp-4) 0; text-align: center; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-mg-done > svg { color: var(--ok); }
 .cz-mg-done > b { max-width: 100%; color: var(--text); font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }

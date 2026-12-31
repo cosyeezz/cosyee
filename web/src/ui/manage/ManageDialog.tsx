@@ -688,10 +688,6 @@ export function ManageDialog({
           onSubmitCode={async (id, code) => { await loginFlow.submitCode(id, code); }}
           onSubmitAnswer={async (id, pid, val, sensitive) => { await loginFlow.submitAnswer(id, pid, val, sensitive); }}
           onRetry={async (id) => { await loginFlow.retry(id); }}
-          onResolveDuplicate={async (id, decision) => {
-            await loginFlow.resolveDuplicate(id, decision);
-            await loadSnapshot();
-          }}
           onHide={() => {
             entryProfile.current = undefined;
             setDraft(null);

@@ -394,7 +394,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     if (path === loginPath || path.startsWith(loginPath + '/')) {
       if (url.search) throw new Error('无效登录查询');
       if (method === 'GET' && path === loginPath) {
-        return [...flows.values()].filter(f => f.status === 'waiting').map(({ waiting, ...view }) => ({ ...view, hasWaitingPrompt: !!waiting, hasDuplicate: false, mine: true }));
+        return [...flows.values()].filter(f => f.status === 'waiting').map(({ waiting, ...view }) => ({ ...view, hasWaitingPrompt: !!waiting, mine: true }));
       }
       if (path !== loginPath) {
         const [id, action, extra] = path.slice(loginPath.length + 1).split('/');
