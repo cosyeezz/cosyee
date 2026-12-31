@@ -3,6 +3,7 @@ paths:
   - server/src/accounts/guestEngines.ts
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
+  - server/src/accounts/guestPi.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -35,7 +36,7 @@ paths:
 - Kiro：SQLite 主库及 WAL/SHM 一致性、令牌刷新和代理链。
 - Agy：OAuth 与 ACP 状态配套、语言服务器和额度鉴权。
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
-- Pi：多提供方凭据、模型映射与能力快照联动。
+- Pi：API 和自定义接口通过 `put(pi-login.json)` 传单个提供方的补丁，登录探测在暂存区合并并删除补丁；OAuth 助手写入当前提供方。`auth.json`、可能含请求头的 `models.json` 及备份、能力快照只进客体。运行只挂 `sessions`，模型管理走 `vmProbe`，不在宿主准备配置。
 - CodeBuddy：深层认证文件、登出标记与关联主账号。
 - DSH：YAML 与账号描述文件配套、钱包绑定和来源复核。
 

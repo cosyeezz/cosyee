@@ -5,5 +5,5 @@
   "kiro": {"files":["data.sqlite3", "data.sqlite3-shm", "data.sqlite3-wal", "cosyee-api.json"], "put":["cosyee-api.json"]},
   "codebuddy": {"files":[".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info"], "clear":[".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info.logged-out", ".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info.logout-origin.json"], "put":[]},
   "dsh": {"files":[".credentials.yaml", "cosyee-account.json"], "put":[".credentials.yaml", "cosyee-account.json"]},
-  "pi": {"files":["auth.json", "models.json", "pi-capabilities.json"], "optional":["models.json", "pi-capabilities.json"], "put":["auth.json", "models.json", "pi-capabilities.json"]}
+  "pi": {"files":["auth.json", "models.json", "models.json.bak", "pi-capabilities.json", "pi-provider.json", "pi-login.json"], "optional":["models.json", "models.json.bak", "pi-capabilities.json"], "put":["auth.json", "models.json", "pi-capabilities.json", "pi-login.json"]}
 }

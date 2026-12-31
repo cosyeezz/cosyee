@@ -4,6 +4,7 @@ import type { AccountEngine } from '../vm/accountProtocol.js';
 import type { AccountApi, AccountRecord } from './database.js';
 import type { GuestAttempt } from './guestLogin.js';
 import type { AdapterLoginContext } from './types.js';
+import { piGuest } from './guestPi.js';
 import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
 
@@ -13,8 +14,8 @@ export type GuestAuthorization = {
 };
 export type GuestMethod =
   | { login: 'browser'; url(output: string): string | null | undefined }
-  | { login: 'interactive'; authorize(ctx: GuestAuthorization): Promise<void> }
-  | { login: 'put'; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
+  | { login: 'interactive'; args?: string[]; authorize(ctx: GuestAuthorization): Promise<void>; answer?(id: string, value: string): void }
+  | { login: 'put'; verify?: boolean; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
 export interface GuestEngine {
   engine: AccountEngine;
   home: string;
@@ -22,9 +23,9 @@ export interface GuestEngine {
   probe: string;
   site(source: NonNullable<AccountSite['guestAccount']>, api: boolean): AccountSite;
   hostIdentity(row: AccountRecord): string | null | undefined;
-  method(input: StartLoginInput): GuestMethod;
+  method(input: StartLoginInput, old?: AccountRecord): GuestMethod & { piProvider?: string };
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, pi: piGuest };
 
 export async function guestProbe(kind: AccountKind, operation: 'identity' | 'quota' | 'models' | 'test',
   spawn: (command: string, args: string[]) => Promise<DriverProcess>): Promise<Record<string, unknown>> {

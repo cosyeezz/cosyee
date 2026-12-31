@@ -117,8 +117,8 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   let observation = a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined;
-  if (a.family === 'claude' && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
-    observation ??= mergeObservation('claude', undefined, { at: 0, login: { status: 'invalid' } });
+  if ((a.family === 'claude' || a.family === 'pi') && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
+    observation ??= mergeObservation(a.family, undefined, { at: 0, login: { status: 'invalid' } });
     observation.login.status = 'invalid';
   }
   return {

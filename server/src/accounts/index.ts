@@ -108,7 +108,7 @@ const VM_KIRO_ONLY = '这个账号只能用于 Kiro';
 
 /** 在虚拟机里登录独立目录的账号，命令和登录页都走该账号的节点 */
 export interface VmLogin {
-  start(accountId: string, signal: AbortSignal): Promise<DriverProcess>;
+  start(accountId: string, signal: AbortSignal, args?: string[]): Promise<DriverProcess>;
   /** 登录后的账号展示信息（oauthAccount），取不到为 null */
   profile(accountId: string): Promise<Record<string, unknown> | null>;
   /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
