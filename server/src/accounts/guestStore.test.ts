@@ -174,6 +174,34 @@ it('删除替换未结算重登，迟到发布不能复活，删机只清本机�
   expect(db.pendingGuestVms()).toEqual(['vm-b']);
 });
 
+it('没有客体引用的旧 VM 行删除时也替换登录意图，离线后可续删', async () => {
+  const f = fixture();
+  db.write([{ op: 'add', family: 'claude', place: 'vm', vmId: vm,
+    account: { id: key.id, label: 'legacy', dir: join(tmpdir(), 'cosyee-legacy'), createdAt: 1 } }]);
+  const tx = await f.store.begin(key.id, 'claude');
+  f.options.offline = true;
+  await expect(tx.commit(data)).rejects.toThrow('未确认');
+  db.write([{ op: 'remove', key, at: 2 }]);
+  expect(db.guestIntents(vm)).toMatchObject([{ operation: 'purge' }]);
+  expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
+  f.options.offline = false;
+  await f.open().recover();
+  expect(f.state()).toBe('purged');
+  expect(db.guestIntents(vm)).toEqual([]);
+});
+
+it('同族的 Claude、Kiro 和 API 不互相占用授权身份', async () => {
+  const f = fixture();
+  await (await f.store.begin(key.id, 'claude')).commit(data);
+  const kiro = await f.store.begin('kiro001', 'kiro');
+  const api = await f.store.begin('api001', 'claude');
+  f.options.offline = true;
+  await expect(kiro.commit({ ...data, api: { kind: 'kiro', kiroMethod: 'github' } })).rejects.toThrow('未确认');
+  await expect(api.commit({ ...data, api: { kind: 'api' } })).rejects.toThrow('未确认');
+  expect(db.pendingIdentity('kiro', data.identityHash)).toContain(vm);
+  expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
+});
+
 it('reconciles a lost commit response by txId', async () => {
   const f = fixture();
   f.options.lostReceipt = true;

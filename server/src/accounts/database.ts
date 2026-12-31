@@ -1031,9 +1031,11 @@ export class AccountDatabase {
       check(current && current.engine === intent?.engine);
       const engine = current.engine as AccountEngine;
       if (metadata.identityHash && metadata.api?.kind !== 'api') {
-        for (const row of this.listFamily(familyOfKind(engine))) {
+        const matches = this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.removed IS NULL AND a.identity_hash=?',
+          familyOfKind(engine), metadata.identityHash).map(this.record);
+        for (const row of matches) {
           if (row.id === current.account_id || row.id === metadata.origin?.id || row.hiddenIdentity !== undefined) continue;
-          if (kindOfRecord(row) === engine && recordAuthClass(engine, row) !== 'api' && row.identityHash === metadata.identityHash)
+          if (kindOfRecord(row) === engine && row.api?.kind !== 'api' && recordAuthClass(engine, row) !== 'api')
             return Object.assign(new Error('这个账号已经添加过了'), { code: 'ACCOUNT_ALREADY_AUTHORIZED' });
         }
         const pending = this.pendingIdentity(engine, metadata.identityHash);
