@@ -1949,14 +1949,12 @@ async function assembleServer(
   agyAccounts = new AgyAccounts({
     store, activeStagingDirs,
     hostBlocked: hostBlocked('agy'),
-    // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
-    vmLogin: {
-      start: (id, signal) => dual.local.vmLogin.start('agy', id, signal),
-      page: vmLoginPage('agy'),
-    },
+    vmRunning: accountId => vmIO.vmRunning({ machine: 'local', type: 'agy', accountId }),
+    guestStatus: (id, signal) => guestProbe('agy', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'agy', accountId: id }, command, args, signal)),
     vmQuota: vmAgyQuota,
     runTest: (id, timeoutMs) => runAccountTest(accountTestDeps, {
-      type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
+      type: 'agy', id, timeoutMs, startVm: false, prompt: AGY_TEST_PROMPT,
       pickModel: list => ({
         model: pickAgyTestModel(list.map(m => ({ id: m.id, name: m.label })), list.find(m => m.isDefault)?.id ?? null),
       }),

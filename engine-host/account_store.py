@@ -383,7 +383,8 @@ class Account:
                 try:
                     stage.mkdir(mode=0o700)
                     sync(self.staging)
-                    if generation:
+                    # Agy must authorize from scratch: never pair a new token with stale ACP state.
+                    if generation and self.ref['engine'] != 'agy':
                         copy_auth(self.rule, self.live, stage, True)
                     if op == 'import':
                         require(isinstance(req['files'], list) and req['files'])

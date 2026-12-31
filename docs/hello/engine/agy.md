@@ -2,6 +2,7 @@
 paths:
   - server/src/engine/adapters/agy/
   - server/src/accounts/agy-env.ts
+  - server/src/accounts/guestAgy.ts
   - server/src/systemPrompt/assemble.ts
   - server/src/claude/manager.ts
   - server/src/server.ts
@@ -41,3 +42,13 @@ paths:
 ## 关键变更
 
 - 2026-12-17（未提交）：engine-v2 Agy 适配器落地自定义 Agent 显式工具白名单/策略迁移、宿主摘要压缩与自动压缩观测、日志回退检测、外部 MCP 整服裁剪和 5.10 节 elicitation 映射；方案见 [C.md](../../engine-v2/wiring/C.md)（`adapters/agy/{agents,driver,protocol,compact,hooks,usage}.ts`、`common/resources.ts`）。
+
+## 虚拟机账号
+
+登录信息只存在虚拟机里，仓库约定见[虚拟机账号仓库](../accounts/guest-credentials.md)。
+
+- `guestAgy.ts`：客体 home 固定为 `/home/self/.gemini/antigravity`；`conversations`、`brain`、`annotations` 三个会话子目录留在宿主并挂载进去。根目录的 `conversation_summaries.db` 不挂载，换账号时缺它不影响恢复会话。
+- 只支持浏览器 OAuth。身份探测只回传登录状态和邮箱摘要，宿主不读令牌。
+- 额度、测试和模型不会自动开机；停机时提示「虚拟机未运行」，保留原有额度。
+- `AgyAccounts` 只负责本机登录，虚拟机登录统一走 `guestLogin.ts`。重置探测仅限本机账号。
+- 测试：登录在 `managerLogin.agy.test.ts`，不触碰本机在 `agyVm.test.ts`，迁入新账号在 `adapters/agy/host.test.ts`。
