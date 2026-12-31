@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { GuestCommitPending } from './guestStore.js';
 import { guestEngines } from './guestEngines.js';
 import { guestLogin, type GuestAttempt, type GuestLoginServices, type FlowHandle as AdapterLoginHandle, type FlowOutcome } from './guestLogin.js';
 import { verifyDirectoryPlace, type DirectoryPlace } from './isolated.js';
@@ -200,7 +201,7 @@ export async function withNetworkBindingRollback<T>(
   try {
     return await work();
   } catch (workErr) {
-    await rollback();
+    if (!(workErr instanceof GuestCommitPending)) await rollback();
     throw workErr;
   }
 }

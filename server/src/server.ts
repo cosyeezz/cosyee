@@ -1804,7 +1804,15 @@ async function assembleServer(
   };
   // 管理器首次 init 在装配之前；后续重扫必须保护门面尚未提交的目录。
   let management: ReturnType<typeof assembleAccountManagement> | undefined;
-  const guestAccounts = owned && guestStores(accountDb, id => owned.fleet ? owned.fleet.forVm(id) : owned);
+  const guestAccounts = owned && guestStores(accountDb, id => owned.fleet ? owned.fleet.forVm(id) : owned,
+    async ({ vmId, engine, accountId }) => {
+      if (!topology) throw new Error('网络配置不可用');
+      const network = topology.forVm(vmId);
+      const ref = { machine: 'local', type: ACCOUNT_KIND_ENGINE[engine], accountId };
+      const expected = await network.readNetworkBinding(ref);
+      if (expected.status === 'unreadable') throw new Error('网络配置不可读');
+      if (expected.status === 'bound') await network.clearNetworkBinding(ref, { expected });
+    });
   function guestVmLogin(kind: keyof typeof ACCOUNT_KIND_ENGINE): VmLogin {
     const type = ACCOUNT_KIND_ENGINE[kind];
     return {
@@ -2729,6 +2737,7 @@ async function assembleServer(
       .filter(row => row.place === 'vm' && row.vmId === vmId)
       .map(row => ({ label: row.label, ref: { machine: 'local', type: ACCOUNT_KIND_ENGINE[kindOfRecord(row)], accountId: row.id } }));
     owned.fleet.preflightRemove = (ref, vmId) => { preflightForceDeleteAccount(ref, { db: accountDb, vmId }); };
+    owned.fleet.forgetGuestVm = id => accountDb.forgetGuestVm(id);
     owned.fleet.removeAccount = (ref, vmId) => forceDeleteAccount(ref, {
       db: accountDb, vmId, purgeAccount: request => accountSnapshots.purge(request),
     });

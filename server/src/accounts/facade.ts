@@ -612,6 +612,8 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (row.guest || (kind === 'claude' || kind === 'kiro') && row.place === 'vm' ? row.identityHash !== outcome.identityHash : !outcome.sameIdentity(row.id)) continue;
       return { family: row.family, accountId: row.id, label: row.label, route: resolveRouteForRow(row, kind).route };
     }
+    const pending = kind !== 'api' && deps.db.pendingIdentity(kind, outcome.identityHash);
+    if (pending) throw fault('CONFLICT', pending);
     return null;
   }
 

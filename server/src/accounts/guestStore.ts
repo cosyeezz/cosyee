@@ -10,6 +10,8 @@ import { accountClient } from '../vm/accountClient.js';
 import { accountAuth, type AccountEngine, type AccountTx } from '../vm/accountProtocol.js';
 import type { AccountDatabase, GuestIntent, GuestLoginMetadata } from './database.js';
 
+export class GuestCommitPending extends Error {}
+type ClearBinding = (intent: GuestIntent) => Promise<void>;
 export type GuestRequest = ReturnType<typeof accountClient>;
 const offline = { start: false };
 function failure(error: string) {
@@ -65,7 +67,7 @@ async function retryCleanup(db: AccountDatabase) {
 /** One coordinator per VM. The caller owns the login lease and must close the sandbox before commit. */
 export class GuestStore {
   private readonly active = new Set<string>();
-  constructor(private db: AccountDatabase, private vmId: string, private request: GuestRequest) {}
+  constructor(private db: AccountDatabase, private vmId: string, private request: GuestRequest, private clearBinding?: ClearBinding) {}
 
   async begin(accountId: string, engine: AccountEngine) {
     const old = this.db.get({ family: familyOfKind(engine), id: accountId });
@@ -96,13 +98,18 @@ export class GuestStore {
         if (!this.active.has(tx.txId)) throw failure('rejected');
         // Never publish before a guest receipt. Metadata remains durable across a lost reply or failed SQL write.
         this.db.prepareGuest(tx.txId, data);
-        const result = await this.request({ ...tx, op: 'commit' }, offline);
-        this.active.delete(tx.txId);
-        if (!result.ok) {
-          if (await this.settle(intent)) return;
-          throw failure(result.error);
-        }
-        await this.publish(intent, result.result.generation);
+        try {
+          const result = await this.request({ ...tx, op: 'commit' }, offline);
+          if (!result.ok) {
+            if (await this.settle(intent)) return;
+            throw failure(result.error);
+          }
+          await this.publish(intent, result.result.generation);
+        } catch (error) {
+          if (this.db.guestIntents(this.vmId).some(i => i.txId === tx.txId))
+            throw new GuestCommitPending(`虚拟机 ${this.vmId} 的登录结果未确认，启动该虚拟机后会自动核对`);
+          throw error;
+        } finally { this.active.delete(tx.txId); }
       },
     };
   }
@@ -127,10 +134,13 @@ export class GuestStore {
       await this.publish(intent, generation);
       return true;
     }
-    if (state === 'ready' || state === 'verified') {
+    if (state === 'ready') {
       const rolled = await this.request({ ...tx, op: 'rollback' }, offline);
       if (!rolled.ok) return false;
     }
+    // 同步失败由登录流程补偿；恢复时只解除未发布新账号的绑定，不清掉重登账号原线路。
+    if (intent.metadata && !this.db.get({ family: familyOfKind(intent.engine), id: intent.accountId }))
+      await this.clearBinding?.(intent);
     this.db.forgetGuest(tx.txId);
     return false;
   }
@@ -149,13 +159,13 @@ export class GuestStore {
   }
 }
 
-export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: VmHost; vmLifecycle: VmLifecycle }) {
+export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: VmHost; vmLifecycle: VmLifecycle }, clearBinding?: ClearBinding) {
   const stores = new Map<string, { store: GuestStore; off: () => void }>();
   function store(id: string) {
     const cached = stores.get(id);
     if (cached) return cached.store;
     const { vm, vmLifecycle } = resolve(id);
-    const store = new GuestStore(db, id, accountClient(vm, vmLifecycle));
+    const store = new GuestStore(db, id, accountClient(vm, vmLifecycle), clearBinding);
     const off = vmLifecycle.onStatus(status => {
       if (status.state === 'running') void store.recover().catch(() => {});
     });
@@ -170,7 +180,7 @@ export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: 
   const unsubscribe = db.subscribe(event => {
     for (const key of event.keys) {
       const row = db.get(key);
-      if (row?.guest && row.removedAt !== null) resume(row.guest.vmId);
+      if (row?.vmId && row.removedAt !== null) resume(row.vmId);
     }
   });
   return { store, dispose() { unsubscribe(); for (const entry of stores.values()) entry.off(); stores.clear(); } };
