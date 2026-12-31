@@ -270,6 +270,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       return { route: deps.routeResolver.routeOf(accountRefOf(kind, row.id)), problem: null };
     } catch (err) {
       const message = err instanceof EngineFault ? err.message : '无法解析运行位置';
+      // 路由解析拒绝不可用线路；管理视图仍须保留固定的 VM，供用户同机重登。
+      if (row.place === 'vm' && row.vmId && /^线路已(?:删除|过期)/.test(message))
+        return { route: { place: 'vm', vmId: row.vmId, via: 'unset' }, problem: message };
       return { route: null, problem: message };
     }
   }
@@ -591,7 +594,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const adapter = adapterOfKind(kind);
     for (const row of deps.db.snapshot().accounts) {
       if (!isVisibleActiveRow(row) || !adapter.ownsRecord(row) || exclude.includes(row.id)) continue;
-      if (recordAuthClass(kind, row) === 'api') continue;
+      if (row.api?.kind === 'api' || recordAuthClass(kind, row) === 'api') continue;
       if (row.guest || (kind === 'claude' || kind === 'kiro') && row.place === 'vm' ? row.identityHash !== outcome.identityHash : !outcome.sameIdentity(row.id)) continue;
       return { family: row.family, accountId: row.id, label: row.label, route: resolveRouteForRow(row, kind).route };
     }

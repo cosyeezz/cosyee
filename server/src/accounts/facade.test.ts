@@ -2951,6 +2951,38 @@ describe('返工 5：独立复核必修项与补测', () => {
     return { ...driver, root, db, deps, vmLifecycle, route, facade, start, terminal, released, bind, clear, events, bindings };
   }
 
+  it('登录发布中断不回滚已写入的线路，恢复发布后沿用', async () => {
+    const r = guestRig();
+    const flow = r.start();
+    const { accountId, finish } = await waitFor(() => r.logins[0]);
+    r.hooks.commit = () => { vi.spyOn(r.db, 'write').mockImplementationOnce(() => { throw Error('power loss'); }); };
+    finish();
+    expect((await r.terminal(flow)).error).toContain('未确认');
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(r.route);
+    expect(r.clear).not.toHaveBeenCalled();
+    await r.store.recover();
+    expect(r.db.get({ family: 'claude', id: accountId })?.guest?.generation).toBe(1);
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(r.route);
+    r.released();
+  });
+
+  it.each(['线路已删除', '线路已过期'])('%s 时管理视图仍带 VM，允许同机另选线路', async problem => {
+    const r = guestRig();
+    const flow = r.start();
+    const { accountId, finish } = await waitFor(() => r.logins[0]);
+    finish();
+    expect((await r.terminal(flow)).status).toBe('done');
+    vi.spyOn(r.deps.routeResolver, 'routeOf').mockImplementation(() => { throw fault('EGRESS_BLOCKED', problem); });
+    expect(r.facade.get(accountId, 'claude')).toMatchObject({ routeProblem: problem,
+      route: { place: 'vm', vmId: 'legacy', via: 'unset' } });
+    const route = { ...r.route, nodeId: 'two' };
+    const next = r.facade.startLogin({ kind: 'claude', accountId, route });
+    (await waitFor(() => r.logins[1])).finish();
+    expect((await r.terminal(next.flowId)).status).toBe('done');
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(route);
+    r.released();
+  });
+
   it.each(['host', 'vm', 'unknown-vm'])('客体首次选机：%s 旧目录不导入，发布才迁移和清凭据', async source => {
     const r = guestRig('b');
     const key = { family: 'claude', id: 'oldroute' } as const;

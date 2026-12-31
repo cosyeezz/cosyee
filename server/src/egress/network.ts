@@ -267,7 +267,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       let exit: TopologyExit;
       try { exit = await gateway.verify(); } catch (error) {
         s.misses = (s.misses ?? 0) + 1;
-        const alive = this.spaces.get(id) === s && gateway === s.gateway && !s.exited && !this.paused.has(id) && !this.closed;
+        const alive = this.spaces.get(id) === s && gateway === s.gateway && !s.exited && !this.paused.has(id) && !this.closed && this.proxy(id);
         if (!running || !alive || s.misses >= VERIFY_MISSES) throw error;
         return { netns: s.netns! };
       }
@@ -469,6 +469,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
    * - `idle`：主动停止，回到待用；下次 ensure 必须新建 netns/网关并重新核验。
    */
   reset(mode: 'fault' | 'idle' = 'fault') {
+    clearTimeout(this.expiry);
     this.generation++;
     for (const lease of this.browsers.values()) {
       lease.gateway = undefined;
