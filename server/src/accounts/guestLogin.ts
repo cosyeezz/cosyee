@@ -18,19 +18,20 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
   const family = familyOfKind(input.kind), old = db.get({ family, id });
   const declaration = guestEngines[input.kind]!;
   const method = declaration.method(input, old ?? undefined);
-  if (old?.guest && !!old.api !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
+  if (old?.guest && (old.api?.kind === 'api') !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
   function outcome(identityHash: string | null, api?: AccountApi): GuestOutcome {
     return {
       label: old?.label, identityHash: api ? null : identityHash, canCompareIdentity: !api && !!identityHash,
       sameIdentity: candidate => {
         const row = db.get({ family, id: candidate });
-        if (!row || !identityHash || row.api) return false;
+        if (api || !row || !identityHash || row.api && row.api.kind !== 'kiro') return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
       publish: async (label, origin) => {
         if (input.kind === 'codebuddy' && old && db.hasCodeBuddyReference(id) && old.identityHash !== identityHash)
           throw new Error('该账号已被主账号引用，请使用原身份重新登录');
-        return tx.commit({ label, identityHash: identityHash ?? undefined, api, origin, piProvider: method.piProvider });
+        return tx.commit({ label, identityHash: identityHash ?? undefined, origin, piProvider: method.piProvider,
+          api: method.login === 'interactive' && method.metadata ? method.metadata : api });
       },
     };
   }

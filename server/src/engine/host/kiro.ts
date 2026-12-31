@@ -2,7 +2,7 @@
 // 账号列表、登录态与 loginId 复用旧 KirocliAccountSource（不另建「Kiro 当前账号」状态）。
 import { backendForGroup, type AccountRef, type EngineAccountInfo } from '@cosyee/shared';
 import { hasKiroCredential, isVmKiro, readApiConfig } from '../../accounts/api-config.js';
-import type { KirocliAccountSource } from '../../accounts/kirocli-env.js';
+import type { KiroCandidate, KirocliAccountSource } from '../../accounts/kirocli-env.js';
 import { resolveKiroCliInfo } from '../../delegate/kirocli.js';
 import type { KiroAccessToken } from '../../kiro/accessToken.js';
 import type { GuestInstall, KiroEndpoint, KiroEndpoints } from '../contract.js';
@@ -22,7 +22,7 @@ export type KiroAccountSource = Pick<KirocliAccountSource, 'check' | 'accountFor
 
 export interface KiroHostOptions {
   /** 账号列表（旧账号服务 listKiroAccounts）；用于列表投影与校验凭据归属。 */
-  listKiroAccounts(): Array<{ id: string; dir: string; label: string }>;
+  listKiroAccounts(): KiroCandidate[];
   accountSource: KiroAccountSource;
   pool: Pick<KiroEndpoints, 'resolve'>;
   tokens: KiroTokenReader;
@@ -52,8 +52,9 @@ const SAFE_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export function createKiroHost(o: KiroHostOptions): KiroHost {
   function credentialIdOf(accountId: string): number | null {
     if (o.credentialIdOf) return o.credentialIdOf(accountId);
-    const dir = o.listKiroAccounts().find(a => a.id === accountId)?.dir;
-    const api = readApiConfig(dir);
+    const row = o.listKiroAccounts().find(a => a.id === accountId);
+    if (!row || row.guest) return null;
+    const api = readApiConfig(row.dir);
     if (!api?.kiro || !hasKiroCredential(api.kiro)) return null;
     return api.kiro.credentialId;
   }
@@ -76,7 +77,9 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
       }
       if (check.reason === 'Kiro 账号不存在') throw fault('ACCOUNT_NOT_FOUND', 'Kiro 账号不存在');
       if (check.usable === false) throw fault('ACCOUNT_UNAVAILABLE', check.reason || 'Kiro 账号不可用');
-      if (!o.accountSource.accountFor(id)) throw fault('ACCOUNT_UNAVAILABLE', check.reason || 'Kiro 账号不可用');
+      const source = o.accountSource.accountFor(id);
+      if (source?.guest) throw fault('UNSUPPORTED', '虚拟机 Kiro 账号不使用本机代理');
+      if (!source) throw fault('ACCOUNT_UNAVAILABLE', check.reason || 'Kiro 账号不可用');
 
       let ep: KiroEndpoint;
       try {
@@ -126,8 +129,8 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
         ? o.accountSource.displayHome(a) : o.accountSource.accountFor(a.id)?.dir;
       if (!home) continue;
       const check = o.accountSource.check(a.id);
-      const kiro = readApiConfig(a.dir)?.kiro;
-      const state: EngineAccountInfo['state'] = check.usable === true ? 'ready'
+      const kiro = a.guest ? undefined : readApiConfig(a.dir)?.kiro;
+      const state: EngineAccountInfo['state'] = a.disabled ? 'disabled' : check.usable === true ? 'ready'
         : check.usable === null ? 'unknown'
           : check.reason === '凭据已被 kiro.rs 停用' ? 'disabled' : 'auth-required';
       out.push({
@@ -140,6 +143,7 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
         icon: 'kiro',
         loginId: 'kiro:' + a.id,
         kiroId: a.id,
+        ...(a.guest && { guest: a.guest, vm: true as const }),
         ...(kiro && isVmKiro(kiro) && { vm: true as const }),
       });
     }
@@ -178,7 +182,7 @@ export function resolveLocalKiroEndpoint(ref: AccountRef, deps: LocalKiroPoolDep
   if (ref.machine !== 'local' || ref.type !== backendForGroup('kirocli') || deps.namespaceOf?.(ref) != null)
     throw new Error('没有对应位置的 Kiro 实例');
   const target = deps.kiroTarget(ref.accountId);
-  const api = target && deps.resolveApi(ref.accountId, target.dir);
+  const api = target && !('guest' in target) ? deps.resolveApi(ref.accountId, target.dir) : null;
   if (!api?.kiro || !hasKiroCredential(api.kiro)) throw new Error('Kiro 账号配置不可用');
   return { namespaceId: null, group: ref.accountId, credentialId: api.kiro.credentialId, baseUrl: api.baseUrl };
 }

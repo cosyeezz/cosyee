@@ -11,7 +11,10 @@ import { createRouteResolver } from '../accounts/route.js';
 import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { loginDeps, occupyIdentity } from '../accounts/managerLoginTestHelper.js';
 import { createKiroAdapter } from '../accounts/adapters/kiro.js';
-import { API_FILE, KIRO_DB_FILE } from '../accounts/api-config.js';
+import { API_FILE } from '../accounts/api-config.js';
+import { GuestStore, type GuestRequest } from '../accounts/guestStore.js';
+import { guestSessionRoot } from '../accounts/guestSessions.js';
+import { hashEmail } from '../accounts/fs.js';
 import { cleanupStagingDirs, hasStagingMarker } from '../accounts/loginStaging.js';
 import type { AccountAdapter, AdapterLoginContext } from '../accounts/types.js';
 import { Accounts } from '../accounts/index.js';
@@ -57,7 +60,7 @@ function setup(timeout = 5000) {
       const end = (code = 0) => { finish = undefined as never; running--; resolve({ code, signal: null }); };
       setImmediate(() => {
         if (args[0] === 'login') {
-          fs.writeFileSync(path.join(ctx.dir, KIRO_DB_FILE), `fake${++seq}`);
+          staged = Buffer.from(`fake${++seq}`);
           finish = end;
           stdout.write('Open this URL: https://synthetic.invalid/\nCode: TEST-TEST\n');
           return;
@@ -66,7 +69,7 @@ function setup(timeout = 5000) {
         end();
       });
     });
-    return { child: { stdout }, exited, stop: async () => finish(1) } as never;
+    return { child: { stdout }, exited, stop: async () => { finish?.(1); await exited; } } as never;
   });
   const service = new KiroService({ accounts, login: { fetch: request as never, callbackPorts: [0], pollDelayMs: () => 1,
     loadSqlite: async () => ({ DatabaseSync: class {
@@ -116,7 +119,22 @@ function setup(timeout = 5000) {
   const adapter = createKiroAdapter({ ...mapped, isDirProtected: () => false,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   for (const place of ['host', 'vm'] as const) expect(adapter.rootDir(place)).toBe(rootDir(place));
-  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,
+  let staged = Buffer.alloc(0), live = Buffer.alloc(0), generation = 0;
+  const guest = new GuestStore(db, 'legacy', (async req => {
+    if (req.op === 'commit') { live = staged; generation++; }
+    return { ok: true, result: { generation, txId: 'txId' in req ? req.txId : '', state: 'committed' } };
+  }) as GuestRequest);
+  db.subscribe(event => {
+    for (const key of event.keys) {
+      const current = db.get(key);
+      if (current?.guest && current.guest.generation > changed.mock.calls.length) changed(key.id);
+    }
+  });
+  const facade = createAccountFacade({ db, guest: { store: () => guest, login: () => ({
+    start: (id, signal, args) => cli(id, signal, args!),
+    profile: async () => ({ identityHash: identity && hashEmail(identity + '@example.invalid') }),
+    page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; },
+  }) }, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { kiro: adapter } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
@@ -136,7 +154,7 @@ function setup(timeout = 5000) {
     return facade.getLogin(flowId)!.accountId!;
   };
   const resources = () => [groups.length, keys.length, creds.length];
-  return { accounts, store, adapter, start, wait, ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
+  return { accounts, store, adapter, start, wait, live: () => live,  ready: () => !!finish, row, db, facade, service, changed, cli, request, calls, creds, resources, rootDir, get ctx() { return ctx; },
     async finish(code = 0, who = 'one') { identity = who; await vi.waitFor(() => expect(finish).toBeTypeOf('function'), { interval: 5 });
       finish(code); finish = undefined as never; } };
 }
@@ -151,7 +169,8 @@ it('Kiro 适配器根目录与管理器实际分配、登记目录一致，不�
     await h.wait(flowId, 'waiting');
     await h.finish();
     const id = await h.wait(flowId, 'done');
-    expect(path.dirname(h.row(id)!.dir!)).toBe(h.adapter.rootDir('vm'));
+    expect(h.row(id)!.dir).toBeNull();
+    expect(path.dirname(guestSessionRoot(h.row(id)!.guest!))).toBe(h.adapter.rootDir('vm'));
   } finally { host.dispose(); }
 });
 
@@ -257,14 +276,20 @@ it('Kiro 密钥重登允许变更身份', async () => {
   expect(h.row(id)?.api?.kiroMethod).toBe('apiKey');
 });
 
-it.each(['host', 'vm'] as const)('Kiro %s 设备授权读不到邮箱时可更换凭据', async place => {
+it.each(['host', 'vm'] as const)('Kiro %s 设备授权读不到邮箱时本机允许换凭据、虚拟机拒绝发布', async place => {
   const h = setup();
   const first = h.start(place); await h.wait(first.flowId, 'waiting'); await h.finish();
   const id = await h.wait(first.flowId, 'done');
   expect(h.row(id)?.identityHash).toBeTruthy();
   const retry = h.start(place, id); await h.wait(retry.flowId, 'waiting'); await h.finish(0, '');
-  expect(await h.wait(retry.flowId, 'done')).toBe(id);
-  expect(h.row(id)?.identityHash).toBeFalsy();
+  if (place === 'vm') {
+    await h.wait(retry.flowId, 'failed');
+    expect(h.row(id)?.identityHash).toBe(hashEmail('one@example.invalid'));
+    expect(h.row(id)?.guest?.generation).toBe(1);
+  } else {
+    expect(await h.wait(retry.flowId, 'done')).toBe(id);
+    expect(h.row(id)?.identityHash).toBeFalsy();
+  }
 });
 
 it('Kiro 本机拒绝重复登录后回收新建的服务凭据', async () => {
@@ -293,7 +318,7 @@ it('Kiro 门面登录期间拒绝第二个登录', async () => {
   expect(h.service.reloginProblem('missing1')).toMatch(/不可用/);
   const first = h.start('vm', id);
   await h.wait(first.flowId, 'waiting');
-  await expect(h.service.beginAccountLogin({ ...h.ctx, signal: new AbortController().signal })).rejects.toMatchObject({ code: 'CONFLICT', error: { retryable: true } });
+  expect(() => h.start('vm', id)).toThrow(/正在登录/);
   await h.facade.cancelLogin(first.flowId);
   await vi.waitFor(() => expect(h.service.isLoggingIn(id)).toBe(false));
 });
@@ -308,24 +333,34 @@ for (const place of ['host', 'vm'] as const) {
     expect(h.row(id)?.label).toBe('note');
     expect(h.row(id)?.api?.kiroMethod).toBe('idc');
     const beforeInspect = h.db.revision;
-    expect((await h.service.inspectAccountDir(h.ctx.dir, place)).identityHash).toBe(h.row(id)?.identityHash);
+    if (place === 'vm') {
+      expect(h.row(id)).toMatchObject({ dir: null, guest: { engine: 'kiro', generation: 1 }, identityHash: hashEmail('one@example.invalid') });
+      expect(h.facade.activeStagingDirs().size).toBe(0);
+    } else {
+      expect((await h.service.inspectAccountDir(h.ctx.dir, place)).identityHash).toBe(h.row(id)?.identityHash);
+      expect(hasStagingMarker(h.ctx.dir)).toBe(false);
+    }
     expect(h.db.revision).toBe(beforeInspect);
-    expect(hasStagingMarker(h.ctx.dir)).toBe(false);
     const fields = place === 'vm' ? h.cli.mock.calls.flatMap(call => call[2]).join(' ') : JSON.stringify(h.request.mock.calls);
     expect(fields.includes('us-west-2') && fields.includes('example.awsapps.com')).toBe(true);
-    const read = () => [API_FILE, ...(place === 'vm' ? [KIRO_DB_FILE] : [])].map(name => fs.readFileSync(path.join(h.ctx.dir, name)));
+    const read = () => place === 'vm' ? [h.live()] : [fs.readFileSync(path.join(h.ctx.dir, API_FILE))];
     const original = read();
     for (const mode of ['失败', '取消', '占用', '异号', '写库', '成功']) {
-      const release = mode === '占用' ? occupyIdentity(h.db, { family: 'claude', id }) : undefined;
-      if (release) {
+      const release = mode !== '占用' ? undefined : place === 'host' ? occupyIdentity(h.db, { family: 'claude', id }) : (() => {
+        const key = { family: 'claude', id: 'occupied1' } as const;
+        h.db.write([{ op: 'add', family: key.family, place: 'vm', vmId: 'legacy', directoryPlace: 'vm', api: h.row(id)!.api,
+          account: { id: key.id, dir: path.join(h.rootDir('vm'), key.id), label: 'other', createdAt: 1, identityHash: h.row(id)!.identityHash } }]);
+        return () => h.db.write([{ op: 'remove', at: 2, key }]);
+      })();
+      if (release && place === 'host') {
         const dir = h.row('occupied1')!.dir!;
         fs.mkdirSync(dir, { recursive: true });
         fs.copyFileSync(path.join(h.row(id)!.dir!, API_FILE), path.join(dir, API_FILE));
       }
-      if (mode === '异号') h.db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { identityHash: null } }]);
+      if (mode === '异号' && place === 'host') h.db.write([{ op: 'patch', key: { family: 'claude', id }, patch: { identityHash: null } }]);
       const { flowId } = h.start(place, id);
       await h.wait(flowId, 'waiting');
-      if (mode === '写库') vi.spyOn(h.db, 'write').mockImplementationOnce(() => { throw new Error('拒绝'); });
+      if (mode === '写库') vi.spyOn(h.db, place === 'vm' ? 'prepareGuest' : 'write').mockImplementationOnce(() => { throw new Error('拒绝'); });
       if (mode === '取消') {
         await vi.waitFor(() => expect(h.ready()).toBe(true), { interval: 5 });
         await h.facade.cancelLogin(flowId);

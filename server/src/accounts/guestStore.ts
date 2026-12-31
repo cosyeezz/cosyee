@@ -18,7 +18,7 @@ function failure(error: string) {
 function transaction({ engine, accountId, txId }: GuestIntent): AccountTx { return { engine, accountId, txId }; }
 
 const hostRoots: Partial<Record<AccountEngine, () => string>> = {
-  claude: accountsRoot, codex: codexAccountsRoot, agy: agyAccountsRoot,
+  claude: accountsRoot, kiro: accountsRoot, codex: codexAccountsRoot, agy: agyAccountsRoot,
   codebuddy: codebuddyAccountsRoot, dsh: dshAccountsRoot, pi: piAccountsRoot,
 };
 

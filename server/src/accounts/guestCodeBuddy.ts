@@ -19,7 +19,9 @@ try {
     const identityHash = crypto.createHash('sha256').update('codebuddy:'+uid).digest('hex');
     const safe = s => typeof s === 'string' && /^[\p{L}\p{N} ._-]{1,40}$/u.test(s) &&
       ![auth.accessToken, auth.refreshToken].some(t => t && s.includes(t)) ? s : undefined;
-    process.stdout.write(JSON.stringify({loggedIn, ...(loggedIn && {identityHash,nickname:safe(account.nickname),type:safe(account.type)})}));
+    const type = safe(account.type);
+    process.stdout.write(JSON.stringify({loggedIn, ...(loggedIn && {identityHash,nickname:safe(account.nickname),
+      type:type && /^[\w.-]{1,30}$/.test(type) ? type : undefined})}));
   }
 } catch { process.exitCode=1; }`;
 

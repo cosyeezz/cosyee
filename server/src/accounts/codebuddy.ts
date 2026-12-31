@@ -50,7 +50,7 @@ import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
 import { EngineFault, fault, vmStopped } from '../engine/contract.js';
-import { isolatedAccountsRoot, isIsolatedDir } from './isolated.js';
+import { isolatedAccountsRoot, isIsolatedDir, outsideHost } from './isolated.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
 import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
@@ -526,7 +526,8 @@ export class CodeBuddyAccounts {
     const initial = current();
     const dir = initial?.dir;
     if (initial?.guest) { await this.refreshGuest(initial, signal); return; }
-    if (!initial || !dir || initial.place !== 'host') return;
+    // 未选位置的旧本机目录仍可补观测；隔离区和已标记为 VM 的行绝不读宿主凭据。
+    if (!initial || !dir || initial.place === 'vm' || initial.directoryPlace === 'vm' || outsideHost(dir)) return;
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return;
     try {
@@ -560,7 +561,7 @@ export class CodeBuddyAccounts {
       if ((latestHome && !latestHome.isDirectory()) || home?.ino !== latestHome?.ino) return;
       const revision = this.db.revision;
       const row = current();
-      if (row?.dir !== dir) return;
+      if (row?.dir !== dir || row.place !== initial.place || row.directoryPlace !== initial.directoryPlace) return;
       if (initialKey !== this.credKey(dir) || row.identityHash !== initial.identityHash
           || !!marker !== !!fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false })) return;
       if (status === 'loggedIn') {

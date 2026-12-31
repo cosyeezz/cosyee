@@ -31,7 +31,7 @@ export interface KiroAdapterDeps {
   setActive: (accountId: string | null) => Promise<void> | void;
   setLabel: (accountId: string, label: string) => Promise<void> | void;
   test: (accountId: string, opts?: { signal?: AbortSignal }) => Promise<AccountTestResult>;
-  models: (accountId: string, opts?: { fresh?: boolean }) => Promise<CliModel[]>;
+  models: (accountId: string, opts?: { fresh?: boolean; signal?: AbortSignal }) => Promise<CliModel[]>;
   updateModelMap: (id: string, payload: AccountActionPayloadMap['model-map']) => Promise<void>;
   serviceStatus: (accountId: string) => Promise<unknown> | unknown;
   serviceStart: (accountId: string) => Promise<unknown> | unknown;

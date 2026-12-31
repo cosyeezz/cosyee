@@ -1,12 +1,16 @@
 ---
 paths:
   - server/src/accounts/guestEngines.ts
+  - server/src/accounts/record-kind.ts
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
   - server/src/accounts/guestCodeBuddy.ts
   - server/src/accounts/guestAgy.ts
   - server/src/accounts/guestPi.ts
   - server/src/accounts/guestDsh.ts
+  - server/src/accounts/guestKiro.ts
+  - server/src/kiro/vmLogin.ts
+  - server/src/accounts/kirocli-env.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -21,11 +25,18 @@ paths:
 ---
 # 虚拟机账号仓库：引擎接入接口
 
+## Kiro CLI
+
+`kind=kiro` 属于 Claude 家族，但仓库引擎为 `kiro`、运行名为 `kirocli`，不能给 Claude 用。仅 Google、GitHub、Builder ID 和企业设备授权；客体 `whoami` 返回邮箱哈希，不能核实时拒绝发布。官方 CLI 自行刷新。`listKiroAccounts(true)` 给 CLI 会话根及引用，默认列表只给本机代理。VM 不使用 kiro.rs 余额、模型映射或宿主令牌；模型走 CLI。
+
+`KIRO_HOME=/home/self/.kiro` 仅挂宿主 `sessions`、`session-index`、`cosyee-session-prompts` 子目录。重登用空白暂存，提交独占 live 和 stage 后把库和 WAL/journal 复制到私有快照，重建 SHM，只替换 `auth_kv`，保留历史表。不要直接打开与 live 硬链接的候选库。旧隔离目录不作为认证来源。
+
 ## 概要
 
 仅 `place=vm` 且有声明的账号使用本接口。`kind=claude/api` 共用 `engine=claude`，Codex 设备码和 API 共用 `engine=codex`。`account-state.ts` 的增量投影与启动快照一样，不向旧目录列表插入 guest 行。本机仍走原目录接口。约束见[管理中心](../../architecture/manage-center.md) §3、4、7。
 
 - `AccountRecord.guest = {vmId, engine, accountId, generation}`；`generation` 是仓库回执代次，不是账号库的采集代次。`dir=null` 不能解释为本机默认账号；先分支 `guest`，不得传给本机读文件函数。旧 VM 行没有 `guest`，需重新授权，不导入。首次客体提交成功并发布 SQL 后，仅对确认归属的旧目录逐个删除清单中的认证文件，保留会话和其他文件。旧路径随发布事务登记到 guest_cleanup，失败留待启动或 recover 重试。
+- `hasExecutionSource` 对所有 VM 账号都要求匹配的 guest 引用；仅有旧目录或默认 ID 不可执行。宿主 `resolveApi` 对 VM 行返回 null。
 - `guestStores(db, resolve).store(vmId).begin(accountId, engine)` 返回 `source={txId}`、`put(name, bytes)`、`commit(metadata)`、`rollback()`。宿主先登记事务；登录目标持有 txId，独占沙箱退出并关闭挂载后才能提交。正式 `AccountSite.guestAccount` 只传 `{engine,accountId}`，`home` 是客体挂载点。不得把宿主目录、认证值或登录 URL 放进 site、命令行、日志和异常。
 - `guestEngines` 描述登录方式、挂载点、探测程序及来自 `account-auth.json` 的清单。浏览器授权只回传身份摘要，与本机 `localHash` 的 UUID 优先、邮箱后备规则一致，参与跨位置查重。API 不查重，`put` 文件名受清单约束，密钥只通过二进制请求体写入暂存区，空白编辑复用客体原件；改变地址须重填。客体驱动在启动 CLI 时才读取密钥。
 - 未绑定旧目录首次显式选 VM（含旧库 `place=vm` 但缺 `vm_id`）用新 ID 全新登录，不把原目录或认证文件交给客体。`origin` 只记原 ID 和代次；正常发布和恢复补登记均在同一事务校验代次及未绑定状态、写入新引用、标记旧行 `moved_to` 并登记清理。旧行在发布前不变。清理只认标准根目录及实际归属，拒绝链接和非普通文件；Claude、Codex 也核对本机账号根目录。

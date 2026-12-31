@@ -50,9 +50,14 @@ it('执行账号检查引用、账号族与仓库，拒绝空来源及错配', a
   expect(hasExecutionSource({ ...row, guest: undefined })).toBe(false);
   expect(hasExecutionSource({ ...row, guest: undefined, dir: 'old-vm' })).toBe(false);
   expect(hasExecutionSource({ ...row, guest: undefined, place: 'host' })).toBe(false);
-  // 当前 SQL 只接受 Claude 引用，模拟后续引擎接入时的映射。
+  const codebuddy = { ...row, family: 'codebuddy' as const, api: undefined, guest: { ...row.guest!, engine: 'codebuddy' as const } };
+  expect(hasExecutionSource(codebuddy)).toBe(true);
+  expect(hasExecutionSource({ ...codebuddy, guest: undefined, dir: 'old-vm' })).toBe(false);
+  expect(hasExecutionSource({ ...codebuddy, guest: undefined, id: 'default' })).toBe(false);
+  expect(hasExecutionSource({ ...codebuddy, guest: undefined, place: 'host', dir: 'local' })).toBe(true);
+  // 仓库名是 kiro，不是运行名 kirocli。
   const kiro = { ...row, api: { kind: 'kiro' } as const, guest: { ...row.guest! } };
-  Object.assign(kiro.guest, { engine: 'kirocli' });
+  Object.assign(kiro.guest, { engine: 'kiro' });
   expect(hasExecutionSource(kiro)).toBe(true);
   expect(hasExecutionSource({ ...row, id: 'other' })).toBe(false);
   expect(hasExecutionSource({ ...row, family: 'codex' })).toBe(false);

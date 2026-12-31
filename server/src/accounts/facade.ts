@@ -609,7 +609,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     for (const row of deps.db.snapshot().accounts) {
       if (!isVisibleActiveRow(row) || !adapter.ownsRecord(row) || exclude.includes(row.id)) continue;
       if (recordAuthClass(kind, row) === 'api') continue;
-      if (row.guest || kind === 'claude' && row.place === 'vm' ? row.identityHash !== outcome.identityHash : !outcome.sameIdentity(row.id)) continue;
+      if (row.guest || (kind === 'claude' || kind === 'kiro') && row.place === 'vm' ? row.identityHash !== outcome.identityHash : !outcome.sameIdentity(row.id)) continue;
       return { family: row.family, accountId: row.id, label: row.label, route: resolveRouteForRow(row, kind).route };
     }
     return null;

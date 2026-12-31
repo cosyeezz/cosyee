@@ -352,8 +352,14 @@ it('旧账号拒绝运行，重登发布后只清理认证与登出标记', asyn
   const keep = path.join(dir, '.codebuddy', 'projects', 'keep');
   fs.mkdirSync(path.dirname(keep), { recursive: true }); fs.writeFileSync(keep, 'keep');
   r.db.write([{ op: 'add', family, place: 'vm', vmId: 'legacy', directoryPlace: 'vm', account: { id, dir, label: '', createdAt: 1 } }]);
-  expect(r.manager.accountFor(id)).toBeNull();
-  await expect(r.manager.testAccount(id)).rejects.toThrow('重新登录');
+  const reads = vi.spyOn(fs, 'readFileSync');
+  try {
+    expect(r.manager.accountFor(id)).toBeNull();
+    await r.manager.observeLocalLogin(id, 1, new AbortController().signal);
+    expect(r.manager.checkinSources().some(a => a.id === id)).toBe(false);
+    await expect(r.manager.testAccount(id)).rejects.toThrow('重新登录');
+    expect(reads.mock.calls.some(([name]) => files.includes(String(name)))).toBe(false);
+  } finally { reads.mockRestore(); }
   const job = await r.start(id); job.finish(); await job.wait(true);
   expect(files.some(f => fs.existsSync(f))).toBe(false);
   expect(fs.readFileSync(keep, 'utf8')).toBe('keep');
