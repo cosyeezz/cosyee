@@ -246,7 +246,7 @@ export async function bundleHost(out: string, transport: string, drivers: Record
   await writeFile(join(out, 'host.mjs'), result.outputFiles[0].contents);
   await writeFile(join(out, 'browser-guest.mjs'), browserGuest.outputFiles[0].contents);
   await writeFile(join(out, 'dependencies.json'), JSON.stringify(manifest, null, 2));
-  for (const file of ['sandbox.py', 'guard.py', 'wrapper.py'])
+  for (const file of ['sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'])
     await copyFile(join(here, file), join(out, file));
   return manifest;
 }

@@ -234,7 +234,7 @@ rm -rf -- "$1"`, 'cleanup-cli', '/opt/engine/stage.' + id, id], { timeoutMs: 500
 
 export async function deployHost(vm: VmHost, directory: string, options: { browser?: boolean } | boolean = {}) {
   const browser = typeof options === 'boolean' ? options : !!options.browser;
-  const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', ...(browser ? ['browser-guest.mjs'] : [])];
+  const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json', ...(browser ? ['browser-guest.mjs'] : [])];
   const contents = await Promise.all(files.map(file => readFile(join(directory, file))));
   const root = '/opt/engine/host-' + digest(contents.map(digest).join(':'));
   if ((await vm.exec(['test', '-x', root + '/bin/rg'])).code === 0) return root;

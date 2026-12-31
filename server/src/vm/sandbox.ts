@@ -364,6 +364,11 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     const mounts = prepared.map(item => (item as PromiseFulfilledResult<Awaited<ReturnType<typeof prepareTracked>>>).value.mount);
     createdInitial = prepared.flatMap(item =>
       item.status === 'fulfilled' ? item.value.created : []);
+    const { guestAccount, home } = spec.site;
+    const overlapsAccount = (guest: string) => guestAccount !== undefined &&
+      (guest === home || guest.startsWith(home + '/') || home.startsWith(guest + '/'));
+    if (guestAccount !== undefined && (!/^\/home\/[\w.-]+(?:\/[\w.-]+)*$/.test(home)
+      || home.split('/').some(p => p === '.' || p === '..') || mounts.some(m => overlapsAccount(m.guest)))) throw invalid();
     const active = new Map(mounts.map(m => [m.guest, m]));
     if (active.size !== mounts.length || mounts.some(m => mounts.some(n => m.guest.startsWith(n.guest + '/'))))
       throw invalid();
@@ -376,7 +381,8 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
       ports, skillPort: spec.skillPort, env: spec.site.env, unset: spec.site.unset, accelerate: !!o.isolate,
       uid, gid: uid, loopbackAddress: `127.0.0.${slot + 1}`,
     };
-    const input = JSON.stringify({ netns: net, mounts, cliRoot: cli.root, start }) + '\n';
+    const input = JSON.stringify({ netns: net, mounts, cliRoot: cli.root, start,
+      ...(guestAccount !== undefined ? { guestAccount, accountHome: home } : {}) }) + '\n';
     if (Buffer.byteLength(input) > 2 ** 20) throw invalid();
     current();
     const proc = vm.spawn([...launch, 'start', id]);
@@ -484,6 +490,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
               current();
               const mount = preparedItem.mount;
               created.push(...preparedItem.created);
+              if (overlapsAccount(item.guest)) throw invalid();
               const prev = active.get(item.guest) ?? additions.find(m => m.guest === mount.guest);
               if (prev) {
                 if (prev.host !== mount.host || prev.mode !== mount.mode) throw fault('CONFLICT', '沙箱挂载目标已被使用');

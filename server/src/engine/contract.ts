@@ -236,7 +236,11 @@ export interface SandboxMount {
 }
 
 /** 账号在某个位置上的样子。宿主机上 mounts、loopback 为空 */
+export type GuestAccountSource = { engine: string; accountId: string } | { txId: string };
+
 export interface AccountSite {
+  /** 客体仓库只接受标识，挂到 home，不经过宿主路径转换。 */
+  guestAccount?: GuestAccountSource;
   /** 多个子目录分别挂载时，原生记录所在的宿主隔离账号根。 */
   isolatedRoot?: string;
   /** 登录目录在该位置的绝对路径 */
