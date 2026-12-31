@@ -1,5 +1,5 @@
 import { familyOfKind, type AccountKind, type StartLoginInput } from '@cosyee/shared';
-import type { AccountDatabase, AccountApi } from './database.js';
+import type { AccountDatabase, AccountApi, GuestLoginMetadata } from './database.js';
 import { guestEngines } from './guestEngines.js';
 import type { GuestStore } from './guestStore.js';
 import type { VmLogin } from './index.js';
@@ -8,7 +8,7 @@ import type { AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } fro
 export interface GuestLoginServices { store(vmId: string): GuestStore; login(kind: AccountKind): VmLogin }
 export type GuestAttempt = Awaited<ReturnType<GuestStore['begin']>>;
 export type GuestOutcome = Pick<AdapterLoginOutcome, 'sameIdentity' | 'identityHash' | 'canCompareIdentity' | 'label' | 'previousIdentityHash' | 'afterCommit'> & {
-  publish(label: string): Promise<void>;
+  publish(label: string, origin?: GuestLoginMetadata['origin']): Promise<void>;
 };
 export type FlowOutcome = GuestOutcome | AdapterLoginOutcome;
 export type FlowHandle = Omit<AdapterLoginHandle, 'done'> & { done: Promise<FlowOutcome> };
@@ -27,7 +27,7 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
         if (!row || !identityHash || row.api) return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
-      publish: label => tx.commit({ label, identityHash: identityHash ?? undefined, api }),
+      publish: (label, origin) => tx.commit({ label, identityHash: identityHash ?? undefined, api, origin }),
     };
   }
   if (method.login === 'put') {

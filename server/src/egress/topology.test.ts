@@ -13,6 +13,7 @@ import {
   EngineFault, fault, type AccountGate, type BrowserProfileLookup, type EngineAdapter, type EngineSessionLookup,
   type HostServices, type VmHost,
 } from '../engine/contract.js';
+import { createGuestDriver } from '../accounts/guestTestDriver.js';
 import { createAccountFacade } from '../accounts/facade.js';
 import { createClaudeAdapter, createAgyAdapter, createKiroAdapter, type ClaudeAdapterDeps } from '../accounts/adapters/index.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from '../accounts/types.js';
@@ -300,21 +301,14 @@ describe('TopologyService', () => {
     const login = loginSandbox('local', { network: s.network, host: { open: async () => ({ link: links.a, close }) },
       connect: async () => ({ spawn }) } as unknown as SandboxOptions,
       new AccountSites({ ...fileAccountSites(), machine: 'local', accounts: {} as never }), async () => ({ guestInstall: async () => ({}) }) as EngineAdapter);
-    let finish!: (result: AdapterLoginOutcome) => void;
-    let fail!: (error: Error) => void;
-    const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
-    let ctx!: AdapterLoginContext;
-    const adapter = createClaudeAdapter({ isDirProtected: () => false,
-      async beginLogin(input: AdapterLoginContext) {
-        ctx = input;
-        await login.start('claude', ctx.accountId, ctx.signal);
-        return { done, cancel() { fail(new Error('取消')); } };
-      } } as unknown as ClaudeAdapterDeps);
+    const driver = createGuestDriver(db);
+    driver.hooks.start = async (id, signal) => { await login.start('claude', id, signal); };
+    const adapter = createClaudeAdapter({ isDirProtected: () => false } as unknown as ClaudeAdapterDeps);
     const execution = adapter.vmLogin('oauth')!;
     adapter.vmLogin = () => ({ ...execution, port: mode === '端口占用' ? port : null });
     const release = vi.fn();
     const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
-      vmLifecycle: { acquire: async () => ({ release }) } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
+      guest: driver.guest, vmLifecycle: { acquire: async () => ({ release }) } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
       checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
       onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,
       setNetworkBinding: s.setNetworkBinding, clearNetworkBinding: s.clearNetworkBinding, loginTimeoutMs: mode === '超时' ? 500 : 5000 });
@@ -336,12 +330,9 @@ describe('TopologyService', () => {
           expect(off).not.toHaveBeenCalled();
           await listen(port);
           await closeProbe();
-          fail(new Error('停止'));
-        } else if (mode === '成功') {
-          finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place, vmId }) {
-            db.write([{ op: 'add', family: 'claude', place, vmId, account: { id, dir, label, createdAt: 1 } }]);
-          } });
-        } else if (mode === '失败') fail(new Error('失败'));
+          driver.logins[0]!.finish(1);
+        } else if (mode === '成功') driver.logins[0]!.finish();
+        else if (mode === '失败') driver.logins[0]!.finish(1);
         else if (mode === '关停') await facade.dispose();
         else if (mode === '取消') await facade.cancelLogin(flowId);
         if (mode !== '关停') await vi.waitFor(() => expect(status()).toBe(mode === '成功' ? 'done' : 'failed'));
@@ -364,18 +355,20 @@ describe('TopologyService', () => {
     const db = fileDb(home);
     const release = vi.fn();
     const acquire = vi.fn(async () => ({ release }));
+    const driver = createGuestDriver(db);
+    driver.hooks.start = async (_, signal) => {
+      if (mode === '启动取消') await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    };
     let ctx!: AdapterLoginContext;
-    let finish!: (result: AdapterLoginOutcome) => void;
     let fail!: (error: Error) => void;
-    const done = new Promise<AdapterLoginOutcome>((resolve, reject) => { finish = resolve; fail = reject; });
+    const done = new Promise<AdapterLoginOutcome>((_, reject) => { fail = reject; });
     const adapter = createClaudeAdapter({ isDirProtected: () => false, rootDir: () => path.join(home, 'stage'),
       async beginLogin(input: AdapterLoginContext) {
         ctx = input;
-        if (mode === '启动取消') await new Promise<void>(resolve => input.signal.addEventListener('abort', () => resolve(), { once: true }));
         return { done, cancel() { fail(new Error('取消')); } };
       } } as unknown as ClaudeAdapterDeps);
     const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
-      vmLifecycle: { acquire } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
+      guest: driver.guest, vmLifecycle: { acquire } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
       checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
       onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: s.checkRoute, readNetworkBinding: s.readNetworkBinding,
       setNetworkBinding: s.setNetworkBinding, clearNetworkBinding: s.clearNetworkBinding, loginTimeoutMs: mode === '超时' ? 250 : 5000 });
@@ -389,22 +382,24 @@ describe('TopologyService', () => {
         gatewayFake.setFailure(null);
         await facade.retryLogin(flowId);
       }
-      await vi.waitFor(() => expect(ctx).toBeDefined(), { interval: 5 });
-      const key = refOf('claude', ctx.accountId);
-      const profile = `login-claude-${ctx.accountId}`;
+      await vi.waitFor(() => expect(host ? ctx : driver.logins[0]).toBeDefined(), { interval: 5 });
+      const { accountId, signal } = host ? ctx : driver.logins[0]!;
+      const key = refOf('claude', accountId);
+      const profile = `login-claude-${accountId}`;
       const active = s.loginTargets.lookup(key)!;
-      expect(active.dir).toBe(ctx.dir);
-      expect(active.signal).toBe(ctx.signal);
+      expect(active.dir).toBe(host ? ctx.dir : undefined);
+      if (!host) expect(active.guest?.txId).toBe([...driver.staged.keys()][0]);
+      expect(active.signal).toBe(signal);
       if (!host) expect(s.browserEgress.namespaceOf(profile)).toBe(active.namespaceId);
       if (mode === '关停') await facade.dispose();
       else if (mode === '成功') {
-        finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place, vmId }) {
+        driver.hooks.commit = () => {
           if (!s.bindings.namespaceOf(key) || s.loginTargets.lookup(key)) throw new Error('转正顺序错误');
-          db.write([{ op: 'add', family: 'claude', place, vmId, account: { id, dir, label, createdAt: 1 } }]);
-        } });
+        };
+        driver.logins[0]!.finish();
         await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('done'));
       } else if (mode === '失败' || mode === '超时') {
-        if (mode === '失败') fail(new Error('失败'));
+        if (mode === '失败') driver.logins[0]!.finish(1);
         await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('failed'));
       } else await facade.cancelLogin(flowId);
       expect(s.loginTargets.lookup(key)).toBeUndefined();

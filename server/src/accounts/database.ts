@@ -38,7 +38,10 @@ export interface AccountKey { family: AccountFamily; id: string }
 export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
-export interface GuestLoginMetadata { label: string; identityHash?: string; api?: AccountApi }
+export interface GuestLoginMetadata {
+  label: string; identityHash?: string; api?: AccountApi;
+  origin?: { id: string; generation: number };
+}
 export interface GuestIntent {
   engine: AccountEngine; vmId: string; accountId: string; txId: string; operation: 'login' | 'purge';
   metadata?: GuestLoginMetadata;
@@ -1000,6 +1003,7 @@ export class AccountDatabase {
   }
   prepareGuest(txId: string, data: GuestLoginMetadata) {
     const metadata: GuestLoginMetadata = { label: text(data.label, 40) };
+    if (data.origin) metadata.origin = { id: accountId(data.origin.id), generation: natural(data.origin.generation) };
     if (data.api) {
       check(data.api.kind === 'api');
       metadata.api = apiProjection(data.api);
@@ -1061,6 +1065,15 @@ export class AccountDatabase {
         const at = Date.now();
         const observation = mergeObservation(family, undefined, { at, login: { status: 'loggedIn', lastLoginAt: at }, ...(data.api ? { authMode: 'apiKey' as const } : {}) });
         this.run('INSERT INTO observations VALUES(?,?,?)', key.family, id, JSON.stringify(observation));
+        // 首次选机和丢回执后的补登记都必须在发布引用的同一事务内停用旧行。
+        if (data.origin) {
+          const from = { family, id: data.origin.id };
+          const source = this.one(`SELECT dir FROM accounts WHERE family=? AND id=? AND generation=? AND removed IS NULL
+            AND (place IS NULL OR (place='vm' AND vm_id IS NULL))`, family, from.id, data.origin.generation);
+          check(!old && source);
+          if (source.dir) this.run('INSERT INTO guest_cleanup VALUES(?,?,?)', engine, from.id, String(source.dir));
+          this.apply({ op: 'replaceMoved', from, to: key, at, hideIdentity: data.identityHash }, affected);
+        }
         this.forgetGuest(change.txId);
         affected.touch(key);
         affected.touchPlace(key);
