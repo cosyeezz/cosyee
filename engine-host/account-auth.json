@@ -2,7 +2,7 @@
   "claude": {"files":[".credentials.json", ".claude.json", "cosyee-api.json"], "fields":{".credentials.json":"claudeAiOauth", ".claude.json":"oauthAccount"}, "put":["cosyee-api.json"]},
   "codex": {"files":["auth.json", "cosyee-api.json"], "put":["auth.json", "cosyee-api.json"]},
   "agy": {"files":["antigravity-oauth-token", "acp-auth-state.json"], "put":[]},
-  "kiro": {"files":["data.sqlite3", "data.sqlite3-shm", "data.sqlite3-wal", "cosyee-api.json"], "put":["cosyee-api.json"]},
+  "kiro": {"files":["data.sqlite3", "data.sqlite3-shm", "data.sqlite3-wal", "data.sqlite3-journal", "data.sqlite3.cosyee-relogin", "data.sqlite3-shm.cosyee-relogin", "data.sqlite3-wal.cosyee-relogin", "cosyee-api.json"], "put":["cosyee-api.json"]},
   "codebuddy": {"files":[".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info"], "clear":[".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info.logged-out", ".local/share/CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot.info.logout-origin.json"], "put":[]},
   "dsh": {"files":[".credentials.yaml", "cosyee-account.json"], "put":[".credentials.yaml", "cosyee-account.json"]},
   "pi": {"files":["auth.json", "models.json", "pi-capabilities.json"], "optional":["models.json", "pi-capabilities.json"], "put":["auth.json", "models.json", "pi-capabilities.json"]}

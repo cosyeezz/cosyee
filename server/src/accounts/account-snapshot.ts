@@ -117,7 +117,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   let observation = a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined;
-  if (a.family === 'claude' && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
+  if (a.family === 'claude' && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api' || a.api.kind === 'kiro')) {
     observation ??= mergeObservation('claude', undefined, { at: 0, login: { status: 'invalid' } });
     observation.login.status = 'invalid';
   }
@@ -659,9 +659,9 @@ export class AccountSnapshotIndex {
     const extra: SubagentAccountOption[] = [];
     for (const entries of this.subagentOrder.values()) {
       for (const { option, kirocli } of entries) {
-        out.push({ ...option, label: subagentLabel(option.label) });
-        if (!kirocliInstalled || !kirocli) continue;
-        if (this.kiroStates.get('claude:' + option.id)?.eligible) extra.push({ ...kirocli, label: subagentLabel(kirocli.label) });
+        const state = kirocli && this.kiroStates.get('claude:' + option.id);
+        if (!state?.fields.vm) out.push({ ...option, label: subagentLabel(option.label) });
+        if (kirocli && state?.eligible && (kirocliInstalled || state.fields.vm)) extra.push({ ...kirocli, label: subagentLabel(kirocli.label) });
       }
     }
     return extra.length ? out.concat(extra) : out;

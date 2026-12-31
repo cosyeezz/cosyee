@@ -224,6 +224,49 @@ def copy_auth(rule, source, target, seed=False):
             auth_remove(target, name)
 
 
+def kiro_auth(stage, candidate, live=None):
+    # Both mount locks are exclusive. Never let SQLite open a live inode (the
+    # candidate initially has hard links), or trust a sandbox-provided SHM.
+    import sqlite3
+    import tempfile
+
+    def snapshot(root, dest):
+        dest.mkdir(mode=0o700)
+        for name in ('data.sqlite3', 'data.sqlite3-wal', 'data.sqlite3-journal'):
+            f = auth_open(root, name)
+            if f is not None:
+                with f:
+                    auth_write(dest, name, f)
+        path = dest / 'data.sqlite3'
+        require(path.is_file())
+        return contextlib.closing(sqlite3.connect(path))
+
+    # Recovery removes the entire building candidate, including interrupted snapshots.
+    with tempfile.TemporaryDirectory(dir=candidate) as tmp:
+        root = Path(tmp)
+        with snapshot(stage, root / 'login') as login:
+            login.execute('PRAGMA trusted_schema=OFF')
+            # Bound malformed guest data before materialising it in the store process.
+            count, size = login.execute('SELECT count(*),sum(length(CAST(key AS BLOB))+length(CAST(value AS BLOB))) FROM auth_kv').fetchone()
+            require(0 < count <= 1024 and size is not None and size <= 16 * 1024 * 1024)
+            rows = login.execute('SELECT key,value FROM auth_kv LIMIT 1025').fetchall()
+            require(len(rows) == count)
+        # Preserve state, history and legacy conversations; v3 sessions are
+        # separate host mounts. Only auth_kv belongs to a fresh login.
+        with snapshot(live or stage, root / 'next') as db:
+            db.execute('PRAGMA trusted_schema=OFF')
+            require(not db.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' AND tbl_name='auth_kv' COLLATE NOCASE").fetchone())
+            if live:
+                with db:
+                    db.execute('DELETE FROM auth_kv')
+                    db.executemany('INSERT INTO auth_kv(key,value) VALUES(?,?)', rows)
+            require(db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()[0] == 0)
+        with (root / 'next' / 'data.sqlite3').open('rb') as f:
+            auth_write(candidate, 'data.sqlite3', f)
+        for suffix in ('-wal', '-shm', '-journal'):
+            auth_remove(candidate, 'data.sqlite3' + suffix)
+
+
 def receive(stream, path, item):
     size = item['size']
     require(type(size) is int and 0 <= size <= 2**34)
@@ -383,7 +426,8 @@ class Account:
                 try:
                     stage.mkdir(mode=0o700)
                     sync(self.staging)
-                    if generation:
+                    # Kiro login must start unauthenticated. Never seed from a live SQLite/WAL.
+                    if generation and self.ref['engine'] != 'kiro':
                         copy_auth(self.rule, self.live, stage, True)
                     if op == 'import':
                         require(isinstance(req['files'], list) and req['files'])
@@ -430,9 +474,14 @@ class Account:
             verify(self.live, self.mid)
             # Links, not copies: only credentials get new contents.
             shutil.copytree(self.live, candidate, symlinks=True, copy_function=os.link)
-            copy_auth(self.rule, stage, candidate)
+            if self.ref['engine'] == 'kiro':
+                kiro_auth(stage, candidate, self.live)
+            else:
+                copy_auth(self.rule, stage, candidate)
         else:
             stage.rename(candidate)
+            if self.ref['engine'] == 'kiro':
+                kiro_auth(candidate, candidate)
             sync(self.staging)
         verify(candidate, self.mid, True, True)
         sync(self.meta)

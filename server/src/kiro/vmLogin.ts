@@ -1,85 +1,15 @@
-// Kiro 虚拟机账号登录：在账号自己的沙箱里运行官方 kiro-cli，命令和登录页都走该账号选的网络。
-// 登录结果只在账号目录里（目录就是沙箱里的 KIRO_HOME），不经 kiro.rs，不读本机登录。
-// 真实登录地址只交给虚拟机浏览器，命令输出不进日志、不进错误信息。
-import fs from 'node:fs';
-import path from 'node:path';
+// 虚拟机登录只在客体暂存 home 运行。这里不接收账号目录，不接触 SQLite。
 import type { KiroLoginMethod } from '@cosyee/shared';
-import { API_FILE, cleanKiroEmail, isVmKiro, KIRO_DB_FILE, readApiConfig, writeApiConfig } from '../accounts/api-config.js';
+import { cleanKiroEmail } from '../accounts/api-config.js';
 import { stripAnsi } from '../accounts/index.js';
-import { isIsolatedDir } from '../accounts/isolated.js';
-import { hasStagingMarker } from '../accounts/loginStaging.js';
-import { EngineFault, type DriverProcess } from '../engine/contract.js';
+import type { DriverProcess } from '../engine/contract.js';
 import { HttpError } from '../workspaces.js';
-import type { KiroAttempt } from './loginAttempt.js';
-import type { KiroAccountHooks, StartKiroLoginOpts } from './login.js';
+import type { StartKiroLoginOpts } from './login.js';
 import { isValidRegion, normalizeStartUrl } from './sanitize.js';
 
-const OUTPUT_MAX = 64 * 1024;
-const STASH = '.cosyee-relogin';
-/** 主库排最后：移开时它的备份出现才算备份完整，删除时它消失才算删完 */
-const DB_FILES = [`${KIRO_DB_FILE}-shm`, `${KIRO_DB_FILE}-wal`, KIRO_DB_FILE];
-
-export interface KiroVmAccountHooks extends Pick<KiroAccountHooks,
-  'existingKiroDir' | 'running' | 'stopAccountProcesses' | 'generation'> {}
-
 export interface KiroVmLoginBridge {
-  /** 在账号的沙箱里运行一条 kiro-cli 命令 */
   start(accountId: string, signal: AbortSignal, args: string[]): Promise<DriverProcess>;
-  /** 登记登录页。真实地址只经 page 读取，返回给界面的是 url */
   page(login: { accountId: string; label: string; flowId: string; page(): string | null }): { url: string; end(): Promise<void> };
-}
-
-export interface KiroVmLoginOptions {
-  accounts: KiroVmAccountHooks;
-  vm: KiroVmLoginBridge;
-  onReloginCommitted?(id: string): void;
-}
-
-interface Job {
-  attempt: KiroAttempt;
-  id: string;
-  dir: string;
-  method: KiroLoginMethod;
-  enterprise?: { startUrl: string; region: string };
-  args: string[];
-  label?: string;
-  abort: AbortController;
-  /** 用户取消、超时或关停；优先于命令自身的失败原因 */
-  reason: string | null;
-  done: Promise<void>;
-}
-
-const exists = (file: string) => !!fs.lstatSync(file, { throwIfNoEntry: false });
-const remove = (file: string) => fs.rmSync(file, { force: true, maxRetries: 5, retryDelay: 50 });
-
-/** 上次登录中途退出时还原原登录；备份存在就说明那次没有完成。每一步中断后都可以重来 */
-function restore(dir: string): void {
-  const db = path.join(dir, KIRO_DB_FILE);
-  // 主库和它的备份同时存在，说明现有的是新登录；只有附属文件的备份时，现有主库就是原登录
-  if (exists(db + STASH) && exists(db)) for (const name of DB_FILES) remove(path.join(dir, name));
-  for (const name of DB_FILES) {
-    const file = path.join(dir, name);
-    if (exists(file + STASH)) fs.renameSync(file + STASH, file);
-  }
-}
-
-/** 移开原登录，让命令从未登录状态开始；没有原登录时不留备份 */
-function stash(dir: string): void {
-  restore(dir);
-  try {
-    for (const name of DB_FILES) {
-      const file = path.join(dir, name);
-      if (exists(file)) fs.renameSync(file, file + STASH);
-    }
-  } catch (e) {
-    restore(dir);
-    throw e;
-  }
-}
-
-function dropLogin(dir: string): void {
-  if (DB_FILES.some(name => exists(path.join(dir, name + STASH)))) restore(dir);
-  else for (const name of DB_FILES) remove(path.join(dir, name));
 }
 
 /** 从 whoami 的 JSON 里判断是否已登录；未登录时 account 为 null */
@@ -106,7 +36,7 @@ export function parseDevicePrompt(output: string): { url: string | null; code: s
   return { url, code: /\bCode:\s*([A-Za-z0-9-]{4,32})\s/.exec(text)?.[1] ?? null };
 }
 
-function loginArgs(raw: StartKiroLoginOpts): Pick<Job, 'method' | 'args' | 'enterprise'> {
+export function loginArgs(raw: StartKiroLoginOpts): { method: KiroLoginMethod; args: string[] } {
   switch (raw.method) {
     case 'google': case 'github':
       return { method: raw.method, args: ['login', '--social', raw.method, '--use-device-flow'] };
@@ -117,7 +47,7 @@ function loginArgs(raw: StartKiroLoginOpts): Pick<Job, 'method' | 'args' | 'ente
       if (!isValidRegion(region)) throw new HttpError(400, 'region 格式不合法（如 us-east-1）');
       const url = normalizeStartUrl(raw.startUrl);
       if (!url) throw new HttpError(400, 'Start URL 不合法，必须是 https://*.awsapps.com 或 https://*.app.aws');
-      return { method: raw.method, enterprise: { startUrl: url, region }, args: ['login', '--license', 'pro', '--identity-provider', url, '--region', region, '--use-device-flow'] };
+      return { method: raw.method, args: ['login', '--license', 'pro', '--identity-provider', url, '--region', region, '--use-device-flow'] };
     }
     case 'kiroIde': case 'kiroCli':
       throw new HttpError(400, '这个账号在虚拟机里运行，不能导入本机登录，请选择网页登录方式');
@@ -125,169 +55,5 @@ function loginArgs(raw: StartKiroLoginOpts): Pick<Job, 'method' | 'args' | 'ente
       throw new HttpError(400, '这个账号在虚拟机里运行，暂不支持 API Key 登录，请选择网页登录方式');
     default:
       throw new HttpError(400, '不支持的 Kiro 登录方式');
-  }
-}
-
-export class KiroVmLogin {
-  private job: Job | null = null;
-  private disposed = false;
-
-  constructor(private readonly o: KiroVmLoginOptions) {}
-
-  /** 启动时还原上次没有完成的登录（跳过带暂存标记的新登录目录） */
-  recover(accounts: Array<{ dir: string }>): void {
-    for (const { dir } of accounts) {
-      if (!isIsolatedDir(dir, 'kirocli')) continue;
-      if (hasStagingMarker(dir)) continue;
-      try { restore(dir); } catch { /* 下次登录前再还原 */ }
-    }
-  }
-
-  active(): boolean {
-    return this.job !== null;
-  }
-
-  isLoggingIn(id: string): boolean {
-    return this.job?.id === id;
-  }
-
-  waitForLogin(): Promise<void> {
-    return this.job?.done ?? Promise.resolve();
-  }
-
-  begin(attempt: KiroAttempt, raw: StartKiroLoginOpts) {
-    if (this.disposed) throw new HttpError(409, '服务已关闭');
-    if (this.active()) throw new HttpError(409, '已有一个 Kiro 登录正在进行');
-    const { method, args, enterprise } = loginArgs(raw);
-    const id = attempt.ctx.accountId;
-    if (typeof id !== 'string' || !id) throw new HttpError(400, 'accountId 不合法');
-    const adding = attempt.ctx.mode !== 'relogin';
-    const dir = adding ? attempt.ctx.dir : this.o.accounts.existingKiroDir(id);
-    const kiro = readApiConfig(dir)?.kiro;
-    if (!adding && (!isIsolatedDir(dir, 'kirocli') || !kiro || !isVmKiro(kiro))) {
-      throw new HttpError(409, '本机登录的账号不能在虚拟机里使用，请重新添加账号');
-    }
-    const running = this.o.accounts.running(id);
-    if (running > 0) throw new HttpError(409, `该账号有 ${running} 个会话正在执行，请等它们结束后再重新登录`);
-    const generation = adding ? undefined : this.o.accounts.generation?.(id);
-    if (!adding && this.o.accounts.generation && generation === undefined) throw new HttpError(409, '该账号暂不可用');
-    const job: Job = {
-      attempt, id, dir, method, args, enterprise, abort: new AbortController(), reason: null, done: Promise.resolve(),
-      ...(typeof raw.label === 'string' && raw.label.trim() && { label: raw.label }),
-    };
-    this.job = job;
-    job.done = this.run(job);
-    return attempt.handle(job.done, () => this.stop(job, '已取消'), () => job.reason);
-  }
-
-  dispose(): void {
-    this.disposed = true;
-    if (this.job) this.stop(this.job, '服务已关闭');
-  }
-
-  private stop(job: Job, reason: string): void {
-    if (this.job !== job || job.reason) return;
-    job.reason = reason;
-    job.abort.abort();
-  }
-
-  private release(job: Job): void {
-    if (this.job !== job) return;
-    this.job = null;
-  }
-
-  /** 运行一条命令并等它结束；取消时先停进程再返回 */
-  private async step(job: Job, args: string[], onOutput?: (output: string) => void): Promise<{ code: number | null; output: string }> {
-    const { signal } = job.abort;
-    signal.throwIfAborted();
-    const proc = await this.o.vm.start(job.id, signal, args);
-    const stop = () => { void proc.stop().catch(() => {}); };
-    signal.addEventListener('abort', stop, { once: true });
-    if (signal.aborted) stop();
-    let output = '';
-    const onData = (chunk: Buffer | string) => {
-      output = (output + chunk.toString()).slice(-OUTPUT_MAX);
-      if (!signal.aborted) onOutput?.(output);
-    };
-    proc.child.stdout?.on('data', onData);
-    proc.child.stderr?.on('data', onData);
-    proc.child.stdin?.on('error', () => {});
-    try {
-      const { code } = await proc.exited.catch(async e => {
-        const closed = new Promise<void>(resolve => proc.child.once('close', () => resolve()));
-        stop();
-        await closed;
-        throw e;
-      });
-      signal.throwIfAborted();
-      return { code, output };
-    } finally {
-      signal.removeEventListener('abort', stop);
-    }
-  }
-
-  private async run(job: Job): Promise<void> {
-    const { id, dir } = job;
-    let failure: string | null = null;
-    let stashed = false;
-    let config: Buffer | undefined;
-    let endPage: (() => Promise<void>) | undefined;
-    try {
-      const adding = job.attempt.ctx.mode !== 'relogin';
-      if (!adding) {
-        await this.o.accounts.stopAccountProcesses(id);
-        job.abort.signal.throwIfAborted();
-        stash(dir);
-        stashed = true;
-      }
-      if ((await this.step(job, ['settings', 'telemetry.enabled', 'false'])).code !== 0) throw new HttpError(500, '无法设置 Kiro 命令行');
-      let page: string | null = null;
-      let publicUrl: string | null = null;
-      const login = await this.step(job, job.args, output => {
-        const found = parseDevicePrompt(output);
-        if (page || !found.url) {
-          if (publicUrl && found.code) job.attempt.ctx.onWaiting({ url: publicUrl, userCode: found.code, authCode: 'none' });
-          return;
-        }
-        page = found.url;
-        try {
-          const shown = this.o.vm.page({ accountId: id, label: job.label ?? id, flowId: job.attempt.ctx.flowId, page: () => page });
-          endPage = shown.end;
-          publicUrl = shown.url;
-          job.attempt.ctx.onWaiting({ url: shown.url, userCode: found.code, authCode: 'none' });
-        } catch { this.stop(job, '无法打开虚拟机登录页面'); }
-      });
-      if (login.code !== 0) throw new HttpError(502, 'Kiro 登录没有完成，请重新登录');
-      const who = await this.step(job, ['whoami', '--format', 'json']);
-      const account = who.code === 0 ? parseWhoami(who.output) : null;
-      if (!account || !exists(path.join(dir, KIRO_DB_FILE))) throw new HttpError(502, 'Kiro 登录没有完成，请重新登录');
-      const kiro = { method: job.method, ...job.enterprise, cli: true, loggedIn: true, ...(account.email && { email: account.email }) } as const;
-      await endPage?.();
-      endPage = undefined;
-      job.abort.signal.throwIfAborted();
-      if (!adding) await job.attempt.prepare(kiro, () => this.release(job));
-      const cfg = adding ? { baseUrl: '', apiKey: '', authType: 'apiKey' as const } : readApiConfig(dir);
-      if (!cfg || (!adding && this.o.accounts.existingKiroDir(id) !== dir)) throw new HttpError(409, '账号状态已变化');
-      if (!adding) config = fs.readFileSync(path.join(dir, API_FILE));
-      writeApiConfig(dir, { ...cfg, kiro });
-      if (adding) await job.attempt.prepare(kiro, () => this.release(job));
-      else job.attempt.commit();
-    } catch (e) {
-      failure = job.reason ?? (e instanceof HttpError || e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Kiro');
-    }
-    try {
-      if (failure !== null && stashed) {
-        dropLogin(dir);
-        if (config) fs.writeFileSync(path.join(dir, API_FILE), config, { mode: 0o600 });
-      } else if (failure === null) {
-        for (const name of DB_FILES) remove(path.join(dir, name + STASH));
-      }
-    } catch {
-      if (failure !== null) failure = '登录失败，恢复原登录状态失败';
-    }
-    await endPage?.().catch(() => {});
-    job.reason = failure;
-    this.release(job);
-    if (failure === null && stashed) this.o.onReloginCommitted?.(id);
   }
 }

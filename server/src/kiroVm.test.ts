@@ -100,7 +100,8 @@ async function harness(o: Opts = {}) {
     },
   });
   kiro = service;
-  cleanup.push(async () => { service['vmLogin']!.dispose(); await service['vmLogin']!.waitForLogin(); await service.dispose(); });
+  let pending: Promise<unknown> = Promise.resolve();
+  cleanup.push(async () => { await service.dispose(); await pending; });
   const add = (label = '工作', login?: string) => {
     const id = `existing${store.accountDb.revision}`;
     const dir = path.join(isolatedAccountsRoot('kirocli'), id);
@@ -122,7 +123,7 @@ async function harness(o: Opts = {}) {
   const begin = async (id: string, method = 'google', extra?: Record<string, unknown>, onWaiting: AdapterLoginContext['onWaiting'] = () => {}) => {
     const handle = await service.beginAccountLogin({ flowId: 'kiro-flow', kind: 'kiro', mode: 'relogin', accountId: id,
       dir: row(id)!.dir!, route: { place: 'vm', via: 'direct' }, method, extra, signal: new AbortController().signal, onWaiting });
-    void handle.done.catch(() => {});
+    pending = handle.done.catch(() => {});
     return handle;
   };
   const open = async (id: string, method = 'google') => {
@@ -140,7 +141,7 @@ async function harness(o: Opts = {}) {
     await new Promise(r => setImmediate(r));
     procs.at(-1)!.finish(code);
   };
-  const settled = () => service['vmLogin']!.waitForLogin();
+  const settled = () => pending;
   return { begin, store, accounts, service, procs, pages, end, start, request, vmTestKiro, row, add, open, whoami, settled };
 }
 
@@ -406,11 +407,13 @@ describe('本机和虚拟机账号的登录互不通用', () => {
   it('账号来源按模式和目录判断，登录状态看文件', async () => {
     const h = await harness();
     const { dir } = h.add('a', 'old');
-    expect(source(true, dir).accountFor('aaaa1111')).toMatchObject({ dir: path.resolve(dir) });
+    // 宿主遗留的 DB 即便存在也不能再作为运行凭据。
+    expect(source(true, dir).accountFor('aaaa1111')).toBeNull();
+    expect(source(true, dir).check('aaaa1111')).toEqual({ usable: false, reason: '虚拟机账号需要重新登录' });
     expect(source(false, dir).check('aaaa1111')).toEqual({ usable: false, reason: '这个账号只能在虚拟机里使用' });
     fs.rmSync(path.join(dir, KIRO_DB_FILE));
     expect(vmKiroLoggedIn(dir, readApiConfig(dir)!.kiro)).toBe(false);
-    expect(source(true, dir).check('aaaa1111')).toEqual({ usable: false, reason: '还没有登录' });
+    expect(source(true, dir).check('aaaa1111')).toEqual({ usable: false, reason: '虚拟机账号需要重新登录' });
 
     const host = path.join(tmp, 'local-accounts', 'bbbb2222');
     fs.mkdirSync(host, { recursive: true });

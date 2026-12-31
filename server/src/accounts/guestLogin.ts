@@ -18,22 +18,23 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
   const family = familyOfKind(input.kind), old = db.get({ family, id });
   const declaration = guestEngines[input.kind]!;
   const method = declaration.method(input);
-  if (old?.guest && !!old.api !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
+  if (old?.guest && (old.api?.kind === 'api') !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
   function outcome(identityHash: string | null, api?: AccountApi): GuestOutcome {
     return {
       label: old?.label, identityHash: api ? null : identityHash, canCompareIdentity: !api && !!identityHash,
       sameIdentity: candidate => {
         const row = db.get({ family, id: candidate });
-        if (!row || !identityHash || row.api) return false;
+        if (!row || !identityHash || row.api && row.api.kind !== 'kiro') return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
-      publish: label => tx.commit({ label, identityHash: identityHash ?? undefined, api }),
+      publish: label => tx.commit({ label, identityHash: identityHash ?? undefined,
+        api: method.login === 'interactive' && method.metadata ? method.metadata : api }),
     };
   }
   if (method.login === 'put') {
     return { done: method.write(tx, input, old ?? undefined).then(api => outcome(api.endpointHash ?? null, api)), cancel() {} };
   }
-  const proc = await login.start(id, signal);
+  const proc = await login.start(id, signal, method.login === 'interactive' ? method.args : undefined);
   const cancel = async () => { await proc.stop().catch(() => {}); };
   if (signal.aborted) { await cancel(); signal.throwIfAborted(); }
   let page: string | null = null, output = '';
