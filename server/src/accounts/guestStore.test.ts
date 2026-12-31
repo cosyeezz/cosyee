@@ -38,7 +38,7 @@ function fixture(file = ':memory:') {
   return { store: open(), open, options, state: () => state };
 }
 
-it('uses only txId on login and refuses host fallback, legacy references and project mounts', async () => {
+it('uses only txId on login and refuses host fallback, legacy references and credential mounts', async () => {
   const { store } = fixture();
   const tx = await store.begin(key.id);
   const login = guestClaudeSite(tx.source, false);
@@ -46,7 +46,7 @@ it('uses only txId on login and refuses host fallback, legacy references and pro
   expect(login.mounts).toEqual([]);
   const dirFor = vi.fn(() => { throw Error('host path'); });
   const accounts = { dirFor, guestAccount: () => ({ api: true, disabled: false, source: db.get(key)?.guest }) };
-  const sites = new AccountSites({ accounts, platform: 'linux' } as never);
+  const sites = new AccountSites({ accounts, baseHome: tmpdir(), platform: 'linux' } as never);
   await expect(sites.site(key.id, 'sandbox')).rejects.toThrow('重新登录');
   await tx.commit({ label: 'synthetic', api: { kind: 'api' } });
   await expect(sites.site(key.id, 'host')).rejects.toThrow('不可用');
@@ -55,7 +55,11 @@ it('uses only txId on login and refuses host fallback, legacy references and pro
   expect(site.mounts).toEqual([]);
   expect(site.env.COSYEE_GUEST_API).toBe('1');
   expect(site.env.ANTHROPIC_API_KEY).toBeUndefined();
-  expect(sites.projectMounts(key.id, { hostCwd: '/work', guestCwd: '/work' })).toEqual([]);
+  expect(site.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(site.home);
+  expect(site.env.CLAUDE_CONFIG_DIR).not.toBe(site.home);
+  expect(sites.projectMounts(key.id, { hostCwd: '/work', guestCwd: '/mnt/work' })).toEqual([{
+    host: join(tmpdir(), 'projects', '-work'), guest: site.env.CLAUDE_CONFIG_DIR + '/projects/-mnt-work', mode: 'rw', create: true,
+  }]);
   expect(dirFor).not.toHaveBeenCalled();
 });
 

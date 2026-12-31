@@ -21,7 +21,7 @@ const fork = (anchor?: string) => adapter.hostCall!('fork', { native: ref(), cwd
   { sessionId: id, accountId: 'one' }) as Promise<ReturnType<typeof ref>>;
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-native-'));
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-claude-native-'));
   cwd = path.join(root, 'project');
   project = path.join(root, 'projects', encodeCwd(cwd));
   id = crypto.randomUUID();
@@ -63,6 +63,21 @@ it('必备和可选能力无重复且不含停止后台任务，安装版本固�
   const custom = { kind: 'archive' as const, url: 'https://example.invalid/c.tgz', sha512: 'a'.repeat(128), version: '2.1.357', bin: 'claude' };
   const overridden = createClaudeAdapter({ ...options, guest: custom });
   expect(await overridden.guestInstall()).toEqual(custom);
+});
+
+it.each([true, false])('客体账号 api=%s 的项目挂载支持冷恢复、历史与分叉，不挂凭据', async api => {
+  options.accounts.guestAccount = accountId => ({ disabled: false, api, source: { engine: 'claude', accountId } });
+  options.accounts.dirFor = () => { throw Error('host config'); };
+  adapter = createClaudeAdapter({ ...options, platform: 'linux' });
+  const site = await adapter.site('one', 'sandbox');
+  const mounts = await adapter.projectMounts!('one', { hostCwd: cwd, guestCwd: '/work' });
+  expect([...site.mounts, ...mounts]).toEqual([{ host: project, guest: `${site.env.CLAUDE_CONFIG_DIR}/projects/-work`, mode: 'rw', create: true }]);
+  expect(await adapter.adopt!(id)).toMatchObject({ native: ref(), cwd });
+  expect((await adapter.nativeHistory!.page(ref(), cwd, { turns: 1 })).entries).toMatchObject([{ uuid: 'second' }]);
+  expect(await adapter.migrate!({ native: ref(), from: 'one', to: 'two', cwd })).toEqual(ref());
+  const child = await fork('second');
+  expect(await fs.readdir(project)).toEqual(expect.arrayContaining([id + '.jsonl', child.id + '.jsonl']));
+  expect((await fs.readdir(project)).every(name => name.endsWith('.jsonl'))).toBe(true);
 });
 
 it('冷认领取原绑定、模型与标题，旧配置优先，保留已删除的账号 ID', async () => {

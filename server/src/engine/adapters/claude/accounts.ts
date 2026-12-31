@@ -67,9 +67,11 @@ export interface AccountOptions {
   isIsolatedDir(dir: string): boolean;
 }
 
+// Keep the probe/secure-storage path stable. Runtime state belongs to the sandbox, not the account.
+const sessionConfig = '/home/self/.claude-session';
 export function guestClaudeSite(guestAccount: NonNullable<AccountSite['guestAccount']>, api: boolean): AccountSite {
   return { home: config, guestAccount, mounts: [],
-    env: { CLAUDE_CONFIG_DIR: config, CLAUDE_SECURESTORAGE_CONFIG_DIR: config,
+    env: { CLAUDE_CONFIG_DIR: 'txId' in guestAccount ? config : sessionConfig, CLAUDE_SECURESTORAGE_CONFIG_DIR: config,
       CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', ...(api && { COSYEE_GUEST_API: '1' }) },
     unset: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'] };
 }
@@ -233,13 +235,28 @@ export class AccountSites {
     return site;
   }
 
+  async historyHome(id: string) {
+    if (!this.o.accounts.guestAccount?.(id)) return (await this.resolve(id)).home;
+    await this.site(id, 'sandbox');
+    return this.base;
+  }
+
+  sessionConfigDir(id: string): string | undefined {
+    if (!isSafeId(id)) return;
+    const guest = this.o.accounts.guestAccount?.(id);
+    if (!guest) return this.o.accounts.dirFor(id) === undefined ? undefined : config;
+    if (guest.source?.engine !== 'claude' || guest.source.accountId !== id)
+      throw fault('ACCOUNT_UNAVAILABLE', '旧虚拟机账号需要重新登录');
+    return sessionConfig;
+  }
+
   projectMounts(id: string, p: { hostCwd: string; guestCwd: string }): SandboxMount[] {
     this.checkSandbox();
-    if (this.o.accounts.guestAccount?.(id)) return [];
-    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    const runtime = this.sessionConfigDir(id);
+    if (!runtime) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (!path.isAbsolute(p.hostCwd) || !path.posix.isAbsolute(p.guestCwd)) throw fault('INVALID_ARGUMENT', '需要绝对项目路径');
     return [{ host: path.join(this.base, 'projects', encodeCwd(p.hostCwd)),
-      guest: config + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
+      guest: runtime + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
   }
 
   /** 只允许客体返回规范化身份摘要。 */
