@@ -87,12 +87,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
   private readonly retiring = new Set<Promise<void>>();
 
   constructor(private driver: GatewayDriver, private config: () => Configuration,
-    private loginChanged: (target: ActiveLogin) => void = () => {}) { this.scheduleExpiry(); }
+    private loginChanged: (target: ActiveLogin) => void = () => {}) {}
 
   private expiry?: NodeJS.Timeout;
   private scheduleExpiry() {
     clearTimeout(this.expiry);
-    if (this.closed) return;
+    if (this.closed || !this.spaces.size) return;
     const now = Date.now();
     let next = Infinity;
     for (const { expiresAt } of this.config().subscriptions)
@@ -294,7 +294,9 @@ export class NamespaceNetworks implements NamespaceNetwork {
     if (!proxy || this.closed || this.paused.has(id)) throw blocked();
     this.faults.delete(id);
     const s: Space = this.spaces.get(id) ?? { state: 'idle' };
+    const first = !this.spaces.size;
     this.spaces.set(id, s);
+    if (first) this.scheduleExpiry();
     if (s.opening) return this.join(id, s, o);
     if (!verify && s.state === 'ok' && s.gateway && s.netns && !s.exited) {
       const gateway = s.gateway;
