@@ -1323,7 +1323,7 @@ export class PiAccounts implements PiAccountSource {
 
     const key = { family: 'pi' as const, id };
     const row = this.db.get(key);
-    if (row?.directoryPlace || (row?.place === 'vm' || vm) && !row?.guest) return Promise.reject(new HttpError(409, '请在管理界面重新登录虚拟机账号'));
+    if ((row?.directoryPlace === 'vm' || row?.place === 'vm' || vm) && !row?.guest) return Promise.reject(new HttpError(409, '请在管理界面重新登录虚拟机账号'));
     if (vm && !this.deps.vmRunning?.(id)) return Promise.reject(new HttpError(409, '虚拟机未运行'));
     if (this.disposed || !row || (!row.guest && row.dir !== a.dir) || this.isLoggingIn(id) || row.provider !== a.provider) {
       return Promise.reject(new HttpError(409, '该账号暂不可用'));
