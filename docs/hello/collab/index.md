@@ -1,2 +1,2 @@
 - 跨机协作信箱、机器身份与别名、保序退避、可靠投递、重投去重、受理与恢复、mailId 同号接回、断开与取消、置顶豁免、工作空间、cwd、selfPeer → mailbox.md
-- AgentStart independent 独立会话、AgentAppend 普通会话、预分配与受理回执、本机或跨机新建、来源与权限、createdBy、session.msg 断电重放、交接限制、失败通知、来源气泡、侧栏标记与往来面板 → session-send.md
+- AgentStart independent 独立会话、AgentAppend 普通会话、预分配与受理回执、本机或跨机新建、来源与权限、createdBy、session.msg 断电重放、交接限制、失败通知、来源气泡、会话 ID 识别与纯 ID 复制发送、侧栏标记与往来面板 → session-send.md

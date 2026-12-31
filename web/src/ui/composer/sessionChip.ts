@@ -1,10 +1,10 @@
 // 输入框里的会话芯片：粘贴或输入了本机已知会话的完整 sessionId（或 会话「标题」（sessionId: id） 整段）后换成芯片，
-// 显示「会话图标 + 标题 + 复制按钮」，悬停看完整 id，复制按钮复制真实 id；发送时 readSegments 把它还原成 会话「标题」（sessionId: id）。
+// 显示「会话图标 + 标题 + 复制按钮」，悬停看完整 id，复制按钮复制真实 id；readSegments 只还原原始 id。
 // 芯片是 .cz-chip（着色、光标换算时和文件标签一样当一个字符），带 data-sid，不编号、不算附件。代码块 / 行内代码里的 id 不转换。
 import { copyText } from '../../core/browser';
 import { findSessionRefs, type SessionTitleLookup } from '../../core/sessionRefs';
 import { renderIconMarkup } from '../icons/Icon';
-import { CHIP_CLASS, SESSION_ID_ATTR, SESSION_TITLE_ATTR } from './editorDom';
+import { CHIP_CLASS, SESSION_ID_ATTR } from './editorDom';
 import { CHIP_CHAR } from './mdHighlight';
 import { getSelectionOffsets, scanEditor, setEditorContent } from './mdEditorDom';
 
@@ -15,7 +15,6 @@ export function createSessionChip(id: string, title: string): HTMLElement {
   el.className = `${CHIP_CLASS} cz-sref--edit`;
   el.contentEditable = 'false';
   el.setAttribute(SESSION_ID_ATTR, id);
-  el.setAttribute(SESSION_TITLE_ATTR, title);
   el.title = `会话「${title}」\nsessionId: ${id}`;
   const icon = document.createElement('span');
   icon.className = 'cz-sref__icon';

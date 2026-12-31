@@ -1,7 +1,7 @@
 // 会话 id 识别（纯函数）：文本里出现的本机已知会话的完整 sessionId → 「会话标题 + 复制按钮」。
 // 两种写法都认：
 //   - 裸的完整 UUID：3f2a…-…（前后不能紧贴字母数字、- 或 _）
-//   - 输入框会话芯片发送出去的文字：会话「<标题>」（sessionId: <id>），整段当作一个会话标识（标题不重复显示）
+//   - 带标题的会话引用：会话「<标题>」（sessionId: <id>），整段当作一个会话标识（标题不重复显示）
 // 查不到标题的 id（已删除、别的机器上的、随便一个 UUID）保持原样；围栏代码块与行内代码里的不识别。
 // 会话流 markdown（remarkSessionRefs）只用 scanSessionRefs 找候选（代码节点已由语法树排除），由组件再查标题。
 
@@ -24,7 +24,7 @@ const UUID = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-
 // 第一支：会话「标题」（sessionId: id）；第二支：裸 UUID
 const REF_RE = new RegExp(`会话「([^\\n]{0,200}?)」（sessionId:\\s*(${UUID})）|(?<![0-9A-Za-z_-])(${UUID})(?![0-9A-Za-z_-])`, 'g');
 
-/** 输入框会话芯片发送给模型时还原成的文字 */
+/** 构造带标题的引用示例；输入框发送时只写 id */
 export function sessionRefText(title: string, id: string): string {
   return `会话「${title}」（sessionId: ${id}）`;
 }

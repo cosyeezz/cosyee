@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// 输入框里的会话芯片：粘贴 / 输入本机已知会话的完整 sessionId → 芯片（标题 + 复制按钮）；发送时还原成 会话「标题」（sessionId: id）
+// 输入框里的会话芯片：粘贴 / 输入本机已知会话的完整 sessionId → 芯片（标题 + 复制按钮）；发送时只还原 sessionId
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, createRef, startTransition, Suspense } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -207,7 +207,7 @@ describe('输入框会话芯片', () => {
     expect(chip!.title).toContain(A);
     expect(m.ed().textContent).not.toContain(A);
     m.key('Enter');
-    expect(m.onSend).toHaveBeenCalledWith(`看看 会话「修复登录」（sessionId: ${A}）`, []);
+    expect(m.onSend).toHaveBeenCalledWith(`看看 ${A}`, []);
   });
 
   it('输入完整 id 后也转成芯片；未知 id、行内代码里的不转', () => {
@@ -292,9 +292,15 @@ describe('chipifySessionRefs / readSegments', () => {
     window.getSelection()!.collapse(ed.firstChild, ed.textContent.length);
     expect(chipifySessionRefs(ed, (id) => titles[id])).toBe(true);
     expect(ed.querySelectorAll('.cz-sref--edit')).toHaveLength(1);
-    expect(readSegments(ed)).toEqual([{ t: 'text', text: `a 会话「修复登录」（sessionId: ${A}） b` }]);
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: `a ${A} b` }]);
     expect(chipifySessionRefs(ed, (id) => titles[id])).toBe(false); // 已是芯片，不再重复
     ed.remove();
+  });
+
+  it('标题里的首条请求和附件路径不进入消息', () => {
+    const ed = document.createElement('div');
+    ed.append(createSessionChip(A, '@"F:/Cosyee/.cosyee-attachments/paste.png" 请优化界面'));
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: A }]);
   });
 
   it('芯片本身：标题 + 复制按钮，悬停完整 id', () => {

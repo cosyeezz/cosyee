@@ -1,6 +1,5 @@
 // 编辑区（contenteditable）的 DOM 读写辅助。不依赖 React / Icon，可在 jsdom 里单测。
 import { labelChips, labelOf, type ChipKind, type Segment } from '../../core/composer';
-import { sessionRefText } from '../../core/sessionRefs';
 
 export const CHIP_CLASS = 'cz-chip';
 const LABEL_CLASS = 'cz-chip__label';
@@ -19,10 +18,10 @@ export const isPendingChip = (el: Element): boolean => el.hasAttribute(PENDING_A
 
 /** 会话芯片（sessionChip.ts）：也是 .cz-chip（编辑区里整体搬动），但不是附件：不编号、不进 attachments，发送时还原成文字 */
 export const SESSION_ID_ATTR = 'data-sid';
-export const SESSION_TITLE_ATTR = 'data-stitle';
 export const isSessionChip = (el: Element): boolean => el.hasAttribute(SESSION_ID_ATTR);
 
-export const sessionChipText = (el: HTMLElement) => sessionRefText(el.getAttribute(SESSION_TITLE_ATTR) ?? '', el.getAttribute(SESSION_ID_ATTR) ?? '');
+// 标题可能是首条请求的摘要，只用于显示，不写入草稿、剪贴板或消息。
+export const sessionChipText = (el: HTMLElement) => el.getAttribute(SESSION_ID_ATTR) ?? '';
 
 export function readChip(el: HTMLElement): ChipData {
   const kind = (el.dataset.kind as ChipKind) || 'file';

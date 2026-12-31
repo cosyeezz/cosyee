@@ -49,7 +49,7 @@ paths:
 - **识别函数**：`web/src/core/sessionRefs.ts`。`splitSessionRefs(text, lookup)` / `findSessionRefs` 按 Markdown 规则跳过围栏代码块和行内代码，认两种写法：裸的完整 UUID（前后不贴字母数字、`-`、`_`），以及整段 `会话「标题」（sessionId: id）`（`sessionRefText` 生成）。整段写法算一个标识，标题按当前会话表显示，避免出现两次。查不到标题或标题为空白的 id 原样保留。`scanSessionRefs` 只找候选，不查标题。
 - **组件**：`web/src/ui/flow/SessionRef.tsx`（样式 `sessionRef.css`）显示会话图标、标题和复制按钮，悬停 title 给完整 id，复制按钮调用 `copyText(id)`，复制后对勾显示 1.5s。`useSessionTitleLookup` 取 `FlowMeta.findSession`，即侧栏已加载的 allSessions 与 pins，不含已删除的会话；没有 FlowMetaContext 时不转换。
 - **会话流 markdown**：`remarkSessionRefs.tsx` 只处理 mdast 的 text 节点，跳过 code、inlineCode、link 和 html，把候选包成 `<cz-sref>`，由 `sessionRefComponents` 在渲染时查标题。插件本身不查表，所以会话列表变化时不用重新解析 markdown。`Markdown.tsx` 在有 baseFile 时不挂这个插件（预览浮窗里的 .md 文件不转换）；`UserMessage.tsx` 的 buildComponents 合入了这组组件。
-- **输入框**：`composer/sessionChip.ts` 的 `chipifySessionRefs` 在 `afterChange` 和恢复草稿时运行，输入法组合期间不运行。它在 scanEditor 的扁平文本上找已知 id，换成 `.cz-chip.cz-sref--edit[data-sid][data-stitle]` 芯片，并按偏移挪回光标。`editorDom.readSegments` 把会话芯片还原成 `会话「标题」（sessionId: id）` 文字：不编号、不进 attachments，`relabelChips` 也跳过它。点芯片不打开附件预览；芯片里的复制按钮自己监听 click 并 stopPropagation。
+- **输入框**：`composer/sessionChip.ts` 的 `chipifySessionRefs` 在 `afterChange` 和恢复草稿时运行，输入法组合期间不运行。它在 scanEditor 的扁平文本上找已知 id，换成 `.cz-chip.cz-sref--edit[data-sid]` 芯片，并按偏移挪回光标。`editorDom.readSegments` 只还原纯 ID，避免把标题里的请求和附件路径写入草稿或消息：不编号、不进 attachments，`relabelChips` 也跳过它。点芯片不打开附件预览；芯片里的复制按钮自己监听 click 并 stopPropagation。
 - **踩坑**：lint 规则 `no-custom-component` 按类名末段识别 chip、btn 等字样，所以会话芯片的附加样式只用 `.cz-sref--edit` / `.cz-sref__*`，不写 `.cz-chip--session`。
 
 ## 会话往来面板
