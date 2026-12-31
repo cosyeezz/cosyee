@@ -206,7 +206,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
     const root = await tempDir('cosyee-sandbox-');
     const bundle = join(root.path, 'bundle');
     await mkdir(bundle);
-    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py',
+    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json',
       ...(options.browserGuest === false ? [] : ['browser-guest.mjs'])])
       await writeFile(join(bundle, file), `${file}-content`);
     const account = join(root.path, 'account');
@@ -380,6 +380,19 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       },
     };
   }
+
+  it('客体账号只传标识，不转换为宿主挂载，拒绝重叠补挂', async () => {
+    const f = await fixture();
+    try {
+      const guestAccount = { txId: 'tx-1' };
+      const home = '/home/self/.claude';
+      const { input, handle } = await f.open({ type: 'claude', site: { home, env: {}, guestAccount, mounts: [] } });
+      try {
+        expect(input).toMatchObject({ guestAccount, accountHome: home, mounts: [] });
+        await expect(handle.mount([{ host: f.account, guest: home + '/sessions', mode: 'rw' }])).rejects.toBeDefined();
+      } finally { await handle.close(); }
+    } finally { await f.cleanup(); }
+  });
 
   it('prepare 校验 guest 路径、模式、存在性、硬链接与联接点', async () => {
       const dir = await tempDir('cosyee-prepare-');
@@ -903,7 +916,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       expect(prep!.argv[3]).toContain('id -u browser');
       expect(prep!.argv[3]).toContain('useradd --system --no-create-home --home-dir /home/browser --shell /usr/sbin/nologin browser');
       const uploads = f.execs.filter(entry => entry.argv[0] === 'bash' && entry.argv[2]?.startsWith('cat >'));
-      expect(uploads).toHaveLength(5);
+      expect(uploads).toHaveLength(7);
       expect(uploads.map(entry => entry.argv[4])).toEqual(expect.arrayContaining([
         expect.stringMatching(/\/browser-guest\.mjs$/),
       ]));

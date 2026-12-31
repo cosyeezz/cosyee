@@ -670,7 +670,7 @@ describe('VmLifecycle 7 类占用与防漏放', () => {
     mkdirSync(bundle, { recursive: true });
     mkdirSync(accDir, { recursive: true });
     mkdirSync(acc2Dir, { recursive: true });
-    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py']) {
+    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json']) {
       writeFileSync(join(bundle, file), `${file}-content`);
     }
 

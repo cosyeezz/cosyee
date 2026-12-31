@@ -185,7 +185,7 @@ describe('打包依赖清单与宿主打包', () => {
       expect(listed).toEqual(manifest);
       expect(new Set(listed).size).toBe(listed.length);
       expect(listed).toEqual([...listed].sort());
-      for (const file of ['sandbox.py', 'guard.py', 'wrapper.py'])
+      for (const file of ['sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'])
         expect((await readFile(join(out, file), 'utf8')).length).toBeGreaterThan(100);
     } finally { await dir.remove(); }
   });
