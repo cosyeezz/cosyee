@@ -149,12 +149,8 @@ describe('独立账号模拟协议', () => {
     await refreshAccount(key);
     expect(pro(current()).quota.status).toBe('ok');
     const target = { ...key, id: 'codex-api' };
-    await manage.changeGroup({ op: 'create', family: 'codex', name: '备选' });
-    const groupId = current().displayGroups[0].groupId;
-    await manage.setDisplayGroup(target.family, target.id, groupId);
     await manage.setDisabled(target.family, target.id, true);
-    expect(current().rows.find(r => r.id === target.id)).toMatchObject({ disabled: true, displayGroupId: groupId });
-    await manage.changeGroup({ op: 'delete', family: 'codex', groupId });
+    expect(current().rows.find(r => r.id === target.id)).toMatchObject({ disabled: true });
     expect(current().rows.find(r => r.id === target.id)?.displayGroupId).toBeNull();
     await expect(manage.purge(target.family, target.id)).rejects.toThrow();
     await expect(manage.removeAccount('codex', 'default')).rejects.toThrow();

@@ -120,7 +120,6 @@ it.each([4, 99, 100])('%i 个 Codex 切类和展示增量不取数；单行刷�
 
 it('分组和移除记录按族隔离，独立确认时拒绝时间戳已变的记录', async () => {
   let removedAt = 1;
-  client.groups = async () => [{ family: 'claude', groupId: 'g', name: '本组' }, { family: 'codex', groupId: 'g', name: '外组' }];
   client.removed = () => [{ family: 'claude', kind: 'kiro', id: 'gone', label: '旧号', removedAt },
     { family: 'codex', kind: 'codex', id: 'gone', label: '外族旧号', removedAt }];
   const purge = vi.spyOn(client, 'purge');

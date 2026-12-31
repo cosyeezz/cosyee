@@ -380,7 +380,6 @@ function createBaseFacadeDeps(
     management: {
       dedupe: async () => ({ removed: 0, skipped: 0 }),
       modelMapOptions: async () => ({ source: { label: 'test', autoUpdates: false }, models: [] }),
-      saveGroupModelMap: async () => {},
       previewApiModels: async () => ({ url: '', models: [] }),
       localImports: () => [],
     },

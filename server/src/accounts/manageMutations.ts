@@ -1,10 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import {
   DEFAULT_DELEGATE_MAX_RUNS, DELEGATE_MAX_RUNS_LIMIT, isAccountFamily,
-  type AccountDisplayGroupRequest, type AccountFamily, type AccountKey,
+  type AccountFamily, type AccountKey,
 } from '@cosyee/shared';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
-import { text } from './account-migration.js';
 import type { AccountDatabase } from './database.js';
 
 type Body = Record<string, unknown>;
@@ -50,75 +48,4 @@ export function writeMaxRuns(db: AccountDatabase, key: AccountKey, maxRuns: unkn
   db.write([{ op: 'patch', key, patch: { maxRuns } }]);
   try { update(key, maxRuns ?? DEFAULT_DELEGATE_MAX_RUNS); } catch { /* 上限已提交，仍需通知订阅者 */ }
   try { notify(key.family); } catch { /* 上限已提交 */ }
-}
-
-function groupText(input: unknown): string {
-  try { return text(input, 64); }
-  catch { throw new HttpError(400, '展示组参数不合法'); }
-}
-
-function groupName(input: unknown): string {
-  const name = groupText(input).trim();
-  if (!name) throw new HttpError(400, '展示组名不能为空');
-  return name;
-}
-
-function groupId(input: unknown): string {
-  const id = groupText(input);
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new HttpError(400, '展示组 id 不合法');
-  return id;
-}
-
-export function parseGroup(body: Body): AccountDisplayGroupRequest {
-  const { op, family } = body;
-  if (!isAccountFamily(family)) throw new HttpError(400, 'family 不合法');
-  switch (op) {
-    case 'create':
-      fields(body, 'op', 'family', 'name');
-      return { op, family, name: groupName(body.name) };
-    case 'rename':
-      fields(body, 'op', 'family', 'groupId', 'name');
-      return { op, family, groupId: groupId(body.groupId), name: groupName(body.name) };
-    case 'delete':
-      fields(body, 'op', 'family', 'groupId');
-      return { op, family, groupId: groupId(body.groupId) };
-    case 'set':
-      fields(body, 'op', 'family', 'id', 'groupId');
-      return { op, ...accountKey(body), groupId: body.groupId === null ? null : groupId(body.groupId) };
-    default:
-      throw new HttpError(400, '展示组操作不合法');
-  }
-}
-
-export function writeGroup(db: AccountDatabase, body: Body) {
-  const request = parseGroup(body);
-  try { updateGroup(db, request); }
-  catch (error) {
-    if (error instanceof HttpError) throw error;
-    throw new HttpError(409, '展示组更新失败，请刷新后重试');
-  }
-}
-
-function updateGroup(db: AccountDatabase, request: AccountDisplayGroupRequest) {
-  // 按族、按键预检，提交时复核版本，防止 rename 的 upsert 重建已删除的组。
-  const revision = db.revision;
-  const { family } = request;
-  if (request.op === 'create') {
-    const id = randomUUID();
-    if (db.displayGroup(family, id)) throw new HttpError(409, '展示组已存在');
-    db.write([{ op: 'displayGroup', value: { family, id, name: request.name, position: revision } }], revision);
-    return;
-  }
-  const group = request.groupId === null ? undefined : db.displayGroup(family, request.groupId);
-  if (request.op === 'set') {
-    const key = { family, id: request.id };
-    requireAccount(db, key);
-    if (request.groupId !== null && !group) throw new HttpError(404, '展示组不存在');
-    db.write([{ op: 'patch', key, patch: { displayGroup: request.groupId } }], revision);
-    return;
-  }
-  if (!group) throw new HttpError(404, '展示组不存在');
-  db.write([request.op === 'rename'
-    ? { op: 'displayGroup', value: { ...group, name: request.name } }
-    : { op: 'deleteGroup', family, id: group.id }], revision);
 }

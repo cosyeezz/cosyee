@@ -10,7 +10,7 @@ import { testOutput } from '../accountProbeOutput.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
 import { AccountRefusal } from './refusal.js';
 import { getLoginInProgressInfo, type AccountFacade } from './facade.js';
-import { fields, parseGroup } from './manageMutations.js';
+import { fields } from './manageMutations.js';
 import { normalizeApiTag, normalizeModelMap } from './api-config.js';
 
 type Body = Record<string, unknown>;
@@ -268,7 +268,6 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           case 'disabled': fields(b, 'disabled'); await write(() => f.setDisabled(id, bool(b.disabled), kind)); break;
           case 'shown': fields(b, 'shown'); await write(() => f.setShown(id, bool(b.shown), kind)); break;
           case 'max-runs': fields(b, 'maxRuns'); await write(() => f.setMaxRuns(id, b.maxRuns as number | null, kind)); break;
-          case 'group': fields(b, 'groupId'); await write(() => f.setDisplayGroup(id, b.groupId === null ? null : text(b.groupId), kind)); break;
           case 'place': fields(b, 'place'); await write(() => f.confirmInitialPlace(id, place(b.place), kind)); break;
           case 'route': {
             allow(b, 'route', 'login');
@@ -308,10 +307,8 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           case 'capabilities': send(Object.values(f.capabilities())); break;
           case 'accounts': allow(q, 'kind'); send(f.list(q.kind === undefined ? undefined : kindOf(q.kind))); break;
           case 'imports': fields(q, 'kind'); send(f.localImports(kindOf(q.kind))); break;
-          case 'groups': send(f.displayGroups().map(({ family, id: groupId, name }) => ({ family, groupId, name }))); break;
           case 'model-map':
-            if ('tag' in q) { fields(q, 'tag'); send(await f.modelMapOptions({ tag: tag(q.tag) }, signal)); }
-            else { fields(q, 'kind', 'id'); send(await f.modelMapOptions({ kind: kindOf(q.kind), id: account(q.id) }, signal)); }
+            fields(q, 'kind', 'id'); send(await f.modelMapOptions({ kind: kindOf(q.kind), id: account(q.id) }, signal));
             break;
           default: bad();
         } else switch (root) {
@@ -325,13 +322,6 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
             fields(b, 'family'); const { family } = b;
             if (!isAccountFamily(family)) bad(); await write(() => f.dedupe(family)); break;
           }
-          case 'groups': {
-            const g = parseGroup(b);
-            if (g.op === 'set') bad();
-            await write(() => g.op === 'create' ? f.createDisplayGroup(g.family, g.name) : g.op === 'rename'
-              ? f.renameDisplayGroup(g.family, g.groupId, g.name) : f.deleteDisplayGroup(g.family, g.groupId)); break;
-          }
-          case 'model-map': fields(b, 'tag', 'models'); await write(() => f.saveGroupModelMap(tag(b.tag), modelMap(b.models))); break;
           case 'api-models':
             allow(b, 'id', 'baseUrl', 'apiKey', 'authType', 'place');
             if ('id' in b) account(b.id);

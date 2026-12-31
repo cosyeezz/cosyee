@@ -3,8 +3,8 @@ import {
   ACCOUNT_KINDS,
   ACCOUNT_KIND_ENGINE,
   familyOfKind, familyForGroup, isDelegateAccountGroup,
-  type AccountDedupeResult, type ApiModelListing, type ApiModelMap, type PreviewApiModelsInput,
-  type LocalImportStatus, type ManageModelMapOptions, type ModelMapQuery,
+  type AccountDedupeResult, type ApiModelListing, type PreviewApiModelsInput,
+  type LocalImportStatus, type ModelMapOptions, type ModelMapQuery,
   type AccountActionName,
   type AccountActionPayloadMap,
   type AccountCapabilities,
@@ -32,13 +32,13 @@ import { EngineFault, fault } from '../engine/contract.js';
 import { HttpError, ACCOUNT_ID_RE, ROUTE_ACCOUNT_RE } from '../workspaces.js';
 import { AccountRefusal } from './refusal.js';
 import { verifyDirectoryPlace } from './isolated.js';
-import { requireAccount, writeGroup, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
+import { requireAccount, writeMaxRuns, writeShown, type UpdateLimit } from './manageMutations.js';
 import { AccountBusyFault } from './types.js';
 import { groupOf, present } from './account-snapshot.js';
 import { kindOfRecord as resolveKind, recordAuthClass } from './record-kind.js';
 import type { VmLifecycle } from '../vm/lifecycle.js';
 import { createDefaultAdapters, type DefaultAdaptersDeps } from './adapters/index.js';
-import type { AccountDatabase, AccountRecord, DisplayGroup } from './database.js';
+import type { AccountDatabase, AccountRecord } from './database.js';
 import {
   AccountLockPool,
   DEFAULT_CLEANUP_TIMEOUT_MS,
@@ -66,8 +66,7 @@ export type { NetworkRouteCheckResult };
 
 export interface ManagementSources {
   dedupe(family: AccountFamily): Promise<AccountDedupeResult>;
-  modelMapOptions(query: ModelMapQuery, signal?: AbortSignal): Promise<ManageModelMapOptions>;
-  saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
+  modelMapOptions(query: ModelMapQuery, signal?: AbortSignal): Promise<ModelMapOptions>;
   previewApiModels(input: PreviewApiModelsInput, signal?: AbortSignal): Promise<ApiModelListing>;
   localImports(kind: AccountKind): LocalImportStatus[];
 }
@@ -113,9 +112,6 @@ export interface AccountFacade extends ManagementSources {
   setShown(accountId: string, shown: boolean, kind: AccountKind): void;
   setMaxRuns(accountId: string, maxRuns: number | null, kind: AccountKind): void;
   confirmInitialPlace(accountId: string, place: AccountPlace, kind: AccountKind): void | Promise<void>;
-  createDisplayGroup(family: AccountFamily, name: string): void;
-  renameDisplayGroup(family: AccountFamily, groupId: string, name: string): void;
-  deleteDisplayGroup(family: AccountFamily, groupId: string): void;
   /** 查询某类型或全部类型的账号能力 */
   capabilities(): Record<AccountKind, AccountCapabilities>;
   capabilities(kind: AccountKind): AccountCapabilities;
@@ -138,8 +134,6 @@ export interface AccountFacade extends ManagementSources {
   /** 修改标签（委托适配器调用原管理器） */
   setLabel(accountId: string, label: string, kind?: AccountKind): Promise<ManagedAccountView>;
   /** 管理显示分组 */
-  displayGroups(): DisplayGroup[];
-  setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView;
   /** 切换默认账号（委托适配器调用原管理器） */
   setActive(kind: AccountKind, accountId: string | null): Promise<void>;
   /** 切换委派组默认账号 */
@@ -531,17 +525,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return toView(deps.db.snapshot(), updated.row, resolvedKind);
   }
 
-  function displayGroups(): DisplayGroup[] {
-    return deps.db.snapshot().displayGroups;
-  }
-
-  function setDisplayGroup(accountId: string, displayGroup: string | null, kind?: AccountKind): ManagedAccountView {
-    const { row, kind: resolvedKind } = findActiveRecord(accountId, kind);
-    writeGroup(deps.db, { op: 'set', family: row.family, id: row.id, groupId: displayGroup });
-    const updated = findActiveRecord(accountId, resolvedKind);
-    return toView(deps.db.snapshot(), updated.row, resolvedKind);
-  }
-
   async function setActive(kind: AccountKind, accountId: string | null): Promise<void> {
     if (accountId !== null) {
       findActiveRecord(accountId, kind);
@@ -815,19 +798,13 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (place === 'vm') throw new HttpError(400, '虚拟机账号必须指定实例和出口并重新登录');
       return confirmHost(row, kind);
     },
-    createDisplayGroup: (family, name) => writeGroup(deps.db, { op: 'create', family, name }),
-    renameDisplayGroup: (family, groupId, name) => writeGroup(deps.db, { op: 'rename', family, groupId, name }),
-    deleteDisplayGroup: (family, groupId) => writeGroup(deps.db, { op: 'delete', family, groupId }),
     dedupe: family => deps.management.dedupe(family),
     localImports: kind => deps.management.localImports(kind),
     modelMapOptions(query, signal) {
-      if ('kind' in query) {
-        findActiveRecord(query.id, query.kind);
-        if (!adapters[query.kind].capabilities().actions.some(a => a.name === 'model-map')) throw fault('UNSUPPORTED', '不支持模型映射');
-      }
+      findActiveRecord(query.id, query.kind);
+      if (!adapters[query.kind].capabilities().actions.some(a => a.name === 'model-map')) throw fault('UNSUPPORTED', '不支持模型映射');
       return deps.management.modelMapOptions(query, signal);
     },
-    saveGroupModelMap: (tag, models) => deps.management.saveGroupModelMap(tag, models),
     previewApiModels(input, signal) {
       if (input.id === 'default') throw new HttpError(400, '默认账号不能使用此接口');
       const place = input.id ? findActiveRecord(input.id, 'api').row.place : input.place;
@@ -840,8 +817,6 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     test,
     models,
     setLabel,
-    displayGroups,
-    setDisplayGroup,
     setActive,
     setDelegateDefault,
     runAction,

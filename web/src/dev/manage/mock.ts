@@ -1011,8 +1011,6 @@ export function createMockManageClient(
     async confirmInitialPlace() {},
     async purge() {},
     async dedupe() { return { removed: 0, skipped: 0 }; },
-    async groups() { return options.snapshot?.displayGroups ?? []; },
-    async changeGroup() {},
     async models() { return []; },
     async accountModels(backend, account, edit) {
       const key = `${backend}:${account}`;
@@ -1473,13 +1471,6 @@ export function createMockManageClient(
         // 无快照的演示场景用固定标题模拟登录身份。
         metaMap[accountId] = { ...meta, ...accountDisplayName({ id: accountId, name: meta.title, label }) };
       }
-      emitState();
-    },
-
-    async setDisplayGroup(kind: AccountKind, accountId: string, group: string | null): Promise<void> {
-      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, displayGroup: group } : a);
-      const meta = metaMap[`${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`];
-      if (meta?.row) meta.row = { ...meta.row, displayGroupId: group };
       emitState();
     },
 

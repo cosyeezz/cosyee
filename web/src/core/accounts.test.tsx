@@ -440,7 +440,7 @@ it('无增量时只补领先版本和无包络旧写；旧整表不传给探测�
   expect((await accountStore.ensure()).revision).toBe(2);
   reply({ revision: 3, delta: null });
   reply(snapshot(3));
-  await client.changeGroup({ op: 'create', family: 'pi', name: 'Group' });
+  await client.setShown('pi', 'a', true);
   expect((await accountStore.ensure()).revision).toBe(3);
   reply({ list: [] });
   reply(snapshot(4));
@@ -450,7 +450,7 @@ it('无增量时只补领先版本和无包络旧写；旧整表不传给探测�
   await client.purge(key.family, key.id);
   expect(bodies().at(-1)).toEqual({ confirm: 'purge' });
   expect(urls()).toEqual([snapshotUrl, '/api/manage/accounts/pi/a/disabled', '/api/accounts/refresh',
-    '/api/manage/accounts/agy/a/shown', snapshotUrl, '/api/manage/groups', snapshotUrl,
+    '/api/manage/accounts/agy/a/shown', snapshotUrl, '/api/manage/accounts/pi/a/shown', snapshotUrl,
     '/api/manage/accounts/claude/a/actions/reset-probe-enabled', snapshotUrl, '/api/manage/accounts/claude/a/purge']);
 });
 

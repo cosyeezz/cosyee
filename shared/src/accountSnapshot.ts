@@ -229,13 +229,6 @@ export function isAccountDeltaChain(raw: unknown, revision: number, since?: numb
 /** POST /api/accounts/refresh：仅刷新目标。 */
 export type AccountRefreshRequest = AccountKey;
 
-/** POST /api/accounts/display-group。创建由服务端分配 groupId；删除时同帧清空所属行的展示组。 */
-export type AccountDisplayGroupRequest =
-  | { op: 'create'; family: AccountFamily; name: string }
-  | ({ op: 'rename' } & AccountDisplayGroup)
-  | { op: 'delete'; family: AccountFamily; groupId: string }
-  | ({ op: 'set'; groupId: string | null } & AccountKey);
-
 /** POST /api/accounts/purge：独立二次确认。服务端必须复核仍为已软移除的目标，拒绝 force。 */
 export interface AccountPurgeRequest extends AccountKey {
   confirm: 'purge';
