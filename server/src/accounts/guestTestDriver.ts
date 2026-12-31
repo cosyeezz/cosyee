@@ -43,14 +43,19 @@ export function createGuestDriver(db: AccountDatabase, vmId = 'legacy') {
   const login: VmLogin = {
     profile: async () => ({ identityHash: createHash('sha256').update('guest').digest('hex') }),
     page: () => ({ url: 'https://example.invalid/login', end: async () => {} }),
-    async start(accountId, signal) {
+    async start(accountId, signal, args) {
+      const pi = args?.includes('--input-type=module');
       const stdout = new PassThrough();
       let finish!: (code?: number) => void;
-      const exited = new Promise(resolve => { finish = (code = 0) => resolve({ code, signal: null }); });
+      const exited = new Promise(resolve => { finish = (code = 0) => {
+        if (pi && !stdout.writableEnded) stdout.end(code ? '' : '{"t":"done"}\n');
+        resolve({ code, signal: null });
+      }; });
       const proc = { accountId, signal, finish, stopped: false };
       logins.push(proc);
       await hooks.start?.(accountId, signal);
-      setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\nhttps://example.invalid/o/oauth2/auth?synthetic\n'));
+      if (pi) stdout.write('{"t":"url","url":"https://example.invalid/oauth/authorize"}\n');
+      else setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\nhttps://example.invalid/o/oauth2/auth?synthetic\n'));
       return { child: { stdout }, exited, stop: async () => {
         proc.stopped = true; finish(1); await gates.get('stop');
       } } as never;

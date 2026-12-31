@@ -7,6 +7,7 @@ import { CodexAccounts } from '../../accounts/codex.js';
 import { connectSandbox, type SandboxOptions } from '../runtime/sandbox.js';
 import { piIdentity, readPiCredential } from '../../accounts/pi-status.js';
 import { PiAccounts } from '../../accounts/pi.js';
+import { createGuestDriver } from '../../accounts/guestTestDriver.js';
 import { supportsVm } from '@cosyee/shared';
 import { vmAccountRoot } from '../../accounts/isolated.js';
 import { allocateStagingDir } from '../../accounts/loginStaging.js';
@@ -51,6 +52,12 @@ async function publish(store: ReturnType<typeof makeTempStore>['store'], id: str
   const tx = await repo.begin(id, 'codex');
   await tx.commit(api ? { label: 'VM Api', api: { kind: 'api' } } : { label: 'vm', identityHash: (await guestStatus()).identityHash });
   fs.mkdirSync(path.join(vmAccountRoot('codex'), id, 'sessions'), { recursive: true });
+}
+
+async function publishPi(store: ReturnType<typeof makeTempStore>['store'], id: string, piProvider = 'openai') {
+  const tx = await createGuestDriver(store.accountDb, guestPlace.vmId).store.begin(id, 'pi');
+  await tx.commit({ label: 'VM Pi', piProvider, api: { kind: 'api', authType: 'apiKey' } });
+  fs.mkdirSync(path.join(vmAccountRoot('pi'), id, 'sessions'), { recursive: true });
 }
 
 function writePiAuth(dir: string, provider = 'openai') {
@@ -430,7 +437,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       resolvePi: () => null,
       accountsRoot: () => root,
       hostBlocked: () => '这个账号选了节点',
-      isVmAccount: (id) => id === 'abcd3001',
+      isVmAccount: (id) => id === 'abcd3001', vmRunning: () => true,
       runTest,
     });
     onTestFinished(async () => {
@@ -438,12 +445,10 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const vmDir = path.join(vmAccountRoot('pi'), 'abcd3001');
+    await publishPi(store, 'abcd3001');
     const hostDir = path.join(root, 'abcd3002');
-    writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', ...guestPlace, account: { id: 'abcd3001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
       { op: 'add', family: 'pi', ...hostPlace, account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
@@ -472,12 +477,10 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const vmDir = path.join(vmAccountRoot('pi'), 'abcd4001');
+    await publishPi(store, 'abcd4001');
     const hostDir = path.join(root, 'abcd4002');
-    writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', ...guestPlace, account: { id: 'abcd4001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
       { op: 'add', family: 'pi', ...hostPlace, account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
@@ -512,14 +515,12 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     onTestFinished(async () => { acc.dispose(); vi.restoreAllMocks(); guest.cleanup(); host.cleanup(); await cleanup(); });
     vi.spyOn(piCli, 'resolvePiInfo').mockReturnValue(info);
     const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('不应走宿主网络'));
-    for (const remote of [false, true]) {
-      const home = remote ? dir : local;
-      writePiAuth(home, 'test');
-      store.accountDb.write([{ op: 'add', family: 'pi', ...(remote ? guestPlace : hostPlace), account: {
-        id: ref(remote).accountId, dir: home, label: 'test', provider: 'test', authType: 'apiKey', createdAt: remote ? 2 : 1,
-        identityHash: piIdentity('test', readPiCredential(home, 'test')).identity!,
-      } }]);
-    }
+    writePiAuth(local, 'test');
+    store.accountDb.write([{ op: 'add', family: 'pi', ...hostPlace, account: {
+      id: ref(false).accountId, dir: local, label: 'test', provider: 'test', authType: 'apiKey', createdAt: 1,
+      identityHash: piIdentity('test', readPiCredential(local, 'test')).identity!,
+    } }]);
+    await publishPi(store, 'guest001', 'test');
     await store.accountDb.directoriesReady();
     const installed = async () => ({ kind: 'npm' as const, package: '@earendil-works/pi-coding-agent', version: '1.11.0', bin: 'pi' });
     expect(acc.list().list.map(a => a.id).sort()).toEqual(['guest001', 'local001']);
@@ -549,7 +550,9 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
             } };
           },
           host: { async open(o) {
-            expect(o.site.mounts).toMatchObject([{ host: dir, guest: '/home/engine/.pi/agent', mode: 'rw' }]);
+            expect(o.site.guestAccount).toEqual({ engine: 'pi', accountId: 'guest001' });
+            expect(o.site.mounts).toEqual([{ host: path.join(dir, 'sessions'), guest: '/home/self/.pi/agent/sessions', mode: 'rw', create: true }]);
+            expect(fs.existsSync(path.join(dir, 'auth.json'))).toBe(false);
             const { a, b } = memoryLink();
             const driver = await guest.adapter.createDriver({ ...guest.ctx, cli: { command: 'guest-cli' },
               spawn(command, args, opts) {
@@ -624,7 +627,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await send(child, 'child');
       await waitFor(() => guest.requests.length === 1 && host.requests.length === 1);
       const session = parentVm ? parent : child;
-      expect(starts[0]).toMatchObject({ cwd: '/project', account: { home: '/home/engine/.pi/agent', env: { PI_CODING_AGENT_DIR: '/home/engine/.pi/agent' } } });
+      expect(starts[0]).toMatchObject({ cwd: '/project', account: { home: '/home/self/.pi/agent', env: { PI_CODING_AGENT_DIR: '/home/self/.pi/agent' } } });
       await session.close({ drain: true });
       guest.scripts.push([{ kind: 'gate', id: 'hold' }]);
       await send(session, 'resume');

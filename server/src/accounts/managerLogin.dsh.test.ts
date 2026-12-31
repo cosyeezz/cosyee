@@ -21,7 +21,6 @@ import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
 import { GuestStore, type GuestRequest } from './guestStore.js';
 import { guestRuntimeSite } from './guestSessions.js';
-import { DSH_LOGIN_SCRIPT, guestLogin } from './dsh-vm-login.js';
 import { DSH_CRED_FILE, readDshAccountMeta } from './dsh-status.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
@@ -161,9 +160,8 @@ async function vmSetup(timeout: number) {
   const unused = (): never => { throw new Error('不应使用本机'); };
   const host = vi.fn(unused);
   const network = new NamespaceNetworks({} as never, unused);
-  let ports = 0, live = 0, leases = 0, opened = 0, serial = 0;
+  let ports = 0, live = 0, leases = 0, opened = 0;
   let dir = '', mode = 'success', shutdown = () => {};
-  let callback!: (variant?: string) => void, status = 0, acknowledged = false;
   const requests: string[] = [];
   const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
   vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...params: unknown[]) {
@@ -200,14 +198,11 @@ async function vmSetup(timeout: number) {
         live++;
         finish = code => {
           if (child.exitCode !== null) return;
-          if (code === 0 && mode === 'nonzero') { acknowledged = true; code = 1; }
           Object.assign(child, { exitCode: code }); stdout.end(); child.emit('close', code);
           setTimeout(() => { live--; resolve({ code, signal: null }); }, 10);
         };
       });
       link.onState(() => finish(-1));
-      const platform = 'https://platform.invalid';
-      let state = '';
       const request = async (raw: string, init: RequestInit) => {
         const op = new URL(raw).pathname.split('/').pop()!;
         requests.push(op);
@@ -217,50 +212,21 @@ async function vmSetup(timeout: number) {
           expect((init.headers as Record<string, string>).authorization).toBe('Bearer synthetic');
           return Response.json({ balance_infos: [{ currency: 'CNY', total_balance: '10' }] });
         }
-        const ok = (biz_data: unknown) => Response.json({ code: 0, data: { biz_code: 0, biz_data } });
-        if (op === 'auth_init') {
-          const body = JSON.parse(String(init.body)); state = body.state;
-          if (new URL(body.redirect_uri).port !== '1455') throw new Error('回传端口不一致');
-          return ok({ authorize_url: platform + '/dsh/authorize', authorize_id: 'fake' });
-        }
-        if (op === 'auth_exchange') return ok(mode === 'failure' ? {} : { token: `synthetic-${++serial}` });
-        return ok({ id: 'one' });
+        throw Error('unexpected endpoint');
       };
-      const createServer = (handler: (req: object, res: object) => void) => {
-        const server = Object.assign(new EventEmitter(), {
-          listen(o: { port: number }, cb: () => void) { if (o.port === 1455) cb(); },
-          close(cb?: () => void) { cb?.(); }, closeAllConnections() {},
-        });
-        callback = variant => {
-          status = 0;
-          const query = new URLSearchParams({ state, code: 'fake' });
-          if (variant === 'wrong') query.set('state', 'wrong');
-          if (variant === 'missing') query.delete('state');
-          if (variant === 'duplicate') query.append('state', state);
-          const pathname = variant === 'path' ? '/other' : '/oauth/callback';
-          handler({ method: variant === 'method' ? 'POST' : 'GET', url: `${pathname}?${query}` }, {
-            writeHead(code: number) { status = code; return this; }, end() {},
-          });
-        };
-        return server;
-      };
-      // 直接执行传给客体的脚本，只提供假回调和假出口。
       const guest = Object.assign(new EventEmitter(), { stdin, stdout, exit: finish, argv: ['node','identity','dsh'] });
-      if (script !== DSH_LOGIN_SCRIPT) {
-        drained = exited;
-        stdout.once('readable', () => finish(0));
-        Object.defineProperty(guest, 'exitCode', { set: finish });
-      }
+      drained = exited;
+      stdout.once('readable', () => finish(0));
+      Object.defineProperty(guest, 'exitCode', { set: finish });
       runInNewContext(script, { process: guest,
-        require: (id: string) => id === 'node:http' ? { createServer } : id === 'node:os' ? os : id === 'node:fs' ? {
+        require: (id: string) => id === 'node:fs' ? {
           lstatSync: () => ({ isFile: () => true, nlink: 1, size: 128 }),
           readFileSync: (file: string) => stage.get(path.basename(file))!.toString(),
         } : unused(),
         fetch: request, URL, Buffer, AbortSignal, setTimeout, clearTimeout });
       return { child, pid: 0, exited, stop: async () => { guest.emit('SIGTERM'); await exited; } };
   }
-  const manager = new DshAccounts({ store, resolveDsh: host, loginBlocked: host, fetch: host, platformOrigin: 'https://platform.invalid',
-    vmLogin: { start: (id, signal) => sandbox.start(family, id, signal) } });
+  const manager = new DshAccounts({ store, resolveDsh: host, loginBlocked: host, fetch: host });
   let stage = new Map<string, Buffer>(), committed = new Map<string, Buffer>(), generation = 0;
   const repository = new GuestStore(db, 'legacy', (async (req: Parameters<GuestRequest>[0], opts: { start: boolean; body?: Uint8Array }) => {
     expect(opts.start).toBe(false);
@@ -280,30 +246,6 @@ async function vmSetup(timeout: number) {
   };
   async function run(method: string, next: string, accountId?: string, baseUrl?: string) {
     mode = next; requests.length = 0;
-    // 回调协议仅在内存中单测；生产门面不再开放虚拟机网页登录。
-    if (method === 'account') {
-      const { a, b } = memoryLink();
-      const waiting = vi.fn();
-      const attempt = guestLogin({ start: async () => fakeGuest(DSH_LOGIN_SCRIPT, a) }, 'synthetic', new AbortController().signal,
-        { method: 'account', timeout, platform: 'https://platform.invalid', headers: {} }, waiting);
-      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce());
-      expect(ports).toBe(0);
-      if (mode === 'invalidCallbacks') {
-        for (const variant of ['wrong', 'missing', 'duplicate', 'path', 'method']) {
-          callback(variant);
-          expect(status, variant).toBe(400);
-          expect(requests, variant).toEqual(['auth_init']);
-        }
-        mode = 'success';
-      }
-      callback();
-      if (mode === 'nonzero') await expect(attempt).rejects.toThrow('虚拟机网页登录失败');
-      else await expect(attempt).resolves.toMatchObject({ profile: { id: 'one' } });
-      b.close();
-      expect(status).toBe(200);
-      expect(acknowledged).toBe(mode === 'nonzero');
-      return { dir, id: '' };
-    }
     const flow = h.start({ method, accountId, route: { place: 'vm', vmId: 'legacy', via: 'direct' }, apiKey: 'synthetic', baseUrl });
     if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
     if (mode === 'cancel') await h.facade.cancelLogin(flow);
@@ -318,16 +260,6 @@ async function vmSetup(timeout: number) {
   return { run, db, manager, committed: () => committed };
 }
 
-it('客体拒绝错误、缺失、重复 state 和错误路径或方法，不消耗随后正确的回调', async () => {
-  const s = await vmSetup(5000);
-  await s.run('account', 'invalidCallbacks');
-});
-
-it('客体结果已确认但非零退出时不交付结果', async () => {
-  const s = await vmSetup(5000);
-  await s.run('account', 'nonzero');
-});
-
 it('虚拟机网页登录在管理器启动客体前拒绝，不展示宿主链接', async () => {
   const s = await vmSetup(5000);
   const onWaiting = vi.fn();
@@ -335,26 +267,6 @@ it('虚拟机网页登录在管理器启动客体前拒绝，不展示宿主链�
     accountId: 'synthetic', dir: vmAccountRoot(family), signal: new AbortController().signal, onWaiting,
     route: { place: 'vm', vmId: 'legacy', via: 'direct' } })).rejects.toThrow(/本机浏览器/);
   expect(onWaiting).not.toHaveBeenCalled();
-});
-
-it('首次写入同步失败后，即使 stop 已返回也要等客体退出才报告失败', async () => {
-  teardown = async () => {};
-  const stdin = new PassThrough();
-  stdin.write = () => { throw new Error('管道已关闭'); };
-  const child = Object.assign(new ChildProcess(), { stdin, stdout: new PassThrough(), stderr: new PassThrough() });
-  let exit!: () => void;
-  const exited = new Promise<{ code: number; signal: null }>(resolve => { exit = () => resolve({ code: 1, signal: null }); });
-  const stop = vi.fn(async () => {});
-  const attempt = guestLogin({ start: async () => ({ child, pid: 0, exited, stop }) }, 'guest001', new AbortController().signal,
-    { method: 'apiKey', custom: true, api: 'https://custom.invalid', timeout: 5000 });
-  const settled = vi.fn();
-  void attempt.then(settled, settled);
-  try {
-    await new Promise<void>(resolve => setImmediate(resolve));
-    expect(stop).toHaveBeenCalledOnce();
-    expect(settled).not.toHaveBeenCalled();
-  } finally { exit(); }
-  await expect(attempt).rejects.toThrow('虚拟机验证 API Key 失败');
 });
 
 {

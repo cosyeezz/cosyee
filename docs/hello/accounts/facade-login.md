@@ -16,7 +16,8 @@ paths:
   - server/src/delegate/piLoginHelper.ts
   - server/src/accounts/facade.ts
   - server/src/accounts/dsh.ts
-  - server/src/accounts/dsh-vm-login.ts
+  - server/src/accounts/guestDsh.ts
+  - server/src/accounts/guestPi.ts
   - server/src/accounts/loginFlow.ts
   - server/src/accounts/loginTargets.ts
   - server/src/accounts/loginSandbox.ts
@@ -44,10 +45,10 @@ paths:
 - `accountNetwork.forVm` 选取该机生命周期、临时登录目标和出口读写；`commitStagedAccount` 将 `vmId` 与新账号一起写入。不能把旧机登录态当作新机登录结果。
 - 显式 `force:true` 走 `forceDeleteAccount`，排空后可清除最后一个账号及委派引用；本机共享配置只隐藏，不删除外部凭据。整机清理先用 `preflightForceDeleteAccount` 检查整批账号的引用、占用和归属，实际删除时逐项复核 `vmId`，防止误删已移到别处的账号。预检不能保证后续磁盘操作一定成功。
 
-- Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。虚拟机路径三种方式都由登录沙箱启动客体 Node，OAuth 从 `/cli` 加载提供方并用虚拟机登录页，不回传端口；密钥仅经标准输入交给助手。自定义接口验证和拉取模型复用该沙箱的 `fetch`。`stageRelogin` 只挂隔离暂存目录，提交前检查普通文件，等 `DriverProcess.exited` 和登录页收尾后交回门面。
+- Pi 本机由门面经适配器调用 `beginAccountLogin`。虚拟机走 `guestPi`：OAuth 助手从 `/cli` 加载提供方，经虚拟机登录页交互；API 和自定义接口只通过 `tx.put` 写入补丁。沙箱内合并提供方，自定义接口即使手填模型也验证密钥；失败丢弃本次暂存，不改旧登录。
 - CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。虚拟机账号已开放，侧边栏不要求本机安装 CLI；只允许网页登录，管理器独立拒绝本机导入。`stageRelogin` 让新增和重登都在隔离暂存目录运行 `codebuddy --acp`，分别挂载整个 auth 和 `.codebuddy`，避免 `authenticate` 先登出原身份。授权地址只交虚拟机登录页，无回传端口。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。`addCodeBuddyMain` 和 `commitNewKiro` 都拒绝把虚拟机来源绑定到本机桥接主账号。
-- DeepSeek 网页回调仅本机可选；虚拟机使用接口密钥。`dsh-vm-login.ts` 经登录沙箱在客体执行官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
-- DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
+- DeepSeek 网页回调仅本机可选；虚拟机由 `guestDsh` 在同一事务暂存凭据和接口配置，官方密钥在客体验证，自定义接口不向官方发送密钥。
+- DeepSeek 本机由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
 - Codex 的 ChatGPT 本机浏览器回调仅本机可选；虚拟机支持设备码或 API Key，不要求本机安装 CLI。`loginFlow.ts` 对 VM 声明为宿主浏览器或非空回调端口的执行计划一律拒绝，不启动宿主监听。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。
 - Codex 只由门面经适配器调用 `beginAccountLogin`，登录占位保留到进程关闭，重登还要等换入或回滚。默认目录取自管理器的 `accountFor('default')`，不回退到宿主用户目录。门面新增在标记目录验凭据，同一授权身份在任一位置重复都直接拒绝。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。

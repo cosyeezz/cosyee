@@ -47,7 +47,6 @@ import { fault, vmStopped } from '../engine/contract.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AccountRecord } from './database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
-import type { DshVmLogin } from './dsh-vm-login.js';
 import { guestSessionRoot } from './guestSessions.js';
 import type { GuestAccount } from '../vm/accountProtocol.js';
 import { isolatedAccountsRoot, ownsVmDirectory } from './isolated.js';
@@ -131,10 +130,8 @@ interface LoginJob {
 }
 
 export interface DshAccountsDeps {
-  vmLogin?: DshVmLogin;
   guestQuota?(id: string, signal: AbortSignal): Promise<Record<string, unknown>>;
   vmRunning?(id: string): boolean;
-  vmFetch?(id: string, url: string, init: RequestInit): Promise<Response>;
   store: StateStore;
   activeStagingDirs?(): ReadonlySet<string>;
   /** 不能从本机替这个账号联网的原因；没给就不限制 */
@@ -359,13 +356,13 @@ export class DshAccounts {
 
   /** 本地只能确认登录方式，无法据此把旧余额归给当前身份。仅为空白观测补种。 */
   public async observeLocalLogin(id: string, generation: number, signal: AbortSignal): Promise<void> {
-    if (id === 'default' || !ACCOUNT_ID_RE.test(id) || this.place(id) !== 'host') return;
+    if (id === 'default' || !ACCOUNT_ID_RE.test(id)) return;
     const key = { family: 'dsh' as const, id };
     const currentDir = () => {
       if (this.disposed || signal.aborted || this.isLoggingIn(id)) return;
       const row = this.db.get(key);
-      if (row?.generation === generation && row.removedAt === null && !row.disabled && !row.hiddenIdentity
-          && !row.observation) return row.dir;
+      if (row && row.place !== 'vm' && !row.guest && row.generation === generation && row.removedAt === null && !row.disabled && !row.hiddenIdentity
+          && !row.observation && !ownsVmDirectory('dsh', row.dir)) return row.dir;
     };
     const dir = currentDir();
     if (!dir) return;
@@ -459,7 +456,7 @@ export class DshAccounts {
   }
 
   walletVisible(row: AccountRecord, dir: string): boolean {
-    if (row.place === 'vm') return !!row.guest && !row.api?.origin && !!observedQuota(row);
+    if (row.place === 'vm') return !!row.guest && row.observation?.login.status === 'loggedIn' && !row.api?.origin && !!observedQuota(row);
     return !!this.walletState(dir, row).quota;
   }
 
@@ -470,7 +467,7 @@ export class DshAccounts {
       const quota = loggedIn && !row.api?.origin ? observedQuota(row) : null;
       const checked = row.observation?.quota.checkedAt;
       if (probe && row.guest && !row.api?.origin && !row.disabled && this.deps.vmRunning?.(a.id) &&
-          (!checked || this.now() - checked >= (quota ? QUOTA_TTL_MS : PROBE_FAIL_TTL_MS))) void this.triggerRefresh(a.id);
+          (!checked || this.now() - checked >= (row.observation?.quota.status === 'ok' ? QUOTA_TTL_MS : PROBE_FAIL_TTL_MS))) void this.triggerRefresh(a.id);
       return { creds: null, c: undefined, quota, loggedIn,
         meta: row.guest ? { method: 'apiKey' as const, baseUrl: row.api?.origin ?? null } : null };
     }
@@ -501,7 +498,8 @@ export class DshAccounts {
     const active = this.activeId(installed);
     const rows = this.s.list.filter(a => installed || this.place(a.id) === 'vm').map((a, idx) => {
       const { creds, meta, c, loggedIn } = this.place(a.id) ? this.listState(a, opts.probe) : {
-        creds: null, meta: null, c: undefined, loggedIn: this.db.get({ family: 'dsh', id: a.id })?.observation?.login.status === 'loggedIn',
+        creds: null, meta: null, c: undefined, loggedIn: this.db.selectedPlace({ family: 'dsh', id: a.id }) !== 'vm'
+          && this.db.get({ family: 'dsh', id: a.id })?.observation?.login.status === 'loggedIn',
       };
       if (opts.probe && creds?.authMode && this.shouldProbe(c, a.dir, creds)) void this.triggerRefresh(a.id);
       const authMode = creds?.authMode ?? meta?.method ?? null;
@@ -608,13 +606,19 @@ export class DshAccounts {
       if (!row.guest || row.api?.origin || row.generation !== generation || row.disabled || row.hiddenIdentity || row.removedAt !== null) return false;
       if (!this.deps.vmRunning?.(id)) throw new Error('虚拟机未运行');
       const at = this.now();
-      const result = await this.deps.guestQuota?.(id, signal);
+      if (!this.deps.guestQuota) return false;
+      let result: Record<string, unknown>;
+      try { result = await this.deps.guestQuota(id, signal); }
+      catch (error) {
+        if (vmStopped(error)) return false;
+        result = {};
+      }
       const current = this.db.readable(key);
       if (!result || signal.aborted || this.disposed || !this.deps.vmRunning?.(id) || current?.generation !== generation || current.disabled || this.isLoggingIn(id)
         || current.guest?.generation !== row.guest.generation || (current.observation?.quota.checkedAt ?? -1) > at) return false;
       const quota = parseApiBalance(result.balance, at);
-      if (!quota && result.loggedIn !== false) return false;
-      this.db.write([{ op: 'observe', key, generation, value: { at, authMode: 'apiKey', login: { status: quota ? 'loggedIn' : 'invalid' },
+      this.db.write([{ op: 'observe', key, generation, value: { at, authMode: 'apiKey',
+        login: quota ? { status: 'loggedIn' } : result.loggedIn === false ? { status: 'invalid' } : undefined,
         ...(quota ? { quota } : { quotaFailed: true }) } }]);
       this.deps.onChanged?.();
       return !!quota;
@@ -714,14 +718,13 @@ export class DshAccounts {
   }
 
   /** 发请求读 JSON（限长、不跟随跳转）；401 → unauthorized */
-  private async requestJson(url: string, init: RequestInit, signal?: AbortSignal, vmId?: string): Promise<unknown> {
+  private async requestJson(url: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
     const timeout = AbortSignal.timeout(this.requestTimeoutMs);
     let res: Response;
     try {
       const options: RequestInit = { ...init, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout };
-      res = vmId === undefined ? await this.fetchFn(url, options) : await this.deps.vmFetch!(vmId, url, options);
-    } catch (e) {
-      if (vmId !== undefined && vmStopped(e)) throw e;
+      res = await this.fetchFn(url, options);
+    } catch {
       throw new DshPlatformError('network');
     }
     if (res.status === 401) {
@@ -735,8 +738,7 @@ export class DshAccounts {
     let text: string;
     try {
       text = await res.text();
-    } catch (e) {
-      if (vmId !== undefined && vmStopped(e)) throw e;
+    } catch {
       throw new DshPlatformError('network');
     }
     if (text.length > BODY_MAX) throw new DshPlatformError('protocol');
@@ -748,14 +750,14 @@ export class DshAccounts {
   }
 
   /** 开放平台请求：解外壳；40003 = 令牌失效 */
-  private async platformCall(pathname: string, init: { method: 'GET' | 'POST'; token?: string; body?: unknown }, signal?: AbortSignal, vmId?: string): Promise<unknown> {
-    const headers: Record<string, string> = vmId !== undefined ? platformClientHeaders(null) : { ...this.clientHeaders() };
+  private async platformCall(pathname: string, init: { method: 'GET' | 'POST'; token?: string; body?: unknown }, signal?: AbortSignal): Promise<unknown> {
+    const headers: Record<string, string> = { ...this.clientHeaders() };
     if (init.token) headers['x-dsh-auth-token'] = init.token;
     if (init.body !== undefined) headers['content-type'] = 'application/json';
     const raw = await this.requestJson(
       `${this.platform}${pathname}`,
       { method: init.method, headers, ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}) },
-      signal, vmId,
+      signal,
     );
     const r = unwrapPlatform(raw);
     if (r.ok) return r.data;
@@ -763,8 +765,8 @@ export class DshAccounts {
     throw new DshPlatformError('protocol', r.message ? `平台返回：${r.message.slice(0, 120)}` : undefined);
   }
 
-  private async apiBalance(apiKey: string, signal?: AbortSignal, at = this.now(), vmId?: string): Promise<DshQuota | null> {
-    const raw = await this.requestJson(`${this.api}/user/balance`, { method: 'GET', headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' } }, signal, vmId);
+  private async apiBalance(apiKey: string, signal?: AbortSignal, at = this.now()): Promise<DshQuota | null> {
+    const raw = await this.requestJson(`${this.api}/user/balance`, { method: 'GET', headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' } }, signal);
     return parseApiBalance(raw, at);
   }
 
@@ -779,8 +781,8 @@ export class DshAccounts {
       if (creds.authMode === 'account' && creds.token) {
         const token = creds.token;
         const [profileRes, summaryRes] = await Promise.allSettled([
-          this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }, signal, vmId),
-          this.platformCall('/api/v0/users/get_user_summary', { method: 'GET', token }, signal, vmId),
+          this.platformCall('/auth-api/v0/users/current', { method: 'GET', token }, signal),
+          this.platformCall('/api/v0/users/get_user_summary', { method: 'GET', token }, signal),
         ]);
         const profile = profileRes.status === 'fulfilled' ? parseAccountProfile(profileRes.value) : null;
         const identityHash = profile?.userId ? computeDshIdentityHash({ authMode: 'account', userId: profile.userId }) : null;
@@ -791,7 +793,7 @@ export class DshAccounts {
         if (results.some(r => r.status === 'rejected' && r.reason instanceof DshPlatformError && r.reason.kind === 'unauthorized')) {
           return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash };
         }
-        if (profileRes.status === 'rejected' && (vmId !== undefined || summaryRes.status === 'rejected')) return { kind: 'error' };
+        if (profileRes.status === 'rejected' && summaryRes.status === 'rejected') return { kind: 'error' };
         const quota = summaryRes.status === 'fulfilled' ? parseAccountSummary(summaryRes.value, at) : null;
         return {
           kind: 'ok',
@@ -804,7 +806,7 @@ export class DshAccounts {
       if (creds.authMode === 'apiKey' && creds.apiKey) {
         // 自定义 Base URL：中转没有统一的余额接口，只看凭据
         if (meta?.baseUrl) return { kind: 'ok', loggedIn: true, contact: null, quota: null, identityHash: null };
-        const quota = await this.apiBalance(creds.apiKey, signal, at, vmId);
+        const quota = await this.apiBalance(creds.apiKey, signal, at);
         return { kind: 'ok', loggedIn: true, contact: null, quota, identityHash: null };
       }
       return { kind: 'ok', loggedIn: false, contact: null, quota: null, identityHash: null };
@@ -1082,13 +1084,12 @@ export class DshAccounts {
         }
       },
     };
-    const guest = ctx.route.place === 'vm';
-    const discard = () => { if (!guest) void this.discardLogin(tmp); };
+    const discard = () => { void this.discardLogin(tmp); };
     ctx.signal.addEventListener('abort', discard, { once: true });
     const check = () => {
       ctx.signal.throwIfAborted();
       this.loginTarget(id, target);
-      if (this.db.get(key)?.place !== ctx.route.place || (guest && !ownsVmDirectory('dsh', dir))) {
+      if (this.db.get(key)?.place !== 'host' || ownsVmDirectory('dsh', dir)) {
         throw new HttpError(409, '账号位置已变化');
       }
     };
@@ -1112,7 +1113,7 @@ export class DshAccounts {
           if (this.pendingLogin === target) this.pendingLogin = undefined;
           target.use?.release();
           delete target.use;
-          if (!guest) await this.discardLogin(tmp);
+          await this.discardLogin(tmp);
         }
       },
       commitAccount: () => {

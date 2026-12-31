@@ -2227,11 +2227,6 @@ async function assembleServer(
       dual.local.registry.placement.vmProbe({ machine: 'local', type: 'pi', accountId: id }, command,
         request ? [...args, JSON.stringify(request)] : args, signal)),
     loginBlocked: loginBlocked('pi'),
-    vmLogin: {
-      start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),
-      fetch: (id, url, init) => dual.local.vmLogin.fetch('pi', id, url, init),
-      page: accountLoginPage('pi'),
-    },
     snapshotActiveId: () => {
       try { return accountsOpen() ? snapshotActiveId?.('pi') ?? null : null; }
       catch { return null; }

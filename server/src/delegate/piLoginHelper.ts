@@ -96,8 +96,8 @@ try {
 `;
 
 /** 客体只从只读的全局安装目录加载依赖，不搜索账号目录或本机安装。 */
-export function piGuestLoginArgs(provider: string, oauth?: { file: string; exportName: string }): string[] {
-  const source = oauth ? `
+export function piGuestLoginArgs(provider: string, oauth: { file: string; exportName: string }): string[] {
+  const source = `
 const root = '/cli/lib/node_modules/@earendil-works/';
 const moduleFile = 'pi-ai/dist/providers/' + ${JSON.stringify(oauth.file)};
 const nested = root + 'pi-coding-agent/node_modules/@earendil-works/' + moduleFile;
@@ -106,21 +106,7 @@ process.env.COSYEE_PI_LOGIN_EXPORT = ${JSON.stringify(oauth.exportName)};
 process.env.COSYEE_PI_LOGIN_PROVIDER = ${JSON.stringify(provider)};
 process.env.COSYEE_PI_LOGIN_AUTH = path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json');
 process.env.COSYEE_PI_GUEST_LOGIN = '1';
-${PI_LOGIN_HELPER_SOURCE}` : `
-import fs from 'node:fs';
-import path from 'node:path';
-try {
-  let data = '';
-  process.stdin.setEncoding('utf8');
-  for await (const chunk of process.stdin) data += chunk;
-  const { provider, apiKey } = JSON.parse(data);
-  if (!provider || typeof apiKey !== 'string' || !apiKey) throw new Error();
-  const file = path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json');
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ [provider]: { type: 'api_key', key: apiKey } }, null, 2), { mode: 0o600, flag: 'wx' });
-  fs.renameSync(tmp, file);
-} catch { process.exitCode = 1; }
-`;
+${PI_LOGIN_HELPER_SOURCE}`;
   return ['--input-type=module', '-e', source];
 }
 

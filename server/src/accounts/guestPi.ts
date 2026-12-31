@@ -49,7 +49,7 @@ async function run() {
   const valid = id => typeof id === 'string' && /^[\w.:/-]{1,160}$/.test(id) && !id.includes(key);
   let ids = (old.models || []).map(m => m.id).filter(valid).slice(0,500);
   let range = previous.range || 'auto', catalog = [];
-  if (patch || req.action === 'preview' || req.action === 'save' && req.range === 'auto') {
+  if (patch || req.action === 'refresh' || req.action === 'preview' || req.action === 'save' && req.range === 'auto') {
     const r = await fetch(base+'/models', {redirect:'error',headers:{authorization:'Bearer '+key},signal:AbortSignal.timeout(15000)});
     if (!r.ok) throw Error();
     let size = 0; const chunks = [];
@@ -58,8 +58,9 @@ async function run() {
     catalog = (data.data || data.models || data).filter(m => valid(m.id)).slice(0,500);
     if (req.action === 'preview') return { range:'auto', models:catalog.map(m => m.id) };
   }
-  if (patch || req.action === 'save') {
-    range = patch ? (patch.models.length ? 'specified' : previous.range || 'auto') : req.range;
+  if (patch || req.action === 'save' || req.action === 'refresh') {
+    if (patch) range = patch.models.length ? 'specified' : previous.range || 'auto';
+    else if (req.action === 'save') range = req.range;
     ids = range === 'auto' ? catalog.map(m => m.id) : req.models?.length ? req.models : ids;
     if (!ids.length || ids.length > 500 || !ids.every(valid)) throw Error();
     const models = ids.map(id => {
