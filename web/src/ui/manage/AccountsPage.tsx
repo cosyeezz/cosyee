@@ -499,7 +499,10 @@ export function AccountsPage({
     <ListDetail label="账号类型" showDetail={detail} list={KINDS.map(k =>
       <ListItem key={k.kind} selected={k.kind === kind} disabled={!!removingId} label={k.title} icon={<BrandIcon kind={k.kind} size={16} />}
         meta={accounts.filter(a => a.kind === k.kind && !a.movedTo).length}
-        onClick={() => { onKind(k.kind); setDetail(true); setEditing(undefined); }} />)} detail={
+        onClick={() => {
+          if (document.querySelector('.cz-am-menu[data-state="open"]')) return;
+          onKind(k.kind); setDetail(true); setEditing(undefined);
+        }} />)} detail={
       <section className="cz-mc-body mc-accounts" id="cz-mg-accounts" aria-label={kindTitle(kind)} ref={listRef}>
         <Button size="sm" variant="ghost" className="mc-engines" onClick={() => setDetail(false)}><Icon name="chevron-left" size={14} />{kindTitle(kind)}</Button>
         {statusNotice && (

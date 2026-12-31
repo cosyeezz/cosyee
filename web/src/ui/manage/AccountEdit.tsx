@@ -5,7 +5,7 @@ import { useDismiss } from '../sidebar/useDismiss';
 
 export function AccountEdit({ initial, field = '名称', save, close }: {
   initial: string;
-  field?: '名称' | '备注' | '并发上限' | '类型';
+  field?: '名称' | '备注' | '并发上限';
   save(value: string): Promise<void>;
   close(): void;
 }) {
@@ -28,7 +28,6 @@ export function AccountEdit({ initial, field = '名称', save, close }: {
     if (lock.current) return;
     const text = value.trim();
     if (text === initial) return finish();
-    if (field === '类型' && text && !/^[a-z0-9_-]{1,16}$/i.test(text)) return setError('限 1–16 位字母、数字、下划线或短横线');
     if (field === '并发上限' && text && (!/^\d+$/.test(text) || +text < 1 || +text > DELEGATE_MAX_RUNS_LIMIT)) return setError(`请输入 1 至 ${DELEGATE_MAX_RUNS_LIMIT} 的整数，或留空`);
     lock.current = true;
     try {

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
+import { continueLogin } from './managerTestUtils';
 import { createRoot, type Root } from 'react-dom/client';
 import { createMockManageClient } from '../../dev/manage/mock';
 import { BROWSER_OPEN_EVENT, type BrowserOpenDetail } from '../browser/links';
@@ -237,12 +238,8 @@ describe('统一管理授权身份上下文接线', () => {
   });
   afterEach(() => window.removeEventListener(BROWSER_OPEN_EVENT, receive));
   const chooseHost = async () => {
-    expect(document.querySelector('.cz-mg-login')).toBeNull();
-    const items = document.querySelectorAll('[role="menu"][aria-label="新增账号"] [role="menuitem"]');
-    const direct = [...items].find(item => item.textContent === '本机直连');
-    expect(direct).toBeDefined();
-    click(direct!);
-    await flush();
+    expect(document.querySelectorAll('.cz-mg-login [aria-label="位置"]')).toHaveLength(1);
+    await continueLogin();
   };
   const begin = async (kind: AccountAuthKind) => {
     act(() => startAccountAuth('work', kind));
@@ -265,8 +262,9 @@ describe('统一管理授权身份上下文接线', () => {
 
   it('从保险箱发起授权 → 切目标沿用身份 → 成功记住绑定 → 重登预选', async () => {
     const start = vi.spyOn(client, 'startLogin');
-    await begin('login');
-    expect(title()).toBe('添加 Claude 订阅 账号');
+    act(() => startAccountAuth('work', 'login'));
+    await flush();
+    expect(document.querySelector('.cz-mg-login [aria-label="账号类型"]')?.getAttribute('data-value')).toBe('claude');
     Element.prototype.scrollIntoView = vi.fn();
     Element.prototype.hasPointerCapture = vi.fn(() => false);
     const type = document.querySelector<HTMLElement>('.cz-mg-login [role="combobox"][aria-label="账号类型"]')!;

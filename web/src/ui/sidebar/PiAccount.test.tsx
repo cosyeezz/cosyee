@@ -232,7 +232,7 @@ describe('AccountMenu & AccountManager · Pi 分组', () => {
     await flush();
     const sec = managerSection('Pi')!;
     expect(sec).toBeTruthy();
-    expect(sec.textContent).toContain('新增账号');
-    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
+    expect(sec.closest('[role="tabpanel"]')?.querySelector('.cz-mc-head__acts')?.textContent).toContain('新增账号');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/engine/instances']);
   });
 });
