@@ -60,6 +60,7 @@ export interface UsageOverviewProps {
   defaultRange?: LedgerSummaryRange;
   /** true = 内嵌渲染（dev 预览）；默认模态弹层 */
   inline?: boolean;
+  renderHead?: (controls: React.ReactNode, caption?: string) => React.ReactNode;
   /** 固定当前时间（dev 预览 / 测试），传给内嵌的额度窗口列表 */
   now?: number;
 }
@@ -125,7 +126,7 @@ function withPinned(data: LedgerSummary, target: PinnedTarget): LedgerSummary {
   return { ...data, tree: b ? data.tree.map((item) => item === b ? branch : item) : [...data.tree, branch] };
 }
 
-export function UsageOverview({ onClose, initial = null, defaultRange = '7d', inline = false, now }: UsageOverviewProps) {
+export function UsageOverview({ onClose, initial = null, defaultRange = '7d', inline = false, renderHead, now }: UsageOverviewProps) {
   const [range, setRange] = useState<LedgerSummaryRange>(defaultRange);
   const [state, setState] = useState<LoadState>({ status: 'loading' });
   const openUsage = useContext(OpenUsage);
@@ -236,6 +237,13 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
     choose(key);
   };
 
+  const controls = <div className="cz-uov__head-acts">
+    <SegmentedControl size="sm" items={RANGE_ITEMS} value={range} onChange={setRange} aria-label="统计范围" />
+    <IconButton size="sm" aria-label="刷新" disabled={state.status === 'loading'} onClick={() => load()}>
+      <Icon name="refresh" size={14} />
+    </IconButton>
+    {!inline && <IconButton size="sm" aria-label="关闭" onClick={requestClose}><Icon name="close" size={14} /></IconButton>}
+  </div>;
   const panel = (
     <div
       ref={panelRef}
@@ -244,7 +252,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
       aria-modal={inline ? undefined : 'true'}
       aria-label="总用量"
     >
-      <header className="cz-uov__head">
+      {!(inline && renderHead) && <header className="cz-uov__head">
         <div className="cz-uov__head-title">
           <h2>总用量</h2>
           {openUsage && <Button size="sm" className="cz-open-usage" aria-label="用量明细"
@@ -253,24 +261,8 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
           </Button>}
           {data && data.enabled && <span className="cz-uov__range-cap">{rangeCaption(data)}</span>}
         </div>
-        <div className="cz-uov__head-acts">
-          <SegmentedControl
-            size="sm"
-            items={RANGE_ITEMS}
-            value={range}
-            onChange={setRange}
-            aria-label="统计范围"
-          />
-          <IconButton size="sm" aria-label="刷新" disabled={state.status === 'loading'} onClick={() => load()}>
-            <Icon name="refresh" size={14} />
-          </IconButton>
-          {!inline && (
-            <IconButton size="sm" aria-label="关闭" onClick={requestClose}>
-              <Icon name="close" size={14} />
-            </IconButton>
-          )}
-        </div>
-      </header>
+        {controls}
+      </header>}
       {openUsage && !openUsage.failure && <UsageMigration onDone={load} />}
 
       {state.status === 'error' && (
@@ -343,6 +335,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
     </div>
   );
 
+  if (inline && renderHead) return <>{renderHead(controls, data?.enabled ? rangeCaption(data) : undefined)}<div className="cz-mc-body cz-usage">{panel}</div></>;
   if (inline) return panel;
   return createPortal(
     <div ref={scrimRef} className="cz-uov__scrim">

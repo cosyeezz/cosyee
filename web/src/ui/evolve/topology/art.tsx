@@ -38,7 +38,10 @@ export function ProtoIcon({ name, className = '' }: { name: ProtoIconName; class
   );
 }
 
+import { extraFlags, extraPlaces } from '../../manage/flags';
+
 export const PLACES = {
+  ...extraPlaces,
   us: { country: '美国', city: '旧金山', code: 'US-SFO-01' },
   jp: { country: '日本', city: '东京', code: 'JP-TYO-01' },
   sg: { country: '新加坡', city: '', code: 'SG-SIN-01' },
@@ -47,11 +50,8 @@ export const PLACES = {
 export type PlaceKey = keyof typeof PLACES;
 
 export function placeKey(country: string | undefined | null): PlaceKey | undefined {
-  const value = country?.trim().toUpperCase();
-  if (value === 'US') return 'us';
-  if (value === 'JP') return 'jp';
-  if (value === 'SG') return 'sg';
-  return undefined;
+  const value = country?.trim().toLowerCase();
+  return value && Object.hasOwn(PLACES, value) ? value as PlaceKey : undefined;
 }
 
 export function placeName(key: PlaceKey) {
@@ -78,6 +78,7 @@ export function LinuxIcon() {
 }
 
 const FLAGS = {
+  ...extraFlags,
   us: `<rect width="30" height="20" fill="#fff"/>${[0, 1, 2, 3, 4, 5, 6].map(i => `<rect y="${i * 3.077}" width="30" height="1.54" fill="#e14854"/>`).join('')}
   <rect width="13" height="10.8" fill="#335499"/>${Array.from({ length: 20 }, (_, i) => `<circle cx="${1.52 + (i % 5) * 2.38}" cy="${1.6 + Math.floor(i / 5) * 2.48}" r=".58" fill="white"/>`).join('')}`,
   jp: '<rect width="30" height="20" fill="white"/><circle cx="15" cy="10" r="6" fill="#e33c50"/>',
@@ -134,7 +135,7 @@ export function CityArt({ place }: { place: PlaceKey }) {
   <linearGradient id="${fog}"><stop stop-color="var(--nt-card)"/><stop offset=".42" stop-color="var(--nt-card)" stop-opacity=".2"/><stop offset="1" stop-color="var(--nt-card)" stop-opacity="0"/></linearGradient>
   </defs><path fill="url(#${haze})" d="M0 30C74 35 56-2 130 1v94H0Z"/>
   <path d="M46 27h21m36-12h10m5 0h10M25 43h16" stroke="white" stroke-width="3" stroke-linecap="round"/>
-  ${CITY[place]}<path d="M0 0h130v94H0Z" fill="url(#${fog})"/>`;
+  ${place === 'us' || place === 'jp' || place === 'sg' ? CITY[place] : ''}<path d="M0 0h130v94H0Z" fill="url(#${fog})"/>`;
   return rawSvg('0 0 130 94', inner, 'city');
 }
 
