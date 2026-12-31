@@ -22,6 +22,14 @@ it('只返回对应操作的字段，额度窗口也重新投影', async () => {
   expect(await probe('quota', raw)).toEqual({ five_hour: window });
 });
 
+it('CodeBuddy 只投影身份摘要、昵称和类型，拒绝异常值', async () => {
+  const row = { loggedIn: true, identityHash: 'b'.repeat(64), nickname: '小明', type: 'pro' };
+  expect(await probe('identity', { ...row, token: 'hidden', authMode: 'apiKey' }, 'codebuddy')).toEqual(row);
+  expect(await probe('identity', { ...row, loggedIn: false }, 'codebuddy')).toEqual({ loggedIn: false });
+  for (const bad of [{ nickname: 1 }, { nickname: 'x'.repeat(41) }, { type: {} }, { type: 'x'.repeat(31) }, { identityHash: 'bad' }])
+    await expect(probe('identity', { ...row, ...bad }, 'codebuddy')).rejects.toThrow('虚拟机账号探测失败');
+});
+
 it('Codex 与 Agy 的身份结果保留认证方式和退出状态', async () => {
   const identityHash = 'b'.repeat(64);
   expect(await probe('identity', { loggedIn: true, authMode: 'apiKey', key: 'hidden' }, 'codex')).toEqual({ loggedIn: true, authMode: 'apiKey' });

@@ -427,7 +427,8 @@ class Account:
                     stage.mkdir(mode=0o700)
                     sync(self.staging)
                     # Agy must never pair a new token with stale ACP state; Kiro must never seed from a live SQLite/WAL.
-                    if generation and self.ref['engine'] not in ('agy', 'kiro'):
+                    # CodeBuddy authenticate revokes the prior grant; re-login from an empty stage.
+                    if generation and self.ref['engine'] not in ('agy', 'kiro', 'codebuddy'):
                         copy_auth(self.rule, self.live, stage, True)
                     if op == 'import':
                         require(isinstance(req['files'], list) and req['files'])

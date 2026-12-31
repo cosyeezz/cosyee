@@ -65,7 +65,7 @@ export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> 
   const vmRunning = (account: AccountRef) => (lifecycleFor ? lifecycleFor(account) : lifecycle)?.status().state === 'running';
   const ref = (type: 'pi' | 'dsh' | 'codebuddy' | 'codex', accountId: string): AccountRef => ({ machine: 'local', type, accountId });
   const runningFor = (type: Parameters<typeof ref>[0]) => (id: string) => vmRunning(ref(type, id));
-  const requests = (type: 'pi' | 'dsh' | 'codebuddy') => ({
+  const requests = (type: 'pi' | 'dsh') => ({
     vmRunning: runningFor(type),
     vmFetch: (id: string, url: string, init?: RequestInit) => placement().vmFetch(ref(type, id), url, init),
   });
@@ -80,11 +80,10 @@ export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> 
     codex: { vmRunning: runningFor('codex') },
     pi: requests('pi'),
     dsh: requests('dsh'),
-    codebuddy: {
-      vmRunning: runningFor('codebuddy'),
-      vmProbe: (id: string, signal?: AbortSignal) => placement().vmProbe(ref('codebuddy', id), 'codebuddy', ['--acp'], signal),
-    },
-    checkin: { ...requests('codebuddy'), onVmChange: (cb: () => void) => lifecycle?.onStatus(cb) },
+    codebuddy: { vmRunning: runningFor('codebuddy') },
+    codeBuddyProbe: (id: string, command: string, args: string[], signal?: AbortSignal) =>
+      placement().vmProbe(ref('codebuddy', id), command, args, signal),
+    checkin: { vmRunning: runningFor('codebuddy'), onVmChange: (cb: () => void) => lifecycle?.onStatus(cb) },
   };
 }
 

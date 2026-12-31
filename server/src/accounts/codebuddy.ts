@@ -49,12 +49,11 @@ import { currentModelQuota, scanTranscriptQuota } from './codebuddy-quota.js';
 import type { AccountRecord } from './database.js';
 import { accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, type AccountUseLease } from './account-purge.js';
 import { AuthFileRollbackError, lstat, mkdirPrivate, replaceAuthFiles, cleanupEmptyAccountDirs } from './fs.js';
-import { EngineFault, fault, vmStopped, type DriverProcess } from '../engine/contract.js';
-import type { VmLogin } from './index.js';
-import { isolatedAccountsRoot, isIsolatedDir } from './isolated.js';
+import { EngineFault, fault, vmStopped } from '../engine/contract.js';
+import { isolatedAccountsRoot, isIsolatedDir, outsideHost } from './isolated.js';
 import type { AccountPlace } from '@cosyee/shared';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
-import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker, verifyStagingMarker } from './loginStaging.js';
+import { commitStagedAccount, allocateStagingDir, cleanupStagingDirs, discardStagingDir, hasStagingMarker } from './loginStaging.js';
 import {
   TEST_TIMEOUT_MS,
   cleanupCodeBuddySessionFile,
@@ -73,7 +72,12 @@ const REFERENCED_IDENTITY_ERROR = '该账号已被主账号引用，请使用原
 /** 每账号回填 transcript 额度的最小间隔 */
 const QUOTA_SCAN_TTL_MS = 5 * 60_000;
 
+import { guestSessionRoot } from './guestSessions.js';
+import type { GuestAccount } from '../vm/accountProtocol.js';
+import type { GuestAuthorization } from './guestEngines.js';
+
 export interface CodeBuddyAccountRef {
+  guest?: GuestAccount;
   id: string;
   generation?: number;
   dir: string | null;
@@ -164,8 +168,6 @@ interface LoginTarget {
 }
 
 interface LoginJob {
-  guest?: DriverProcess;
-  page?: ReturnType<VmLogin['page']>;
   closed?: Promise<void>;
   adapter: { ctx: AdapterLoginContext; resolve(result: AdapterLoginOutcome): void; reject(error: Error): void };
   proc: ChildProcess | null;
@@ -183,9 +185,8 @@ export interface CodeBuddyAccountsDeps {
   hostBlocked?: (accountId: string) => string | undefined;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
-  vmLogin?: Omit<VmLogin, 'profile'>;
+  guestStatus?(id: string, signal: AbortSignal): Promise<Record<string, unknown>>;
   vmRunning?(id: string): boolean;
-  vmProbe?(id: string, signal?: AbortSignal): Promise<DriverProcess>;
   occupied?: (id: string) => boolean;
   running?: (accountId: string) => number;
   stopAccount?: (accountId: string, force?: boolean) => boolean;
@@ -325,6 +326,29 @@ export function cleanAuthUrl(v: unknown): string | null {
   }
 }
 
+export async function authorizeCodeBuddy({ proc, signal, show }: GuestAuthorization) {
+  const rpc = new MiniRpc(proc.child);
+  let shown = false;
+  rpc.onNotify = (name, params) => {
+    if (shown || signal.aborted || name !== '_codebuddy.ai/authUrl') return;
+    const url = cleanAuthUrl(params.authUrl);
+    if (url) { shown = true; show(url, { authCode: 'none', method: 'browser' }); }
+  };
+  try {
+    const ini = await rpc.request('initialize', INIT_PARAMS);
+    const methods: Json[] = Array.isArray(ini.authMethods) ? ini.authMethods : [];
+    const method = methods.find(m => m?.id === 'internal') ?? methods.find(m => typeof m?.id === 'string' && /oauth|browser|web|login/i.test(m.id));
+    if (!method) throw new Error();
+    await rpc.request('authenticate', { methodId: method.id });
+    if (!shown) throw new Error();
+    signal.throwIfAborted();
+  } finally {
+    rpc.close(new Error('done'));
+    await proc.stop();
+    await proc.exited;
+  }
+}
+
 export class CodeBuddyAccounts {
   private login: LoginJob | null = null;
   private pendingLogin?: LoginTarget | null;
@@ -364,8 +388,20 @@ export class CodeBuddyAccounts {
     return this.deps.store.state.codebuddyAccounts;
   }
 
+  // The legacy projection omits guest records. This synthetic directory is for transcript readers only.
+  private entries(): StoredAccount[] {
+    return [...this.s.list, ...this.db.listFamily('codebuddy').flatMap(r => r.guest ? [{
+      id: r.id, label: r.label, createdAt: r.createdAt, identityHash: r.identityHash,
+      dir: guestSessionRoot(r.guest), source: 'browser' as const,
+    }] : [])];
+  }
+
   private find(id: string): StoredAccount | undefined {
-    return this.s.list.find((a) => a.id === id);
+    const local = this.s.list.find(a => a.id === id);
+    if (local) return local;
+    const row = this.db.get({ family: 'codebuddy', id });
+    if (row?.guest && row.removedAt === null) return { id, dir: guestSessionRoot(row.guest), label: row.label,
+      identityHash: row.identityHash, createdAt: row.createdAt, source: 'browser' };
   }
 
   installed(): boolean {
@@ -378,13 +414,14 @@ export class CodeBuddyAccounts {
 
   activeId(): string | null {
     const id = this.s.active;
-    const host = !this.s.list.some(a => this.place(a.id) === 'vm') || this.installed();
+    const entries = this.entries();
+    const host = !entries.some(a => this.place(a.id) === 'vm') || this.installed();
     const enabled = (key: string) => {
       const place = this.place(key);
       return (place === 'vm' || (host && place === 'host')) && !this.deps.store.isAccountDisabled('codebuddy', key);
     };
     if (id && this.find(id) && (enabled(id) || this.db.get({ family: 'codebuddy', id })?.directoryPlace)) return id;
-    return this.s.list.find(a => enabled(a.id))?.id ?? null;
+    return entries.find(a => enabled(a.id))?.id ?? null;
   }
 
   has(id: string): boolean {
@@ -394,8 +431,10 @@ export class CodeBuddyAccounts {
   accountFor(id: string): CodeBuddyAccountRef | null {
     if (!ACCOUNT_ID_RE.test(id)) return null;
     const row = this.db.readable({ family: 'codebuddy', id });
-    if (!row?.dir || (row.disabled && !isTesting('codebuddy', id)) || row.removedAt !== null || row.hiddenIdentity) return null;
-    if (row.place === 'vm' && !isIsolatedDir(row.dir, 'codebuddy')) return null;
+    if (!row || (row.disabled && !isTesting('codebuddy', id)) || row.removedAt !== null || row.hiddenIdentity) return null;
+    if (row.guest) return this.isLoggingIn(id) || row.observation?.login.status !== 'loggedIn' ? null :
+      { id, generation: row.generation, dir: null, guest: row.guest, label: row.label };
+    if (!row.dir || row.place === 'vm') return null;
     const cred = readAccountCred(row.dir, this.now());
     const expected = this.expectedIdentity(row);
     // 手动测试放行停用账号时，启动前检查看不到它没登录，在这里补上
@@ -411,7 +450,10 @@ export class CodeBuddyAccounts {
   }
 
   private cred(a: StoredAccount): CodeBuddyCredInfo {
-    return this.place(a.id) ? readAccountCred(a.dir, this.now()) : NONE;
+    if (this.place(a.id) === 'host') return readAccountCred(a.dir, this.now());
+    const row = this.db.get({ family: 'codebuddy', id: a.id });
+    return row?.guest ? { ...NONE, loggedIn: row.observation?.login.status === 'loggedIn', uidHash: row.identityHash ?? null,
+      nickname: row.observation?.nickname ?? null } : NONE;
   }
 
   private credKey(dir: string): string {
@@ -439,7 +481,8 @@ export class CodeBuddyAccounts {
     return row.identityHash ?? (prior?.generation === row.generation ? prior.hash : undefined);
   }
 
-  private matchesIdentity(row: AccountRecord, cred = row.dir ? readAccountCred(row.dir, this.now()) : NONE): boolean {
+  private matchesIdentity(row: AccountRecord, cred = row.place === 'host' && row.dir ? readAccountCred(row.dir, this.now()) : NONE): boolean {
+    if (row.guest) return !!row.identityHash && row.observation?.login.status === 'loggedIn' && !row.disabled && !row.hiddenIdentity && row.removedAt === null && !this.isLoggingIn(row.id);
     if (!row.dir || row.disabled || row.hiddenIdentity || row.removedAt !== null || this.isLoggingIn(row.id)
         || !cred.uidHash || !cred.loggedIn) return false;
     const expected = this.expectedIdentity(row);
@@ -482,7 +525,9 @@ export class CodeBuddyAccounts {
     };
     const initial = current();
     const dir = initial?.dir;
-    if (!initial || !dir || (initial.place === 'vm' && (!this.deps.vmRunning?.(id) || !isIsolatedDir(dir, 'codebuddy')))) return;
+    if (initial?.guest) { await this.refreshGuest(initial, signal); return; }
+    // 未选位置的旧本机目录仍可补观测；隔离区和已标记为 VM 的行绝不读宿主凭据。
+    if (!initial || !dir || initial.place === 'vm' || initial.directoryPlace === 'vm' || outsideHost(dir)) return;
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return;
     try {
@@ -516,7 +561,7 @@ export class CodeBuddyAccounts {
       if ((latestHome && !latestHome.isDirectory()) || home?.ino !== latestHome?.ino) return;
       const revision = this.db.revision;
       const row = current();
-      if (row?.dir !== dir) return;
+      if (row?.dir !== dir || row.place !== initial.place || row.directoryPlace !== initial.directoryPlace) return;
       if (initialKey !== this.credKey(dir) || row.identityHash !== initial.identityHash
           || !!marker !== !!fs.lstatSync(file + '.logged-out', { throwIfNoEntry: false })) return;
       if (status === 'loggedIn') {
@@ -651,7 +696,7 @@ export class CodeBuddyAccounts {
     if (last !== undefined && t - last < QUOTA_SCAN_TTL_MS) return false;
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key);
-    if (!row?.identityHash || row.dir !== a.dir || !this.matchesIdentity(row)) return false;
+    if (!row?.identityHash || (!row.guest && row.dir !== a.dir) || !this.matchesIdentity(row)) return false;
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return false;
     this.quotaScanAt.set(id, t);
@@ -695,7 +740,7 @@ export class CodeBuddyAccounts {
 
   private partition(opts: { probe?: boolean; host?: boolean } = {}): { kept: CodeBuddyAccountEntry[]; hiddenIds: string[] } {
     const active = this.activeId();
-    const rows = this.s.list.filter(a => opts.host !== false || this.place(a.id) === 'vm').map((a, idx) => {
+    const rows = this.entries().filter(a => opts.host !== false || this.place(a.id) === 'vm').map((a, idx) => {
       const row = this.db.get({ family: 'codebuddy', id: a.id });
       const hash = row && this.expectedIdentity(row);
       const local = row?.directoryPlace ? NONE : this.cred(a);
@@ -703,7 +748,10 @@ export class CodeBuddyAccounts {
       const cred = trusted ? local : NONE;
       const cached = this.cache.get(a.id);
       const c = trusted && cached?.generation === row.generation && cached.credKey === this.credKey(a.dir) ? cached : undefined;
-      if (opts.probe && cred.loggedIn && this.shouldProbe(c, a.dir)) void this.triggerRefresh(a.id);
+      if (opts.probe && row?.guest && !row.disabled && this.deps.vmRunning?.(a.id)) {
+        if (cached?.generation !== row.generation || this.now() - cached.at >= (cached.ok ? PROBE_OK_TTL_MS : PROBE_FAIL_TTL_MS))
+          void this.triggerRefresh(a.id);
+      } else if (opts.probe && cred.loggedIn && this.shouldProbe(c, a.dir)) void this.triggerRefresh(a.id);
       return {
         idx,
         createdAt: a.createdAt,
@@ -711,12 +759,12 @@ export class CodeBuddyAccounts {
         entry: {
           id: a.id,
           label: a.label,
-          plan: row?.directoryPlace ? row.observation?.plan ?? null : planName(cred.type, c?.enterprise ?? null),
-          loggedIn: row?.directoryPlace ? row.observation?.login.status === 'loggedIn' : cred.loggedIn && c?.valid !== false,
+          plan: row?.guest || row?.directoryPlace ? row.observation?.plan ?? null : planName(cred.type, c?.enterprise ?? null),
+          loggedIn: row?.place === 'vm' ? !!row.guest && row.observation?.login.status === 'loggedIn' : row?.directoryPlace ? row.observation?.login.status === 'loggedIn' : cred.loggedIn && c?.valid !== false,
           active: a.id === active,
           isDefault: false,
           running: this.deps.running?.(a.id) ?? 0,
-          nickname: cred.nickname ?? c?.nickname ?? null,
+          nickname: row?.guest ? row.observation?.nickname ?? null : cred.nickname ?? c?.nickname ?? null,
           source: a.source ?? null,
         } satisfies CodeBuddyAccountEntry,
       };
@@ -758,9 +806,9 @@ export class CodeBuddyAccounts {
   list(opts: { refresh?: boolean; probe?: boolean } = {}): CodeBuddyAccountList {
     const localImport = this.localImportStatus();
     const installed = this.installed();
-    if (!installed && !this.s.list.some(a => this.place(a.id) === 'vm')) return { installed, list: [], localImport };
+    if (!installed && !this.entries().some(a => this.place(a.id) === 'vm')) return { installed, list: [], localImport };
     if (opts.refresh && opts.probe !== false) {
-      for (const a of this.s.list) {
+      for (const a of this.entries()) {
         const c = this.cache.get(a.id);
         if (c && this.now() - c.at >= PROBE_FAIL_TTL_MS) this.cache.set(a.id, { ...c, at: 0 });
       }
@@ -801,9 +849,20 @@ export class CodeBuddyAccounts {
     for (const e of kept) {
       const a = accounts.get(e.id);
       const place = this.place(e.id);
-      if (a && place && (place !== 'vm' || isIsolatedDir(a.dir, 'codebuddy'))) out.push({ id: a.id, dir: a.dir, label: a.label, nickname: e.nickname ?? null, place });
+      if (a && place === 'host') out.push({ id: a.id, dir: a.dir, label: a.label, nickname: e.nickname ?? null, place });
     }
     return out;
+  }
+
+  checkinSources() {
+    const { kept } = this.partition();
+    return kept.flatMap((entry): import('../checkin/types.js').CheckinAccountSource[] => {
+      const row = this.db.get({ family: 'codebuddy', id: entry.id });
+      if (!row || row.removedAt !== null || row.hiddenIdentity) return [];
+      const { id, label, nickname, loggedIn } = entry;
+      if (row.guest) return row.disabled ? [] : [{ id, label, nickname, loggedIn: !!loggedIn, place: 'vm', dir: '', guestBinding: quotaBinding(row) }];
+      return row.place === 'host' && row.dir ? [{ id, label, nickname, place: 'host', dir: row.dir }] : [];
+    });
   }
 
   private shouldProbe(c: StatusCache | undefined, dir: string): boolean {
@@ -815,8 +874,8 @@ export class CodeBuddyAccounts {
 
   supportsSnapshotRefresh(id: string): boolean {
     if (this.disposed || !this.find(id) || this.deps.store.isAccountDisabled('codebuddy', id)) return false;
-    const place = this.place(id);
-    return place === 'vm' ? !!this.deps.vmProbe : place === 'host' && !this.deps.hostBlocked?.(id) && this.installed();
+    if (this.place(id) === 'vm') return !!this.deps.guestStatus && !!this.db.get({ family: 'codebuddy', id })?.guest;
+    return this.place(id) === 'host' && !this.deps.hostBlocked?.(id) && this.installed();
   }
 
   async triggerRefresh(id: string): Promise<void> {
@@ -825,14 +884,54 @@ export class CodeBuddyAccounts {
     if (row && row.removedAt === null && !row.disabled) await this.refreshSnapshot(id, row.generation, new AbortController().signal);
   }
 
+  private readonly guestLifetime = new AbortController();
+
+  private async refreshGuest(row: AccountRecord, signal: AbortSignal, manual?: boolean): Promise<boolean> {
+    const pending = this.probing.get(row.id);
+    if (pending?.generation === row.generation && manual === undefined) return pending.result;
+    const result = this.readGuest(row, signal, manual);
+    this.probing.set(row.id, { generation: row.generation, credKey: 'guest', result });
+    try { return await result; }
+    finally { if (this.probing.get(row.id)?.result === result) this.probing.delete(row.id); }
+  }
+
+  private async readGuest(row: AccountRecord, signal: AbortSignal, manual?: boolean) {
+    const { id, generation } = row;
+    if (!this.deps.vmRunning?.(id) || !this.deps.guestStatus || signal.aborted) return false;
+    const key = { family: 'codebuddy' as const, id };
+    const use = acquireAccountUse(this.db, key, 'collection');
+    if (!use) return false;
+    const at = this.now();
+    const current = () => {
+      const latest = this.db.get(key);
+      return !signal.aborted && !this.disposed && latest?.generation === generation && latest.place === 'vm' && latest.guest?.vmId === row.guest?.vmId
+        && !latest.disabled && latest.removedAt === null && this.deps.vmRunning?.(id) && (latest.observation?.login.checkedAt ?? -1) <= at;
+    };
+    const cache = (ok: boolean) => this.cache.set(id, { generation, credKey: 'guest', at, ok, enterprise: null, nickname: null, valid: null });
+    try {
+      const deadline = AbortSignal.any([signal, this.guestLifetime.signal, AbortSignal.timeout(this.probeTimeoutMs)]);
+      const info = await this.deps.guestStatus(id, deadline);
+      deadline.throwIfAborted();
+      if (!current() || typeof info.loggedIn !== 'boolean') return false;
+      const valid = info.loggedIn && !!row.identityHash && row.identityHash === info.identityHash;
+      this.db.write([{ op: 'observe', key, generation, value: { at, login: { status: valid ? 'loggedIn' : 'invalid' },
+        ...(valid && { nickname: cleanText(info.nickname, NICK_MAX) ?? undefined, plan: planName(cleanText(info.type, 30)) ?? undefined }) } }]);
+      cache(true);
+      if (valid && manual !== undefined && this.deps.collectBalance) return await this.deps.collectBalance(id, generation, signal, manual);
+      return true;
+    } catch (error) {
+      if (!vmStopped(error) && current()) cache(false);
+      return false;
+    } finally { use.release(); }
+  }
+
   async refreshSnapshot(id: string, generation: number, signal: AbortSignal, manual?: boolean): Promise<boolean> {
     if (signal.aborted || !this.supportsSnapshotRefresh(id) || this.isLoggingIn(id)) return false;
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key);
-    if (!row?.dir || row.generation !== generation) return false;
+    if (row?.guest && row.generation === generation) return this.refreshGuest(row, signal, manual);
+    if (!row?.dir || row.generation !== generation || row.place !== 'host') return false;
     const dir = row.dir;
-    const guest = row.place === 'vm';
-    if (guest && (!this.deps.vmRunning?.(id) || !isIsolatedDir(dir, 'codebuddy'))) return false;
     const credKey = this.credKey(dir);
     const cred = readAccountCred(dir, this.now());
     if (!this.matchesIdentity(row, cred)) {
@@ -868,9 +967,7 @@ export class CodeBuddyAccounts {
     if (!use) return false;
     let closed: Promise<void> | undefined;
     const result = (async () => {
-      const res = guest ? await this.probeGuest(id, signal).catch((e): CodeBuddyProbeResult | null => vmStopped(e) ? null : { kind: 'error' })
-        : await this.probeDir(dir, signal, (done) => { closed = done; });
-      if (!res || (guest && !this.deps.vmRunning?.(id))) return false;
+      const res = await this.probeDir(dir, signal, (done) => { closed = done; });
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);
@@ -938,29 +1035,6 @@ export class CodeBuddyAccounts {
     return this.readUserInfo(proc, signal).finally(() => killProc(proc));
   }
 
-  private readonly guestProbes = new Set<AbortController>();
-
-  private async probeGuest(id: string, signal: AbortSignal): Promise<CodeBuddyProbeResult> {
-    if (!this.deps.vmProbe) throw fault('UNSUPPORTED', '虚拟机账号探测不可用');
-    const controller = new AbortController();
-    this.guestProbes.add(controller);
-    const abort = AbortSignal.any([signal, controller.signal]);
-    try {
-      const proc = await this.deps.vmProbe(id, abort);
-      let result: CodeBuddyProbeResult;
-      try {
-        abort.throwIfAborted();
-        result = await this.readUserInfo(proc.child, abort);
-      } finally {
-        await proc.stop().catch(() => {});
-        await proc.exited;
-      }
-      // 客体进程的退出码不会是负数，-1 表示与虚拟机的连接断了。
-      if (result.kind === 'error' && (await proc.exited).code === -1) throw fault('TRANSPORT_LOST', '虚拟机连接已断开');
-      return result;
-    } finally { this.guestProbes.delete(controller); }
-  }
-
   private readUserInfo(proc: ChildProcess, signal?: AbortSignal): Promise<CodeBuddyProbeResult> {
     const rpc = new MiniRpc(proc);
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -1007,7 +1081,7 @@ export class CodeBuddyAccounts {
       if (!a) throw new HttpError(404, '账号不存在');
       const problem = this.db.directoryProblem({ family: 'codebuddy', id });
       if (problem) throw new HttpError(problem.code, problem.error);
-      if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
+      if (this.place(id) !== 'vm' && !fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (!this.cred(a).loggedIn) throw new HttpError(400, '该账号还没有登录');
       if (id === this.activeId() && this.s.active === id) return;
       this.db.write([{ op: 'active', family: 'codebuddy', id }]);
@@ -1046,7 +1120,7 @@ export class CodeBuddyAccounts {
     if (this.deps.stopAccount && !this.deps.stopAccount(id)) throw new HttpError(409, '该账号还有委派任务正在执行');
     const family = 'codebuddy' as const;
     const next = this.s.active === id
-      ? this.s.list.find((a) => a.id !== id && !this.deps.store.isAccountDisabled(family, a.id) && this.isLoggedIn(a))
+      ? this.entries().find((a) => a.id !== id && !this.deps.store.isAccountDisabled(family, a.id) && this.isLoggedIn(a))
       : undefined;
     const at = this.now();
     if (this.isLoggingIn(id) || this.inUse(id)) throw new HttpError(409, '该账号正在使用');
@@ -1097,13 +1171,14 @@ export class CodeBuddyAccounts {
     const blocked = row?.place !== 'vm' && this.deps.loginBlocked?.(id);
     if (blocked) return blocked;
     if (id === 'default' || !row || row.removedAt !== null || row.hiddenIdentity) return '这个账号不支持重新登录';
-    if (row.place === 'vm' && (!row.dir || !isIsolatedDir(row.dir, 'codebuddy'))) return '账号目录不在虚拟机隔离区';
+    if (row.guest) return row.disabled ? '账号已停用' : null;
+    if (row.place === 'vm') return row.dir && isIsolatedDir(row.dir, 'codebuddy') ? null : '账号目录不在虚拟机隔离区';
     if (!row.dir || !fs.statSync(row.dir, { throwIfNoEntry: false })?.isDirectory()) return '账号目录不存在，请重新添加';
     return null;
   }
 
   async inspectAccountDir(dir: string, place: AccountPlace): Promise<AdapterInspection> {
-    if (place === 'vm' && !isIsolatedDir(dir, 'codebuddy')) return { loggedIn: false, identityHash: null };
+    if (place === 'vm') return { loggedIn: false, identityHash: null };
     const info = readAccountCred(dir, this.now());
     return { loggedIn: info.loggedIn, identityHash: info.uidHash };
   }
@@ -1142,22 +1217,14 @@ export class CodeBuddyAccounts {
     ctx.signal.throwIfAborted();
     if (this.pendingLogin !== undefined) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     if (ctx.method !== 'browser' && ctx.method !== 'importLocal') throw new HttpError(400, 'method 只能是 browser 或 importLocal');
-    const guest = ctx.route.place === 'vm';
+    if (ctx.route.place === 'vm') throw fault('UNSUPPORTED', '请通过管理界面登录虚拟机账号');
     const relogin = ctx.mode === 'relogin';
     if (relogin) {
       const row = this.db.get({ family: 'codebuddy', id: ctx.accountId });
-      if (row?.dir !== ctx.dir || (row.place === 'vm') !== guest) throw new HttpError(409, '账号位置已变化');
+      if (row?.dir !== ctx.dir || row.place === 'vm') throw new HttpError(409, '账号位置已变化');
     }
-    if (guest) {
-      if (ctx.method === 'importLocal') throw fault('UNSUPPORTED', '虚拟机账号不能导入本机登录');
-      if (!this.deps.vmLogin) throw fault('UNSUPPORTED', '虚拟机登录不可用');
-      const registered = ctx.vmLogin?.dir;
-      if (!registered || ctx.vmLogin?.browser !== 'vm' || !isIsolatedDir(registered, 'codebuddy') ||
-          !verifyStagingMarker(registered, 'codebuddy', ctx.flowId).ok ||
-          (relogin ? pathKey(registered) === pathKey(ctx.dir) : registered !== ctx.dir)) throw new HttpError(409, '虚拟机登录目录不可用');
-    }
-    const bin = guest ? null : this.resolveFn();
-    if (!guest && !bin) throw new HttpError(503, '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）');
+    const bin = this.resolveFn();
+    if (!bin) throw new HttpError(503, '没有安装 CodeBuddy Code（npm i -g @tencent-ai/codebuddy-code）');
     const problem = relogin && this.reloginProblem(ctx.accountId);
     if (problem) throw new HttpError(409, problem);
     const target = this.parseTarget(relogin ? ctx.accountId : undefined);
@@ -1177,27 +1244,16 @@ export class CodeBuddyAccounts {
     this.cancelPendingLogin = cancel;
     ctx.signal.addEventListener('abort', cancel, { once: true });
     const done = (async () => {
-      if (!guest && ctx.method === 'browser' && proxyPending()) await waitProxyReady({ signal: abort.signal });
+      if (ctx.method === 'browser' && proxyPending()) await waitProxyReady({ signal: abort.signal });
       if (abort.signal.aborted || this.disposed) throw new Error('已取消');
       if (target) this.loginTarget(target.id, target);
       if (ctx.method === 'importLocal') return this.prepareImport(target, label, ctx);
       // authenticate 会先登出已有身份；重登也必须挂载新的空目录。
-      const loginDir = guest ? ctx.vmLogin!.dir : !target ? ctx.dir : allocateStagingDir({
+      const loginDir = !target ? ctx.dir : allocateStagingDir({
         root: codebuddyAccountsRoot(), family: 'codebuddy', db: this.db, mark: true,
       }).dir;
-      let driver: DriverProcess | undefined;
-      if (guest) {
-        mkdirPrivate(path.join(loginDir, credDirRel()));
-        ensureCodeBuddySettings(loginDir);
-        driver = await this.deps.vmLogin!.start(ctx.accountId, abort.signal);
-        if (abort.signal.aborted || this.disposed) {
-          await driver.stop().catch(() => {});
-          await driver.exited;
-          throw new Error('已取消');
-        }
-      }
       return new Promise<AdapterLoginOutcome>((resolve, reject) => {
-        job = this.startBrowserLogin(bin, loginDir, driver, target, label, { ctx, resolve, reject });
+        job = this.startBrowserLogin(bin, loginDir, target, label, { ctx, resolve, reject });
       });
     })().finally(() => {
       ctx.signal.removeEventListener('abort', cancel);
@@ -1329,22 +1385,17 @@ export class CodeBuddyAccounts {
   }
 
   /** 网页登录：在全新的空目录里起 codebuddy --acp 调 authenticate，拿到登录链接后等用户在浏览器里完成 */
-  private startBrowserLogin(bin: string | null, loginDir: string, guest: DriverProcess | undefined, target: LoginTarget | null, label: string, adapter: LoginJob['adapter']): LoginJob {
-    const job: LoginJob = { adapter, guest, proc: null, loginDir, target, label, finishing: false, cancelled: false };
+  private startBrowserLogin(bin: string, loginDir: string, target: LoginTarget | null, label: string, adapter: LoginJob['adapter']): LoginJob {
+    const job: LoginJob = { adapter, proc: null, loginDir, target, label, finishing: false, cancelled: false };
     let proc: ChildProcess;
-    if (guest) {
-      proc = guest.child;
-      job.closed = guest.exited.then(() => {});
-    } else {
-      try {
-        ensureCodeBuddySettings(loginDir);
-        proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin!, codebuddyAccountEnv(loginDir), os.tmpdir());
-      } catch {
-        if (target) void this.discardLogin(loginDir);
-        throw new HttpError(500, '无法启动 CodeBuddy');
-      }
-      job.closed = new Promise(resolve => proc.once('close', () => resolve()));
+    try {
+      ensureCodeBuddySettings(loginDir);
+      proc = (this.deps.spawnAcp ?? defaultSpawnAcp)(bin, codebuddyAccountEnv(loginDir), os.tmpdir());
+    } catch {
+      if (target) void this.discardLogin(loginDir);
+      throw new HttpError(500, '无法启动 CodeBuddy');
     }
+    job.closed = new Promise(resolve => proc.once('close', () => resolve()));
     job.proc = proc;
     this.login = job;
     const rpc = new MiniRpc(proc);
@@ -1356,14 +1407,12 @@ export class CodeBuddyAccounts {
         notified = true;
         const ctx = adapter.ctx;
         try {
-          if (guest) job.page = this.deps.vmLogin!.page({ accountId: ctx.accountId, label: label || ctx.accountId, flowId: ctx.flowId, page: () => url });
-          ctx.onWaiting({ authCode: 'none', url: guest ? job.page!.url : url, method: 'browser' });
+          ctx.onWaiting({ authCode: 'none', url, method: 'browser' });
         } catch { void this.finishLogin(job, rpc, '无法打开登录页'); }
       }
     };
     const unexpectedExit = () => void this.finishLogin(job, rpc, '登录进程意外退出');
-    if (guest) void job.closed.then(unexpectedExit);
-    else proc.once('close', unexpectedExit);
+    proc.once('close', unexpectedExit);
 
     void (async () => {
       try {
@@ -1385,12 +1434,10 @@ export class CodeBuddyAccounts {
     if (job.finishing) return;
     job.finishing = true;
     rpc?.close(new Error('done'));
-    if (job.guest) await job.guest.stop().catch(() => { error = '登录进程停止失败'; });
-    else if (job.proc) killProc(job.proc);
+    if (job.proc) killProc(job.proc);
     await job.closed;
-    await job.page?.end().catch(() => { error = '关闭登录页失败'; });
     const fail = async (msg: string) => {
-      if (job.target && !job.guest) await this.discardLogin(job.loginDir);
+      if (job.target) await this.discardLogin(job.loginDir);
       job.adapter.reject(new Error(msg));
     };
     if (job.cancelled) return fail('已取消');
@@ -1410,7 +1457,11 @@ export class CodeBuddyAccounts {
     const a = this.find(id);
     if (!a) return Promise.reject(new HttpError(404, '账号不存在'));
     const place = this.place(id);
-    if (!place || (place === 'vm' && !isIsolatedDir(a.dir, 'codebuddy'))) return Promise.reject(new HttpError(409, '账号位置不可用'));
+    if (!place) return Promise.reject(new HttpError(409, '账号位置不可用'));
+    if (place === 'vm') {
+      if (!this.db.get({ family: 'codebuddy', id })?.guest) return Promise.reject(new HttpError(409, '请在管理界面重新登录虚拟机账号'));
+      if (!this.deps.vmRunning?.(id)) return Promise.reject(new HttpError(409, '虚拟机未运行'));
+    }
     const blocked = place === 'host' && this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const binPath = place === 'vm' ? 'codebuddy' : this.resolveFn();
@@ -1423,7 +1474,7 @@ export class CodeBuddyAccounts {
 
     const key = { family: 'codebuddy' as const, id };
     const row = this.db.get(key);
-    if (this.disposed || !row || row.dir !== a.dir || this.isLoggingIn(id)) {
+    if (this.disposed || !row || (!row.guest && row.dir !== a.dir) || this.isLoggingIn(id)) {
       return Promise.reject(new HttpError(409, '该账号暂不可用'));
     }
     const { generation } = row;
@@ -1434,7 +1485,7 @@ export class CodeBuddyAccounts {
     }
     const p = (async () => {
       if (!this.isLoggedIn(a)) throw new HttpError(400, '该账号还没有登录');
-      const ref: CodeBuddyAccountRef = { id: a.id, dir: a.dir, label: a.label || this.cred(a).nickname || undefined, generation };
+      const ref: CodeBuddyAccountRef = { id: a.id, dir: row.dir, guest: row.guest, label: a.label || this.cred(a).nickname || undefined, generation };
       return this.execTestAccount(binPath, ref, signal);
     })()
       .then((res) => {
@@ -1491,9 +1542,9 @@ export class CodeBuddyAccounts {
 
   dispose(): void {
     this.disposed = true;
+    this.guestLifetime.abort();
     this.cancelPendingLogin?.();
     for (const p of [...this.activeProbes]) killProc(p);
     this.activeProbes.clear();
-    for (const controller of this.guestProbes) controller.abort();
   }
 }

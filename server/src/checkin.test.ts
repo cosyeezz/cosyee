@@ -1,4 +1,8 @@
 import fs from 'node:fs';
+import crypto from 'node:crypto';
+import { runInNewContext } from 'node:vm';
+import { guestCheckinScript } from './checkin/guestCodeBuddy.js';
+import { codeBuddyFile } from './accounts/guestCodeBuddy.js';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
@@ -43,6 +47,47 @@ import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const SECRET_ACCESS = 'wb_secret_access_token_99887766';
 const SECRET_REFRESH = 'wb_secret_refresh_token_11223344';
+
+it.each(['refresh', 'concurrent', 'busy', 'logout', 'expired'] as const)('客体签到探针：%s，互斥刷新且只输出白名单', async mode => {
+  const hash = crypto.createHash('sha256').update('codebuddy:synthetic').digest('hex');
+  const original = { account: { uid: 'synthetic' }, auth: { accessToken: SECRET_ACCESS, refreshToken: SECRET_REFRESH,
+    expiresAt: 1, refreshExpiresAt: mode === 'expired' ? 1 : Date.now() + 60000 } };
+  let live = JSON.stringify(original), locked = mode === 'busy', staged = '', output = '';
+  const lock = path.posix.join(path.posix.dirname(codeBuddyFile), '.' + path.posix.basename(codeBuddyFile) + '.workbuddy.lock');
+  const io = {
+    realpathSync: (f: string) => f,
+    lstatSync: (f: string) => f === codeBuddyFile ? { isFile: () => true, size: live.length } :
+      f === lock && locked ? { ino: 2 } : mode === 'logout' && f.endsWith('.logged-out') ? {} : undefined,
+    readFileSync: () => live,
+    mkdirSync(f: string) { expect(f).toBe(lock); if (locked) throw Error(); locked = true; },
+    rmdirSync() { locked = false; },
+    writeFileSync(f: string, text: string, opts: object) {
+      expect(locked).toBe(true); expect(f).not.toBe(codeBuddyFile); expect(opts).toMatchObject({ mode: 0o600, flag: 'wx' }); staged = text;
+    },
+    renameSync(_: string, f: string) { expect(f).toBe(codeBuddyFile); live = staged; },
+    unlinkSync() { staged = ''; },
+  };
+  const refresh = 'rotated-refresh', access = 'rotated-access';
+  const request = vi.fn(async (url: string, init: RequestInit) => {
+    const renew = url.endsWith('/token/refresh');
+    if (renew && mode === 'concurrent') live = JSON.stringify({ ...original, auth: { ...original.auth, accessToken: 'newer' } });
+    if (!renew) expect(init.headers).toMatchObject({ Authorization: 'Bearer '+access });
+    return new Response(JSON.stringify({code:0,msg:SECRET_REFRESH,data:renew ? {accessToken:access,refreshToken:refresh} :
+      {active:true,week_progress:[true],unexpected:SECRET_ACCESS,accessToken:access,refreshToken:refresh}}));
+  });
+  const proc = { argv: ['node','0',hash,'{}'], exitCode: 0, stdout: { write: (s: string) => { output += s; } } };
+  await runInNewContext(guestCheckinScript, { process: proc, fetch: request, AbortSignal, Buffer,
+    require: (name: string) => ({'node:fs':io,'node:path':path.posix,'node:crypto':crypto})[name] });
+  expect(locked).toBe(mode === 'busy'); expect(staged).toBe('');
+  expect(request).toHaveBeenCalledTimes(mode === 'refresh' ? 2 : mode === 'concurrent' ? 1 : 0);
+  if (mode === 'refresh') {
+    expect(JSON.parse(live).auth).toMatchObject({ accessToken: access, refreshToken: refresh });
+    expect(JSON.parse(output)).toEqual({code:0,data:{active:true,today_checked_in:false,week_progress:[true]}});
+  } else {
+    expect(JSON.parse(live).auth.accessToken).toBe(mode === 'concurrent' ? 'newer' : SECRET_ACCESS);
+    expect(output).toBe(mode === 'expired' ? '{"code":401}' : '');
+  }
+});
 
 let tmp: string;
 const services: CheckinService[] = [];
@@ -304,9 +349,9 @@ describe('CheckinService 核心行为与安全规则', () => {
       ? statusPayload({ today_checked_in: false }) : claimPayload())));
     const svc = track(new CheckinService({ listAccounts: () => [acc], file: path.join(tmp, 'checkin.json'),
       now: () => bjMs(2026, 12, 1, 9, 30, 0), hostBlocked: () => '本机出口不可用', fetch: host,
-      vmRunning: () => running, vmFetch: (id, url, init) => { expect(id).toBe(acc.id); return guest(url, init); } }));
+      vmRunning: () => running, vmFetch: (id, url, init) => { expect(id).toBe(acc.id); expect(init?.headers).toBeUndefined(); return guest(url, init); } }));
     await svc.overview({ refresh: true });
-    await expect(svc.claim(acc.id)).rejects.toThrow('虚拟机');
+    await expect(svc.claim(acc.id)).rejects.toThrow('虚拟机未运行');
     expect(await svc.collectBalance(acc.id)).toBe(false);
     expect(guest).not.toHaveBeenCalled();
     running = true;

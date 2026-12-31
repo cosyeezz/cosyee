@@ -161,7 +161,12 @@ function sanitizeActivity(raw: unknown): CheckinActivity | null {
   };
 }
 
-function readCheckinCredential(dir: string, now: number) {
+function readCheckinCredential(acc: CheckinAccountSource, now: number) {
+  // Remote operations receive no credential or UID. Only the guest constructs request headers.
+  if (acc.place === 'vm') return acc.loggedIn === false ? { kind: 'unavailable' as const, nickname: null } : {
+    kind: 'ok' as const, accessToken: '', uid: '', domain: '', nickname: null, binding: acc.guestBinding,
+  };
+  const { dir } = acc;
   const binding = quotaBinding({ family: 'codebuddy', id: '', dir });
   const credential = readCredential(dir, now);
   return credential.kind === 'ok' ? { ...credential, binding } : credential;
@@ -336,14 +341,14 @@ export class CheckinService {
 
   private blocked(acc: CheckinAccountSource) {
     if (acc.place !== 'vm') return this.deps.hostBlocked?.(acc.id);
-    return this.offVm(acc) ? '虚拟机未运行或签到服务不可用' : undefined;
+    return !this.deps.vmRunning?.(acc.id) ? '虚拟机未运行' : !this.deps.vmFetch ? '虚拟机签到不可用' : undefined;
   }
 
   private fetchFor(acc: CheckinAccountSource): typeof fetch {
     if (acc.place !== 'vm') return this.fetchFn;
     return async (url, init) => {
       if (typeof url !== 'string' || this.offVm(acc)) throw new Error('虚拟机签到不可用');
-      return this.deps.vmFetch!(acc.id, url, init);
+      return this.deps.vmFetch!(acc.id, url, { body: init?.body, signal: init?.signal });
     };
   }
 
@@ -391,7 +396,7 @@ export class CheckinService {
     const isToday = rec?.date === today;
 
     // 只读检测凭据状态与昵称，token 随局部对象丢弃，绝不留存
-    const cred = readCheckinCredential(acc.dir, ts);
+    const cred = readCheckinCredential(acc, ts);
     const nickname = acc.label || cred.nickname || acc.nickname || acc.id;
 
     let state: CheckinAccountState;
@@ -461,7 +466,7 @@ export class CheckinService {
     signal?: AbortSignal,
   ): Promise<boolean> {
     const { id } = acc;
-    const binding = () => quotaBinding({ family: 'codebuddy', id, dir: acc.dir });
+    const binding = () => acc.place === 'vm' ? acc.guestBinding : quotaBinding({ family: 'codebuddy', id, dir: acc.dir });
     const started = cred.binding;
     const invalid = () => this.disposed || signal?.aborted || this.offVm(acc) || this.moved(acc) || this.balanceGeneration(id) !== expected || binding() !== started;
     if (expected === null || invalid()) return false;
@@ -526,7 +531,7 @@ export class CheckinService {
         // 排队期间签到可能已刷新同代余额。
         if (this.disposed || signal?.aborted || this.offVm(acc) || this.moved(acc) || this.balanceGeneration(id) !== expected) return false;
         if (!manual && (this.currentCredits(id)?.at ?? -1) > started) return true;
-        const cred = readCheckinCredential(acc.dir, this.now());
+        const cred = readCheckinCredential(acc, this.now());
         if (cred.kind !== 'ok') return false;
         if (!(await this.refreshBalance(acc, cred, expected, signal))) return false;
         if (this.disposed || this.balanceGeneration(id) !== expected) return false;
@@ -667,7 +672,7 @@ export class CheckinService {
         if (this.disposed) break;
         const ts = this.now();
         if (this.offVm(acc)) continue;
-        const preCred = readCheckinCredential(acc.dir, ts);
+        const preCred = readCheckinCredential(acc, ts);
         if (preCred.kind === 'unavailable') {
           this.markUnavailable(acc.id, ts);
           continue;
@@ -734,7 +739,7 @@ export class CheckinService {
       const ts = this.now();
       if (this.isStatusThrottled(id, ts)) return false;
 
-      const cred = readCheckinCredential(acc.dir, ts);
+      const cred = readCheckinCredential(acc, ts);
       if (cred.kind === 'unavailable') {
         this.markUnavailable(id, ts);
         return false;
@@ -786,7 +791,7 @@ export class CheckinService {
       const ts = this.now();
 
       const checkSource = () => {
-        if (this.offVm(acc)) throw new HttpError(409, '虚拟机签到不可用');
+        if (this.offVm(acc)) throw new HttpError(409, this.blocked(acc) ?? '虚拟机未运行');
         if (this.staleCheckin(acc, expected)) throw new HttpError(409, '账号已变化，请重新查询签到状态');
       };
       if (source.place !== acc.place) throw new HttpError(409, '账号已变化，请重新查询签到状态');
@@ -796,7 +801,7 @@ export class CheckinService {
         throw new HttpError(409, '今日已签到');
       }
 
-      const cred = readCheckinCredential(acc.dir, ts);
+      const cred = readCheckinCredential(acc, ts);
       if (cred.kind === 'unavailable') {
         this.markUnavailable(id, ts);
         this.save();
@@ -970,7 +975,7 @@ export class CheckinService {
     if (rec?.date === today && (rec.state === 'checked' || rec.state === 'failed' || rec.state === 'expired')) {
       return false;
     }
-    const cred = readCheckinCredential(acc.dir, ts);
+    const cred = readCheckinCredential(acc, ts);
     return cred.kind === 'ok';
   }
 
@@ -1107,7 +1112,7 @@ export class CheckinService {
       const ts = this.now();
       if (!acc || !this.isEligibleForAuto(acc, ts)) return false;
 
-      const cred = readCheckinCredential(acc.dir, ts);
+      const cred = readCheckinCredential(acc, ts);
       if (cred.kind === 'unavailable') {
         this.markUnavailable(id, ts);
         this.save();

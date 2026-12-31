@@ -58,6 +58,8 @@ export interface CheckinAccountSource {
   id: string;
   place?: 'host' | 'vm';
   dir: string;
+  guestBinding?: string;
+  loggedIn?: boolean;
   label?: string;
   nickname?: string | null;
 }

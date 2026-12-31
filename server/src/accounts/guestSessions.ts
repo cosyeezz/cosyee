@@ -23,7 +23,7 @@ export async function guestSessionMounts(ref: { engine: string; accountId: strin
   if (!declaration || declaration.engine !== ref.engine) throw fault('ACCOUNT_UNAVAILABLE', '虚拟机账号不可用');
   const root = guestSessionRoot(ref);
   return declaration.sessions.map(name => {
-    if (!/^[\w.-]+$/.test(name) || name === '.' || name === '..' || accountAuth[ref.engine].files.some(file =>
+    if (!(ref.engine === 'codebuddy' && name === '.codebuddy/projects') && !/^[\w.-]+$/.test(name) || name === '.' || name === '..' || accountAuth[ref.engine].files.some(file =>
       file.split('/')[0]!.toLowerCase() === name.toLowerCase())) throw fault('ACCOUNT_UNAVAILABLE', '会话目录无效');
     return { host: path.join(root, name), guest: `${declaration.home}/${name}`, mode: 'rw' as const, create: true };
   });

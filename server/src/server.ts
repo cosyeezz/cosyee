@@ -43,6 +43,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { AgyAccounts } from './accounts/agy.js';
 import { CodeBuddyAccounts } from './accounts/codebuddy.js';
 import { CheckinService } from './checkin/index.js';
+import { guestCheckin } from './checkin/guestCodeBuddy.js';
 import { MailRouting, MailService, attachMailRoutingVault, ensureMailPlugin } from './mail/index.js';
 import { AddressService } from './address/index.js';
 import { DshAccounts } from './accounts/dsh.js';
@@ -2030,13 +2031,10 @@ async function assembleServer(
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
     ...vmIO.codebuddy,
+    guestStatus: (id, signal) => guestProbe('codebuddy', 'identity', (command, args) => vmIO.codeBuddyProbe(id, command, args, signal)),
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
-    vmLogin: {
-      start: (id, signal) => dual.local.vmLogin.start('codebuddy', id, signal),
-      page: accountLoginPage('codebuddy'),
-    },
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => dualStop('codebuddy', id, force),
@@ -2057,7 +2055,7 @@ async function assembleServer(
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
     verifySource: (id, uid) => codebuddyAccounts?.verifySource(id, uid) ?? false,
-    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
+    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).filter(a => a.place === 'host').map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
     loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     resolveMainKey: (key) => {
       if (!key.startsWith('cbk_')) return null;
@@ -2097,7 +2095,12 @@ async function assembleServer(
     },
     observeBalance: (id, generation, at, value, binding) => generation !== undefined && accountsOpen()
       && !!codebuddyAccounts?.observeBalance(id, generation, at, value, binding),
-    listAccounts: () => codebuddyAccounts?.listRaw() ?? [],
+    listAccounts: () => codebuddyAccounts?.checkinSources() ?? [],
+    vmFetch: async (id, url, init) => {
+      const row = accountDb.get({ family: 'codebuddy', id });
+      if (!row?.guest || !row.identityHash || row.generation !== codebuddyAccounts?.balanceGeneration(id)) throw Error('虚拟机账号不可用');
+      return guestCheckin(url, init, row.identityHash, (command, args, signal) => vmIO.codeBuddyProbe(id, command, args, signal));
+    },
     hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
   });

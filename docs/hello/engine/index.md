@@ -8,7 +8,7 @@
 - 沙箱→engine-v2.md
 - 管道→private-pipe.md
 - 虚拟机管理、全局线路、固定绑定、WSL2/DNS、强删复核→topology.md
-- 挂载→vm-delegates.md
+- 挂载、CodeBuddy 会话与后台探测→vm-delegates.md
 - Agent/MCP租约→capabilities.md
 - 技能→skills.md
 - 用量→usage-service.md

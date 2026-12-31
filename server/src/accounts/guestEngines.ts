@@ -7,6 +7,7 @@ import type { AdapterLoginContext } from './types.js';
 import { agyGuest } from './guestAgy.js';
 import { dshGuest } from './guestDsh.js';
 import { piGuest } from './guestPi.js';
+import { codeBuddyGuest } from './guestCodeBuddy.js';
 import { kiroGuest } from './guestKiro.js';
 import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
@@ -31,7 +32,7 @@ export interface GuestEngine {
   hostIdentity(row: AccountRecord): string | null | undefined;
   method(input: StartLoginInput, old?: AccountRecord): GuestMethod & { piProvider?: string };
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest, pi: piGuest, dsh: dshGuest, kiro: kiroGuest };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest, pi: piGuest, dsh: dshGuest, kiro: kiroGuest, codebuddy: codeBuddyGuest };
 
 function projectProbe(kind: AccountKind, op: ProbeOp, value: unknown): Record<string, unknown> {
   const invalid = () => { throw new Error('虚拟机账号探测失败'); };

@@ -23,7 +23,7 @@ paths:
 ---
 
 ## 概要
-- [客体账号](guest-credentials.md)没有宿主目录。SQL 的 guest_generation 与采集代次分别维护；快照不下发挂载引用。已绑定 VM 的旧 Claude / API 行在重登前按 invalid 投影。
+- [客体账号](guest-credentials.md)没有宿主目录。SQL 的 guest_generation 与采集代次分别维护；快照不下发挂载引用。已绑定 VM 的旧 Claude / API / CodeBuddy 行在重登前按 invalid 投影。
 
 - Kiro 重登在同一条 `api` 变更中提交配置和 `identityHash`，两者同时变化也只增加一代；两者都未变时显式 `invalidate`。同批 `observe` 写入原代次加一，旧代结果不再有效。仅 Kiro 配置接受这个可选字段，`null` 清空，省略保留原值。
 - 账号以 `(family,id)` 定位。`claude / agy / codex / codebuddy / dsh / pi` 六族可重名，`default` 也要带族。订阅、普通 API、Kiro、CodeBuddy 主代理都在 Claude 族。`accounts.sqlite` 管登记、顺序、目录、指针、停用、隐藏、并发、看板、分组、映射、代次与观测。`StateStore` 按提交更新内存兼容字段，不再把这些字段写回 `state.json`。后者保留 `migrationId`、`accounts.sessions` 和其它业务状态。[离线回退](../../account-sqlite-rollback.md)要先停写、排空并干净关闭，再用同次封存的最新精简状态和已核验的库副本调用 `db.prepareRollback(current)`。首次备份即使与当前导出同为 v1、迁移 ID 相同，也不能代替当前库，否则可能带回已彻底清理的账号。

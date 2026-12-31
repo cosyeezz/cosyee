@@ -17,7 +17,7 @@ export function recordAuthClass(kind: AccountKind, row: AccountRecord): AuthClas
 export function hasExecutionSource(row: Pick<AccountRecord, 'family' | 'api' | 'id' | 'dir' | 'place' | 'guest' | 'vmId'>) {
   const { guest } = row;
   if (!guest) {
-    if (row.place === 'vm' && row.family !== 'codebuddy') return false;
+    if (row.place === 'vm') return false;
     return row.id === 'default' || !!row.dir;
   }
   // 仓库按账号类型命名，API 与订阅共用 claude；Kiro 是 kiro，不是运行名 kirocli。

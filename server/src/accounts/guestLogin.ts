@@ -24,11 +24,15 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
       label: old?.label, identityHash: api ? null : identityHash, canCompareIdentity: !api && !!identityHash,
       sameIdentity: candidate => {
         const row = db.get({ family, id: candidate });
-        if (!row || !identityHash || row.api && row.api.kind !== 'kiro') return false;
+        if (api || !row || !identityHash || row.api && row.api.kind !== 'kiro') return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
-      publish: (label, origin) => tx.commit({ label, identityHash: identityHash ?? undefined, origin, piProvider: method.piProvider,
-        api: method.login === 'interactive' && method.metadata ? method.metadata : api }),
+      publish: async (label, origin) => {
+        if (input.kind === 'codebuddy' && old && db.hasCodeBuddyReference(id) && old.identityHash !== identityHash)
+          throw new Error('该账号已被主账号引用，请使用原身份重新登录');
+        return tx.commit({ label, identityHash: identityHash ?? undefined, origin, piProvider: method.piProvider,
+          api: method.login === 'interactive' && method.metadata ? method.metadata : api });
+      },
     };
   }
   if (method.login === 'put') {
@@ -40,7 +44,7 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
   }
   const proc = await login.start(id, signal, method.login === 'interactive' ? method.args : undefined);
   const cancel = async () => { await proc.stop().catch(() => {}); };
-  if (signal.aborted) { await cancel(); signal.throwIfAborted(); }
+  if (signal.aborted) { await cancel(); await proc.exited; signal.throwIfAborted(); }
   let page: string | null = null, output = '';
   const done = (async () => {
     let shown: ReturnType<VmLogin['page']>;

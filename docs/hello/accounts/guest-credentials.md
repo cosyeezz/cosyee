@@ -1,8 +1,10 @@
 ---
 paths:
   - server/src/accounts/guestEngines.ts
+  - server/src/accounts/record-kind.ts
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
+  - server/src/accounts/guestCodeBuddy.ts
   - server/src/accounts/guestAgy.ts
   - server/src/accounts/guestPi.ts
   - server/src/accounts/guestDsh.ts
@@ -34,6 +36,7 @@ paths:
 仅 `place=vm` 且有声明的账号使用本接口。`kind=claude/api` 共用 `engine=claude`，Codex 设备码和 API 共用 `engine=codex`。`account-state.ts` 的增量投影与启动快照一样，不向旧目录列表插入 guest 行。本机仍走原目录接口。约束见[管理中心](../../architecture/manage-center.md) §3、4、7。
 
 - `AccountRecord.guest = {vmId, engine, accountId, generation}`；`generation` 是仓库回执代次，不是账号库的采集代次。`dir=null` 不能解释为本机默认账号；先分支 `guest`，不得传给本机读文件函数。旧 VM 行没有 `guest`，需重新授权，不导入。首次客体提交成功并发布 SQL 后，仅对确认归属的旧目录逐个删除清单中的认证文件，保留会话和其他文件。旧路径随发布事务登记到 guest_cleanup，失败留待启动或 recover 重试。
+- `hasExecutionSource` 对所有 VM 账号都要求匹配的 guest 引用；仅有旧目录或默认 ID 不可执行。宿主 `resolveApi` 对 VM 行返回 null。
 - `guestStores(db, resolve).store(vmId).begin(accountId, engine)` 返回 `source={txId}`、`put(name, bytes)`、`commit(metadata)`、`rollback()`。宿主先登记事务；登录目标持有 txId，独占沙箱退出并关闭挂载后才能提交。正式 `AccountSite.guestAccount` 只传 `{engine,accountId}`，`home` 是客体挂载点。不得把宿主目录、认证值或登录 URL 放进 site、命令行、日志和异常。
 - `guestEngines` 描述登录方式、挂载点、探测程序及来自 `account-auth.json` 的清单。浏览器授权只回传身份摘要，与本机 `localHash` 的 UUID 优先、邮箱后备规则一致，参与跨位置查重。API 不查重，`put` 文件名受清单约束，密钥只通过二进制请求体写入暂存区，空白编辑复用客体原件；改变地址须重填。客体驱动在启动 CLI 时才读取密钥。
 - 未绑定旧目录首次显式选 VM（含旧库 `place=vm` 但缺 `vm_id`）用新 ID 全新登录，不把原目录或认证文件交给客体。`origin` 只记原 ID 和代次；正常发布和恢复补登记均在同一事务校验代次及未绑定状态、写入新引用、标记旧行 `moved_to` 并登记清理。旧行在发布前不变。清理只认标准根目录及实际归属，拒绝链接和非普通文件；Claude、Codex 也核对本机账号根目录。
@@ -55,9 +58,9 @@ paths:
 
 - Kiro：SQLite 主库及 WAL/SHM 一致性、令牌刷新和代理链。
 - Agy：已接入，仅 OAuth，见[虚拟机账号](../engine/agy.md)。重登时不带旧 ACP 状态，避免新令牌配旧状态。
+- CodeBuddy：网页登录只在空事务中运行，避免 authenticate 登出原账号。客体校验深层 info 和登出标记，`project.identity` 仅放行登录状态、UID 摘要、昵称和类型。登录不挂宿主目录，运行仅挂 `.codebuddy/projects`；旧账号重登成功后按宿主平台清理 info 及两个登出标记。宿主网关只枚举本机账号。验证见 `managerLogin.codebuddy.test.ts` 和 `vmCodeBuddy.test.ts`。
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
 - Pi：API 和自定义接口通过 `put(pi-login.json)` 传单个提供方的补丁，登录探测在暂存区合并并删除补丁；OAuth 助手写入当前提供方。`auth.json`、可能含请求头的 `models.json` 及备份、能力快照只进客体。运行只挂 `sessions`，模型管理走 `vmProbe`，不在宿主准备配置。
-- CodeBuddy：深层认证文件、登出标记与关联主账号。
 - DSH：仅允许 API Key 登录，`.credentials.yaml` 与 `cosyee-account.json` 在同一暂存区提交；不开放本机浏览器回调。只有官方接口在客体读取余额，`guestQuota` 返回币种和金额，宿主按账号代次复核。自定义接口不请求官方余额。会话只挂 `sessions`。
 
 ## 验证入口
