@@ -10,6 +10,7 @@ import { readAccountUsage } from './accountUsage.js';
 import { acquireAccountUse } from './accounts/account-purge.js';
 import { AccountDatabase } from './accounts/database.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker } from './accounts/loginStaging.js';
+import { createGuestDriver } from './accounts/guestTestDriver.js';
 import { LoginTargets } from './accounts/loginTargets.js';
 import { createRouteResolver } from './accounts/route.js';
 import type { AdapterLoginContext, AdapterLoginHandle } from './accounts/types.js';
@@ -61,7 +62,8 @@ function setup(online = true) {
   const onDelegateDefaultChanged = vi.fn();
   const codebuddy = { ...manager, localImportStatus: () => ({ available: true, added: false, nickname: null }) };
   const kiro = { ...manager, importAvailability: () => ({ kiroIde: true, kiroCli: false }) };
-  const { facade, manageRoutes } = assembleAccountManagement({ topology,
+  const driver = createGuestDriver(db, vm.vmId);
+  const { facade, manageRoutes } = assembleAccountManagement({ topology, guest: driver.guest,
     sources: { accounts: { beginClaudeLogin, runningCount, testAccount, runResetProbe, ...manager },
       pi: manager, agy: manager, kiro, codex: manager, dsh: manager, codebuddy,
       accountDb: db, accountSnapshots: { accountUsage, revision: () => db.revision, result: () => ({ revision: db.revision, delta: null }) } } as never,
@@ -86,7 +88,7 @@ function setup(online = true) {
   const seed = () => db.write([{ op: 'add', family: key.family, place: 'host', account: {
     id: key.id, dir: path.join(tmp, 'accounts', key.id), label: '', createdAt: Date.now(),
   } }]);
-  return { facade, db, call, seed, network, topology, change, release, cancel, cleanup, messages, expected, accountUsage,
+  return { driver, facade, db, call, seed, network, topology, change, release, cancel, cleanup, messages, expected, accountUsage,
     runningCount, testAccount, runResetProbe, beginClaudeLogin, finish, openLogin, onDelegateDefaultChanged, get ctx() { return ctx; } };
 }
 
@@ -126,12 +128,12 @@ it('同一门面和路由共享发起者及目标，五项网络依赖同源，�
   expect((await h.call('accounts', undefined, owner, 'agent')).status).toBe(403);
   const { value: { flowId } } = await h.call('logins', { kind: 'claude', route: vm, method: 'oauth' });
   await vi.waitFor(() => expect(h.facade.getLogin(flowId)?.status).toBe('waiting'));
-  expect(h.network.loginTargets.lookup({ ...ref, accountId: h.ctx.accountId })?.flowId).toBe(flowId);
+  expect(h.network.loginTargets.lookup({ ...ref, accountId: h.driver.logins[0]!.accountId })?.flowId).toBe(flowId);
   expect((await h.call(`logins/${flowId}/open`, undefined, other)).status).toBe(403);
   expect((await h.call(`logins/${flowId}/open`)).status).toBe(200);
   expect(h.openLogin).toHaveBeenCalledOnce();
   expect((await h.call('logins')).value).toContainEqual(expect.objectContaining({ flowId, mine: true }));
-  h.finish();
+  h.driver.logins[0]!.finish();
   await vi.waitFor(() => expect(h.facade.getLogin(flowId)?.status).toBe('done'));
   expect(h.network.checkRoute).toHaveBeenCalledOnce();
   expect(h.network.setNetworkBinding.mock.calls[0]?.[2].expected).toBe(h.expected);
@@ -233,15 +235,20 @@ it.each(['快照', '运行池', '租约', '读取失败', '无效计数'])('%s�
 
 it('启动清理保护活跃暂存；关停时取消、关闭登录目标、清理句柄并归还虚拟机', async () => {
   const h = setup();
+  h.facade.startLogin({ kind: 'claude', method: 'oauth', route: { place: 'host' } });
   h.facade.startLogin({ kind: 'claude', method: 'oauth', route: vm });
-  await vi.waitFor(() => expect(h.ctx).toBeDefined());
+  await vi.waitFor(() => { expect(h.ctx).toBeDefined(); expect(h.driver.logins).toHaveLength(1); });
   const { dir, accountId } = h.ctx;
   const target = h.network.loginTargets.lookup({ ...ref, accountId });
+  const guest = h.network.loginTargets.lookup({ ...ref, accountId: h.driver.logins[0]!.accountId });
   cleanupStagingDirs({ roots: [path.dirname(dir)], db: h.db, family: 'claude', activeDirs: h.facade.activeStagingDirs() });
   expect(hasStagingMarker(dir)).toBe(true);
   await h.facade.dispose();
   expect(target?.lifetime.aborted).toBe(true);
   expect(h.cancel).toHaveBeenCalledOnce(); expect(h.cleanup).toHaveBeenCalledOnce();
+  expect(guest?.lifetime.aborted).toBe(true);
+  expect(h.driver.staged.size).toBe(0);
+  expect(h.driver.logins[0]?.stopped).toBe(true);
   expect(h.release).toHaveBeenCalledOnce(); expect(h.change.mock.calls.map(c => c[1])).toEqual([true, false]);
 });
 

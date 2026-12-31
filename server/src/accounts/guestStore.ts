@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import { familyOfKind } from '@cosyee/shared';
 import path from 'node:path';
+import { accountsRoot, codexAccountsRoot } from '../paths.js';
 import { verifyDirectoryPlace, vmAccountRoot } from './isolated.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { VmHost } from '../engine/contract.js';
@@ -20,10 +21,14 @@ function transaction({ engine, accountId, txId }: GuestIntent): AccountTx { retu
 async function retryCleanup(db: AccountDatabase) {
   for (const { engine, id, dir } of db.guestCleanup()) {
     try {
-      if (!Object.hasOwn(accountAuth, engine) || dir !== path.join(vmAccountRoot(engine), id)) continue;
+      if (!Object.hasOwn(accountAuth, engine)) continue;
+      const hostRoot = engine === 'claude' ? accountsRoot() : engine === 'codex' ? codexAccountsRoot() : undefined;
+      const place = dir === path.join(vmAccountRoot(engine), id) ? 'vm'
+        : hostRoot && dir === path.join(hostRoot, id) ? 'host' : undefined;
+      if (!place) continue;
       const entry = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
       if (entry) {
-        if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== 'vm') continue;
+        if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== place) continue;
         for (const name of accountAuth[engine].files) {
           let file = dir;
           try {

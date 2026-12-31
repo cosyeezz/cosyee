@@ -352,6 +352,7 @@ interface InternalFlow {
   /** 重登时原账号目录，跨重试与换出口全程保留 */
   existingDir: string | null;
   guestAttempt?: GuestAttempt;
+  guestPublishing?: boolean;
   guestTarget?: { kind: AccountKind; txId: string; closed?: Promise<void> };
   /** 换位置时原账号的身份哈希，用于校验新登录是否同一账号 */
   expectedGeneration?: number;
@@ -699,7 +700,14 @@ export class LoginFlowManager {
             // 等待正在提交的流程受 cleanupTimeoutMs 上限保护；超时那一刻立即置为唯一 failed 终态、释放 VM 占用、不删目录
             const res = await waitWithTimeout(f.commitPromise.catch(() => {}), this.cleanupTimeoutMs);
             if (!res.settled) {
+              // 已发送 commit 后只能以客体回执为准；读写绑定期间则还可安全撤销。
+              if (f.guestPublishing) {
+                this.releaseVmLease(f);
+                void f.commitPromise.catch(() => this.failFlow(f, '虚拟机账号提交失败'));
+                return;
+              }
               f.commitTimedOutOnDispose = true;
+              if (f.guestAttempt) await waitWithTimeout(f.guestAttempt.rollback().catch(() => {}), this.cleanupTimeoutMs);
               f.disposed = true;
               this.clearTimeoutTimer(f);
               this.releaseVmLease(f);
@@ -850,8 +858,8 @@ export class LoginFlowManager {
       // 重登可单独挂载暂存目录，正式目录只在提交时换入凭据。
       const guest = flow.route.place === 'vm' && guestEngines[flow.kind];
       if (guest) {
-        if (!this.deps.guest || flow.mode === 'relocate') throw fault('UNSUPPORTED', '虚拟机账号仓库不可用');
-        flow.stagedAccountId = flow.targetAccountId ?? randomUUID().replaceAll('-', '');
+        if (!this.deps.guest) throw fault('UNSUPPORTED', '虚拟机账号仓库不可用');
+        flow.stagedAccountId = flow.mode === 'relogin' ? flow.targetAccountId! : randomUUID().replaceAll('-', '');
         this.armTimeout(flow, token);
         const attempt = await this.deps.guest.store(selectedVmId(flow.route)).begin(flow.stagedAccountId, guest.engine);
         if (this.isAttemptAborted(flow, token, abort)) { await attempt.rollback(); return; }
@@ -1121,7 +1129,9 @@ export class LoginFlowManager {
             assertCommitAllowed();
             if ('publish' in outcome) {
               this.assertUnique(flow, outcome);
-              await outcome.publish(label);
+              flow.guestPublishing = true;
+              await outcome.publish(label, flow.mode === 'relocate'
+                ? { id: flow.targetAccountId!, generation: flow.expectedGeneration! } : undefined);
               return requestedId;
             }
             const dir = outcome.dir;
@@ -1265,8 +1275,10 @@ export class LoginFlowManager {
       }
 
       if (flow.guestAttempt) {
-        await flow.guestTarget?.closed;
-        await flow.guestAttempt.rollback().catch(() => {});
+        // 沙箱仍挂载时不能回滚；迟到的关闭只清理本次事务，不阻塞取消和租约归还。
+        const attempt = flow.guestAttempt;
+        const rollback = Promise.resolve(flow.guestTarget?.closed).then(() => attempt.rollback());
+        await waitWithTimeout(rollback.catch(() => {}), this.cleanupTimeoutMs);
       }
       // 无论清理是否超时，始终释放虚拟机占用，避免泄漏
       this.releaseVmLease(flow);
