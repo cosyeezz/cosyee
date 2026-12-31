@@ -1615,68 +1615,6 @@ export class Accounts {
     this.notifyChange({ reset: id, notify: 'refresh' });
   }
 
-  private apiGroupMembers(tag: string) {
-    const out: Array<{ id: string; cfg: ApiConfig } | { id: string; models?: ApiModelMap }> = [];
-    for (const key of this.db.byTag(tag)) {
-      const a = this.db.get(key);
-      if (a?.guest) {
-        out.push({ id: a.id, models: a.api?.models });
-        continue;
-      }
-      if (!a?.dir || a.place === 'vm' || a.directoryPlace || this.noHost(a.dir)) continue;
-      const cfg = joinApiConfig(readApiConfig(a.dir), a.api);
-      if (cfg) out.push({ id: a.id, cfg });
-    }
-    return out;
-  }
-
-  /** 组映射编辑用：当前组映射、成员数、可选模型（成员各自来源 / 服务商的模型列表合并，拉不到的忽略） */
-  async apiGroupModelMap(tagRaw: unknown, signal?: AbortSignal): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }> {
-    const tag = normalizeApiTag(tagRaw);
-    if (!tag) throw new HttpError(400, '类型不合法');
-    const members = this.apiGroupMembers(tag);
-    const options = new Set<string>();
-    await mapLimited(members, 4, async (m) => {
-      if (signal?.aborted) return;
-      if (!('cfg' in m)) {
-        for (const target of [...Object.values(m.models?.alias ?? {}), ...m.models?.extra ?? []]) options.add(target.id);
-        if (m.models?.fallback) options.add(m.models.fallback);
-        return;
-      }
-      try {
-        const src = this.modelMapSourceOf(m.cfg);
-        const list = src ? await src.list(m.id, signal) : (await this.modelList({ id: m.id }, signal)).models;
-        for (const x of list) options.add(x);
-      } catch { /* 拉不到就少一些候选 */ }
-    });
-    signal?.throwIfAborted();
-    return { tag, models: this.db.groupModels(tag) ?? null, members: members.length, options: [...options] };
-  }
-
-  /**
-   * 设置 / 清除类型组的共享模型映射（models = null 清除），不改任何账号的配置文件。
-   * 受影响的账号 = 组内没有单独配置映射的账号；它们有执行中的会话就拒绝，空闲的进程停掉让新映射生效。
-   */
-  saveApiGroupModelMap(tagRaw: unknown, models: unknown): Promise<void> {
-    return this.serial(async () => {
-      const tag = normalizeApiTag(tagRaw);
-      if (!tag) throw new HttpError(400, '类型不合法');
-      const map = models === null ? null : normalizeModelMap(models);
-      if (models !== null && !map) throw new HttpError(400, '模型映射是空的；要清除组映射请用「清除分组映射」');
-      const affected = this.db.byTag(tag, true);
-      for (const m of affected) {
-        const running = this.deps.running(m.id);
-        if (running > 0) throw new HttpError(409, `组内有账号正在执行会话（${running} 个），请等它们结束后再修改分组映射`);
-      }
-      if (!this.db.write([{ op: 'groupModels', tag, models: map }])) return;
-      for (const m of affected) {
-        await this.stopAccountProcesses(m.id);
-        this.notifyChange({ reset: m.id });
-      }
-      this.notifyChange({ notify: 'refresh' });
-    });
-  }
-
   /** kiro.rs 只看宿主。CLI 额外拿到只用于会话的目录和仓库引用。 */
   listKiroAccounts(cli = false) {
     const out: Array<{ id: string; dir: string; label: string; guest?: AccountRecord['guest']; disabled?: boolean }> = [];

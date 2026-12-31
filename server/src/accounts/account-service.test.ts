@@ -1740,7 +1740,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     });
     const response = await fetch(`http://127.0.0.1:${port}/api/manage/groups`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ op: 'create', family: 'codex', name: '测试组' }) });
-    expect(response.status).toBe(404);
+    expect(response.status).toBe(400);
     expect(JSON.stringify([frames, families])).not.toMatch(/synthetic-only|userCode|loginId|keyHint/);
     const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'test');
     put(dir, 'cosyee-api.json', { apiKey: fake });

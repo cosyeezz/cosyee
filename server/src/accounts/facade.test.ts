@@ -645,10 +645,8 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
       { extra: [{ id: 'ok' }, { id: 'ok' }] },
       { extra: Array.from({ length: 31 }, (_, i) => ({ id: `m-${i}` })) },
     ]) {
-      for (const result of [await call(prefix + 'actions/model-map', { models }, 400),
-        await call('model-map', { tag: 'team', models }, 400)]) {
-        expect(result).toMatchObject({ error: expect.stringContaining('模型 ID') });
-      }
+      const result = await call(prefix + 'actions/model-map', { models }, 400);
+      expect(result).toMatchObject({ error: expect.stringContaining('模型 ID') });
     }
     await call(prefix + 'actions/api-tag', { tag: 'team' });
     await call(prefix + 'label', { label: 'bridge' });
@@ -766,12 +764,9 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     await call(prefix + 'max-runs', { maxRuns: 65 }, 400);
     expect(await check(prefix + 'max-runs', { maxRuns: 64 })).toMatchObject({ revision: db.revision, delta: null });
     expect(updateLimit).toHaveBeenCalledWith(key, 64);
-    await check('groups', { op: 'create', family: key.family, name: 'A' });
-    const [{ groupId }] = await check('groups');
-    await check(prefix + 'group', { groupId });
-    await check('groups', { op: 'rename', groupId, family: key.family, name: 'B' });
-    await check('groups', { op: 'delete', groupId, family: key.family });
-    await call('groups', { op: 'delete', groupId, family: key.family }, 404);
+    await call('groups', { op: 'create', family: key.family, name: 'A' }, 400);
+    await call('groups', undefined, 400);
+    await call(prefix + 'group', { groupId: null }, 400);
     await check('active', { kind: key.family, accountId: null });
     busy = true; await call(prefix + 'disabled', { disabled: true }, 409); busy = false;
     unknown = true; await call(prefix + 'disabled', { disabled: true }, 409); unknown = false;
@@ -800,7 +795,8 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     }
     await check(prefix + 'actions/reset-probe-enabled', { enabled: true });
     await call(prefix + 'actions/service-stop', {}, 400);
-    await check('model-map?tag=team'); await check('model-map', { tag: 'team', models: { fallback: 'm' } });
+    await call('model-map?tag=team', undefined, 400);
+    await call('model-map', { tag: 'team', models: { fallback: 'm' } }, 400);
     await call('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY }, 409);
     await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY, place: 'host' });
     await call('api-models', { apiKey: 'x'.repeat(1024 * 1024) }, 413);
@@ -1761,6 +1757,28 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
     await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
     expect(facade.getLogin(flowId)).toMatchObject({ status: 'failed', code: 'ACCOUNT_ALREADY_AUTHORIZED' });
+  });
+
+  it('本机授权不能抢占另一台虚拟机未确认的登录身份', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const identityHash = sha('uuid:pending');
+    const remote = createGuestDriver(db, 'vm-a');
+    remote.hooks.commit = () => { throw new Error('disconnected'); };
+    const tx = await remote.store.begin('pending', 'claude');
+    await expect(tx.commit({ label: 'pending', identityHash })).rejects.toThrow('未确认');
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({ ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }) });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
+    expect(facade.getLogin(flowId)?.error).toMatch(/vm-a.*未确认.*自动核对/);
+    expect(db.byIdentity('claude', identityHash)).toEqual([]);
   });
 
   it('句柄已返回但尚无提示时仍在正常等待，成功后也不标记正在停止', async () => {
@@ -3003,7 +3021,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     const before = r.db.get(key)!;
     const tx = await r.store.begin('fresh', 'claude');
     vi.spyOn(r.db, 'write').mockImplementationOnce(() => { throw Error('power loss'); });
-    await expect(tx.commit({ label: 'new', identityHash: sha('guest'), origin: { id: key.id, generation: before.generation } })).rejects.toThrow('power loss');
+    await expect(tx.commit({ label: 'new', identityHash: sha('guest'), origin: { id: key.id, generation: before.generation } })).rejects.toThrow('未确认');
     expect(r.db.get(key)).toEqual(before);
     expect(fs.readFileSync(file, 'utf8')).toBe('synthetic');
     await r.store.recover();

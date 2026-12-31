@@ -492,7 +492,7 @@ describe('独立账号目录（isolated）', () => {
       await expect(store.load()).rejects.toThrow('未成功加载');
     });
 
-    it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/apiGroupModelMap/saveModelMap 不发本机请求、本机与虚拟机共存', async () => {
+    it('独立 Claude 账号：syncSubagentBack 拒绝、testAccount 走虚拟机、resetProbe 拒绝、modelList/modelMapOptions/saveModelMap 不发本机请求、本机与虚拟机共存', async () => {
       const stateFile = path.join(tmp, 'cosyee', 'state.json');
       const store = new StateStore(stateFile);
       cleanup.push(() => store.closeAccounts());
@@ -562,7 +562,7 @@ describe('独立账号目录（isolated）', () => {
       expect(() => accounts.setResetProbe(isoSubId, true)).toThrow('虚拟机里的账号暂不支持');
       expect(() => accounts.runResetProbe(isoSubId)).toThrow('虚拟机里的账号暂不支持');
 
-      // 第 6 条：独立 API 账号的 modelList / apiGroupModelMap / modelMapOptions / saveModelMap 不发本机请求
+      // 第 6 条：独立 API 账号的 modelList / modelMapOptions / saveModelMap 不发本机请求
       const isoApiId = await accounts.saveApi({ place: 'vm',
         baseUrl: 'https://api.example.test',
         apiKey: 'sk-iso-1',
@@ -571,8 +571,6 @@ describe('独立账号目录（isolated）', () => {
         models: { default: 'claude-sonnet-4-6' },
       });
       await expect(accounts.modelList({ id: isoApiId })).rejects.toThrow('这个账号在虚拟机里运行，请手动填写模型');
-      const groupMap = await accounts.apiGroupModelMap('vmgroup');
-      expect(groupMap.options).toEqual([]);
       expect(fetchSpy).not.toHaveBeenCalled();
 
       // 重建服务后，独立目录仍不能用于本机请求

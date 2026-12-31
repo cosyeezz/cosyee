@@ -75,7 +75,7 @@ it.each([true, false])('客体清单和账本按来源判断，不读宿主个�
   expect(ledgerAccountKind('claude', key.id, { claude, known: () => true })).toBe(api ? 'api' : 'subscription');
 });
 
-it('重启保留客体委派默认，模型菜单和分组选项只取非敏感登记信息', async () => {
+it('重启保留客体委派默认，模型菜单沿用已有标签映射', async () => {
   const { store } = fixture();
   const models = { alias: { sonnet: { id: 'guest-model' } } };
   await (await store.begin(key.id, key.family)).commit({ label: 'test', api: { kind: 'api', tag: 'test', models } });
@@ -87,7 +87,8 @@ it('重启保留客体委派默认，模型菜单和分组选项只取非敏感�
   expect(accounts.has(key.id)).toBe(true);
   expect(accounts.currentUsageGeneration(key.id)).toBe(db.get(key)?.generation);
   expect(accounts.guestModels(key.id)).toMatchObject(models);
-  expect(await accounts.apiGroupModelMap('test')).toMatchObject({ members: 1, options: ['guest-model'] });
+  db.write([{ op: 'groupModels', tag: 'test', models: { fallback: 'shared-model' } }]);
+  expect(accounts.guestModels(key.id)).toMatchObject({ fallback: 'shared-model' });
 });
 
 it('uses only txId on login and refuses host fallback, legacy references and credential mounts', async () => {
