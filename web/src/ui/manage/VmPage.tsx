@@ -74,7 +74,7 @@ export function VmPage({ env, client, notice, busyKeys, runTask }: {
     if (row) edit({ action, instance: row });
   }
   return (
-    <section className="cz-mg-page" role="tabpanel" aria-label="虚拟机">
+    <section className="cz-mg-page" aria-label="虚拟机">
       <div className="cz-am-main__head">
         <h3 className="cz-am-main__title">虚拟机</h3>
         <div className="cz-am-head-acts">

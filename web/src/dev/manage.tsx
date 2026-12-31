@@ -1,8 +1,9 @@
-// 统一配置页本地预览：?dev=manage&scene=<scene>&theme=<dark|light>&tab=<accounts|nodes|vm>
+// 统一配置页本地预览：?dev=manage&scene=<scene>&theme=<dark|light>&tab=<user|nodes|vm|models|accounts|usage>
 import { useEffect, useMemo, useState } from 'react';
 import type { LoginFlowView } from '@cosyee/shared';
 import { ManageDialog } from '../ui/manage/ManageDialog';
 import { kindTitle, placeLabel } from '../ui/manage/logic';
+import { MANAGE_TABS } from '../ui/manage/shell';
 import type { ManageTab } from '../ui/manage/types';
 import { createMockManageClient, type MockManageClient, type MockScene } from './manage/mock';
 
@@ -45,8 +46,7 @@ function readScene(): MockScene {
 
 function readTab(): ManageTab {
   const raw = readParam('tab');
-  if (raw === 'nodes' || raw === 'vm') return raw;
-  return 'accounts';
+  return MANAGE_TABS.find((tab) => tab.value === raw)?.value ?? 'accounts';
 }
 
 function FakeLoginSurface({ flow, client }: { flow: LoginFlowView; client: MockManageClient }) {

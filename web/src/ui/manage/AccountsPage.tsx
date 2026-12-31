@@ -689,7 +689,7 @@ export function AccountsPage({
           if (target) selectKind(target, next);
         }} />
       </div>
-      <section id="cz-mg-accounts" className="cz-am-main" role="tabpanel" aria-label={kindTitle(kind)}>
+      <section id="cz-mg-accounts" className="cz-am-main" aria-label={kindTitle(kind)}>
         <div className="cz-am-main__head">
           <h3 className="cz-am-main__title">
             <BrandIcon kind={kind} size={16} />

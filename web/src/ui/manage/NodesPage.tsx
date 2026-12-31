@@ -168,7 +168,7 @@ export function NodesPage({
   };
 
   return (
-    <section className="cz-mg-page" role="tabpanel" aria-label="代理节点">
+    <section className="cz-mg-page" aria-label="代理节点">
       {locked && <DialogError>{locked}</DialogError>}
       {back && (
         <div className="cz-mg-back" role="status">

@@ -15,7 +15,7 @@ import type {
 } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { NetworkReview } from './NetworkReview';
-import { Button, Dialog, SegmentedControl } from '../kit';
+import { Button, Dialog } from '../kit';
 import { useMorph } from '../motion/morph';
 import { DialogError } from '../sidebar/accountDialogParts';
 import { useDismiss } from '../sidebar/useDismiss';
@@ -43,17 +43,16 @@ import type {
 } from './types';
 import { useLoginFlow } from './useLoginFlow';
 import { VmPage } from './VmPage';
+import { ManageNav } from './shell';
+import { UserPage } from './UserPage';
+import { ModelsPage } from './ModelsPage';
+import { UsagePage } from './UsagePage';
 import '../sidebar/Sidebar.css';
 import '../sidebar/AccountRows.css';
 import '../sidebar/accountDialogParts.css';
 import '../evolve/topology/config-page.css';
 import './manage.css';
-
-const TABS: { value: ManageTab; label: string }[] = [
-  { value: 'accounts', label: '账号' },
-  { value: 'nodes', label: '代理节点' },
-  { value: 'vm', label: '虚拟机' },
-];
+import './shell.css';
 
 const EMPTY_ENV: ManageEnvironment = {
   nodes: [],
@@ -598,40 +597,29 @@ export function ManageDialog({
         <div ref={scrimRef} className="ui-dialog__scrim cz-modal-scrim">
           <div
             ref={panelRef}
-            className="cz-acct-mgr cz-am cz-mg cz-modal"
+            className="cz-acct-mgr cz-am cz-mg cz-mc cz-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="管理账号、代理节点和虚拟机"
+            aria-label="管理"
             tabIndex={-1}
           >
-            <div className="cz-acct-mgr__head">
-              <h2 className="cz-acct-mgr__title">管理</h2>
-              <SegmentedControl
-                size="sm"
-                className="cz-mg-tabs"
-                aria-label="配置分类"
-                items={TABS}
-                value={tab}
-                onChange={(next) => {
-                  setAdvanced(false);
-                  setTab(next);
-                }}
-              />
-              {onEnterDebug && (
-                <Button size="sm" onClick={() => requestClose(() => { onClose(); onEnterDebug(); })}>
-                  打开调试模式
-                </Button>
+            <ManageNav
+              value={tab}
+              onChange={(next) => { setAdvanced(false); setTab(next); }}
+              footer={onEnterDebug && (
+                <button type="button" className="cz-mc-item" onClick={() => requestClose(() => { onClose(); onEnterDebug(); })}>
+                  <Icon name="bug" size={16} />
+                  <span>调试模式</span>
+                </button>
               )}
-              <button
-                type="button"
-                className="cz-acct-mgr__x"
-                aria-label="关闭"
-                title="关闭"
-                onClick={close}
-              >
-                <Icon name="close" size={14} />
-              </button>
-            </div>
+            />
+            <button type="button" className="cz-acct-mgr__x" aria-label="关闭" title="关闭" onClick={close}>
+              <Icon name="close" size={14} />
+            </button>
+            <div id="cz-mc-panel" className="cz-mc-panel" role="tabpanel" aria-labelledby={`cz-mc-tab-${tab}`}>
+            {tab === 'user' && <UserPage client={client} />}
+            {tab === 'models' && <ModelsPage client={client} />}
+            {tab === 'usage' && <UsagePage client={client} />}
             {tab === 'accounts' && (
               <AccountsPage
                 client={client}
@@ -720,7 +708,7 @@ export function ManageDialog({
               />
             )}
             {tab === 'nodes' && advanced && client.topology && (
-              <section className="cz-mg-advanced" role="tabpanel" aria-label="高级网络设置">
+              <section className="cz-mg-advanced" aria-label="高级网络设置">
                 <Button size="sm" onClick={() => setAdvanced(false)}>返回代理节点</Button>
                 <Suspense fallback={<span>正在加载网络设置…</span>}>
                   <AdvancedNetwork active connectedModel={client.topology} />
@@ -758,6 +746,7 @@ export function ManageDialog({
                 onRetrySnapshot={() => void loadSnapshot({ retryInitial: true })}
               />
             )}
+            </div>
           </div>
         </div>,
         document.body,

@@ -221,7 +221,7 @@ describe('统一管理入口', () => {
     await clickButton('关闭');
     expect(enter).not.toHaveBeenCalled();
     await renderNode(<ManageDialog key="second" client={client} onClose={close} onEnterDebug={enter} />);
-    await clickButton('打开调试模式');
+    await clickButton('调试模式');
     expect(enter).toHaveBeenCalledOnce();
     expect(close).toHaveBeenCalledTimes(2);
   });
@@ -1683,9 +1683,9 @@ describe('统一管理的旧行为', () => {
     try {
       trigger.focus();
       await mountWithClient(client, { initialTab: 'nodes' });
-      const panel = document.querySelector('[role="dialog"][aria-label="管理账号、代理节点和虚拟机"]')!;
+      const panel = document.querySelector('[role="dialog"][aria-label="管理"]')!;
       expect(panel.contains(document.activeElement)).toBe(true);
-      expect(panel.querySelector('[role="tabpanel"][aria-label="代理节点"]')).not.toBeNull();
+      expect(panel.querySelector('section[aria-label="代理节点"]')).not.toBeNull();
       await clickButton('关闭');
       await vi.waitFor(() => expect(document.activeElement === trigger).toBe(true));
     } finally { trigger.remove(); }

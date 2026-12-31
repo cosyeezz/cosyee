@@ -9,7 +9,7 @@ import type {
 } from '@cosyee/shared';
 import type { RowSummary } from '../sidebar/AccountManagerRow';
 
-export type ManageTab = 'accounts' | 'nodes' | 'vm';
+export type ManageTab = 'user' | 'nodes' | 'vm' | 'models' | 'accounts' | 'usage';
 
 /** 单条额度窗口输入（统一用 @cosyee/shared 的 quotaSeverity 计算严重度） */
 export interface AccountQuotaItem {
