@@ -259,7 +259,7 @@ export async function downloadSubscription(fetcher: typeof fetch, url: string) {
     }
     const parts: Uint8Array[] = [];
     let size = 0;
-    for await (const chunk of r.body) {
+    for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) {
       size += chunk.length;
       if (size > maxBody) throw new Error();
       parts.push(chunk);
