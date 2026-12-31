@@ -50,7 +50,9 @@ export function createGuestDriver(db: AccountDatabase, vmId = 'legacy') {
       let finish!: (code?: number) => void;
       const exited = new Promise(resolve => { finish = (code = 0) => {
         if (pi && !stdout.writableEnded) stdout.end(code ? '' : '{"t":"done"}\n');
-        resolve({ code, signal: null });
+        // 真实进程先输出授权网址再成功退出；失败和取消立即退出。
+        if (code || pi || kind === 'codebuddy' || stdout.readableEnded) resolve({ code, signal: null });
+        else stdout.once('end', () => resolve({ code, signal: null }));
       }; });
       const proc = { accountId, signal, finish, stopped: false };
       logins.push(proc);
@@ -79,7 +81,7 @@ export function createGuestDriver(db: AccountDatabase, vmId = 'legacy') {
         } } as never;
       }
       if (pi) stdout.write('{"t":"url","url":"https://example.invalid/oauth/authorize"}\n');
-      else setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\nhttps://example.invalid/o/oauth2/auth?synthetic\n'));
+      else setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\nhttps://example.invalid/o/oauth2/auth?synthetic\nOpen this URL: https://example.invalid/device\nCode: ABCD-EFGH\n'));
       return { child: { stdout }, exited, stop: async () => {
         proc.stopped = true; finish(1); await gates.get('stop');
       } } as never;
