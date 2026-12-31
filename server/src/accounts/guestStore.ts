@@ -24,7 +24,14 @@ async function retryCleanup(db: AccountDatabase) {
       const entry = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
       if (entry) {
         if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== 'vm') continue;
-        for (const name of accountAuth[engine].files) {
+        const files: string[] = [...accountAuth[engine].files];
+        if (engine === 'codebuddy') {
+          // Legacy VM directories used the host platform's auth path, including logout sidecars.
+          const { credDirRel } = await import('./codebuddy-env.js');
+          files.push(...accountAuth.codebuddy.clear);
+          files.push(...files.map(name => path.join(credDirRel(), path.basename(name)).split(path.sep).join('/')));
+        }
+        for (const name of new Set(files)) {
           let file = dir;
           try {
             const parts = name.split('/');

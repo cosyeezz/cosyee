@@ -1,23 +1,15 @@
 import path from 'node:path';
+import { fault } from '../../contract.js';
 import { adapter, type AdapterOptions, type Account } from '../acp/adapter.js';
 import { createAcpDriver } from '../acp/driver.js';
 
-export function authDirectory(home: string, platform = process.platform) {
-  const base = platform === 'win32' ? 'AppData/Local' : platform === 'darwin' ? 'Library/Application Support' : '.local/share';
-  return path.join(home, base, 'CodeBuddyExtension/Data/Public/auth');
-}
-
 export function codeBuddySite(a: Account, sandbox: boolean): import('../../contract.js').AccountSite {
-  const home = sandbox ? '/home/engine' : a.home;
-  const config = sandbox ? home + '/.codebuddy' : path.join(home, '.codebuddy');
+  // Guest accounts bypass makeSite in the ACP adapter. Never mount a legacy auth directory.
+  if (sandbox) throw fault('ACCOUNT_UNAVAILABLE', '请在管理界面重新登录虚拟机账号');
+  const home = a.home;
   return {
-    ...(sandbox && { isolatedRoot: a.home }),
-    home, env: { [!sandbox && process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: home, CODEBUDDY_CONFIG_DIR: config },
-    // CLI 与网关共用目录中的 .<文件名>.workbuddy.lock 和原子 rename，绝不单挂凭据文件。
-    mounts: sandbox ? [
-      { host: authDirectory(a.home), guest: home + '/.local/share/CodeBuddyExtension/Data/Public/auth', mode: 'rw' },
-      { host: path.join(a.home, '.codebuddy'), guest: config, mode: 'rw', create: true },
-    ] : [],
+    home, env: { [process.platform === 'win32' ? 'USERPROFILE' : 'HOME']: home, CODEBUDDY_CONFIG_DIR: path.join(home, '.codebuddy') },
+    mounts: [],
   };
 }
 

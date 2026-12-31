@@ -19,7 +19,8 @@ import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
 import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper.js';
 import { createCodebuddyAdapter } from './adapters/codebuddy.js';
-import { CodeBuddyAccounts, codebuddyAcpSpawnEnv } from './codebuddy.js';
+import { GuestStore, type GuestRequest } from './guestStore.js';
+import { CodeBuddyAccounts, codebuddyAcpSpawnEnv, hashUid } from './codebuddy.js';
 import { codebuddyAccountEnv, credFileIn } from './codebuddy-env.js';
 import { AccountDatabase } from './database.js';
 import { LoginTargets } from './loginTargets.js';
@@ -45,7 +46,7 @@ function writeCred(file: string, uid: string, seq: number) {
   fs.writeFileSync(file, JSON.stringify({ account: { uid, type: 'personal' }, auth: { accessToken: `fake-${seq}`, refreshToken: 'synthetic' } }));
 }
 
-function browser(dir: string, seq: number) {
+function browser(dir: string, seq: number, save?: (uid: string) => void) {
   const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
     exitCode: null as number | null, signalCode: null, kill: vi.fn(() => { proc.exitCode = 1; proc.emit('close', 1); }) });
   const reply = (obj: unknown) => proc.stdout.write(JSON.stringify(obj) + '\n');
@@ -59,7 +60,7 @@ function browser(dir: string, seq: number) {
     }
   });
   return { dir, proc, finish(uid = 'one') {
-    writeCred(credFileIn(dir), uid, seq);
+    if (save) save(uid); else writeCred(credFileIn(dir), uid, seq);
     reply({ id: request, result: {} });
   } };
 }
@@ -127,9 +128,29 @@ async function guestSetup(timeout = 5000, missing = false) {
   const listen = vi.spyOn(Server.prototype, 'listen').mockImplementation(() => { throw new Error('不应监听端口'); });
   const db = new AccountDatabase({ file: ':memory:' });
   const store = Object.create(StateStore.prototype, { accountDb: { value: db }, state: { get: () => db.legacyFields() } }) as StateStore;
+  store.isAccountDisabled = (family, id) => !!db.get({ family, id })?.disabled;
   const unused = vi.fn((): never => { throw new Error('不应使用本机'); });
   const network = new NamespaceNetworks({} as never, unused);
   const jobs: ReturnType<typeof browser>[] = [];
+  const staged = new Map<string, string>(), liveTokens = new Map<string, string>();
+  const sentinel = 'sentinel-guest-only';
+  const events: unknown[] = [];
+  for (const level of ['warn','log','error','info'] as const) vi.spyOn(console, level).mockImplementation((...values) => { events.push(values); });
+  const options = { lost: false, offline: false };
+  const rollback: string[] = [];
+  let identity = '', generation = 0;
+  const repository = new GuestStore(db, 'legacy', (async (req, o) => {
+    expect(o.start).toBe(false);
+    events.push(req);
+    if (options.offline) return { ok: false, error: 'vm_not_running' };
+    if (req.op === 'rollback') { rollback.push(req.txId); staged.delete(req.txId); }
+    if (req.op === 'commit') {
+      expect(opened).toBe(0);
+      liveTokens.set(req.accountId, staged.get(req.txId)!); staged.delete(req.txId); generation++;
+      if (options.lost) return { ok: false, error: 'disconnected' };
+    }
+    return { ok: true, result: { generation, txGeneration: generation, state: 'committed' } };
+  }) as GuestRequest);
   let leases = 0, pages = 0, opened = 0, live = 0, dir = '';
   let shutdown = () => {};
   let readPage: () => string | null = () => null;
@@ -139,22 +160,21 @@ async function guestSetup(timeout = 5000, missing = false) {
     host: { open: async ({ site, namespaceId, updateCli }) => {
       if (missing) throw fault('VM_CLI_REQUIRED', shared.VM_CLI_REQUIRED_MESSAGE);
       expect(updateCli).toBe(true);
-      dir = network.loginTarget(namespaceId)!.dir!;
-      expect(path.dirname(dir)).toBe(vmAccountRoot(family));
-      expect(hasStagingMarker(dir)).toBe(true);
-      expect(site.mounts).toEqual([
-        { host: path.dirname(credFileIn(dir)), guest: '/home/engine/.local/share/CodeBuddyExtension/Data/Public/auth', mode: 'rw' },
-        { host: path.join(dir, '.codebuddy'), guest: '/home/engine/.codebuddy', mode: 'rw', create: true },
-      ]);
-      expect(site.mounts!.every(m => fs.statSync(m.host).isDirectory())).toBe(true);
+      const target = network.loginTarget(namespaceId)!;
+      expect(target.dir).toBeUndefined();
+      dir = target.guest!.txId;
+      expect(site.guestAccount).toEqual({ txId: dir });
+      expect(site.mounts).toEqual([]);
+      expect(site.home).toBe('/home/self');
       const { a, b } = memoryLink();
       shutdown = () => b.close(); opened++;
       return { link: a, mount: unused, close: async () => { opened--; a.close(); } };
     } },
     connect: async link => ({ driver: {} as never, spawn: async (command, args, opts) => {
       expect([command, ...args]).toEqual(['codebuddy', '--acp']);
-      expect(isDeepStrictEqual(opts?.env, { HOME: '/home/engine', CODEBUDDY_CONFIG_DIR: '/home/engine/.codebuddy' })).toBe(true);
-      const job = browser(dir, jobs.length + 1);
+      events.push([command,args,opts?.env]);
+      expect(isDeepStrictEqual(opts?.env, { HOME: '/home/self', CODEBUDDY_CONFIG_DIR: '/home/self/.codebuddy' })).toBe(true);
+      const job = browser(dir, jobs.length + 1, uid => { identity = uid; staged.set(dir, sentinel + dir); });
       jobs.push(job); live++;
       const exited = new Promise<{ code: number; signal: null }>(resolve => job.proc.once('close', code => {
         setTimeout(() => { live--; resolve({ code, signal: null }); }, 20);
@@ -169,9 +189,20 @@ async function guestSetup(timeout = 5000, missing = false) {
       start: (id, signal) => sandbox.start(family, id, signal),
       page: login => { pages++; readPage = login.page; return { url: 'local-page', end: async () => { pages--; } }; },
     } });
-  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  db.subscribe(e => { if (e.keys.length) changed(); });
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never,
+    guest: { store: () => repository, login: () => ({
+      start: (id, signal) => sandbox.start(family, id, signal), profile: async () => ({ identityHash: hashUid(identity) }),
+      page: login => { pages++; readPage = login.page; return { url: 'local-page', end: async () => { pages--; } }; },
+    }) },
+  });
   teardown = async () => {
-    await h.facade.dispose(); manager.dispose(); db.close(); await vm.dispose();
+    await h.facade.dispose(); manager.dispose();
+    expect(JSON.stringify([events, db.snapshot(), db.guestIntents('legacy')]).includes(sentinel)).toBe(false);
+    db.close(); await vm.dispose();
+    for (const entry of fs.readdirSync(tmp, { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) expect(fs.readFileSync(path.join(entry.parentPath, entry.name)).includes(sentinel)).toBe(false);
+    }
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-login-codebuddy-vm-')) fs.rmSync(tmp, { recursive: true, force: true });
     expect(vm.hostIO).toEqual([]);
     expect(vi.mocked(processes.spawn).mock.calls.length).toBe(0);
@@ -195,7 +226,7 @@ async function guestSetup(timeout = 5000, missing = false) {
       return view.accountId!;
     } };
   };
-  return { ...h, begin: h.start, start, manager, db, changed, tmp };
+  return { ...h, begin: h.start, start, manager, db, changed, tmp, repository, staged, rollback, liveTokens, options };
 }
 
 it('客体启动返回前取消：收到迟到的进程后先停止，真实退出后才完成清理', async () => {
@@ -241,18 +272,13 @@ it('客体重登失败只由门面按流程标记清理暂存目录，管理器�
   first.finish();
   const id = await first.wait(true);
   const job = await r.start(id);
-  const discard = staging.discardStagingDir;
-  const attempts: boolean[] = [];
-  vi.spyOn(staging, 'discardStagingDir').mockImplementation(opts => {
-    if (opts.dir === job.dir) attempts.push(opts.root === vmAccountRoot(family) && opts.requireFlowId === job.flow
-      && hasStagingMarker(job.dir) && fs.existsSync(job.dir));
-    return discard(opts);
-  });
+  const discard = vi.spyOn(staging, 'discardStagingDir');
   job.proc.kill();
   await job.wait(false);
-  expect(attempts).toEqual([true]);
-  expect(fs.existsSync(job.dir)).toBe(false);
-  expect(fs.existsSync(credFileIn(first.dir))).toBe(true);
+  expect(discard).not.toHaveBeenCalled();
+  expect(r.rollback).toEqual([job.dir]);
+  expect(r.staged.size).toBe(0);
+  expect(r.liveTokens.get(id)).toContain(first.dir);
 });
 
 it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退出'])('虚拟机网页登录新增和重登：%s', async reason => {
@@ -264,8 +290,9 @@ it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退�
   const key = { family, id } as const;
   expect(r.db.get(key)?.place).toBe('vm');
   expect(r.manager.reloginProblem(id)).toBeNull();
-  const file = credFileIn(first.dir);
-  const old = fs.readFileSync(file);
+  expect(r.db.get(key)).toMatchObject({ dir: null, guest: { generation: 1, engine: family } });
+  const old = r.liveTokens.get(id);
+  expect(old).toContain(first.dir);
   for (const target of [undefined, id]) {
     if (!target && (success || reason === '应用退出')) continue;
     const before = r.db.snapshot();
@@ -279,11 +306,62 @@ it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退�
     await job.wait(success);
     expect(accountUseCount(r.db, key)).toBe(0);
     expect(fs.existsSync(job.dir)).toBe(false);
-    expect(old.equals(fs.readFileSync(file))).toBe(!success);
+    expect(old === r.liveTokens.get(id)).toBe(!success);
     expect(r.changed).toHaveBeenCalledTimes(success ? 2 : 1);
     if (!success) expect(r.db.snapshot()).toEqual(before);
     else expect(r.db.get(key)?.generation).toBe(2);
   }
+});
+
+it('客体回执丢失、停机保留样本和离线删除', async () => {
+  const r = await guestSetup();
+  r.options.lost = true;
+  const job = await r.start(); job.finish();
+  const id = await job.wait(true), key = { family, id } as const;
+  expect(r.db.guestIntents('legacy')).toEqual([]);
+  expect(r.manager.accountFor(id)?.guest?.accountId).toBe(id);
+  r.manager.setLabel(id, '新名字');
+  r.manager.noteQuota(id, { model: 'one', percent: 10, resetAt: null }, 1);
+  const sample = r.db.get(key)?.observation;
+  expect(sample?.quota.value).toBeTruthy();
+  r.options.offline = true;
+  await expect(r.manager.testAccount(id)).rejects.toThrow('虚拟机未运行');
+  expect(await r.manager.refreshSnapshot(id, 1, new AbortController().signal)).toBe(false);
+  expect(r.db.get(key)?.observation).toEqual(sample);
+  await r.manager.remove(id);
+  await expect(r.repository.recover()).rejects.toThrow('虚拟机未运行');
+  expect(r.db.guestIntents('legacy')).toMatchObject([{ operation: 'purge', accountId: id }]);
+});
+
+it.each(['host','vm'] as const)('拒绝 %s 位置已授权的身份', async place => {
+  const r = await guestSetup();
+  if (place === 'host') {
+    const dir = path.join(r.tmp, 'host', 'original');
+    writeCred(credFileIn(dir), 'one', 1);
+    r.db.write([{ op: 'add', family, place, directoryPlace: place, account: { id: 'original', dir, label: '原账号', createdAt: 1 } }]);
+  } else {
+    const store = new GuestStore(r.db, 'other', (async () => ({ ok: true, result: { generation: 1, state: 'committed', txId: 'test' } })) as GuestRequest);
+    await (await store.begin('original', family)).commit({ label: '原账号', identityHash: hashUid('one')! });
+  }
+  const job = await r.start(); job.finish(); await job.wait(false);
+  expect(r.rollback).toEqual([job.dir]);
+  expect(r.db.listFamily(family)).toHaveLength(1);
+});
+
+it('旧账号拒绝运行，重登发布后只清理认证与登出标记', async () => {
+  const r = await guestSetup(), id = 'original', dir = path.join(vmAccountRoot(family), id);
+  const file = credFileIn(dir);
+  writeCred(file, 'old', 1);
+  const files = [file, file+'.logged-out', file+'.logout-origin.json'];
+  for (const marker of files.slice(1)) fs.writeFileSync(marker, 'old');
+  const keep = path.join(dir, '.codebuddy', 'projects', 'keep');
+  fs.mkdirSync(path.dirname(keep), { recursive: true }); fs.writeFileSync(keep, 'keep');
+  r.db.write([{ op: 'add', family, place: 'vm', vmId: 'legacy', directoryPlace: 'vm', account: { id, dir, label: '', createdAt: 1 } }]);
+  expect(r.manager.accountFor(id)).toBeNull();
+  await expect(r.manager.testAccount(id)).rejects.toThrow('重新登录');
+  const job = await r.start(id); job.finish(); await job.wait(true);
+  expect(files.some(f => fs.existsSync(f))).toBe(false);
+  expect(fs.readFileSync(keep, 'utf8')).toBe('keep');
 });
 
 it('本机账号拒绝换到虚拟机', async () => {

@@ -3,6 +3,7 @@ paths:
   - server/src/accounts/guestEngines.ts
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
+  - server/src/accounts/guestCodeBuddy.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -34,6 +35,7 @@ paths:
 
 - Kiro：SQLite 主库及 WAL/SHM 一致性、令牌刷新和代理链。
 - Agy：OAuth 与 ACP 状态配套、语言服务器和额度鉴权。
+- CodeBuddy：网页登录只在空事务中运行，避免 authenticate 登出原账号。客体校验深层 info 和登出标记，仅回传 UID 摘要与白名单资料。登录不挂宿主目录，运行仅挂 `.codebuddy/projects`；旧账号重登成功后按宿主平台清理 info 及两个登出标记。宿主网关只枚举本机账号。验证见 `managerLogin.codebuddy.test.ts` 和 `vmCodeBuddy.test.ts`。
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
 - Pi：多提供方凭据、模型映射与能力快照联动。
 - CodeBuddy：深层认证文件、登出标记与关联主账号。

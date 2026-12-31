@@ -27,7 +27,11 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
         if (!row || !identityHash || row.api) return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
-      publish: label => tx.commit({ label, identityHash: identityHash ?? undefined, api }),
+      publish: async label => {
+        if (input.kind === 'codebuddy' && old && db.hasCodeBuddyReference(id) && old.identityHash !== identityHash)
+          throw new Error('该账号已被主账号引用，请使用原身份重新登录');
+        return tx.commit({ label, identityHash: identityHash ?? undefined, api });
+      },
     };
   }
   if (method.login === 'put') {

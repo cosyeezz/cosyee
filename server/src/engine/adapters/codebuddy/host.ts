@@ -9,7 +9,7 @@ export interface CodeBuddyHostOptions {
   machine: string;
   accounts: {
     list(opts: { probe: false }): CodeBuddyAccountList;
-    accountFor(id: string): { dir: string | null; generation?: number } | null;
+    accountFor(id: string): { dir: string | null; generation?: number; guest?: Account['guest'] } | null;
     noteQuota(id: string, quota: CodeBuddyQuota, generation: number): void;
   };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
@@ -31,11 +31,12 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
     async accounts(): Promise<Account[]> {
       return list().map(a => {
         // 停用、正在登录、凭据与账号不符时旧服务都不给目录
-        const home = o.accounts.accountFor(a.id)?.dir;
+        const ref = o.accounts.accountFor(a.id);
+        const home = ref?.dir;
         const state: EngineAccountInfo['state'] = a.disabled ? 'disabled'
           : a.loggedIn === null ? 'unknown'
-            : a.loggedIn && home ? 'ready' : 'auth-required';
-        return { id: a.id, label: a.label || a.nickname || a.id, home: home ?? '', state,
+            : a.loggedIn && (home || ref?.guest) ? 'ready' : 'auth-required';
+        return { id: a.id, label: a.label || a.nickname || a.id, home: home ?? '', state, ...(ref?.guest && { guest: ref.guest }),
           isDefault: a.active, groupLabel: 'CodeBuddy', icon: 'codebuddy' };
       });
     },

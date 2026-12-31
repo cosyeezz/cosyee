@@ -460,7 +460,8 @@ export async function purgeAccount(raw: unknown, deps: AccountPurgeDeps): Promis
         const mounts = await guestSessionMounts(guest.guest);
         if (!lease.held() || deps.db?.get(key)?.generation !== guest.generation) throw new Error('账号仍受保护');
         for (const mount of mounts) {
-          if (statEntry(sessionRoot)) purgeAccountDirectory(mount.host, sessionRoot, []);
+          const parent = guest.guest.engine === 'codebuddy' ? path.join(sessionRoot, '.codebuddy') : sessionRoot;
+          if (statEntry(sessionRoot) && statEntry(parent)) purgeAccountDirectory(mount.host, parent, []);
         }
         // remove already enqueued the guest purge. Reserving the ID must not cancel that intent.
         if (!deps.completeAndReserveId(guest)) throw new Error('账号清理失败');

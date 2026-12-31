@@ -44,7 +44,7 @@ paths:
 - 显式 `force:true` 走 `forceDeleteAccount`，排空后可清除最后一个账号及委派引用；本机共享配置只隐藏，不删除外部凭据。整机清理先用 `preflightForceDeleteAccount` 检查整批账号的引用、占用和归属，实际删除时逐项复核 `vmId`，防止误删已移到别处的账号。预检不能保证后续磁盘操作一定成功。
 
 - Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。虚拟机路径三种方式都由登录沙箱启动客体 Node，OAuth 从 `/cli` 加载提供方并用虚拟机登录页，不回传端口；密钥仅经标准输入交给助手。自定义接口验证和拉取模型复用该沙箱的 `fetch`。`stageRelogin` 只挂隔离暂存目录，提交前检查普通文件，等 `DriverProcess.exited` 和登录页收尾后交回门面。
-- CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。虚拟机账号已开放，侧边栏不要求本机安装 CLI；只允许网页登录，管理器独立拒绝本机导入。`stageRelogin` 让新增和重登都在隔离暂存目录运行 `codebuddy --acp`，分别挂载整个 auth 和 `.codebuddy`，避免 `authenticate` 先登出原身份。授权地址只交虚拟机登录页，无回传端口。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。`addCodeBuddyMain` 和 `commitNewKiro` 都拒绝把虚拟机来源绑定到本机桥接主账号。
+- CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。虚拟机账号已开放，侧边栏不要求本机安装 CLI；只允许网页登录，管理器独立拒绝本机导入。虚拟机新增和重登在[空客体事务](guest-credentials.md)中运行 `codebuddy --acp`，不挂宿主认证目录，避免 `authenticate` 先登出原身份。授权地址只交虚拟机登录页，无回传端口。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。`addCodeBuddyMain` 和 `commitNewKiro` 都拒绝把虚拟机来源绑定到本机桥接主账号。
 - DeepSeek 网页回调仅本机可选；虚拟机使用接口密钥。`dsh-vm-login.ts` 经登录沙箱在客体执行官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 

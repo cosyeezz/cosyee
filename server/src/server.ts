@@ -2012,6 +2012,8 @@ async function assembleServer(
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
     ...vmIO.codebuddy,
+    guestStatus: (id, signal) => guestProbe('codebuddy', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'codebuddy', accountId: id }, command, args, signal)),
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
@@ -2039,7 +2041,7 @@ async function assembleServer(
   codebuddyAccounts.init();
   codebuddyGateway = new CodeBuddyGateway({
     verifySource: (id, uid) => codebuddyAccounts?.verifySource(id, uid) ?? false,
-    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
+    listAccounts: () => (codebuddyAccounts?.listRaw() ?? []).filter(a => a.place === 'host').map((a) => ({ id: a.id, dir: a.dir, place: a.place, label: a.label || a.nickname || undefined })),
     loggedIn: (id) => codebuddyAccounts?.loggedIn(id) ?? null,
     resolveMainKey: (key) => {
       if (!key.startsWith('cbk_')) return null;
