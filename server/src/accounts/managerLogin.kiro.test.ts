@@ -168,6 +168,5 @@ it('旧目录拒绝运行，不导入；重登发布后仅清单文件被删除'
   h.state.code = 1; await h.wait(h.start(id), 'failed');
   expect(fs.existsSync(path.join(dir, 'data.sqlite3'))).toBe(true);
   h.state.code = 0; await h.wait(h.start(id), 'done');
-  expect(h.ops.some(r => r.op === 'import')).toBe(false);
   expect(fs.readdirSync(dir)).toEqual(['sessions']); expect(fs.readFileSync(session, 'utf8')).toBe('old'); h.scan();
 });

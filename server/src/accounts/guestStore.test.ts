@@ -167,7 +167,7 @@ it('删除替换未结算重登，迟到发布不能复活，删机只清本机�
   expect(db.guestIntents(vm)).toMatchObject([{ operation: 'purge' }]);
   expect(db.get(key)?.removedAt).toBe(100);
   await f.open('vm-b').begin('other', key.family);
-  await f.store.begin('new-account', key.family);
+  await f.store.begin('newaccount', key.family);
   db.forgetGuestVm(vm);
   db.forgetGuestVm(vm);
   expect(db.pendingGuestVms()).toEqual(['vm-b']);
