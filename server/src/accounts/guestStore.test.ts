@@ -20,11 +20,12 @@ afterEach(() => { db.close(); vi.restoreAllMocks(); });
 function fixture(file = ':memory:') {
   db = new AccountDatabase({ file, legacy: { raw: {}, sanitized: emptyFields(), groupsFile: null } });
   let generation = 0, state = 'unknown';
-  const options = { offline: false, timeout: false, lostReceipt: false, noInspect: false };
+  const options = { offline: false, timeout: false, lostReceipt: false, noInspect: false, busy: false };
   const clear = vi.fn(async () => {});
   const request = async (req: AccountRequest, opts: { start: boolean }) => {
     expect(opts.start).toBe(false);
     if (options.offline || req.op === 'inspect' && options.noInspect) return { ok: false, error: 'vm_not_running' };
+    if (req.op === 'inspect' && req.accountId !== key.id) return { ok: true, result: { state: 'ready', generation: 0, txGeneration: 0 } };
     if (req.op === 'begin') {
       expect(req.relogin).toBe(req.accountId === key.id && generation > 0);
       state = 'ready';
@@ -32,6 +33,7 @@ function fixture(file = ':memory:') {
     if (req.op === 'rollback') state = 'rolled_back';
     if (req.op === 'purge') state = 'purged';
     if (req.op === 'commit') {
+      if (options.busy) return { ok: false, error: 'busy' };
       if (options.timeout) return { ok: false, error: 'timeout' };
       generation++;
       state = 'committed';
@@ -165,7 +167,9 @@ it('删除替换未结算重登，迟到发布不能复活，删机只清本机�
   const pending = tx.commit(data);
   db.write([{ op: 'remove', key, at: 100 }]);
   await expect(pending).rejects.toThrow();
-  expect(db.guestIntents(vm)).toMatchObject([{ operation: 'purge' }]);
+  // 提交失败后自动补做清理，不留到下次登录。
+  await vi.waitFor(() => expect(db.guestIntents(vm)).toEqual([]));
+  expect(f.state()).toBe('purged');
   expect(db.get(key)?.removedAt).toBe(100);
   await f.open('vm-b').begin('other', key.family);
   await f.store.begin('newaccount', key.family);
@@ -229,6 +233,37 @@ it('换到虚拟机的登录未结算时删除来源账号，新账号一并清�
   expect(f.clear).toHaveBeenCalledTimes(1);
   expect(db.guestIntents(vm)).toEqual([]);
   expect(db.get(key)).toBeUndefined();
+});
+
+it('核对其他账号期间删除来源账号，新产生的清理在同一轮完成', async () => {
+  const f = fixture();
+  const origin = { family: 'claude' as const, id: 'origin' };
+  db.write([{ op: 'add', family: 'claude', directoryPlace: 'host', account: { id: origin.id, label: '', dir: join(tmpdir(), 'cosyee-origin'), createdAt: 1 } }]);
+  const tx = await f.store.begin(key.id, 'claude');
+  Object.assign(f.options, { lostReceipt: true, noInspect: true });
+  await expect(tx.commit({ ...data, origin: { id: origin.id, generation: db.get(origin)!.generation } })).rejects.toThrow('未确认');
+  db.reserveGuest({ engine: key.family, vmId: vm, accountId: 'slowtx', txId: 'txslowtx', operation: 'login' });
+  Object.assign(f.options, { lostReceipt: false, noInspect: false });
+  const target = db.guestIntents(vm).find(i => i.accountId === key.id)!;
+  vi.spyOn(db, 'guestIntents').mockReturnValueOnce(db.guestIntents(vm).filter(i => i.txId !== target.txId));
+  f.clear.mockImplementationOnce(async () => {
+    db.write([{ op: 'remove', key: origin, at: 2 }]);
+    void f.store.recover();
+  });
+  await f.store.recover();
+  expect(db.guestIntents(vm)).toEqual([]);
+  expect(f.state()).toBe('purged');
+  expect(db.get(key)).toBeUndefined();
+});
+
+it('提交明确失败时由调用方回滚线路，不重复解除', async () => {
+  const f = fixture();
+  const tx = await f.store.begin(key.id, 'claude');
+  Object.assign(f.options, { busy: true });
+  await expect(tx.commit(data)).rejects.not.toThrow('未确认');
+  expect(f.state()).toBe('rolled_back');
+  expect(f.clear).not.toHaveBeenCalled();
+  expect(db.guestIntents(vm)).toEqual([]);
 });
 
 it('虚拟机一直运行时，下一次登录先补核对未确认的提交', async () => {

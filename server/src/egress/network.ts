@@ -93,6 +93,8 @@ export class NamespaceNetworks implements NamespaceNetwork {
   private scheduleExpiry() {
     clearTimeout(this.expiry);
     if (this.closed || !this.spaces.size) return;
+    // 时刻取在扫描之前：扫描途中才过期的线路仍会进入下面的定时器。
+    const now = Date.now();
     // 重排会取消已到点但还没执行的定时器，所以每次都先停掉已过期的出口。
     for (const [id, s] of this.spaces) {
       const node = this.namespace(id)?.nodeId;
@@ -100,12 +102,14 @@ export class NamespaceNetworks implements NamespaceNetwork {
       void this.stop(id, s).catch(() => console.error('[network] expired-stop-failed'));
       this.publish(id, s, 'blocked');
     }
-    const now = Date.now();
+    // 状态通知可能同步触发关停或再次重排。
+    clearTimeout(this.expiry);
+    if (this.closed || !this.spaces.size) return;
     let next = Infinity;
     for (const { expiresAt } of this.config().subscriptions)
       if (expiresAt != null && expiresAt > now) next = Math.min(next, expiresAt);
     if (!Number.isFinite(next)) return;
-    this.expiry = setTimeout(() => this.scheduleExpiry(), Math.min(next - now, 0x7fffffff));
+    this.expiry = setTimeout(() => this.scheduleExpiry(), Math.min(Math.max(next - Date.now(), 0), 0x7fffffff));
     this.expiry.unref();
   }
 

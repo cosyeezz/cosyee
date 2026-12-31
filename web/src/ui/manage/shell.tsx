@@ -1,5 +1,5 @@
 // 管理中心公共骨架：左侧一级页签、统一页头、列表加详情两栏。外框尺寸固定，滚动只发生在栏内。
-import { useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { nextChoiceIndex } from './logic';
 import type { ManageTab } from './types';
@@ -68,8 +68,15 @@ export function PageHead({ title, meta, onBack, children }: { title: ReactNode; 
 
 /** 二级列表加详情。窄屏只显示其中一栏，由 showDetail 决定。 */
 export function ListDetail({ label, list, detail, showDetail = false }: { label: string; list: ReactNode; detail: ReactNode; showDetail?: boolean }) {
+  const root = useRef<HTMLDivElement>(null);
+  // 窄屏进入详情后列表隐藏，焦点跟到返回键；宽屏两栏都在，焦点不动。
+  useLayoutEffect(() => {
+    const list = root.current?.querySelector<HTMLElement>('.cz-mc-split__list');
+    if (showDetail && list?.contains(document.activeElement) && !list.getClientRects().length)
+      root.current?.querySelector<HTMLElement>('[data-manage-back]')?.focus();
+  }, [showDetail]);
   return (
-    <div className="cz-mc-split" data-detail={showDetail || undefined} onClickCapture={event => {
+    <div ref={root} className="cz-mc-split" data-detail={showDetail || undefined} onClickCapture={event => {
       if (!(event.target instanceof Element) || !event.target.closest('[data-manage-back]')) return;
       const split = event.currentTarget;
       requestAnimationFrame(() => split.querySelector<HTMLElement>('.cz-mc-split__list [aria-current]')?.focus());

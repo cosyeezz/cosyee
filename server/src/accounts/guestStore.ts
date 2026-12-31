@@ -110,6 +110,8 @@ export class GuestStore {
         } catch (error) {
           if (this.db.guestIntents(this.vmId).some(i => i.txId === tx.txId))
             throw new GuestCommitPending(`虚拟机 ${this.vmId} 的登录结果未确认，启动该虚拟机后会自动核对`);
+          // 提交途中来源被删时，意图已换成清理；客体刚才可能正忙，这里补做一次。
+          void this.recover().catch(() => {});
           throw error;
         } finally { this.active.delete(tx.txId); }
       },
@@ -147,25 +149,32 @@ export class GuestStore {
     return false;
   }
 
-  /** 线路先于登录元数据写入，所以不看元数据；已登记账号（含重登）的原线路不动。 */
+  /** 线路先于登录元数据写入，所以不看元数据；已登记账号（含重登）的原线路不动，正在提交的登录由调用方回滚。 */
   private async clearUnpublished(intent: GuestIntent) {
-    if (!this.db.get({ family: familyOfKind(intent.engine), id: intent.accountId })) await this.clearBinding?.(intent);
+    if (!this.active.has(intent.txId) && !this.db.get({ family: familyOfKind(intent.engine), id: intent.accountId })) await this.clearBinding?.(intent);
   }
 
   private recovery?: Promise<void>;
   recover() {
-    return this.recovery ??= this.reconcile().finally(() => { this.recovery = undefined; });
+    return this.recovery ??= this.reconcile();
   }
   private async reconcile() {
-    await retryCleanup(this.db);
-    const recovered = await this.request({ op: 'recover' }, offline);
-    if (!recovered.ok) throw failure(recovered.error);
-    let failed: unknown;
-    for (const intent of this.db.guestIntents(this.vmId)) {
-      // 单个账号失败时保留其意图，下次再试，不挡住其他账号。
-      if (!this.active.has(intent.txId)) await this.settle(intent).catch(error => { failed ??= error; });
-    }
-    if (failed) throw failed;
+    try {
+      await retryCleanup(this.db);
+      const recovered = await this.request({ op: 'recover' }, offline);
+      if (!recovered.ok) throw failure(recovered.error);
+      let failed: unknown;
+      const seen = new Set<string>();
+      // 每次重新读取：核对途中删除账号会换成新的清理意图，也要在本轮处理。
+      for (;;) {
+        const intent = this.db.guestIntents(this.vmId).find(i => !this.active.has(i.txId) && !seen.has(i.txId));
+        if (!intent) break;
+        seen.add(intent.txId);
+        // 单个账号失败时保留其意图，下次再试，不挡住其他账号。
+        await this.settle(intent).catch(error => { failed ??= error; });
+      }
+      if (failed) throw failed;
+    } finally { this.recovery = undefined; }
   }
 }
 

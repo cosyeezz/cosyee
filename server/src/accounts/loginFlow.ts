@@ -186,6 +186,9 @@ export async function withNetworkBindingRollback<T>(
         await ops.clearNetworkBinding(ref, { expected: previous, permit, rollback: true });
       }
     } catch {
+      // 未登记账号的清理可能已先解除同一绑定，结果一致就算恢复成功。
+      const current = await Promise.resolve().then(() => ops.readNetworkBinding(ref)).catch(() => undefined);
+      if (previous.status === 'none' && current?.status === 'none') return;
       (ops.log ?? console.error)('[network-binding] rollback-failed');
       throw fault('INTERNAL', '操作失败，且原网络出口未能恢复，请检查该账号的网络出口设置');
     }

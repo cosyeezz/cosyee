@@ -519,6 +519,16 @@ describe('TopologyService', () => {
     expect(await s.readNetworkBinding(ref)).toMatchObject({ status: 'unreadable' });
   });
 
+  it('绑定已被清理解除时回滚视为成功，保留原始错误', async () => {
+    const { service: s } = await setup({ accounts: [account('claude', 'pending')] });
+    await applyChanges(s, 0, baselineV0);
+    await expect(withNetworkBindingRollback(s, ref, direct, () => {}, async () => {
+      await s.clearNetworkBinding(ref, { expected: await s.readNetworkBinding(ref) });
+      throw new Error('原始登录错误');
+    })).rejects.toThrow('原始登录错误');
+    expect(await s.readNetworkBinding(ref)).toEqual({ status: 'none' });
+  });
+
   it('落盘失败不污染旧值，补偿冲突不覆盖并明确报警', async () => {
     const { service: s } = await setup({ accounts: [account('claude', 'pending')] });
     await applyChanges(s, 0, baselineV0);

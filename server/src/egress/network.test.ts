@@ -122,6 +122,30 @@ describe('NamespaceNetworks', () => {
       expect(network.state('ns1')).toBe('blocked');
     } finally { await network.close(); vi.useRealTimers(); }
   });
+  it('扫描途中才过期的线路也会停掉，通知里关停后不再留定时器', async () => {
+    vi.useFakeTimers();
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'later', nodeId: 'n1' }, { id: 'first', nodeId: 'n2' }]);
+    const start = Date.now();
+    cfg.nodes[0].subscriptionId = 's1'; cfg.nodes[1].subscriptionId = 's2';
+    cfg.subscriptions = [{ id: 's1', expiresAt: start + 200 }, { id: 's2', expiresAt: start + 100 },
+      { id: 's3', expiresAt: start + 60_000 }] as Configuration['subscriptions'];
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    try {
+      await network.ensure('later');
+      await network.ensure('first');
+      const off = network.onState((id, state) => { if (id === 'first' && state === 'blocked') vi.setSystemTime(start + 250); });
+      await vi.advanceTimersByTimeAsync(110);
+      expect(fake.gateways.map(g => g.stopped)).toEqual([true, true]);
+      off();
+      cfg.subscriptions[1].expiresAt = Date.now() + 100;
+      await network.switch(new Set(['first']), async () => {});
+      await network.ensure('first');
+      network.onState((_, state) => { if (state === 'blocked') network.reset(); });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { await network.close(); vi.useRealTimers(); }
+  });
   it('临时登录出口到期停止，已过期时拒绝再次登记，手动节点不受影响', async () => {
     vi.useFakeTimers();
     const fake = fakeDriver();
