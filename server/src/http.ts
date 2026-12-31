@@ -55,6 +55,7 @@ import type { Previews } from './preview.js';
 import { type AssocProbe, type Spawner, defaultAssocProbe, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
 import { androidRoutes } from './android/routes.js';
 import type { AndroidService } from './android/service.js';
+import { requireLocalTerminal } from './vm/terminal.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import type { SessionQueries } from './session/types.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
@@ -208,6 +209,7 @@ export interface HttpDeps {
   tabsExt?: TabsExtLocation & { open?: (dir: string) => void };
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
+  github?: import('./gh/account.js').GitHubAccounts;
   vaultSnapshots?: { request(input: unknown): Promise<unknown> };
   vaultAi?: import('./vault/ai.js').VaultAi;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
@@ -2740,6 +2742,29 @@ export function createHandler(deps: HttpDeps) {
       if (!reply) throw new HttpError(404, '未找到');
       return sendJson(res, reply.status, reply.body);
     }
+    if (p.startsWith('/api/github/')) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, 'GitHub 账号仅限界面会话');
+      }
+      const github = deps.github;
+      if (!github) throw new HttpError(503, 'GitHub 账号管理不可用');
+      res.setHeader('Cache-Control', 'no-store');
+      if (p === '/api/github/account' && method === 'GET') return sendJson(res, 200, await github.account());
+      const client = req.headers['x-cosyee-ui-client'];
+      if (method !== 'GET') {
+        if (typeof client !== 'string' || !/^[A-Za-z0-9_-]{22,128}$/.test(client) || (/^[a-fA-F0-9]+$/.test(client) && client.length < 32)) {
+          throw new HttpError(403, '缺少有效的界面客户端标识');
+        }
+        if (Object.keys(await readJson(req, 4096, true)).length) throw new HttpError(400, '请求应为空对象');
+      }
+      if (p === '/api/github/login' && method === 'POST') return sendJson(res, 200, await github.login(client as string));
+      if (p === '/api/github/logout' && method === 'POST') return sendJson(res, 200, await github.logout());
+      const match = /^\/api\/github\/login\/([^/]+)$/.exec(p);
+      if (match && (method === 'GET' || method === 'DELETE')) {
+        return sendJson(res, 200, await github.status(match[1], method === 'DELETE', typeof client === 'string' ? client : undefined));
+      }
+      throw new HttpError(405, '不支持的方法');
+    }
     if (p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '虚拟机与网络仅限界面会话');
@@ -2758,6 +2783,7 @@ export function createHandler(deps: HttpDeps) {
             return sendJson(res, 200, await fleet.list({ machine: 'local', type, accountId }));
           }
           if (method !== 'POST') throw new HttpError(405, '不支持的方法');
+          if (body?.action === 'terminal') requireLocalTerminal(fromLocal(req));
           await fleet.action(body);
           return sendJson(res, 200, { ok: true });
         }

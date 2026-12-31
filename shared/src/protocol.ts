@@ -102,10 +102,27 @@ export const MAIN_ENGINES = {
 } as const;
 export type MainEngineId = keyof typeof MAIN_ENGINES;
 export const DEFAULT_MAIN_ENGINE = 'claude' satisfies MainEngineId;
-export interface VmCliStatus {
-  state: 'unknown' | 'missing' | 'installing' | 'failed' | 'current' | 'old' | 'fallback';
-  version?: string;
-  reason?: string;
+export type VmCliStatus = { reason?: string; latest?: string } & (
+  | { state: 'unknown' | 'missing' | 'installing' | 'failed'; version?: never }
+  | { state: 'current' | 'old' | 'fallback'; version: string }
+);
+
+export interface GitHubAccount {
+  state: 'signed-in' | 'signed-out' | 'env' | 'missing-cli';
+  login?: string;
+  name?: string;
+  avatarUrl?: string;
+  scopes?: string[];
+}
+export interface GitHubLogin {
+  id: string;
+  userCode: string;
+  verificationUrl: string;
+  expiresAt: number;
+}
+export interface GitHubLoginStatus {
+  state: 'pending' | 'done' | 'failed' | 'cancelled' | 'expired';
+  message?: string;
 }
 export const VM_CLI_REQUIRED_MESSAGE = '虚拟机命令行需要安装，请前往虚拟机页安装';
 export type VmEngineId = { [K in MainEngineId]: (typeof MAIN_ENGINES)[K]['vm'] extends true ? K : never }[MainEngineId];

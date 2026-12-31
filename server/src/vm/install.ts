@@ -45,7 +45,7 @@ function parseNet(net: string): { mode: 'netns' | 'nsenter'; target: string } {
 }
 
 // No account mounts or login environment during installation. Never run package scripts as root.
-const install = String.raw`
+const install = (version: string) => String.raw`
 set -euo pipefail
 stage=/opt/engine/stage.$0
 mkdir -m 700 "$stage"
@@ -161,6 +161,9 @@ if not ok or not any(pathlib.Path(runtime_dir).iterdir()):
 PY
   chmod -R a+rX,go-w "$stage/cli/runtime"
 fi
+# 不跟随安装包里可能存在的同名链接。
+printf '%s' '${Buffer.from(version).toString('base64')}' | base64 -d > "$stage/version"
+mv -T "$stage/version" "$stage/cli/.cosyee-version"
 mv -T "$stage/cli" "$prefix"
 `;
 
@@ -178,10 +181,18 @@ for dir in /opt/engine/cli-*; do
   [[ $dir =~ ^/opt/engine/cli-[a-f0-9]{64}$ ]] || continue
   if test -x "$dir/bin/$2" && { test -z "$best" || test "$dir" -nt "$best"; }; then best=$dir; fi
 done
-echo "$best"`, 'check-cli', target, spec.bin], { signal, timeoutMs: 10000 });
-  const root = result.stdout.trim();
+echo "$best"
+if test -n "$best"; then
+  file="$best/.cosyee-version"
+  if test -f "$file" && ! test -L "$file"; then head -c 128 "$file"
+  elif test -n "$3"; then
+    python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read(262144))["version"])' "$best/lib/node_modules/$3/package.json" 2>/dev/null || :
+  fi
+fi`, 'check-cli', target, spec.bin, spec.kind === 'npm' ? spec.package : ''], { signal, timeoutMs: 10000 });
+  const [root = '', installed = ''] = result.stdout.trim().split(/\r?\n/);
   if (result.code || (root && !/^\/opt\/engine\/cli-[a-f0-9]{64}$/.test(root))) throw fault('ENGINE_UNAVAILABLE', '检查命令行失败');
-  return { state: !root ? 'missing' : root === target ? 'current' : 'old', root } as const;
+  const version = root === target ? spec.version : /^[\w.+-]{1,128}$/.test(installed) ? installed : '未知版本';
+  return { state: !root ? 'missing' : root === target ? 'current' : 'old', root, version } as const;
 }
 
 export class CliInstallError extends Error {
@@ -201,7 +212,7 @@ export async function installCli(vm: VmHost, spec: GuestInstall, net: string | n
   signal?.throwIfAborted();
   try {
     const result = await vm.exec(
-      ['setsid', '--wait', 'bash', '-c', install, id, root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
+      ['setsid', '--wait', 'bash', '-c', install(spec.version), id, root, spec.bin, spec.kind, parsedNet.mode, parsedNet.target, ...args],
       { signal, timeoutMs: spec.kind === 'archive' ? 840_000 : 600_000 },
     );
     if (result.code === 41) throw new CliInstallError('download');

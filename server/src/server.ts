@@ -186,6 +186,7 @@ import { TabsAi } from './tabs/ai.js';
 import { TabsService } from './tabs/service.js';
 import { VaultAi } from './vault/ai.js';
 import { VaultService } from './vault/index.js';
+import { GitHubAccounts } from './gh/account.js';
 import { StopStore } from './stops.js';
 import { ToolProfiles } from './toolProfiles.js';
 import { ToolStatsStore } from './toolStats.js';
@@ -2714,7 +2715,9 @@ async function assembleServer(
       resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
     }),
   });
+  const github = new GitHubAccounts(() => vault.githubChanged());
   const handler = createHandler({
+    github,
     hubDisabled: !!identity.hubHost && !opts.authToken,
     get hubApi() { return hub; },
     hubLocalSession: desktopSession,
@@ -3182,6 +3185,7 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
+      await github.shutdown();
       frontAbort.abort();
       const closingHub = hub ?? localFront;
       hub = undefined;

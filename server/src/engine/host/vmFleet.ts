@@ -3,6 +3,7 @@ import type { AccountRef, VmDirectory, VmInstanceView } from '@cosyee/shared';
 import { fault, type RouteResolver } from '../contract.js';
 import { RuntimeGate } from '../runtime/gate.js';
 import { VmRegistry, createInstanceHost, unregisterInstance } from '../../vm/instances.js';
+import { openTerminal } from '../../vm/terminal.js';
 import { validateDirectories } from '../../vm/directories.js';
 import { blockedVm, openProcessPlacement, type PlacementSources, type ProcessPlacement } from './processPlacement.js';
 import { routeBindings } from './virtualPlacement.js';
@@ -128,6 +129,7 @@ export async function openVmFleet(home: string, setting: string, sources: Placem
         }
         const unit = forVm(id);
         const lc = unit.topology.lifecycle;
+        if (action === 'terminal') return await openTerminal(instance.distro, unit.vm, lc);
         if (action === 'start' || action === 'install' || action === 'update') {
           if (action === 'update') {
             if (lc.activeUses()) throw fault('CONFLICT', '请先结束该机任务再更新');

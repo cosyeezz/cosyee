@@ -399,11 +399,29 @@ export class VaultService implements VaultRestoreHost {
     if (!this.disposed) await this.probeState();
   }
 
+  private accountEpoch = 0;
+
+  /** 凭据切换只刷新账号和远端信息，不改本地密钥或触发上传。 */
+  async githubChanged(): Promise<void> {
+    if (this.disposed) return;
+    this.accountEpoch++;
+    this.gh.clearTokenCache();
+    this.ghLogin = this.ghAvatarUrl = this.ghHint = this.repo = this.remoteKid = this.joiningSince = null;
+    this.peerBridge?.stopKeyRequest();
+    this.lastError = null;
+    this.broadcastChanged();
+    if (this.state === 'enabled' || this.state === 'error') {
+      await this.refreshGhAccount();
+      if (!this.disposed) this.broadcastChanged();
+    } else await this.probeState();
+  }
+
   /** 探测 gh 登录态与远端 cosyee-vault 状态（不覆盖已 enabled / error 状态） */
   async probeState(): Promise<VaultStatus> {
     if (this.state === 'enabled' || this.state === 'error') {
       return this.getStatus();
     }
+    const epoch = this.accountEpoch;
     const ghOk = await this.refreshGhAccount();
     if (!ghOk || !this.ghLogin) {
       this.broadcastChanged();
@@ -412,6 +430,7 @@ export class VaultService implements VaultRestoreHost {
 
     try {
       const probe = await this.remote.probeRemote(this.ghLogin);
+      if (epoch !== this.accountEpoch || this.disposed) return this.getStatus();
       if (!probe.exists) {
         this.state = 'disabled';
         this.repo = null;
@@ -440,21 +459,24 @@ export class VaultService implements VaultRestoreHost {
         this.peerBridge?.stopKeyRequest();
       }
     } catch (e) {
-      this.lastError = sanitizeGitHubError(e);
+      if (epoch === this.accountEpoch) this.lastError = sanitizeGitHubError(e);
     }
     this.broadcastChanged();
     return this.getStatus();
   }
 
   private async refreshGhAccount(): Promise<boolean> {
+    const epoch = this.accountEpoch;
     try {
       const user = await this.gh.getUser();
+      if (epoch !== this.accountEpoch || this.disposed) return false;
       this.ghLogin = user.login;
       this.ghAvatarUrl = user.avatarUrl ?? null;
       this.ghHint = null;
       this.ghFailSince = null;
       return true;
     } catch (e) {
+      if (epoch !== this.accountEpoch || this.disposed) return false;
       if (e instanceof GitHubAuthError) {
         const isMissing = e.code === 'gh_missing' || e.message.includes('未安装');
         if (this.state !== 'enabled') {

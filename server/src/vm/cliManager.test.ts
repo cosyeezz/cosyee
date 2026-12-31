@@ -34,6 +34,20 @@ function fixture(root = '') {
   const manager = new CliManager(vm, { acquire, refreshPolicy, policy: () => ({ resident: false, idleMinutes: 5 }) }, async () => spec);
   return Object.assign(f, { manager });
 }
+it('状态展示实际版本与本地授权目标，读取不唤醒或下载', async () => {
+  const f = fixture(old + '\n1.3.0');
+  const status = () => cliRoute(f.manager, 'GET', 'claude');
+  expect(await status()).toMatchObject({ state: 'old', version: '1.3.0', latest: '2.0.0' });
+  expect(f.acquire).toHaveBeenCalledWith(expect.anything(), { start: false });
+  expect(f.installs).toHaveLength(0);
+  f.fail = true;
+  expect(await f.manager.start('claude')).toMatchObject({ state: 'fallback', version: '1.3.0', latest: '2.0.0' });
+  expect(await status()).toMatchObject({ state: 'fallback', version: '1.3.0', latest: '2.0.0' });
+  f.fail = false;
+  await f.manager.start('claude');
+  expect(await status()).toMatchObject({ state: 'current', version: '2.0.0', latest: '2.0.0' });
+});
+
 it('首次打开只检查，点安装共用一次虚拟机网络下载，安装后可打开', async () => {
   const f = fixture();
   await expect(f.manager.open('claude', net)).rejects.toMatchObject({ code: 'VM_CLI_REQUIRED' });
