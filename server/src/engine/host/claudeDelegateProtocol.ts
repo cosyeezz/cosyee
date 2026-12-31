@@ -496,7 +496,7 @@ export interface ClaudeBackendOptions {
   /** 新会话选用的子代理账号 id；不传则退回 o.account?.id 或 DEFAULT_ID */
   subagentAccountId?: () => string;
   /** 账号的 API / Kiro 配置（模型映射来源） */
-  apiConfigFor?: (accountId: string) => ApiConfig | null;
+  apiConfigFor?: (accountId: string) => Pick<ApiConfig, 'models' | 'kiro'> | null;
   /** 账号的 CLI 模型表（/api/models 那份；决定强度档位）；refresh=true 时 Kiro 账号会先重新拉映射。拿不到返回 null */
   cliModelList?: (accountId: string, refresh: boolean) => Promise<readonly CliModel[] | null>;
   /** 账号显示名（报错文案用） */

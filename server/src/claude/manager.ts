@@ -409,7 +409,9 @@ export interface AccountModelSources {
 }
 
 export interface SessionAccounts {
-  /** 会话应当用哪个账号启动进程（dir 为 null = 默认账号） */
+  guestAccount?(id: string): { api: boolean } | undefined;
+  guestModels?(id: string): ApiConfig['models'];
+  /** dir 为 null 也可能是客体账号，先查位置。 */
   resolve(sessionId: string): { id: string; dir: string | null };
   /** 仅本地分支可在未绑定且无可用账号时返回 null。 */
   resolveForFork?(sessionId: string): { id: string; dir: string | null } | null;
@@ -3182,7 +3184,7 @@ export class Manager {
     const persistedBackend = pj.route ? deps.backendFor(pj.route.backend) : null;
     const backend = persistedBackend ?? def?.backend ?? Object.values(this.delegateBackends).find((b) => b && b.id !== 'remote' && b.available()) ?? null;
     if (!backend) return null;
-    const configDir = account.dir ?? baseClaudeHome();
+    const configDir = this.accounts?.guestAccount?.(account.id) ? '' : account.dir ?? baseClaudeHome();
     return {
       cwd,
       backend,
@@ -4277,13 +4279,13 @@ export class Manager {
             const list = ev.skills.filter((x): x is string => typeof x === 'string');
             this.initSkills.set(id, list);
             capabilities?.initObserved('skill',list);
-            this.initSkillsByCwd.set(cwd, list);
+            if (!this.guestScope(id)) this.initSkillsByCwd.set(cwd, list);
             this.reapplySkillModesAfterInit(id, cwd);
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.slash_commands)) {
             const list = ev.slash_commands.filter((x): x is string => typeof x === 'string');
             this.initSlash.set(id, list);
-            this.initSlashByCwd.set(cwd, list);
+            if (!this.guestScope(id)) this.initSlashByCwd.set(cwd, list);
           }
           if (ev?.type === 'system' && ev.subtype === 'init' && Array.isArray(ev.tools)) {
             const list = toolNamesOf(ev.tools, runner.engine);
@@ -4480,9 +4482,15 @@ export class Manager {
     });
   }
 
+  private guestScope(sessionId: string) {
+    if (!this.accounts?.guestAccount) return false;
+    const id = this.accounts.boundAccount?.(sessionId) ?? this.accounts.activeId?.();
+    return !!id && !!this.accounts.guestAccount(id);
+  }
+
   /** 本会话 / 目录最近一次 system/init 报告的 skill 名 */
   private initSkillNames(sessionId: string, cwd: string | null): string[] {
-    return this.initSkills.get(sessionId) ?? (cwd ? this.initSkillsByCwd.get(cwd) : null) ?? [];
+    return this.initSkills.get(sessionId) ?? (cwd && !this.guestScope(sessionId) ? this.initSkillsByCwd.get(cwd) : null) ?? [];
   }
 
   /**
@@ -4835,7 +4843,7 @@ export class Manager {
       ? filterDisabledToolsForEngine(r.liveDisabled, engine, knownSet)
       : null;
     const usage = toContextUsage(raw, Date.now(), {
-      initSkills: this.initSkills.get(r.sessionId) ?? this.initSkillsByCwd.get(r.cwd) ?? null,
+      initSkills: this.initSkills.get(r.sessionId) ?? (this.guestScope(r.sessionId) ? null : this.initSkillsByCwd.get(r.cwd) ?? null),
       overrides: eff && typeof eff === 'object' ? (eff as Record<string, unknown>) : null,
       cosyeeOverrides: modes,
       diskSkills: disk,
@@ -4847,7 +4855,7 @@ export class Manager {
       disabledTools,
       disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
       tools: resolvedTools,
-      slashCommands: this.initSlash.get(r.sessionId) ?? this.initSlashByCwd.get(r.cwd) ?? (init?.commandNames.length ? init.commandNames : null),
+      slashCommands: this.initSlash.get(r.sessionId) ?? (this.guestScope(r.sessionId) ? null : this.initSlashByCwd.get(r.cwd)) ?? (init?.commandNames.length ? init.commandNames : null),
       compactWindow: this.compactWindow?.get() ?? null,
       idleCompact: this.idleCompactSettings(),
       skillDescriptions: desc.skills,
@@ -4901,7 +4909,7 @@ export class Manager {
     }
     let agents = new Map<string, string>();
     try {
-      agents = listDiskAgentDescriptions(this.accounts?.resolve(r.sessionId)?.dir ?? baseClaudeHome(), r.cwd);
+      agents = listDiskAgentDescriptions(this.diskConfig(r.sessionId), r.cwd);
     } catch { /* 读不到磁盘：只用 CLI 报告的 */ }
     for (const [k, v] of init?.agents ?? []) agents.set(k, v);
     return { skills, agents };
@@ -4910,11 +4918,18 @@ export class Manager {
   private readonly removedSkills = new Set<string>();
   private readonly removedProjectSkills = new Map<string, Set<string>>();
 
+  /** 空串表示没有宿主个人目录，只扫描项目。 */
+  private diskConfig(sessionId: string | null): string {
+    const account = sessionId ? this.accounts?.resolve(sessionId) : undefined;
+    const id = account?.id ?? this.accounts?.activeId?.();
+    if (id && this.accounts?.guestAccount?.(id)) return '';
+    return account?.dir ?? baseClaudeHome();
+  }
+
   /** 当前执行环境内的两处共享根。原生条目不参与加载。 */
   private scanDiskSkills(sessionId: string, cwd: string | null): DiskSkill[] | null {
     try {
-      const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-      return listDiskSkills(dir ?? baseClaudeHome(), cwd);
+      return listDiskSkills(this.diskConfig(sessionId), cwd);
     } catch {
       return null;
     }
@@ -4931,7 +4946,7 @@ export class Manager {
     }
     const mode = this.skills?.get()[name] ?? this.contextCache.get(sessionId)?.skills.find((s) => s.name === name)?.mode;
     if (mode !== 'user-invocable-only') return null;
-    return readSkillContent(name, this.accounts?.resolve(sessionId)?.dir ?? baseClaudeHome(), cwd);
+    return readSkillContent(name, this.diskConfig(sessionId), cwd);
   }
 
   /** 被移除、且磁盘上确实没有了的 skill 名（磁盘上又出现就不再藏） */
@@ -5019,7 +5034,7 @@ export class Manager {
     const sid = session?.id ?? '';
     const cwd = session?.cwd ?? null;
     const modes = this.skillModes(sid, cwd);
-    const disk = session ? this.scanDiskSkills(sid, cwd) ?? [] : listDiskSkills(baseClaudeHome(), null);
+    const disk = session ? this.scanDiskSkills(sid, cwd) ?? [] : listDiskSkills(this.diskConfig(null), null);
     const entries = new Map<string, VisibleSkills['catalog'][number]>();
     for (const short of [...Object.keys(SKILL_DIR_BY_NAME), 'evolve']) {
       const name = 'cosyee:' + short;
@@ -5140,7 +5155,7 @@ export class Manager {
     }
     let agentsDesc = new Map<string, string>();
     try {
-      agentsDesc = listDiskAgentDescriptions(this.accounts?.resolve(id)?.dir ?? baseClaudeHome(), cwd);
+      agentsDesc = listDiskAgentDescriptions(this.diskConfig(id), cwd);
     } catch { /* ignore */ }
     const cur = this.profiles.current();
     const sessionProfileId = this.profileIdOf(id);
@@ -5159,7 +5174,7 @@ export class Manager {
     const disabledTools = hasTools ? filterDisabledToolsForEngine(cur.profile.disabledTools, engine, knownSet) : null;
     const usage = toContextUsage(cachedRaw, Date.now(), {
       engine,
-      initSkills: this.initSkills.get(id) ?? this.initSkillsByCwd.get(cwd) ?? null,
+      initSkills: this.initSkills.get(id) ?? (this.guestScope(id) ? null : this.initSkillsByCwd.get(cwd) ?? null),
       cosyeeOverrides: modes,
       diskSkills: disk,
       syncedSkills: synced,
@@ -5169,7 +5184,7 @@ export class Manager {
       disabledTools,
       disabledAgents: hasAgents ? [...cur.profile.disabledAgents] : null,
       tools: resolvedTools,
-      slashCommands: this.initSlash.get(id) ?? this.initSlashByCwd.get(cwd) ?? null,
+      slashCommands: this.initSlash.get(id) ?? (this.guestScope(id) ? null : this.initSlashByCwd.get(cwd) ?? null),
       compactWindow: this.compactWindow?.get() ?? null,
       idleCompact: this.idleCompactSettings(),
       skillDescriptions: skillsDesc,
@@ -5790,7 +5805,9 @@ export class Manager {
     };
   }
 
-  private subagentDirectory(): string {
+  private subagentDirectory(sessionId?: string | null): string {
+    const id = sessionId ? this.accounts?.boundAccount?.(sessionId) : undefined;
+    if (id && this.accounts?.guestAccount?.(id)) return '';
     if (!this.subagentStateAccounts && !this.subagentConfigDir) return this.accounts?.activeDir?.() ?? baseClaudeHome();
     return this.subagentConfigDir?.() ?? baseClaudeHome();
   }
@@ -5804,7 +5821,7 @@ export class Manager {
         if (fs.statSync(norm).isDirectory()) validCwd = norm;
       } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
     }
-    const configDir = this.subagentDirectory();
+    const configDir = this.subagentDirectory(sessionId);
     const agents = listAllAgents({ configDir, cwd: validCwd }).map(toSubagentTypeInfo);
     return this.buildSubagentState(agents, sessionId);
   }
@@ -5818,7 +5835,7 @@ export class Manager {
         if ((await fs.promises.stat(norm)).isDirectory()) validCwd = norm;
       } catch { /* 非法或不存在的 cwd：退回只列内置与用户级 */ }
     }
-    const configDir = this.subagentDirectory();
+    const configDir = this.subagentDirectory(sessionId);
     const agents = (await listAllAgentsAsync({ configDir, cwd: validCwd })).map(toSubagentTypeInfo);
     return this.buildSubagentState(agents, sessionId);
   }
@@ -5885,12 +5902,12 @@ export class Manager {
   async removeSkill(sessionId: string | null, name: string, cwd: string | null): Promise<{ backup: string }> {
     const reason = this.managedHiddenReason(name, sessionId, cwd);
     if (reason) throw new HttpError(400, reason);
-    const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-    const source = listDiskSkills(dir ?? baseClaudeHome(),cwd).find(d=>d.name===name);
+    const dir = this.diskConfig(sessionId);
+    const source = listDiskSkills(dir,cwd).find(d=>d.name===name);
     const project = source?.source === 'projectSettings' && cwd ? path.resolve(cwd) : null;
     let backup: string;
     try {
-      backup = removeDiskSkill(name, dir ?? baseClaudeHome(), cwd);
+      backup = removeDiskSkill(name, dir, cwd);
     } catch (e) {
       throw new HttpError(400, e instanceof Error ? e.message : String(e));
     }
@@ -5927,28 +5944,26 @@ export class Manager {
 
   /** 查找 skill 在磁盘上的目录（用于「打开文件位置」）；找不到返回 null */
   skillDir(sessionId: string | null, name: string, cwd: string | null): string | null {
-    const dir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-    return listDiskSkills(dir ?? baseClaudeHome(), cwd).find((s) => s.name === name)?.dir ?? null;
+    return listDiskSkills(this.diskConfig(sessionId), cwd).find((s) => s.name === name)?.dir ?? null;
   }
 
   private skillDetailOptions(sessionId: string | null, name: string, cwd: string | null): ReadSkillDetailOptions {
     const sid = sessionId ?? '';
     const effectiveCwd = cwd ?? (sessionId ? this.runners.get(sessionId)?.cwd ?? null : null);
-    const accDir = sessionId ? this.accounts?.resolve(sessionId)?.dir ?? null : null;
-    const configDir = accDir ?? baseClaudeHome();
+    const configDir = this.diskConfig(sessionId);
     const modes = this.skillModes(sid, effectiveCwd);
     const ctx = sessionId ? this.contextCache.get(sessionId) ?? null : null;
     const contextSkill = ctx?.skills.find((s) => s.name === name) ?? null;
     const initSkills =
       (sessionId ? this.initSkills.get(sessionId) : null) ??
-      (effectiveCwd ? this.initSkillsByCwd.get(effectiveCwd) : null) ??
+      (effectiveCwd && configDir ? this.initSkillsByCwd.get(effectiveCwd) : null) ??
       null;
     const hiddenReason = this.managedHiddenReason(name, sessionId, effectiveCwd);
     return {
       name,
       configDir,
       cwd: effectiveCwd,
-      claudeJsonFile: claudeJsonPath(accDir),
+      claudeJsonFile: configDir && claudeJsonPath(configDir === baseClaudeHome() ? null : configDir),
       pluginDir: this.pluginDir?.() ?? null,
       modes,
       contextSkill,
@@ -6658,10 +6673,11 @@ export class Manager {
 
   /** 目标账号的模型来源：订阅账号 api=false；API / Kiro / CodeBuddy 带生效映射 */
   private alignAccountOf(accountId: string, dir: string | null): AlignAccount {
-    const api = this.resolveApi(accountId, dir);
+    const guest = this.accounts?.guestAccount?.(accountId);
+    const api = guest ? null : this.resolveApi(accountId, dir);
     return {
-      api: !!api,
-      models: api?.models ?? null,
+      api: guest?.api ?? !!api,
+      models: (guest ? this.accounts?.guestModels?.(accountId) : api?.models) ?? null,
       cliModels: this.accountModels?.cliModels?.(accountId) ?? null,
     };
   }
@@ -6899,6 +6915,7 @@ export class Manager {
 
   /** 只使用目标账号自己的配置目录。 */
   private targetDirOf(id: string, accountId: string): string | null {
+    if (this.accounts?.guestAccount?.(accountId)) return null;
     const check = this.accounts?.validateTarget?.(accountId);
     if (check) return check.ok ? check.dir : null;
     const account = this.accounts?.resolve(id);

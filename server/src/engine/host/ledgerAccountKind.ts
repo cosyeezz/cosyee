@@ -11,7 +11,7 @@ function resolvesBy<B extends Billing>(engine: MainEngineId, billing: B): engine
 }
 
 export interface LedgerAccountSources {
-  claude?: { dirFor(id: string): string | null | undefined; isKiro(id: string): boolean; isApi(id: string): boolean } | null;
+  claude?: { guestAccount?(id: string): { api: boolean; source?: unknown } | undefined; dirFor(id: string): string | null | undefined; isKiro(id: string): boolean; isApi(id: string): boolean } | null;
   codex?: KeyedAccounts | null;
   pi?: KeyedAccounts | null;
   /** 其余引擎的账号还能不能查到 */
@@ -27,6 +27,8 @@ export function ledgerAccountKind(type: string, id: string, sources: LedgerAccou
   }
   if (!resolvesBy(type, 'directory')) return sources.known(type, id) ? MAIN_ENGINES[type].ledger.billing : undefined;
   const claude = sources[type];
+  const guest = claude?.guestAccount?.(id);
+  if (guest) return guest.source ? guest.api ? 'api' : 'subscription' : undefined;
   if (claude?.dirFor(id) === undefined) return undefined;
   return claude.isKiro(id) ? 'kiro' : claude.isApi(id) ? 'api' : 'subscription';
 }

@@ -2526,7 +2526,8 @@ export function createHandler(deps: HttpDeps) {
           throw new HttpError(400, `未知委派后端: ${backend}`);
         }
         const agent = (q.get('agent') ?? '').trim() || 'research';
-        const configDir = deps.accounts?.activeDir?.() ?? baseClaudeHome();
+        const active = deps.accounts?.activeId?.();
+        const configDir = active && deps.accounts?.guestAccount?.(active) ? '' : deps.accounts?.activeDir?.() ?? baseClaudeHome();
         const agents = await listAllAgentsAsync({ configDir, cwd: '' });
         try {
           return sendJson(

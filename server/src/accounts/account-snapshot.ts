@@ -601,6 +601,8 @@ export class AccountSnapshotIndex {
   activeClaudeDir(): string | null {
     const key = this.active.get('claude');
     const row = key && this.records.get(key);
+    // 空串显式关闭个人目录扫描；null 仍沿用本机默认目录。
+    if (row && row.place === 'vm') return '';
     return row && !row.disabled ? this.#privateDirs.get(row) ?? null : null;
   }
 

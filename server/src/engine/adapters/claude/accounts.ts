@@ -266,7 +266,10 @@ export class AccountSites {
 
   // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
   async login(id: string, o?: { signal?: AbortSignal; mode?: string }) {
-    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (!isSafeId(id)) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    // 客体重登只能经账号门面的 txId 暂存，不能直接改正式仓库。
+    if (this.o.accounts.guestAccount?.(id)) throw fault('UNSUPPORTED', '请在账号管理中重新登录虚拟机账号');
+    if (this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (o?.mode !== undefined) throw fault('UNSUPPORTED', 'Claude 不支持该登录方式');
     if (!this.o.placement) throw fault('UNSUPPORTED', '尚未接入 Claude 登录服务');
     const placement = this.o.placement();

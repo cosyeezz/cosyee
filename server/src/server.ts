@@ -52,7 +52,7 @@ import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
 import { ACCOUNT_KIND_ENGINE } from '@cosyee/shared';
-import { kindOfRecord } from './accounts/record-kind.js';
+import { hasExecutionSource, kindOfRecord } from './accounts/record-kind.js';
 import { forceDeleteAccount, preflightForceDeleteAccount } from './accounts/forceDelete.js';
 import { loginProfileAccount, loginProfileType, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
@@ -570,7 +570,7 @@ async function assembleServer(
       assertAccountAvailable(accountDb, key);
       const row = accountDb.get(key);
       if (!row || row.family !== family || row.id !== id || row.removedAt !== null || (row.disabled !== false && !isTesting(backend, id)) ||
-          row.hiddenIdentity !== undefined || (id !== DEFAULT_ID && !row.dir) ||
+          row.hiddenIdentity !== undefined || !hasExecutionSource(row) ||
           (backend === 'kirocli' && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
           row.generation < 1 || runtimeSources[family].isLoggingIn(id) || !accountsOpen()) return;
       return row;
@@ -672,7 +672,13 @@ async function assembleServer(
   });
   const claudeModels = {
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
-    apiConfigFor: resolveApi,
+    apiConfigFor: (id: string) => {
+      const guest = accounts?.guestAccount(id);
+      if (!guest) return resolveApi(id);
+      if (!guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (executionGeneration('claude', id) === undefined) throw new HttpError(409, 'Claude 账号配置不可用');
+      return guest.api ? { models: accounts?.guestModels(id) } : null;
+    },
     cliModelList: (id: string, refresh: boolean) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
     accountLabel: (id: string) => routesReady() && accounts ? accounts.displayName(id) : null,
     subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
@@ -1517,6 +1523,8 @@ async function assembleServer(
     },
     accounts: {
       resolve: (id) => accounts!.resolve(id),
+      guestAccount: id => accounts?.guestAccount(id),
+      guestModels: id => accounts?.guestModels(id),
       resolveForFork: (id) => accounts!.resolveForFork(id),
       resolveApi,
       sessionAccountState: (id) => accounts!.sessionAccountState(id),
@@ -1688,7 +1696,7 @@ async function assembleServer(
       if (closingAccounts) return null;
       let a: { id: string; dir: string | null };
       if (accountId) {
-        const dir = accounts?.guestAccount(accountId)?.source ? null : accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
+        const dir = accounts?.guestAccount(accountId) ? null : accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
         if (dir === undefined) throw new HttpError(404, '账号不存在');
         a = { id: accountId, dir };
       } else {
@@ -2750,6 +2758,7 @@ async function assembleServer(
         recall: true,
         // 只读保存的设置。activeId() 会回退到其他可用账号，不能用在这里。
         claudeAccount: () => accountsOpen() && accounts ? configuredClaudeAccount(store.state.accounts.active, {
+          guestAccount: id => accounts!.guestAccount(id),
           dirFor: id => accounts!.dirFor(id), disabled: id => store.isAccountDisabled('claude', id),
         }) : undefined,
       }),
@@ -2798,7 +2807,9 @@ async function assembleServer(
     cliModels: { get: async (refresh, session, account) => {
       const id = account || (session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount()).id;
       if (!id || !accountsOpen()) return null;
-      if (id !== DEFAULT_ID && accounts?.dirFor(id) == null) throw new HttpError(404, '账号不存在');
+      const guest = accounts?.guestAccount(id);
+      if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (!guest && id !== DEFAULT_ID && !accounts?.has(id)) throw new HttpError(404, '账号不存在');
       const list = await delegateBackends.claude.models({ cwd: os.homedir(), accountId: id, refresh });
       return { models: list.models, at: list.at };
     } },

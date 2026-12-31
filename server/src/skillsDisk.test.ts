@@ -78,6 +78,16 @@ describe('skillsDisk', () => {
     expect(() => removeDiskSkill('../escape', cfg, proj, backup)).toThrow('找不到');
   });
 
+  it('客体只发现项目共享技能，不能读取或删除宿主全局技能', () => {
+    const host = mkSkill(userRoot, 'private');
+    const cwd = path.join(tmp, 'project');
+    mkSkill(path.join(cwd, '.agents', 'skills'), 'local');
+    expect(listDiskSkills('', cwd).map(s => s.name)).toEqual(['local']);
+    expect(readSkillContent('private', '', cwd)).toBeNull();
+    expect(() => removeDiskSkill('private', '', cwd)).toThrow();
+    expect(fs.existsSync(host)).toBe(true);
+  });
+
   it('移除插件里的 skill 被拒绝', () => {
     const cfg = path.join(tmp, 'cfg');
     const plug = path.join(tmp, 'plug');
