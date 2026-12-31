@@ -50,6 +50,6 @@ export async function forceDeleteAccount(ref: AccountRef, { db, purgeAccount, vm
   }
   await purgeAccount({ ...key, confirm: 'purge' });
   if (vmId && removed.guest) for (const intent of db.guestIntents(vmId)) {
-    if (intent.accountId === key.id && intent.operation === 'purge') db.forgetGuest(intent.txId);
+    if (intent.engine === removed.guest.engine && intent.accountId === key.id && intent.operation === 'purge') db.forgetGuest(intent.txId);
   }
 }

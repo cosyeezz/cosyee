@@ -67,12 +67,8 @@ export interface AccountOptions {
   isIsolatedDir(dir: string): boolean;
 }
 
-export function guestClaudeSite(guestAccount: NonNullable<AccountSite['guestAccount']>, api: boolean): AccountSite {
-  return { home: config, guestAccount, mounts: [],
-    env: { CLAUDE_CONFIG_DIR: config, CLAUDE_SECURESTORAGE_CONFIG_DIR: config,
-      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', ...(api && { COSYEE_GUEST_API: '1' }) },
-    unset: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'] };
-}
+import { guestClaudeSite } from '../../../accounts/guestClaude.js';
+export { guestClaudeSite };
 
 export class AccountSites {
   readonly base: string;

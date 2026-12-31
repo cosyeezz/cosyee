@@ -1783,11 +1783,17 @@ async function assembleServer(
   // 管理器首次 init 在装配之前；后续重扫必须保护门面尚未提交的目录。
   let management: ReturnType<typeof assembleAccountManagement> | undefined;
   const guestAccounts = owned && guestStores(accountDb, id => owned.fleet ? owned.fleet.forVm(id) : owned);
-  const claudeVmLogin: VmLogin = {
-    start: (id, signal) => dual.local.vmLogin.start('claude', id, signal),
-    profile: id => dual.local.vmLogin.profile('claude', id),
-    page: vmLoginPage('claude'),
-  };
+  function guestVmLogin(kind: keyof typeof ACCOUNT_KIND_ENGINE): VmLogin {
+    const type = ACCOUNT_KIND_ENGINE[kind];
+    return {
+      start: (id, signal) => dual.local.vmLogin.start(type, id, signal),
+      profile: id => dual.local.vmLogin.profile(type, id),
+      page: opts => {
+        if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
+        return vmLoginPage(type)(opts);
+      },
+    };
+  }
   const activeStagingDirs = () => management?.facade.activeStagingDirs() ?? new Set<string>();
   accounts = new Accounts({
     store, activeStagingDirs,
@@ -1975,6 +1981,8 @@ async function assembleServer(
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
     vmRunning: vmIO.codex.vmRunning,
+    guestStatus: (id, signal) => guestProbe('codex', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'codex', accountId: id }, command, args, signal)),
     loginBlocked: loginBlocked('codex'),
     vmLogin: {
       start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),
@@ -2679,7 +2687,7 @@ async function assembleServer(
   };
   const unavailable = async (): Promise<never> => { throw fault('ENGINE_UNAVAILABLE', '网络配置不可用'); };
   management = assembleAccountManagement({
-    guest: guestAccounts && { store: guestAccounts.store, login: claudeVmLogin },
+    guest: guestAccounts && { store: guestAccounts.store, login: guestVmLogin },
     topology, routeResolver: placement.routing.route,
     forceRemove: ref => placement.routing.gate.exclusive(ref, '强制删除账号', () => forceDeleteAccount(ref, {
       db: accountDb, purgeAccount: request => accountSnapshots.purge(request),

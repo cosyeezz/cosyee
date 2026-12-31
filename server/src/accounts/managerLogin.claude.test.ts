@@ -72,7 +72,7 @@ function setup(timeout = 5000) {
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   const api = createApiAdapter(createManagerAdapterDeps({ accounts: manager, accountDb: db } as never).api);
   const setNetworkBinding = vi.fn(), clearNetworkBinding = vi.fn();
-  const facade = createAccountFacade({ db, guest: { store: () => guest, login: guestLogin }, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter, api } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, guest: { store: () => guest, login: () => guestLogin }, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter, api } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }), vmIdOf: ref => db.vmIdOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),

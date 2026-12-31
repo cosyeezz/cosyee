@@ -455,6 +455,13 @@ export async function purgeAccount(raw: unknown, deps: AccountPurgeDeps): Promis
         const state = deps.inspect(guest);
         if (guest.removedAt === null || guest.dir !== null || guest.guest.accountId !== id || guest.guest.vmId !== guest.vmId
           || state.running || state.loggingIn || state.sourceBound || state.shared || !lease.held()) throw new Error('账号仍受保护');
+        const { guestSessionRoot, guestSessionMounts } = await import('./guestSessions.js');
+        const sessionRoot = guestSessionRoot(guest.guest);
+        const mounts = await guestSessionMounts(guest.guest);
+        if (!lease.held() || deps.db?.get(key)?.generation !== guest.generation) throw new Error('账号仍受保护');
+        for (const mount of mounts) {
+          if (statEntry(sessionRoot)) purgeAccountDirectory(mount.host, sessionRoot, []);
+        }
         // remove already enqueued the guest purge. Reserving the ID must not cancel that intent.
         if (!deps.completeAndReserveId(guest)) throw new Error('账号清理失败');
         return;

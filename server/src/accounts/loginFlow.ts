@@ -352,7 +352,7 @@ interface InternalFlow {
   /** 重登时原账号目录，跨重试与换出口全程保留 */
   existingDir: string | null;
   guestAttempt?: GuestAttempt;
-  guestTarget?: { txId: string; closed?: Promise<void> };
+  guestTarget?: { kind: AccountKind; txId: string; closed?: Promise<void> };
   /** 换位置时原账号的身份哈希，用于校验新登录是否同一账号 */
   expectedGeneration?: number;
   expectedIdentityHash: string | null;
@@ -853,10 +853,10 @@ export class LoginFlowManager {
         if (!this.deps.guest || flow.mode === 'relocate') throw fault('UNSUPPORTED', '虚拟机账号仓库不可用');
         flow.stagedAccountId = flow.targetAccountId ?? randomUUID().replaceAll('-', '');
         this.armTimeout(flow, token);
-        const attempt = await this.deps.guest.store(selectedVmId(flow.route)).begin(flow.stagedAccountId);
+        const attempt = await this.deps.guest.store(selectedVmId(flow.route)).begin(flow.stagedAccountId, guest.engine);
         if (this.isAttemptAborted(flow, token, abort)) { await attempt.rollback(); return; }
         flow.guestAttempt = attempt;
-        flow.guestTarget = attempt.source;
+        flow.guestTarget = { ...attempt.source, kind: flow.kind };
       } else if ((flow.mode !== 'relogin' || execution?.stageRelogin) && !flow.stagedDir) {
         const root = flow.adapter.rootDir(flow.route.place);
         const allocated = allocateStagingDir({ root, family: flow.adapter.family, db: this.deps.db, mark: true, flowId: flow.flowId });
@@ -903,7 +903,7 @@ export class LoginFlowManager {
           openIn: execution?.browser === 'vm' ? { profile: loginProfileId(ACCOUNT_KIND_ENGINE[flow.kind], accountId) } : null,
         }), error: null });
       };
-      const rawBegin = guest ? guestLogin(this.deps.guest!.login, this.deps.db, flow.guestAttempt!, flow.input,
+      const rawBegin = guest ? guestLogin(this.deps.guest!.login(flow.kind), this.deps.db, flow.guestAttempt!, flow.input,
         accountId, flow.flowId, abort.signal, onWaiting) : flow.adapter.beginLogin({
         flowId: flow.flowId,
         kind: flow.kind,

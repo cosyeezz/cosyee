@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { tunedFeatures } from '../../resources/tools.js';
 import { quotaRejected, type DelegateTuningPolicy, type EngineModel, type QuotaWindow } from '@cosyee/shared';
 import { CODEX_VERSION_UNKNOWN, codexHandshakeVersion, codexVersionTooOldMessage, MIN_CODEX_VERSION, parseModelPage,
@@ -157,8 +158,16 @@ export class CodexPool {
         || this.generationOf(account.accountId) !== gen)) {
       worker.retired = true;
     }
+    const env = childEnv(account);
+    if (account.env?.COSYEE_GUEST_API === '1') {
+      try {
+        const { baseUrl } = JSON.parse(await readFile(account.home + '/cosyee-api.json', 'utf8'));
+        if (typeof baseUrl !== 'string') throw new Error();
+        if (baseUrl) env.OPENAI_BASE_URL = baseUrl;
+      } catch { throw fault('ACCOUNT_UNAVAILABLE', '虚拟机接口配置不可用'); }
+    }
     const rpc = new Rpc(this.ctx, cli, [...config.flatMap(v => ['-c', v]), 'app-server', '--listen', 'stdio://'],
-      cwd, { ...childEnv(account), CODEX_HOME: account.home }, false, owned => {
+      cwd, { ...env, CODEX_HOME: account.home }, false, owned => {
         if (worker) worker.opening = owned;
         this.all.set(owned, account.accountId);
         void owned.proc.exited.then(() => this.all.delete(owned),
