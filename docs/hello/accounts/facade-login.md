@@ -32,13 +32,13 @@ paths:
 - 七类账号适配器必填 `vmLogin(method)`，声明命令和参数、目录挂载与环境、回传端口、登录页位置；只写配置的 API 子账号返回 `null`。是否开放以 `supportsVm` 登记为准。门面只在虚拟机尝试登记 `execution`，仅 `browser: 'vm'` 设置 `openIn`。`loginSandbox.start(type,id,signal,args?)` 按本次登记复用专用 Link，`profile` 和 `fetch` 也在同一沙箱读取，登录请求同时受调用者和登记生命周期约束，缺少客体网络不回落本机；撤销登记即停止回传，不代表进程已经退出，原占用和 `stopping` 仍等进程收尾。
 - Claude、Agy、Kiro 的虚拟机登录使用登录专用沙箱，按引擎声明挂载客体事务或登记目录。登录页必须在登记后调用 `beginLogin`，身份绑定本次临时出口，不能跨重试复用。未登记拒绝启动。Claude 和 Kiro 不再先建待登录账号。Kiro VM 由 `guestLogin` 在客体暂存 home 运行设备授权，退出后提交或回滚；本机 `KiroAttempt` 不接管 VM 登录或恢复。见 [客体凭据](guest-credentials.md)。
 - 重登遇到原目录核验在途，先等该账号的结果，再检查取消、代次、目录和位置，未通过不申请虚拟机占用或启动登录句柄。
-- 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），写库失败按旧分组补偿；并发变化则拒绝覆盖并报警。暂存目录异步核验期间若取消或关闭，不提交账号；核验返回后还要重查同名账号和原账号，失败回滚绑定并清理暂存。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
+- 原始绑定读结果原样传给写方法的 `expected`，不要复制。绑定在账号写库前经预览、占用门禁和版本核对落盘，取得独占的那一刻再查一次占用，有会话刚进入就报冲突、不停掉它（只有用户确认过影响的拓扑应用才会停会话），明确失败按旧分组补偿；并发变化则拒绝覆盖并报警。客体提交未确认（`GuestCommitPending`）时保留绑定，恢复发布后沿用，确认未提交才清除未发布新账号的孤儿绑定。本机与 VM 登录均检查未结算身份，提示具体 VM 及开机自动核对。暂存目录异步核验期间若取消或关闭，不提交账号；核验返回后还要重查同名账号和原账号，失败回滚绑定并清理暂存。崩溃后仅有绑定而无账号行不能取得位置。在账号库迁移完成且账号清单可用后，复核缺失成员再解除，不能在登录提交中或清单降级时批量清理。
 
 ## 概要
 - VM 登录以 `guestEngines[kind]` 为准。已声明的引擎（含 Claude、API 和 Codex）使用[客体事务](guest-credentials.md)，不创建宿主暂存目录。按 txId 挂载的沙箱关闭后才提交；密钥走受限 put。取消时只限时等待关闭，迟到关闭后再回滚该事务。关停卡在读写绑定时撤销暂存；若已发出提交则释放租约，按客体回执确定结果，不抢发失败。
 - `facade.test.ts` 在 host 覆盖目录和暂存标记，在 VM 通过 `guestTestDriver.ts` 替换传输与进程，保留真实 GuestStore、登录协议及数据库。旧账号首次选机和已绑定账号重登分别断言新 ID 与原 ID。下文暂存目录规则仅适用于目录流程。
 
-- `manageRoutes.modelMap` 对管理请求严格校验：若规范化会丢失兜底、别名或自定义项（非法 ID、重复或超过 30 项），整次返回 400，账号和共享映射均不部分写入；历史数据读取仍由 `normalizeModelMap` 容错。
+- `manageRoutes.modelMap` 对管理请求严格校验：若规范化会丢失兜底、别名或自定义项（非法 ID、重复或超过 30 项），整次返回 400，不部分写入单账号映射。展示组和按 tag 读写共享映射的管理入口已移除；历史数据读取仍由 `normalizeModelMap` 容错。
 
 - 旧账号未选位置或缺实例 ID 时保持不可运行；明确选择本机并核验本机目录后才可沿用，否则走独立重登。取消、登录失败或写入失败不提前启用旧号，也不复制旧凭据。
 - 新增账号先明确选本机直连，或展开具体虚拟机选直连、该机线路。`RouteMenu` 只加载选中机器的线路；`manageRoutes` 拒绝缺失 `vmId`、未指定出口的虚拟机请求。旧账号未选位置时不能执行，也不根据隔离目录猜测位置。
@@ -69,7 +69,7 @@ paths:
 - **适配器**：`server/src/accounts/adapters/` 为七类账号（含 `api` 子适配器）提供薄封装，统一要求必填依赖（`inspectDir`、`beginLogin`、`remove`、`setActive`、`setLabel`、`test`、`models`、动作回调），并实现 `defaultAccountDir()`（`claude` / `codex` 返回真实默认目录，其余类型明确报错），不保留「尚未装配」默认值。
 - **管理 HTTP**：`server/src/accounts/manageRoutes.ts` 的 `createManageRoutes({ facade, beginAccountMutation })` 每个门面只创建一次，传入请求、响应、URL 和认证类型。仅允许无代理令牌的界面会话；登录发起者以请求头的 SHA-256 摘要识别，其他窗口只能看摘要、取消。`loginPush` 生成的 `accounts.login` 不发给代理。`GET /api/manage/logins/:flowId/open` 与通用浏览器打开登录页都要复核发起者。写入共用 `accountMutation.ts` 增量回执，登录和换位置不因请求断开而取消。关停先等待门面释放活动流程，再关管理器和库；六族启动清理跳过门面活跃暂存目录。流程丢弃和启动清理都通过 `isDirProtected` 核对外部占用（Claude、API、Kiro 还查历史绑定），读取抛错记日志并保留目录；登录流程本身不计作外部占用。
 - `accountUsage.ts` 取快照、运行池和操作租约最大值；可见行缺计数或读取失败时拒绝变更。更新并发上限先提交，再改委派名额并通知。
-- **共用校验与来源**：`server/src/accounts/manageMutations.ts` 负责展示组、显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
+- **共用校验与来源**：`server/src/accounts/manageMutations.ts` 负责显示、并发上限校验。门面必传 `updateLimit`（更新委派名额）和 `management`（由 `adapters/managers.ts` 的 `createManagementSources` 连接去重、导入状态、模型映射和预览）。
 - **账号归属**：`accounts/record-kind.ts` 的 `kindOfRecord` 供适配器、门面和墓碑共用。CodeBuddy 来源账号仍属 `codebuddy`，生成的 Claude 主账号按 `api` 管理，可改映射、标签和备注，但不能编辑接口或重登，需到来源账号登录。委派默认按组和编号共同匹配。
 - **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID；不足 8 位的占位密钥只比对整串，免得误删正常模型。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询；取消会终止整棵进程树并等它退出才归还账号占用，此时新来的请求等旧诊断收尾后重新发起。Claude 模型表是共用缓存，断开只结束等待。账号类型不支持的操作抛 `accounts/refusal.ts` 的 `AccountRefusal`，管理路由原样返回原因，其他错误只给通用说明。其他界面取消登录只收到状态。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
@@ -80,7 +80,7 @@ paths:
   - `verifyAccountForTransition` 仅用于历史未配置账号的首次选址，复核位置、代次、身份、占用和类型。已配置账号不再寻找恢复或替换候选。
   - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
   - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对历史首次选址和 `finalizeCommit` 按涉及账号原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkOccupancy` 及重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
-  - 新增须明确本机或 `vmId` 加直连或节点。已配置账号 `setRoute` 拒绝并报 `ACCOUNT_ROUTE_FIXED`（HTTP 409）。HTTP 重登省略线路时沿用原路由，传入不同位置或线路同样拒绝。节点离线不能换；节点已删除、原绑定解析为 `unset` 时只能重登在同一 VM 另选节点或直连。`resolveAccountDir` 对默认账号取 `defaultAccountDir()`、非默认账号缺 `dir` 直接报错，绝不回落到 `rootDir`；
+  - 新增须明确本机或 `vmId` 加直连或节点。已配置账号 `setRoute` 拒绝并报 `ACCOUNT_ROUTE_FIXED`（HTTP 409）。HTTP 重登省略线路时沿用原路由，传入不同位置或线路同样拒绝。节点离线不能换；节点已删除或订阅已过期时，管理视图保留 `vmId` 并标 `unset`，只能重登在同一 VM 另选节点或直连。`resolveAccountDir` 对默认账号取 `defaultAccountDir()`、非默认账号缺 `dir` 直接报错，绝不回落到 `rootDir`；
   - **关闭保护**：`dispose()` 幂等（重复调用返回同一 Promise），一旦开始即拒绝新的 `setRoute`、登录启动与交互操作；等待 `commitPromise` 受 `cleanupTimeoutMs` 上限保护；等提交超时那一刻立即把流程置为唯一 `failed` 终态、发一次终态事件、退出进行中列表、释放 VM 占用并保留带标记暂存目录；超限后醒来的提交/恢复绝不写账号库、不再发事件，已经写出去的绑定只允许撤回成原值（这是唯一允许发生在关闭之后的写入）；
   - `listLogins()` 仅返回脱敏摘要 `LoginFlowSummary[]`（不含 `url`、`userCode`、`prompt`、`emailHint`），完整视图仅由 `getLogin(flowId)` 返回。
 - **登录流程与暂存**：
