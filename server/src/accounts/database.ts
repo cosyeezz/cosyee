@@ -36,7 +36,13 @@ export interface AccountKey { family: AccountFamily; id: string }
 export type NodeBindingStatus = 'none' | 'node' | 'unreadable';
 export interface DisplayGroup extends AccountKey { name: string; position: number }
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
+export interface GuestLoginMetadata { label: string; identityHash?: string; api?: AccountApi }
+export interface GuestIntent {
+  vmId: string; accountId: string; txId: string; operation: 'login' | 'purge';
+  metadata?: GuestLoginMetadata;
+}
 export interface AccountRecord extends AccountKey {
+  guest?: { engine: 'claude'; accountId: string; vmId: string; generation: number };
   /** 仅不允许使用目录时附带：未核实、无效或与所选位置不符。 */
   directoryPlace?: DirectoryPlace | 'pending';
   dir: string | null;
@@ -86,6 +92,7 @@ export interface AccountPatch {
   vmId?: string;
 }
 export type AccountChange =
+  | { op: 'publishGuest'; txId: string; generation: number }
   | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace; vmId?: string; directoryPlace?: DirectoryPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
@@ -147,7 +154,12 @@ const lookupIndexSql = Object.entries(LOOKUP_INDEXES).map(([name, columns]) => (
 }));
 
 // models 只存 normalizeModelMap 重建的有界映射；不接受任意配置、响应或 state JSON。
+const guestJournal = `CREATE TABLE guest_intents (
+  vm_id TEXT NOT NULL, account_id TEXT NOT NULL UNIQUE, tx_id TEXT PRIMARY KEY,
+  operation TEXT NOT NULL CHECK(operation IN ('login','purge')), metadata TEXT CHECK(json_valid(metadata))
+) STRICT;`;
 const SCHEMA = `
+  ${guestJournal}
   CREATE TABLE metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1), migration TEXT NOT NULL, backup_digest TEXT NOT NULL,
     revision INTEGER NOT NULL CHECK(revision>=1), panel INTEGER NOT NULL DEFAULT 0) STRICT;
   CREATE TABLE reserved_ids (family TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(family,id)) STRICT;
@@ -162,8 +174,12 @@ const SCHEMA = `
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
     effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
+    guest_generation INTEGER,
     FOREIGN KEY(family,display_group) REFERENCES display_groups(family,id),
-    PRIMARY KEY(family,id), CHECK(id='default' OR dir IS NOT NULL)
+    PRIMARY KEY(family,id), CHECK(
+      (guest_generation IS NULL AND (id='default' OR dir IS NOT NULL)) OR
+      (guest_generation IS NOT NULL AND guest_generation>0 AND family='claude' AND id!='default'
+       AND place IS 'vm' AND vm_id IS NOT NULL AND dir IS NULL AND dir_key IS NULL AND directory_place IS NULL))
   ) STRICT;
   CREATE UNIQUE INDEX account_dirs ON accounts(dir_key);
   CREATE INDEX account_identity ON accounts(family,identity_hash) WHERE removed IS NULL;
@@ -226,7 +242,7 @@ function placementVmId(place: AccountPlace | undefined, vmId: unknown): string |
   return null;
 }
 function directoryBlock(r: Row): AccountRecord['directoryPlace'] {
-  if (r.id === 'default') return;
+  if (r.id === 'default' || r.guest_generation != null) return;
   if (r.directory_place == null || r.directory_place === 'inferred') return 'pending';
   const actual = r.directory_place === 'inferred:host' ? 'host' : r.directory_place === 'inferred:vm' ? 'vm' : r.directory_place;
   if (actual !== 'host' && actual !== 'vm') return 'invalid';
@@ -248,6 +264,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
   if (r.place === 'vm' && r.vm_id != null) a.vmId = accountVmId(r.vm_id);
+  if (r.guest_generation != null) a.guest = { engine: 'claude', accountId: a.id, vmId: a.vmId!, generation: Number(r.guest_generation) };
   const block = directoryBlock(r);
   if (block) a.directoryPlace = block;
   if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
@@ -279,7 +296,7 @@ export function accountFields(snapshot: AccountSnapshot): AccountFields {
     if (a.hiddenIdentity && canHideLocal(a.family)) {
       (fields.hiddenLocalAccounts ??= {})[a.family] = a.hiddenIdentity;
     }
-    if (a.id !== 'default') (fields[listField[a.family]].list as StoredAccount[]).push(stored(a.family, a));
+    if (a.id !== 'default' && !a.guest) (fields[listField[a.family]].list as StoredAccount[]).push(stored(a.family, a));
   }
   for (const ids of Object.values(fields.disabledAccounts)) ids.sort();
   return fields;
@@ -440,6 +457,23 @@ export class AccountDatabase {
             this.db.exec('ALTER TABLE accounts ADD COLUMN moved_to TEXT');
           }
         });
+      }
+      if (!this.one("SELECT 1 FROM pragma_table_info('accounts') WHERE name='guest_generation'")) {
+        check(expectedMigrationId === this.migrationId);
+        // SQLite cannot relax the old directory check in place. Keep child tables intact.
+        db.exec('PRAGMA foreign_keys=OFF');
+        try {
+          this.transaction(true, () => {
+            const columns = this.all('PRAGMA table_info(accounts)').map(r => `"${String(r.name).replaceAll('"', '""')}"`).join(',');
+            const table = SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE accounts'), SCHEMA.indexOf('CREATE UNIQUE INDEX account_dirs'));
+            this.db.exec(table.replace('CREATE TABLE accounts', 'CREATE TABLE next_accounts'));
+            this.db.exec(`INSERT INTO next_accounts(${columns}) SELECT ${columns} FROM accounts;
+              DROP TABLE accounts; ALTER TABLE next_accounts RENAME TO accounts;`);
+            this.db.exec(SCHEMA.slice(SCHEMA.indexOf('CREATE UNIQUE INDEX account_dirs'), SCHEMA.indexOf('CREATE TABLE active')));
+            this.db.exec(guestJournal);
+            check(!this.one('PRAGMA foreign_key_check'));
+          });
+        } finally { db.exec('PRAGMA foreign_keys=ON'); }
       }
       for (const raw of this.all(SELECT_ACCOUNT + " WHERE a.removed IS NULL AND (a.directory_place IS NULL OR a.directory_place IN ('invalid','inferred')) AND a.dir IS NOT NULL")) {
         this.verifyDirectory(rowAccount(raw));
@@ -680,7 +714,7 @@ export class AccountDatabase {
 
   placeOf(key: AccountKey): AccountPlace | null | undefined {
     const { family, id } = validKey(key);
-    const row = this.one('SELECT id,place,vm_id,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    const row = this.one('SELECT id,place,vm_id,directory_place,guest_generation FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
     if (!row) return undefined;
     if (this.states.has(keyOf(key)) || directoryBlock(row)) return null;
     return row.place === 'host' || (row.place === 'vm' && row.vm_id) ? row.place : null;
@@ -941,6 +975,26 @@ export class AccountDatabase {
     this.run('UPDATE accounts SET generation=generation+1 WHERE family=? AND id=?', key.family, key.id);
     this.run('DELETE FROM observations WHERE family=? AND id=?', key.family, key.id);
   }
+  pendingGuestVms() { return this.all('SELECT DISTINCT vm_id FROM guest_intents').map(r => String(r.vm_id)); }
+  reserveGuest({ vmId, accountId: id, txId, operation }: GuestIntent) {
+    check(accountId(id) !== 'default');
+    this.run('INSERT INTO guest_intents(vm_id,account_id,tx_id,operation) VALUES(?,?,?,?)', accountVmId(vmId), id, txId, operation);
+  }
+  prepareGuest(txId: string, data: GuestLoginMetadata) {
+    const metadata: GuestLoginMetadata = { label: text(data.label, 40) };
+    if (data.api) {
+      check(data.api.kind === 'api');
+      metadata.api = apiProjection(data.api);
+    } else metadata.identityHash = hash(data.identityHash);
+    check(this.run("UPDATE guest_intents SET metadata=? WHERE tx_id=? AND operation='login' AND metadata IS NULL", JSON.stringify(metadata), txId));
+  }
+  guestIntents(vmId: string): GuestIntent[] {
+    return this.all('SELECT * FROM guest_intents WHERE vm_id=?', vmId).map(r => ({
+      vmId, accountId: String(r.account_id), txId: String(r.tx_id), operation: r.operation as GuestIntent['operation'],
+      ...(r.metadata ? { metadata: JSON.parse(String(r.metadata)) } : {}),
+    }));
+  }
+  forgetGuest(txId: string) { this.run('DELETE FROM guest_intents WHERE tx_id=?', txId); }
   private apply(change: AccountChange, affected: Affected) {
     switch (change.op) {
       case 'invalidateProjection': {
@@ -959,6 +1013,31 @@ export class AccountDatabase {
         if (affected.projectionKeys?.has(id)) return;
         const row = this.one('SELECT generation FROM accounts WHERE family=? AND id=? AND removed IS NULL', key.family, key.id);
         if (row?.generation === change.generation) (affected.projectionKeys ??= new Map()).set(id, key);
+        return;
+      }
+      case 'publishGuest': {
+        const intent = this.one("SELECT * FROM guest_intents WHERE tx_id=? AND operation='login'", change.txId);
+        check(intent?.metadata && Number.isSafeInteger(change.generation) && change.generation > 0);
+        const data: GuestLoginMetadata = JSON.parse(String(intent.metadata));
+        const id = accountId(intent.account_id), vm = accountVmId(intent.vm_id);
+        const key = { family: 'claude', id } as const;
+        const old = this.one("SELECT * FROM accounts WHERE family='claude' AND id=?", id);
+        if (old) {
+          check(old.removed == null && old.place === 'vm' && old.vm_id === vm && old.kind === (data.api ? 'api' : null));
+          check(Number(old.guest_generation ?? 0) + 1 === change.generation);
+          this.invalidate(key);
+          this.run(`UPDATE accounts SET dir=NULL,dir_key=NULL,directory_place=NULL,guest_generation=?,identity_hash=?,label=?
+            WHERE family='claude' AND id=?`, change.generation, data.identityHash ?? null, data.label, id);
+        } else {
+          check(change.generation === 1 && !this.hasReservedId(key));
+          this.run(`INSERT INTO accounts(family,id,place,vm_id,guest_generation,identity_hash,label,created,position)
+            SELECT 'claude',?,'vm',?,1,?,?,?,coalesce(max(position),0)+1 FROM accounts WHERE family='claude'`,
+            id, vm, data.identityHash ?? null, data.label, Date.now());
+        }
+        if (data.api) this.setApi(id, data.api);
+        this.forgetGuest(change.txId);
+        affected.touch(key);
+        affected.touchPlace(key);
         return;
       }
       case 'add': {
@@ -1264,6 +1343,7 @@ export class AccountDatabase {
         this.clearDefaults(key, affected, true);
         if (row.display_group) affected.group(key.family, String(row.display_group));
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
+        if (row.guest_generation != null) this.reserveGuest({ vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
         this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
         this.run('DELETE FROM panel WHERE key=?', keyOf(key));
         if (row.place) affected.touchPlace(key);
