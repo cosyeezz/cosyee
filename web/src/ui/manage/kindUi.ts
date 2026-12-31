@@ -6,7 +6,6 @@ interface KindUi {
   renameDefault: boolean;
   board?: 'none' | 'hostBalance' | 'chatgpt' | 'directBalance';
   blockExpiredTest?: boolean;
-  showRenew?: boolean;
   resetProbe?: 'any' | 'hostOnly' | 'chatgpt';
   hostOnlyModelMap?: boolean;
   showHostCredential?: boolean;
@@ -22,7 +21,7 @@ interface KindUi {
 export const KIND_UI: Record<AccountKind, KindUi> = {
   claude: {
     renameDefault: false, install: CLI_OF.claude,
-    blockExpiredTest: true, showRenew: true, resetProbe: 'any',
+    blockExpiredTest: true, resetProbe: 'any',
   },
   api: { board: 'none', renameDefault: false, install: CLI_OF.api },
   kiro: {

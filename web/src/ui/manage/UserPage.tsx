@@ -45,7 +45,7 @@ function Sync({ signedOut }: { signedOut: boolean }) {
     </div>}
     <div className="cz-user-row">
       {!signedOut && <Button size="sm" disabled={vault?.state !== 'enabled' || vault.syncing} loading={busy} onClick={sync}>立即同步</Button>}
-      <Button size="sm" variant="ghost" onClick={openVaultDialog}>前往隐私库</Button>
+      <Button size="sm" onClick={openVaultDialog}>前往隐私库</Button>
     </div>
     {error && <p role="alert">{error}</p>}
   </section>;

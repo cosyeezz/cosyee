@@ -511,6 +511,7 @@ export function ManageDialog({
                 runTask={runTask}
                 notice={pageNotice}
                 onAdd={(next) => { setKind(next); setTab('accounts'); startAdd(); }}
+                onEdit={startRelogin}
               />
             )}
             {tab === 'usage' && <UsagePage target={usageTarget} />}

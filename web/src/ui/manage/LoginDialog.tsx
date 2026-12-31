@@ -449,22 +449,22 @@ function DraftLoginDialog({
         onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
       />}
       {editingApi && spec.name === 'baseUrl' && (
-        <>
-          {values.baseUrl !== '' && <Button type="button" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
-          {values.baseUrl !== undefined && <Button type="button" disabled={busy} onClick={() => setValues(prev => {
+        <div className="cz-mg-field-actions">
+          {values.baseUrl !== '' && <Button type="button" size="sm" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
+          {values.baseUrl !== undefined && <Button type="button" size="sm" disabled={busy} onClick={() => setValues(prev => {
             const next = { ...prev };
             delete next.baseUrl;
             return next;
           })}>沿用原地址</Button>}
           {needsNewKey && <DialogError>更改接口地址后，请重新填写密钥</DialogError>}
-        </>
+        </div>
       )}
       {spec.hint && <small>{spec.hint}</small>}
     </div>
   );
 
   const title = draft.accountTitle
-    ? `重新登录 ${draft.accountTitle}`
+    ? `${editingApi ? '修改' : '重新登录'} ${draft.accountTitle}`
     : `添加 ${kindTitle(draft.kind)} 账号`;
 
   return (
@@ -541,9 +541,17 @@ function DraftLoginDialog({
             setImportError('');
             setImportAttempt(n => n + 1);
           }}>重新检查本机导入</Button>}
+          {importError && <p className="cz-mg-note" role="status">{importError}</p>}
+          {visibleFields.filter((f) => !f.advanced).map(renderField)}
+          {visibleFields.some((f) => f.advanced) && (
+            <details key={currentMethod.id}>
+              <summary>更多选项</summary>
+              {visibleFields.filter((f) => f.advanced).map(renderField)}
+            </details>
+          )}
           {canPreview && draft.route.place === 'vm' && <p className="cz-mg-note">虚拟机账号不支持预览模型</p>}
           {client && canPreview && draft.route.place === 'host' && (
-            <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
+            <Button type="button" size="sm" className="cz-mg-form__aside" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
               setFetching(true);
               try {
                 const { accountId, apiKey, baseUrl, extra } = buildStartInput(draft, currentMethod, visibleFields, values);
@@ -560,15 +568,7 @@ function DraftLoginDialog({
               finally { setFetching(false); }
             }}>预览模型</Button>
           )}
-          {importError && <p className="cz-mg-note" role="status">{importError}</p>}
           {preview?.values === values && <p className="cz-mg-note" role="status">{preview.text}</p>}
-          {visibleFields.filter((f) => !f.advanced).map(renderField)}
-          {visibleFields.some((f) => f.advanced) && (
-            <details key={currentMethod.id}>
-              <summary>更多选项</summary>
-              {visibleFields.filter((f) => f.advanced).map(renderField)}
-            </details>
-          )}
           {error && <DialogError>{error}</DialogError>}
         </form>
       )}

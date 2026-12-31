@@ -8,7 +8,8 @@
   --ui-btn-sm-height: var(--ctl-md);
   --ui-btn-sm-fs: var(--fs-xs);
 }
-.cz-mc .ui-btn--sm { font-weight: 500; }
+.cz-mg-form, .cz-mg-catalog { --ui-btn-sm-height: var(--ctl-md); --ui-btn-sm-fs: var(--fs-xs); }
+:is(.cz-mc, .cz-mg-form, .cz-mg-catalog) .ui-btn--sm { font-weight: 500; }
 .cz-mc-nav { flex: none; width: 176px; display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3) var(--sp-2); background: color-mix(in srgb, var(--text) 3%, transparent); }
 .cz-mc-nav__title { margin: 0; padding: var(--sp-1) 10px; font-size: var(--fs-lg); font-weight: 600; }
 .cz-mc-nav__list { display: flex; flex-direction: column; gap: 2px; }
@@ -53,8 +54,10 @@
   .cz-acct-mgr.cz-am.cz-mc { flex-direction: column; width: calc(100vw - 16px); height: calc(100dvh - 16px); }
   .cz-mc-nav { width: auto; padding: var(--sp-2) 52px 0 var(--sp-2); background: transparent; }
   .cz-mc-nav__title, .cz-mc-nav__foot { display: none; }
-  .cz-mc-nav__list { flex-direction: row; overflow-x: auto; scrollbar-width: none; }
-  .cz-mc-nav__list > .cz-mc-item { width: auto; min-height: 44px; }
+  .cz-mc-nav__list { flex-direction: row; justify-content: space-between; overflow-x: auto; scrollbar-width: none; }
+  /* 六个页签一屏放下：未选中的只留图标。 */
+  .cz-mc-nav__list > .cz-mc-item { width: auto; min-width: 36px; min-height: 44px; padding-inline: 8px; gap: 6px; justify-content: center; }
+  .cz-mc-nav__list > .cz-mc-item:not([aria-selected="true"]) > span { display: none; }
   .cz-mc-item { min-height: 44px; }
   .cz-mc-head { padding-right: var(--sp-3); }
 }

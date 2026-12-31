@@ -39,7 +39,7 @@ export function AccountCatalog({ client, backend, account }: {
   return (
     <div className="cz-mg-catalog">
       <div className="cz-mg-tools">
-        <span role="status">{busy === 'read' ? '正在读取…' : list ? `${models.length} 个模型 · ${new Date(list.at).toLocaleString()} 更新` : '暂无模型目录'}</span>
+        <span role="status">{busy === 'read' ? '正在读取…' : list ? `${models.length} 个模型 · ${new Date(list.at).toLocaleString('zh-CN', { hour12: false })} 更新` : '暂无模型目录'}</span>
         <Button size="sm" disabled={!!busy || !!draft} onClick={() => apply({ op: 'refresh' })}>{busy === 'refresh' ? '刷新中…' : '刷新模型'}</Button>
       </div>
       {error && <DialogError>{error}</DialogError>}

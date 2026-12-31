@@ -26,6 +26,8 @@ export function ManageNav({ value, onChange, footer }: { value: ManageTab; onCha
             type="button"
             role="tab"
             className="cz-mc-item"
+            aria-label={tab.label}
+            title={tab.label}
             aria-selected={tab.value === value}
             aria-controls="cz-mc-panel"
             tabIndex={tab.value === value ? 0 : -1}

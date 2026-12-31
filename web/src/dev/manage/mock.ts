@@ -596,7 +596,7 @@ function makeInitialAccounts(
     },
     'acc-claude-err': { title: 'demo-node-down@example.test', plan: 'Pro', summary: { kind: 'fail' } },
     'acc-claude-relogin': { title: 'demo-expired@example.test', plan: 'Pro', summary: { kind: 'fail' } },
-    'acc-api-1': { title: 'api.example.test', plan: 'API', summary: { kind: 'none' } },
+    'acc-api-1': { title: '网关备用', plan: 'API', summary: { kind: 'none' } },
     'acc-kiro-1': {
       title: 'demo-kiro@example.test',
       plan: 'Free',
@@ -1065,7 +1065,7 @@ export function createMockManageClient(
       catalogs.set(key, data);
       return data;
     },
-    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
+    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: ['demo/fast', 'demo/pro', 'local/pro'] }; },
     async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
     async saveGroupModelMap() {},
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },

@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ManagedAccountView, VmInstanceView } from '@cosyee/shared';
+import { ACCOUNT_KINDS, type AccountKind, type ManagedAccountView, type VmInstanceView } from '@cosyee/shared';
 import { VmPolicyForm, formatBytes, vmStateLabel, vmUnavailable, vmUnavailableReason } from '../evolve/topology/dialogs';
+import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger, IconButton, SegmentedControl, StatusDot, Switch, TextField } from '../kit';
 import { useDismiss } from '../sidebar/useDismiss';
@@ -14,6 +15,7 @@ import './vm.css';
 
 const NetworkTopology = lazy(() => import('../evolve/topology/NetworkTopology').then(m => ({ default: m.NetworkTopology })));
 type Editor = { action: 'create' } | { action: 'stop' | 'delete'; instance: VmInstanceView };
+const isKind = (type: string): type is AccountKind => (ACCOUNT_KINDS as readonly string[]).includes(type);
 const moving = ({ status }: VmInstanceView) => status.state === 'starting' || status.state === 'installing';
 function stateText({ status, manuallyStopped }: VmInstanceView) {
   return status.state === 'stopped' && status.version ? manuallyStopped ? '手动停止' : '休眠' : vmStateLabel(status);
@@ -171,7 +173,7 @@ function Directories({ initial, disabled, save }: { initial: VmInstanceView['dir
     setRows(rows.map((row, i) => i === index ? { ...row, ...change } : row));
   }
   return <>
-    <h4>额外目录<Button size="sm" variant="ghost" onClick={() => setRows([...rows, { host: '', guest: '', readOnly: true }])}><Icon name="plus" size={14} />添加目录</Button></h4>
+    <h4>额外目录<Button size="sm" onClick={() => setRows([...rows, { host: '', guest: '', readOnly: true }])}><Icon name="plus" size={14} />添加目录</Button></h4>
     {rows.map((row, i) => <div key={i} className="vm-mapping">
       <TextField aria-label={`宿主路径 ${i + 1}`} placeholder="宿主路径" value={row.host} onChange={e => patch(i, { host: e.target.value })} />
       <TextField aria-label={`客体路径 ${i + 1}`} placeholder="客体路径" value={row.guest} onChange={e => patch(i, { guest: e.target.value })} />
@@ -189,17 +191,19 @@ function VmEditor({ editor, close, apply }: { editor: Editor; close(): void; app
   const deleting = editor.action === 'delete';
   const label = deleting ? '删除' : '停止';
   return <Dialog title={vm ? `${label}${vm.name}？` : '新建虚拟机'} dismiss="form" alert={!!vm} onClose={close} footer={({ close: cancel, leave }) => <>
-    <Button size="sm" data-autofocus={!!vm || undefined} onClick={cancel}>取消</Button>
-    <Button size="sm" variant={vm ? 'danger' : 'primary'} disabled={!vm && !name.trim()} onClick={() => leave(() => {
+    <Button data-autofocus={!!vm || undefined} onClick={cancel}>取消</Button>
+    <Button variant={vm ? 'danger' : 'primary'} disabled={!vm && !name.trim()} onClick={() => leave(() => {
       close();
       apply(vm?.id ?? '', editor.action, vm ? { force: true, expected: { accounts: vm.accounts, uses: vm.uses } } : { name: name.trim() });
     })}>{vm ? `确认${label}` : '新建'}</Button>
   </>}>
-    <div className="cz-mg-vm">
+    <div className="vm-editor">
       {vm ? <>
-        <p>将中断的任务：{vm.uses.map(use => `${use.kind} · ${use.id}`).join('、') || '无'}</p>
-        {deleting ? <><p>一起删除的账号：{vm.accounts.map(a => `${a.type} · ${a.name ? `${a.name}（${a.accountId}）` : a.accountId}`).join('、') || '无'}</p>
-          <strong>虚拟机、账号及隔离凭据删除后无法恢复。</strong></> : <p>停止后，任务不会自动唤醒它。</p>}
+        {vm.uses.length > 0 && <p>会中断 {vm.uses.length} 个正在进行的任务。</p>}
+        {deleting ? <>
+          {vm.accounts.length > 0 && <><p>以下 {vm.accounts.length} 个账号会一起删除：</p>
+            <ul className="vm-doomed">{vm.accounts.map(a => <li key={`${a.type}:${a.accountId}`}>{isKind(a.type) && <BrandIcon kind={a.type} size={16} />}{a.name || a.accountId}</li>)}</ul></>}
+          <strong>虚拟机里的登录信息和文件无法恢复。</strong></> : <p>停止后，任务不会自动唤醒它。</p>}
       </> : <TextField data-autofocus aria-label="虚拟机名称" placeholder="虚拟机名称" value={name} onChange={e => setName(e.target.value)} />}
     </div>
   </Dialog>;

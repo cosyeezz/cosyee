@@ -386,7 +386,6 @@ export function AccountsPage({
         label: account.disabled ? '启用账号' : '停用账号',
         onSelect: () => onToggleDisabled(account),
       },
-      ...(ui.showRenew && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', icon: 'refresh' as const, label: '续期', onSelect: () => onRelogin(account) }] : []),
       ...(canTag ? [editor('类型', tag)] : []),
       ...(actions.some(a => a.name === 'reset-probe-enabled') ? [{ key: 'auto', icon: 'refresh' as const,
         label: probe?.enabled ? '关闭自动重置探测' : '开启自动重置探测',

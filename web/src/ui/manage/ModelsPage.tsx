@@ -24,7 +24,7 @@ export interface ModelsPageProps {
 }
 
 const keyOf = (a: ManagedAccountView) => `${a.kind}:${a.id}`;
-const nameOf = (a: ManagedAccountView) => a.label || a.id;
+const nameIn = (client: ManageClient, a: ManagedAccountView) => client.getAccountDisplayMeta?.(a.kind, a.id)?.title || a.label || a.id;
 const providers: AccountKind[] = ['api', 'codex', 'kiro', 'pi', 'dsh'];
 
 export function ModelsPage(props: ModelsPageProps) {
@@ -36,7 +36,7 @@ export function ModelsPage(props: ModelsPageProps) {
   return <section className="models-page" aria-label="模型配置">
     <ListDetail label="API 提供方" showDetail={detail && !!account} list={<>
       <PageHead title="API 提供方" />
-      {accounts.map(a => <ListItem key={keyOf(a)} label={nameOf(a)} icon={<BrandIcon kind={a.kind} size={16} />}
+      {accounts.map(a => <ListItem key={keyOf(a)} label={nameIn(props.client, a)} icon={<BrandIcon kind={a.kind} size={16} />}
         selected={a === account} meta={a.disabled ? '已停用' : undefined} onClick={() => { select(keyOf(a)); show(true); }} />)}
       {!account && <>{notice}<p>还没有 API 账号</p></>}
       <DropdownMenu><DropdownMenuTrigger asChild><Button size="sm"><Icon name="plus" size={14} />添加提供方</Button></DropdownMenuTrigger>
@@ -44,7 +44,7 @@ export function ModelsPage(props: ModelsPageProps) {
           <BrandIcon kind={kind} />{kindTitle(kind)}</DropdownMenuItem>)}</DropdownMenuContent>
       </DropdownMenu>
     </>} detail={account && <>
-      <PageHead title={nameOf(account)} meta={kindTitle(account.kind)} onBack={() => show(false)}>
+      <PageHead title={nameIn(props.client, account)} meta={kindTitle(account.kind)} onBack={() => show(false)}>
         <Switch aria-label="启用提供方" checked={!account.disabled} disabled={props.busyKeys.has(keyOf(account))}
           onCheckedChange={enabled => void props.runTask(keyOf(account), () => props.client.setDisabled(account.kind, account.id, !enabled))} />
       </PageHead>
@@ -84,7 +84,7 @@ function Provider({ client, account, onEdit, runTask, busyKeys }: ModelsPageProp
   return <div className="cz-mc-body models-body">
     <div className="models-row"><span>API 地址</span><b>{origin || (source?.api ? 'https://api.anthropic.com' : '由提供方管理')}</b></div>
     <div className="models-row"><span>API 密钥</span><b>{account.loggedIn ? '已保存' : '未登录'}</b>
-      {onEdit && capabilities.supportsRelogin && !account.reloginProblem && <Button size="sm" onClick={() => onEdit(account)}>替换密钥</Button>}
+      {onEdit && capabilities.supportsRelogin && !account.reloginProblem && <Button size="sm" aria-label="修改地址和密钥" onClick={() => onEdit(account)}>修改</Button>}
     </div>
     <h4><span>模型{models && <small>{models.length}</small>}</span>
       {capabilities.supportsTest && canTest && <Button size="sm" disabled={busy || account.disabled} onClick={() => void runTask(keyOf(account), async () => {
@@ -99,10 +99,10 @@ function Provider({ client, account, onEdit, runTask, busyKeys }: ModelsPageProp
     {canMap && <><h4><span>别名映射</span><Button size="sm" onClick={() => open('aliases')}>修改映射</Button></h4>
       {MODEL_ALIASES.map(alias => <div key={alias} className="models-row"><span>{alias}</span><b>{map.alias?.[alias]?.id || '—'}</b></div>)}
     </>}
-    {dialog === 'catalog' && <Dialog title={`${nameOf(account)} · 模型与别名`} dismiss="outside" onClose={() => { close(); reload(v => v + 1); }}>
+    {dialog === 'catalog' && <Dialog title={`${nameIn(client, account)} · 模型与别名`} dismiss="outside" onClose={() => { close(); reload(v => v + 1); }}>
       <AccountCatalog client={client} backend={family} account={id} />
     </Dialog>}
-    {dialog === 'custom' && <PiModelsDialog id={id} title={nameOf(account)} onClose={close} load={async body => {
+    {dialog === 'custom' && <PiModelsDialog id={id} title={nameIn(client, account)} onClose={close} load={async body => {
       if (body.action !== 'save') return await client.runAction(kind, id, 'models-view', { preview: body.action === 'preview' }) as { range: 'auto' | 'specified'; models: string[] };
       await client.runAction(kind, id, 'manage-models', body.range === 'specified' ? { mode: 'list', models: body.models ?? [] } : { mode: 'auto' });
       reload(v => v + 1);

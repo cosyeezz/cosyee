@@ -51,3 +51,8 @@
   .vm-detail .ui-seg { margin-right: 0; }
   .vm-overview .cz-am-install strong { min-width: 0; }
 }
+.vm-editor { display: grid; gap: var(--sp-2); color: var(--text-2); font-size: var(--fs-sm); line-height: var(--lh); overflow-wrap: anywhere; }
+.vm-editor p { margin: 0; }
+.vm-editor strong { color: var(--text); font-weight: 600; }
+.vm-doomed { display: grid; gap: var(--sp-1); max-height: 200px; margin: 0; padding: 0; overflow-y: auto; list-style: none; color: var(--text); }
+.vm-doomed li { display: flex; align-items: center; gap: var(--sp-2); }

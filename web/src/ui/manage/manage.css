@@ -109,6 +109,7 @@
 /* 代理节点 / 虚拟机：整页一栏 */
 .cz-mg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
 .cz-mg-tools > * { min-width: 0; max-width: 100%; }
+.cz-mg-tools > [role="status"] + .ui-btn { margin-left: auto; }
 .cz-mg-catalog { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); overflow-wrap: anywhere; }
 .cz-mg-catalog-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .cz-mg-catalog-row > div { flex: 1 1 60%; min-width: 0; color: var(--text-2); }
@@ -145,6 +146,9 @@
 .cz-mg-login__route { margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-mg-login__view { height: min(260px, 38dvh); overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--bg); }
 .cz-mg-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mg-form__aside { align-self: flex-start; }
+.cz-mg-field-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
+.cz-mg-field-actions:empty { display: none; }
 .cz-mg-steps { display: flex; flex-direction: column; gap: var(--sp-3); }
 .cz-mg-step { display: flex; flex-direction: column; gap: var(--sp-2); }
 .cz-mg-step__head { font-size: var(--fs-xs); font-weight: 500; color: var(--text-2); }
