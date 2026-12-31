@@ -46,7 +46,7 @@ export function RouteMenu({ kind, capabilities, vmId, switchKind, onPick, close 
     onPick(location === 'host' ? { place: 'host' } : line === 'direct' ? { place: 'vm', vmId: id, via: 'direct' }
       : { place: 'vm', vmId: id, via: 'node', nodeId: line.slice(5) });
   };
-  return <Dialog title={vmId ? '原线路已删除' : '新增账号'} dismiss="form" onClose={close} className="cz-mg-login"
+  return <Dialog title={vmId ? '原线路已删除或已过期' : '新增账号'} dismiss="form" onClose={close} className="cz-mg-login"
     footer={d => <><Button onClick={d.close}>取消</Button><Button variant="primary" disabled={!valid} onClick={select}>继续</Button></>}>
     {!vmId && <>
       <label className="ui-field">引擎<Select aria-label="账号类型" value={kind} onValueChange={switchKind} options={KINDS.map(k => ({ value: k.kind, label: k.title }))} /></label>

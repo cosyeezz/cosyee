@@ -621,8 +621,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     const { row } = findActiveRecord(id, kind);
     if (atTarget(row, route)) {
       if (route.place === 'host') return;
-      const original = deps.routeResolver.routeOf(accountRefOf(kind, id));
-      if (original.place === 'vm' && (lineDeleted(original) || (original.via === route.via &&
+      const { route: original, problem } = resolveRouteForRow(row, kind);
+      if (problem && /^线路已(?:删除|过期)/.test(problem)) return;
+      if (original?.place === 'vm' && (lineDeleted(original) || (original.via === route.via &&
         (original.via !== 'node' || (route.via === 'node' && original.nodeId === route.nodeId))))) return;
     }
     throw fault('ACCOUNT_ROUTE_FIXED', '重新登录必须沿用原位置和线路');

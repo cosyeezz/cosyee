@@ -87,6 +87,26 @@ async function faultOf(fn: () => Promise<unknown>) {
 }
 
 describe('NamespaceNetworks', () => {
+  it('运行中订阅到期立即停网，刷新续期恢复同一出口', async () => {
+    vi.useFakeTimers();
+    const fake = fakeDriver();
+    let cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    cfg.nodes[0].subscriptionId = 'sub';
+    cfg.subscriptions = [{ id: 'sub', expiresAt: Date.now() + 500 }] as Configuration['subscriptions'];
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    try {
+      await network.ensure('ns1');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(fake.gateways[0].stopped).toBe(true);
+      expect(network.view('ns1').reason).toContain('线路已过期');
+      await expect(network.ensure('ns1')).rejects.toThrow('线路已过期');
+      const next = { ...cfg, subscriptions: [{ ...cfg.subscriptions[0], expiresAt: Date.now() + 3e9 }] };
+      await network.switch(network.lineChanges(cfg, next), async () => { cfg = next; });
+      await network.ensure('ns1');
+      expect(network.state('ns1')).toBe('ok');
+      expect(fake.starts).toHaveLength(2);
+    } finally { await network.close(); vi.useRealTimers(); }
+  });
   it('没有节点一律阻断，不创建网络命名空间', async () => {
     const fake = fakeDriver();
     let cfg = config([{ id: 'ns1', nodeId: null }]);

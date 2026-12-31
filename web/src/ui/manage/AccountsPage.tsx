@@ -302,7 +302,7 @@ export function AccountsPage({
     const curRoute = effectiveRoute(account);
     const missingLocation = curRoute.place === 'vm' && !curRoute.vmId;
     const routeLost = routes.info(curRoute).error;
-    const deleted = curRoute.place === 'vm' && !!curRoute.vmId && !!account.routeProblem?.includes('线路已删除');
+    const deleted = curRoute.place === 'vm' && !!curRoute.vmId && /线路已(?:删除|过期)/.test(account.routeProblem ?? '');
     const stopping = flows.some(f => f.stopping && f.family === account.family
       && (f.targetAccountId === account.id || f.accountId === account.id));
     const reloginReason = stopping ? '正在停止登录' : deleted ? undefined : routeLost || account.routeProblem || account.reloginProblem;

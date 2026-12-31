@@ -335,7 +335,7 @@ export function ManageDialog({
 
   const startRelogin = useCallback((account: ManagedAccountView, replacement?: Route) => {
     const route = replacement ?? effectiveRoute(account);
-    if (!replacement && route.place === 'vm' && route.vmId && account.routeProblem?.includes('线路已删除')) {
+    if (!replacement && route.place === 'vm' && route.vmId && /线路已(?:删除|过期)/.test(account.routeProblem ?? '')) {
       setRepair(account);
       return;
     }
