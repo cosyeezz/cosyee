@@ -2766,21 +2766,25 @@ describe('Accounts', () => {
     expect(accounts.apiTagOf(tagged)).toBeNull();
   });
 
-  it('类型组映射：账号单独配置 > 组映射 > 账号自身默认映射；env 与列表下发同一份，改组映射 / 改类型会停空闲进程、有执行中会话则拒绝', async () => {
+  it('类型组映射：账号单独配置 > 组映射 > 账号自身默认映射；已有映射在 env 与列表下发同一份', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy', codebuddyInfo: () => ({ name: 'CB', loggedIn: true }) } });
-    const { accounts, store, events } = a;
+    const { accounts, store } = a;
     const own = { alias: { opus: { id: 'own-opus' } } };
     const grp = { alias: { opus: { id: 'group-opus' }, sonnet: { id: 'group-sonnet' } } };
     const dirOf = (id: string) => store.state.accounts.list.find((x) => x.id === id)!.dir;
     const plainFollow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'wb' });
     const plainOwn = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'wb', models: own });
     const plainOther = await accounts.saveApi({ baseUrl: 'https://c.test', apiKey: 'sk-cccccccccc', tag: 'other' });
-    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const source = seedBuddy(store);
+    store.accountDb.write([{ op: 'patch', key: { family: 'codebuddy', id: source }, patch: { place: 'host' } }]);
+    const cbId = await accounts.addCodeBuddyMain(source, '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     accounts.registerModelMapSource({
       id: 'codebuddy', label: 'CodeBuddy 网关', autoUpdates: false, match: (c) => !!c.codebuddy, list: async () => ['m1'],
       restore: (id) => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
     });
+    for (const id of [plainFollow, plainOwn, plainOther, cbId])
+      store.accountDb.write([{ op: 'patch', key: { family: 'claude', id }, patch: { place: 'host' } }]);
     const modelsOf = (id: string) => accounts.list().list.find((x) => x.id === id)!.api!.models;
     const envOf = (id: string) => claudeEnv(dirOf(id));
 
@@ -2790,9 +2794,7 @@ describe('Accounts', () => {
     expect(modelsOf(cbId)).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
     expect(accounts.resolveApi(plainOwn, dirOf(plainOwn))!.modelsCustom).toBe(true);
 
-    events.length = 0;
-    await accounts.saveApiGroupModelMap('wb', grp);
-    expect(events).toContain('refresh');
+    store.accountDb.write([{ op: 'groupModels', tag: 'wb', models: grp }]);
     expect(accounts.list().list.find((x) => x.id === plainFollow)!.api!.models).toEqual(grp);
     expect(modelsOf(plainOwn)).toEqual(own);
     expect(modelsOf(plainOther)).toBeUndefined();
@@ -2824,27 +2826,21 @@ describe('Accounts', () => {
     expect(modelsOf(plainFollow)).toEqual(grp);
 
     // 清除组映射
-    await accounts.saveApiGroupModelMap('wb', null);
+    store.accountDb.write([{ op: 'groupModels', tag: 'wb', models: null }]);
     expect(accounts.list().apiGroups).toBeUndefined();
     expect(modelsOf(plainFollow)).toBeUndefined();
     expect(envOf(plainFollow).ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
-    await expect(accounts.saveApiGroupModelMap('wb', {})).rejects.toMatchObject({ status: 400 });
-    await expect(accounts.saveApiGroupModelMap('Bad Tag', grp)).rejects.toMatchObject({ status: 400 });
   });
 
-  it('类型组映射：组内跟随的账号有执行中会话时拒绝修改；单独配置的账号不受影响', async () => {
+  it('类型组映射：跟随映射的账号有执行中会话时拒绝更换标签', async () => {
     loginFiles(base, 'u-default', 'Main');
     const runningMap: Record<string, number> = {};
-    const { accounts } = makeAccounts({ running: runningMap });
+    const { accounts, store } = makeAccounts({ running: runningMap });
     const follow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'g1' });
-    const own = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'g1', models: { alias: { opus: { id: 'own' } } } });
     const grp = { alias: { opus: { id: 'x' } } };
-    await accounts.saveApiGroupModelMap('g1', grp);
+    store.accountDb.write([{ op: 'groupModels', tag: 'g1', models: grp }]);
     expect(accounts.list().list.find((x) => x.id === follow)!.api!.models).toEqual(grp);
-    runningMap[own] = 1; // 单独配置的账号不受组映射影响，运行中也不拦
-    await accounts.saveApiGroupModelMap('g1', { alias: { opus: { id: 'y' } } });
     runningMap[follow] = 2;
-    await expect(accounts.saveApiGroupModelMap('g1', null)).rejects.toMatchObject({ status: 409 });
     expect(() => accounts.setApiTag(follow, 'g2')).toThrow(/正在执行/);
   });
 

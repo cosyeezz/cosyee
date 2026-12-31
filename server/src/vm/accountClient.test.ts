@@ -30,7 +30,7 @@ function fixture(mode: 'ok' | 'timeout' | 'disconnect' | 'offline') {
         done();
         stderr.end(secret);
         if (mode === 'timeout') return;
-        stdout.end(mode === 'ok' ? JSON.stringify({ ok: true, result: { ...ref, state: 'verified', generation: 1 } }) : secret);
+        stdout.end(mode === 'ok' ? JSON.stringify({ ok: true, result: { ...ref, state: 'ready', generation: 1 } }) : secret);
         finish({ code: mode === 'ok' ? 0 : null, signal: null });
       },
     });
@@ -56,8 +56,8 @@ describe('guest account transport', () => {
         if (i > 2) expect(f.received.length).toBeGreaterThan(i - 2);
       }
     }
-    const files = [{ name: 'auth.json', size: 32 * 65536, sha256: 'a'.repeat(64) }];
-    const req = { ...ref, op: 'import', files } as const;
+    const file = { name: 'cosyee-api.json', size: 32 * 65536, sha256: 'a'.repeat(64) };
+    const req = { ...ref, op: 'put', file } as const;
     expect(await f.request(req, { start: true, body: data() })).toMatchObject({ ok: true });
     expect(f.received[0].toString()).toBe(JSON.stringify(req) + '\n');
     expect(f.received).toHaveLength(33);

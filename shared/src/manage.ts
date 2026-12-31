@@ -6,15 +6,12 @@ import type {
   AccountUsage,
   ApiModelMap,
   ApiAuthType,
-  ModelMapOptions,
   DelegateAccountGroup,
 } from './protocol.ts';
 
 export interface LocalImportStatus { method: string; available: boolean; added: boolean; reason?: string }
 export interface PreviewApiModelsInput { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }
-export type ModelMapQuery = { kind: AccountKind; id: string } | { tag: string };
-export interface GroupModelMapOptions { tag: string; models: ApiModelMap | null; members: number; options: string[] }
-export type ManageModelMapOptions = ModelMapOptions | GroupModelMapOptions;
+export type ModelMapQuery = { kind: AccountKind; id: string };
 
 export type AccountPlace = 'host' | 'vm';
 

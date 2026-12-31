@@ -137,24 +137,22 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.call('purge', 'delete'), receipt)
         self.assertTrue(self.live.exists())
 
-    def test_import(self):
+    def test_put_validation(self):
+        self.call('begin')
         data = b'abc' * 100000
-        item = self.item('sessions/file', data)
-        for i, bad in enumerate([data[:-1], data + b'1', data[::-1]]):
+        item = self.item('auth.json', data)
+        for bad in [data[:-1], data + b'1', data[::-1]]:
             with self.assertRaises(ValueError):
-                self.call('import', 'bad' + str(i), files=[item], body=bad)
-            self.assertFalse(list(self.stage.parent.iterdir()))
-        self.assertEqual(self.call('import', files=[item], body=data)['state'], 'verified')
-        self.assertFalse(self.live.exists())
-        with self.assertRaises(ValueError):
-            self.call('put', file=self.item('auth.json', data), body=data)
+                self.call('put', file=item, body=bad)
+            self.assertFalse((self.stage / 'auth.json').exists())
+        for name in ['../escape', '/escape', 'a/../b', 'a\\b', 'a//b']:
+            with self.assertRaises(ValueError):
+                self.call('put', file=self.item(name, b''))
+        self.call('put', file=item, body=data)
         self.call('commit')
-        self.assertEqual((self.live / 'sessions/file').read_bytes(), data)
+        self.assertEqual((self.live / 'auth.json').read_bytes(), data)
 
     def test_paths_and_links(self):
-        for i, name in enumerate(['../escape', '/escape', 'a/../b', 'a\\b', 'a//b']):
-            with self.assertRaises(ValueError):
-                self.call('import', 'bad' + str(i), files=[self.item(name, b'')])
         for key in ('engine', 'accountId', 'txId'):
             req = dict(self.ref, op='begin', txId='x')
             req[key] = '../x'
@@ -184,13 +182,25 @@ class StoreTests(unittest.TestCase):
         outside = self.s.ROOT / 'outside'
         name = self.s.AUTH['codebuddy']['files'][0].removeprefix('.local/')
         (outside / name).parent.mkdir(parents=True)
-        (outside / name).write_text('unchanged')
+        marker = outside / (name + '.logged-out')
+        for p in (outside / name, marker):
+            p.write_text('unchanged')
         self.call('begin')
         (self.stage / '.local').symlink_to(outside)
         self.call('commit')
+        # Re-login starts empty, so the link is only met, and must be refused, when publishing.
+        self.call('begin', 'next', relogin=True)
+        stage = self.store.staging / 'next'
+        self.assertEqual(list(stage.iterdir()), [])
+        fresh = stage / '.local' / name
+        fresh.parent.mkdir(parents=True)
+        fresh.write_text('new')
         with self.assertRaises(OSError):
-            self.call('begin', 'next', relogin=True)
-        self.assertEqual((outside / name).read_text(), 'unchanged')
+            self.call('commit', 'next')
+        for p in (outside / name, marker):
+            self.assertEqual(p.read_text(), 'unchanged')
+        self.assertTrue((self.s.Account(**self.ref).live / '.local').is_symlink())
+        self.assertEqual(self.call('inspect')['generation'], 1)
 
     def test_mount_boundary(self):
         self.call('begin')

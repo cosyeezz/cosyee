@@ -17,7 +17,7 @@ paths:
 
 - Pi 的 `PiModelsDialog` 单独维护模型范围和勾选集合。相对初始值有变化时取消、关闭或 Esc 均需确认；查询、预览不算修改，保存失败留在编辑器。
 - 来源抽象：`accounts/model-map-source.ts` 的 `ModelMapSource { id, label, autoUpdates, match(cfg), list(accountId), restore(accountId) }`。`server.ts` 里用 `accounts.registerModelMapSource` 注册两个：`kiro`（label kiro.rs，autoUpdates=true，list = `kiro.modelList`，restore = `kiro.refreshModels`）、`codebuddy`（label CodeBuddy 网关，autoUpdates=false，list = `codebuddyGateway.modelList()` 的 id，restore = `accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP)`）。
-- 接口（`http.ts` accountRoutes）：`GET /api/accounts/model-map?account=` → `{ source: { label, autoUpdates }, models }`（账号不存在 404、无匹配来源 400）；`POST /api/accounts/model-map` `{ account, models: ApiModelMap | null }`，null = 恢复自动/默认。
+- 单账号候选查询：`GET /api/manage/model-map?kind=…&id=…`；保存走单账号 `actions/model-map`，`models: null` 恢复自动/默认。
 - 账号层 `Accounts.saveModelMap`：校验来源、运行中会话拒绝 409、停空闲进程、写 `modelsCustom: true`；null 时先清标记再调 `source.restore`。`replaceModelMap` 写映射但不设标记。
 - `models` 与 `modelsCustom` 存在 SQLite。停进程后复核原代次、运行数和私有来源再提交。Kiro 自动刷新和 CodeBuddy 恢复默认不覆盖已单独配置的映射。
 - 下发：`AccountEntry.modelMap?: { custom, autoUpdates, source }`，有匹配来源的账号才带；前端按钮显隐、卡片标签都只看它。
@@ -33,5 +33,5 @@ paths:
 - 组映射按类型标签存 SQLite。旧 `cosyee-api-groups.json` 只在首次迁移和[离线回退](../../account-sqlite-rollback.md)核对，不再双写。账号展示组只管同族归类，不参与模型选择。
 - 生效映射只有一个函数：`effectiveModels(cfg, groups)`，优先级 账号单独配置（`modelsCustom` 且有 models）> 所在 tag 的组映射 > 账号自身默认 / 自动映射。运行时经 `Accounts.resolveApi` 核对[账号私有来源](api-accounts.md)，合并库中元数据和组映射。`withEffectiveModels` 得到只读副本。`readApiConfig(dir)` 只读取目录配置，不能靠目录算出当前映射。展示取快照，不将组值写回单账号。
 - 普通 API 表单保存非空映射为单独配置，清空映射跟随分组。Kiro / CodeBuddy 主账号「恢复自动 / 默认」= 清单独配置，之后如有共享映射则继续生效。
-- 接口：`GET /api/accounts/group-model-map?tag=`（当前值、成员数、可选模型）、`POST /api/accounts/group-model-map {tag, models|null}`；服务端 `Accounts.apiGroupModelMap / saveApiGroupModelMap`。受影响账号 = 组内没有单独配置的；有执行中会话拒绝（409），空闲进程停掉。改账号 tag（`setApiTag`）若换掉了生效映射同样检查。
+- 不再提供按标签查询或编辑共享映射的管理接口。现有 `group_models` 仍参与运行时读取；改账号 tag（`setApiTag`）若换掉了生效映射，仍检查执行中会话。
 - 下发：`AccountList.apiGroups`、`AccountModelMapInfo.followsGroup`、`AccountApiInfo.followsGroup`（编辑普通 API 时不要把组映射当成账号自己的预填）。管理前端不显示 tag，按运行位置分组；「模型与别名」只操作单账号。

@@ -380,7 +380,6 @@ function createBaseFacadeDeps(
     management: {
       dedupe: async () => ({ removed: 0, skipped: 0 }),
       modelMapOptions: async () => ({ source: { label: 'test', autoUpdates: false }, models: [] }),
-      saveGroupModelMap: async () => {},
       previewApiModels: async () => ({ url: '', models: [] }),
       localImports: () => [],
     },
@@ -646,10 +645,8 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
       { extra: [{ id: 'ok' }, { id: 'ok' }] },
       { extra: Array.from({ length: 31 }, (_, i) => ({ id: `m-${i}` })) },
     ]) {
-      for (const result of [await call(prefix + 'actions/model-map', { models }, 400),
-        await call('model-map', { tag: 'team', models }, 400)]) {
-        expect(result).toMatchObject({ error: expect.stringContaining('模型 ID') });
-      }
+      const result = await call(prefix + 'actions/model-map', { models }, 400);
+      expect(result).toMatchObject({ error: expect.stringContaining('模型 ID') });
     }
     await call(prefix + 'actions/api-tag', { tag: 'team' });
     await call(prefix + 'label', { label: 'bridge' });
@@ -767,12 +764,9 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     await call(prefix + 'max-runs', { maxRuns: 65 }, 400);
     expect(await check(prefix + 'max-runs', { maxRuns: 64 })).toMatchObject({ revision: db.revision, delta: null });
     expect(updateLimit).toHaveBeenCalledWith(key, 64);
-    await check('groups', { op: 'create', family: key.family, name: 'A' });
-    const [{ groupId }] = await check('groups');
-    await check(prefix + 'group', { groupId });
-    await check('groups', { op: 'rename', groupId, family: key.family, name: 'B' });
-    await check('groups', { op: 'delete', groupId, family: key.family });
-    await call('groups', { op: 'delete', groupId, family: key.family }, 404);
+    await call('groups', { op: 'create', family: key.family, name: 'A' }, 400);
+    await call('groups', undefined, 400);
+    await call(prefix + 'group', { groupId: null }, 400);
     await check('active', { kind: key.family, accountId: null });
     busy = true; await call(prefix + 'disabled', { disabled: true }, 409); busy = false;
     unknown = true; await call(prefix + 'disabled', { disabled: true }, 409); unknown = false;
@@ -801,7 +795,8 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     }
     await check(prefix + 'actions/reset-probe-enabled', { enabled: true });
     await call(prefix + 'actions/service-stop', {}, 400);
-    await check('model-map?tag=team'); await check('model-map', { tag: 'team', models: { fallback: 'm' } });
+    await call('model-map?tag=team', undefined, 400);
+    await call('model-map', { tag: 'team', models: { fallback: 'm' } }, 400);
     await call('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY }, 409);
     await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY, place: 'host' });
     await call('api-models', { apiKey: 'x'.repeat(1024 * 1024) }, 413);
@@ -1762,6 +1757,28 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
     await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
     expect(facade.getLogin(flowId)).toMatchObject({ status: 'failed', code: 'ACCOUNT_ALREADY_AUTHORIZED' });
+  });
+
+  it('本机授权不能抢占另一台虚拟机未确认的登录身份', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const identityHash = sha('uuid:pending');
+    const remote = createGuestDriver(db, 'vm-a');
+    remote.hooks.commit = () => { throw new Error('disconnected'); };
+    const tx = await remote.store.begin('pending', 'claude');
+    await expect(tx.commit({ label: 'pending', identityHash })).rejects.toThrow('未确认');
+    const driver = createDeferredDriver(db);
+    const facade = createAccountFacade({ ...createBaseFacadeDeps(db),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }) });
+    activeFacades.push(facade);
+    const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
+    const d = await waitFor(() => driver.logins[0]);
+    d.resolve({ dir: d.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
+    expect(facade.getLogin(flowId)?.error).toMatch(/vm-a.*未确认.*自动核对/);
+    expect(db.byIdentity('claude', identityHash)).toEqual([]);
   });
 
   it('句柄已返回但尚无提示时仍在正常等待，成功后也不标记正在停止', async () => {
@@ -2934,6 +2951,38 @@ describe('返工 5：独立复核必修项与补测', () => {
     return { ...driver, root, db, deps, vmLifecycle, route, facade, start, terminal, released, bind, clear, events, bindings };
   }
 
+  it('登录发布中断不回滚已写入的线路，恢复发布后沿用', async () => {
+    const r = guestRig();
+    const flow = r.start();
+    const { accountId, finish } = await waitFor(() => r.logins[0]);
+    r.hooks.commit = () => { vi.spyOn(r.db, 'write').mockImplementationOnce(() => { throw Error('power loss'); }); };
+    finish();
+    expect((await r.terminal(flow)).error).toContain('未确认');
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(r.route);
+    expect(r.clear).not.toHaveBeenCalled();
+    await r.store.recover();
+    expect(r.db.get({ family: 'claude', id: accountId })?.guest?.generation).toBe(1);
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(r.route);
+    r.released();
+  });
+
+  it.each(['线路已删除', '线路已过期'])('%s 时管理视图仍带 VM，允许同机另选线路', async problem => {
+    const r = guestRig();
+    const flow = r.start();
+    const { accountId, finish } = await waitFor(() => r.logins[0]);
+    finish();
+    expect((await r.terminal(flow)).status).toBe('done');
+    vi.spyOn(r.deps.routeResolver, 'routeOf').mockImplementation(() => { throw fault('EGRESS_BLOCKED', problem); });
+    expect(r.facade.get(accountId, 'claude')).toMatchObject({ routeProblem: problem,
+      route: { place: 'vm', vmId: 'legacy', via: 'unset' } });
+    const route = { ...r.route, nodeId: 'two' };
+    const next = r.facade.startLogin({ kind: 'claude', accountId, route });
+    (await waitFor(() => r.logins[1])).finish();
+    expect((await r.terminal(next.flowId)).status).toBe('done');
+    expect(r.bindings.get(`claude:${accountId}`)).toEqual(route);
+    r.released();
+  });
+
   it.each(['host', 'vm', 'unknown-vm'])('客体首次选机：%s 旧目录不导入，发布才迁移和清凭据', async source => {
     const r = guestRig('b');
     const key = { family: 'claude', id: 'oldroute' } as const;
@@ -3004,7 +3053,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     const before = r.db.get(key)!;
     const tx = await r.store.begin('fresh', 'claude');
     vi.spyOn(r.db, 'write').mockImplementationOnce(() => { throw Error('power loss'); });
-    await expect(tx.commit({ label: 'new', identityHash: sha('guest'), origin: { id: key.id, generation: before.generation } })).rejects.toThrow('power loss');
+    await expect(tx.commit({ label: 'new', identityHash: sha('guest'), origin: { id: key.id, generation: before.generation } })).rejects.toThrow('未确认');
     expect(r.db.get(key)).toEqual(before);
     expect(fs.readFileSync(file, 'utf8')).toBe('synthetic');
     await r.store.recover();

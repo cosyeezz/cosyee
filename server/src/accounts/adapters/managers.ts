@@ -48,8 +48,7 @@ export function createManagementSources(sources: ManagerSources): ManagementSour
   return {
     dedupe: family => managers[family].dedupe(),
     previewApiModels: (input, signal) => accounts.modelList(input, signal),
-    modelMapOptions: (query, signal) => 'tag' in query ? accounts.apiGroupModelMap(query.tag, signal) : accounts.modelMapOptions(query.id, signal),
-    saveGroupModelMap: (tag, models) => accounts.saveApiGroupModelMap(tag, models),
+    modelMapOptions: (query, signal) => accounts.modelMapOptions(query.id, signal),
     localImports: kind => imports[kind]?.() ?? [],
   };
 }

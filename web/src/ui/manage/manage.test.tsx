@@ -761,10 +761,6 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     const groupId = '12345678-1234-1234-1234-123456789abc';
     const accounts = await client.listAccounts();
     client.listAccounts = async () => accounts.map(a => a.id === 'default' ? { ...a, displayGroup: groupId } : a);
-    client.groups = vi.fn(async () => [
-      { family: 'claude' as const, groupId, name: '生产组' },
-      { family: 'codex' as const, groupId, name: '其他族' },
-    ]);
     await mountWithClient(client);
     expect(queryAll('.cz-am-detail')).toHaveLength(0);
     expect(bodyText()).not.toContain(groupId);
@@ -773,7 +769,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     expect(queryAll('button').some(b => b.textContent === '异常')).toBe(false);
     expect(document.querySelector('[data-row="default"]')?.closest('.mc-location')?.querySelector('h4')?.textContent).toContain('本机');
     expect(queryAll('.mc-location')).toHaveLength(2);
-    expect(client.groups).not.toHaveBeenCalled();
+    expect(client).not.toHaveProperty('groups');
   });
 
   it('定位无 vmId 的账号不依赖线路图，可直接复制全名', async () => {
@@ -1692,16 +1688,13 @@ describe('管理操作接线', () => {
 
   it('重复清理和跨页签彻底清理使用正确的族和种类', async () => {
     const client = createMockManageClient();
-    client.groups = async () => [{ groupId: 'g', family: 'claude', name: '原组' }];
     client.removed = () => [{ id: 'gone', family: 'claude', kind: 'kiro', label: '旧号', removedAt: 1 }];
-    const change = vi.spyOn(client, 'changeGroup');
     const dedupe = vi.spyOn(client, 'dedupe');
     const purge = vi.spyOn(client, 'purge');
     await mountWithClient(client, { initialKind: 'api' });
     await openMenu('账号维护');
     await pickMenuItem('清理账号');
     expect(document.querySelector('[aria-label="组名"]')).toBeNull();
-    expect(change).not.toHaveBeenCalled();
     await clickButton('清理重复账号');
     expect(dedupe).not.toHaveBeenCalled();
     await clickButton('确认');

@@ -21,7 +21,7 @@ import {
 import { resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { delegatePoolFor } from './sources/claude.js';
 import { accountSource, canHideLocal } from './sources/index.js';
-import { kindOfRecord } from './record-kind.js';
+import { kindOfRecord, recordAuthClass } from './record-kind.js';
 import { modelSchema, ModelCatalogStore } from './modelCatalogStore.js';
 import type { DelegateModelList } from '@cosyee/shared';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
@@ -1002,6 +1002,12 @@ export class AccountDatabase {
     check(accountId(id) !== 'default' && Object.hasOwn(accountAuth, engine));
     this.run('INSERT INTO guest_intents(engine,family,vm_id,account_id,tx_id,operation) VALUES(?,?,?,?,?,?)', engine, familyOfKind(engine), accountVmId(vmId), id, txId, operation);
   }
+  forgetGuestVm(vmId: string) { this.run('DELETE FROM guest_intents WHERE vm_id=?', accountVmId(vmId)); }
+  pendingIdentity(engine: AccountEngine, identity: string) {
+    const row = this.one(`SELECT vm_id FROM guest_intents WHERE engine=? AND operation='login'
+      AND json_extract(metadata,'$.identityHash')=? AND json_extract(metadata,'$.api.kind') IS NOT 'api' LIMIT 1`, engine, identity);
+    return row && `虚拟机 ${row.vm_id} 的登录结果未确认，启动该虚拟机后会自动核对`;
+  }
   prepareGuest(txId: string, data: GuestLoginMetadata) {
     const metadata: GuestLoginMetadata = { label: text(data.label, 40) };
     if (data.origin) metadata.origin = { id: accountId(data.origin.id), generation: natural(data.origin.generation) };
@@ -1020,7 +1026,24 @@ export class AccountDatabase {
       metadata.api = apiProjection(data.api);
       if (data.identityHash) metadata.identityHash = hash(data.identityHash);
     } else metadata.identityHash = hash(data.identityHash);
-    check(this.run("UPDATE guest_intents SET metadata=? WHERE tx_id=? AND operation='login' AND metadata IS NULL", JSON.stringify(metadata), txId));
+    const conflict = this.transaction(true, () => {
+      const current = this.one('SELECT engine,account_id FROM guest_intents WHERE tx_id=?', txId);
+      check(current && current.engine === intent?.engine);
+      const engine = current.engine as AccountEngine;
+      if (metadata.identityHash && metadata.api?.kind !== 'api') {
+        const matches = this.all(SELECT_ACCOUNT + ' WHERE a.family=? AND a.removed IS NULL AND a.identity_hash=?',
+          familyOfKind(engine), metadata.identityHash).map(this.record);
+        for (const row of matches) {
+          if (row.id === current.account_id || row.id === metadata.origin?.id || row.hiddenIdentity !== undefined) continue;
+          if (kindOfRecord(row) === engine && row.api?.kind !== 'api' && recordAuthClass(engine, row) !== 'api')
+            return Object.assign(new Error('这个账号已经添加过了'), { code: 'ACCOUNT_ALREADY_AUTHORIZED' });
+        }
+        const pending = this.pendingIdentity(engine, metadata.identityHash);
+        if (pending) return new Error(pending);
+      }
+      check(this.run("UPDATE guest_intents SET metadata=? WHERE tx_id=? AND operation='login' AND metadata IS NULL", JSON.stringify(metadata), txId));
+    });
+    if (conflict) throw conflict;
   }
   guestIntents(vmId: string): GuestIntent[] {
     return this.all('SELECT * FROM guest_intents WHERE vm_id=?', vmId).map(r => ({
@@ -1400,7 +1423,9 @@ export class AccountDatabase {
         this.clearDefaults(key, affected, true);
         if (row.display_group) affected.group(key.family, String(row.display_group));
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
-        if (row.guest_generation != null) this.reserveGuest({ engine: row.guest_engine as AccountEngine, vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
+        const replaced = this.run(`UPDATE guest_intents SET operation='purge',tx_id=?,metadata=NULL
+          WHERE family=? AND account_id=? AND operation='login'`, randomUUID(), key.family, key.id);
+        if (!replaced && row.guest_generation != null) this.reserveGuest({ engine: row.guest_engine as AccountEngine, vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
         this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
         this.run('DELETE FROM panel WHERE key=?', keyOf(key));
         if (row.place) affected.touchPlace(key);

@@ -14,7 +14,7 @@ import {
 import type { ActiveLogin, BindingWrite, NetworkRouteCheckResult, RawNetworkBinding } from '../accounts/loginTargets.js';
 import { plan } from './changes.js';
 import { vmGateways, type GatewayDriver } from './gateway.js';
-import { changedSpaces, NamespaceNetworks } from './network.js';
+import { changedSpaces, expired, expiredReason, NamespaceNetworks } from './network.js';
 import { legacySource, publicNode, publicSubscription, validId, type LegacySource } from './nodes.js';
 import { loginProfileAccount, loginProfileId, loginProfileType } from './loginProfile.js';
 import { check, TopologyStore, type Configuration } from './store.js';
@@ -212,7 +212,7 @@ export class TopologyService {
   }
 
   async lineImpact(next: Configuration) {
-    const spaces = changedSpaces(this.config, { ...this.config, nodes: next.nodes });
+    const spaces = changedSpaces(this.config, { ...this.config, nodes: next.nodes, subscriptions: next.subscriptions });
     const affected: TopologyMember[] = this.config.bindings.filter(b => spaces.has(b.namespaceId));
     const refs = affected.filter(account).map(a => this.ref(a));
     const profiles = affected.filter(browser).map(b => b.profileId);
@@ -299,6 +299,7 @@ export class TopologyService {
     const ns = this.config.namespaces.find(n => n.id === namespaceId);
     if (!ns || !ns.nodeId) return null;
     if (this.config.deleted?.includes(ns.nodeId)) throw fault('EGRESS_BLOCKED', '线路已删除');
+    if (expired(this.config, ns.nodeId)) throw fault('EGRESS_BLOCKED', expiredReason);
     return this.config.nodes.some(n => n.id === ns.nodeId) ? ns.nodeId : null;
   }
 
@@ -309,12 +310,14 @@ export class TopologyService {
     if (route.via === 'unset') return { ok: false, code: 'unset', reason: '请先选择网络出口' };
     if (this.closed || this.o.blocked !== undefined || this.o.readOnly)
       return { ok: false, code: 'config-broken', reason: '网络配置不可用' };
+    if (route.via === 'node' && expired(this.config, route.nodeId)) return { ok: false, code: 'config-broken', reason: expiredReason };
     const proxy = route.via === 'direct' ? 'direct' : this.config.nodes.find(n => n.id === route.nodeId)?.proxy;
     if (!proxy) return { ok: false, code: 'config-broken',
       reason: route.via === 'node' && this.config.deleted?.includes(route.nodeId) ? '线路已删除' : '所选节点不存在' };
     const snapshot = this.config;
     try {
       await this.network.test(proxy, signal);
+      if (route.via === 'node' && expired(snapshot, route.nodeId)) return { ok: false, code: 'config-broken', reason: expiredReason };
       if (snapshot !== this.config || this.closed) return { ok: false, reason: '网络配置已变化，请重试' };
       if (!signal.aborted) return { ok: true };
     } catch { /* 不透传驱动异常 */ }

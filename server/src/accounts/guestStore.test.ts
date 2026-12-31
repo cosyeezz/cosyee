@@ -20,12 +20,13 @@ afterEach(() => { db.close(); vi.restoreAllMocks(); });
 function fixture(file = ':memory:') {
   db = new AccountDatabase({ file, legacy: { raw: {}, sanitized: emptyFields(), groupsFile: null } });
   let generation = 0, state = 'unknown';
-  const options = { offline: false, timeout: false, lostReceipt: false };
+  const options = { offline: false, timeout: false, lostReceipt: false, noInspect: false };
+  const clear = vi.fn(async () => {});
   const request = async (req: AccountRequest, opts: { start: boolean }) => {
     expect(opts.start).toBe(false);
-    if (options.offline) return { ok: false, error: 'vm_not_running' };
+    if (options.offline || req.op === 'inspect' && options.noInspect) return { ok: false, error: 'vm_not_running' };
     if (req.op === 'begin') {
-      expect(req.relogin).toBe(generation > 0);
+      expect(req.relogin).toBe(req.accountId === key.id && generation > 0);
       state = 'ready';
     }
     if (req.op === 'rollback') state = 'rolled_back';
@@ -38,8 +39,8 @@ function fixture(file = ':memory:') {
     }
     return { ok: true, result: { state, generation, txGeneration: generation } };
   };
-  const open = () => new GuestStore(db, vm, request as GuestRequest);
-  return { store: open(), open, options, state: () => state };
+  const open = (id = vm) => new GuestStore(db, id, request as GuestRequest, clear);
+  return { store: open(), open, options, clear, state: () => state };
 }
 
 it('执行账号检查引用、账号族与仓库，拒绝空来源及错配', async () => {
@@ -74,7 +75,7 @@ it.each([true, false])('客体清单和账本按来源判断，不读宿主个�
   expect(ledgerAccountKind('claude', key.id, { claude, known: () => true })).toBe(api ? 'api' : 'subscription');
 });
 
-it('重启保留客体委派默认，模型菜单和分组选项只取非敏感登记信息', async () => {
+it('重启保留客体委派默认，模型菜单沿用已有标签映射', async () => {
   const { store } = fixture();
   const models = { alias: { sonnet: { id: 'guest-model' } } };
   await (await store.begin(key.id, key.family)).commit({ label: 'test', api: { kind: 'api', tag: 'test', models } });
@@ -86,7 +87,8 @@ it('重启保留客体委派默认，模型菜单和分组选项只取非敏感�
   expect(accounts.has(key.id)).toBe(true);
   expect(accounts.currentUsageGeneration(key.id)).toBe(db.get(key)?.generation);
   expect(accounts.guestModels(key.id)).toMatchObject(models);
-  expect(await accounts.apiGroupModelMap('test')).toMatchObject({ members: 1, options: ['guest-model'] });
+  db.write([{ op: 'groupModels', tag: 'test', models: { fallback: 'shared-model' } }]);
+  expect(accounts.guestModels(key.id)).toMatchObject({ fallback: 'shared-model' });
 });
 
 it('uses only txId on login and refuses host fallback, legacy references and credential mounts', async () => {
@@ -140,6 +142,66 @@ it('does not publish prepared metadata on timeout before guest commit', async ()
   expect(f.state()).toBe('rolled_back');
   expect(db.get(key)).toBeUndefined();
 });
+it.each([true, false])('未确认提交保留身份，恢复只解除未发布账号的线路，已提交=%s', async committed => {
+  const f = fixture();
+  Object.assign(f.options, { noInspect: true, timeout: !committed, lostReceipt: committed });
+  const a = await f.store.begin(key.id, key.family);
+  const b = await f.open('vm-b').begin('second', key.family);
+  const first = a.commit(data);
+  await Promise.all([expect(first).rejects.toThrow('未确认'), expect(b.commit(data)).rejects.toThrow('vm-a')]);
+  await expect(b.commit(data)).rejects.toThrow('自动核对');
+  f.options.noInspect = false;
+  await f.open().recover();
+  expect(f.clear).toHaveBeenCalledTimes(committed ? 0 : 1);
+  expect(!!db.get(key)).toBe(committed);
+  if (committed) await expect(b.commit(data)).rejects.toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED' });
+  await b.rollback();
+});
+
+it('删除替换未结算重登，迟到发布不能复活，删机只清本机意图', async () => {
+  const f = fixture();
+  await (await f.store.begin(key.id, key.family)).commit(data);
+  const tx = await f.store.begin(key.id, key.family);
+  const pending = tx.commit(data);
+  db.write([{ op: 'remove', key, at: 100 }]);
+  await expect(pending).rejects.toThrow();
+  expect(db.guestIntents(vm)).toMatchObject([{ operation: 'purge' }]);
+  expect(db.get(key)?.removedAt).toBe(100);
+  await f.open('vm-b').begin('other', key.family);
+  await f.store.begin('newaccount', key.family);
+  db.forgetGuestVm(vm);
+  db.forgetGuestVm(vm);
+  expect(db.pendingGuestVms()).toEqual(['vm-b']);
+});
+
+it('没有客体引用的旧 VM 行删除时也替换登录意图，离线后可续删', async () => {
+  const f = fixture();
+  db.write([{ op: 'add', family: 'claude', place: 'vm', vmId: vm,
+    account: { id: key.id, label: 'legacy', dir: join(tmpdir(), 'cosyee-legacy'), createdAt: 1 } }]);
+  const tx = await f.store.begin(key.id, 'claude');
+  f.options.offline = true;
+  await expect(tx.commit(data)).rejects.toThrow('未确认');
+  db.write([{ op: 'remove', key, at: 2 }]);
+  expect(db.guestIntents(vm)).toMatchObject([{ operation: 'purge' }]);
+  expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
+  f.options.offline = false;
+  await f.open().recover();
+  expect(f.state()).toBe('purged');
+  expect(db.guestIntents(vm)).toEqual([]);
+});
+
+it('同族的 Claude、Kiro 和 API 不互相占用授权身份', async () => {
+  const f = fixture();
+  await (await f.store.begin(key.id, 'claude')).commit(data);
+  const kiro = await f.store.begin('kiro001', 'kiro');
+  const api = await f.store.begin('api001', 'claude');
+  f.options.offline = true;
+  await expect(kiro.commit({ ...data, api: { kind: 'kiro', kiroMethod: 'github' } })).rejects.toThrow('未确认');
+  await expect(api.commit({ ...data, api: { kind: 'api' } })).rejects.toThrow('未确认');
+  expect(db.pendingIdentity('kiro', data.identityHash)).toContain(vm);
+  expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
+});
+
 it('reconciles a lost commit response by txId', async () => {
   const f = fixture();
   f.options.lostReceipt = true;
@@ -157,7 +219,7 @@ it('reopens after a failed host write; never serializes the put body or extra fi
   const api = { kind: 'api' as const, apiKey };
   await tx.put('cosyee-api.json', Buffer.from(JSON.stringify(api)));
   vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('power loss'); });
-  await expect(tx.commit({ label: 'test', api })).rejects.toThrow('power loss');
+  await expect(tx.commit({ label: 'test', api })).rejects.toThrow('未确认');
   const expectedMigrationId = db.migrationId;
   db.close();
   db = new AccountDatabase({ file, expectedMigrationId });

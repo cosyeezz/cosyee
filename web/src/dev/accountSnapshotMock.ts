@@ -1,7 +1,7 @@
 // 两个独立预览页共用的内存后端。只替换 fetch，保留真实 api 的拆包、增量合并和订阅路径。
 import {
   COMPONENT_GROUPS, DEFAULT_DELEGATE_MAX_RUNS, isAccountFamily, familyOfKind, isAccountKind,
-  type AccountDelta, type AccountDisplayGroupRequest, type AccountFamily, type AccountKey, type AccountKind,
+  type AccountDelta, type AccountFamily, type AccountKey, type AccountKind,
   type LoginFlowView, type AccountMutationResult, type AccountRow, type AccountSnapshot,
   type AccountUsage, type ApiModelMap, type ComponentList, type DelegateAccountGroup,
   type PiLoginMethod, type UsageInfo,
@@ -322,25 +322,6 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     return { revision: state.revision, delta };
   }
 
-  function displayGroup(body: AccountDisplayGroupRequest): AccountMutationResult {
-    const { family, op } = body;
-    if (!isAccountFamily(family)) throw new Error('未知服务商');
-    const group = op === 'create' ? null : state.displayGroups.find(g => g.family === family && g.groupId === body.groupId);
-    if (!group && op !== 'create' && !(op === 'set' && body.groupId === null)) throw new Error('展示组不存在');
-    if (op === 'set') {
-      const row = get(body);
-      return row.displayGroupId === body.groupId ? commit() : commit({ upserts: [{ ...row, displayGroupId: body.groupId }] });
-    }
-    if (op === 'delete') return commit({
-      displayGroupRemovals: [{ family, groupId: body.groupId }],
-      upserts: state.rows.filter(r => r.family === family && r.displayGroupId === body.groupId).map(r => ({ ...r, displayGroupId: null })),
-    });
-    const name = body.name.trim();
-    if (!name) throw new Error('请输入展示组名称');
-    if (group?.name === name) return commit();
-    if (state.displayGroups.some(g => g.family === family && g.name === name)) throw new Error('展示组已存在');
-    return commit({ displayGroupUpserts: [{ family, name, groupId: group?.groupId ?? `group-${++seq}` }] });
-  }
 
   function usage(row: AccountRow): AccountUsage {
     const next = state.rows.find(r => r.family === row.family && r !== row && r.login.status === 'loggedIn' && !r.disabled);
@@ -461,7 +442,6 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
         const next = refreshed(row, at);
         return fail || next.quota.status === 'failed' ? failed(next) : commit({ upserts: [next] });
       }
-      case '/api/manage/groups': return displayGroup(body as unknown as AccountDisplayGroupRequest);
       case '/api/manage/api-models':
       case '/api/manage/logins': {
         const old = id ? get({ family: 'claude', id }) : undefined;
@@ -493,7 +473,6 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const row = get(key);
     if (groupOf(row) !== target[1]) throw new Error('账号类型不符');
     switch (action) {
-      case 'group': return write(displayGroup({ op: 'set', ...key, groupId: body.groupId as string | null }));
       case 'disabled':
         if (body.disabled && row.active) throw new Error('请先切换当前账号');
         return write(commit({ upserts: [{ ...row, disabled: !!body.disabled }] }));

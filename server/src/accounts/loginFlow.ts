@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { GuestCommitPending } from './guestStore.js';
 import { guestEngines } from './guestEngines.js';
 import { guestLogin, type GuestAttempt, type GuestLoginServices, type FlowHandle as AdapterLoginHandle, type FlowOutcome } from './guestLogin.js';
 import { verifyDirectoryPlace, type DirectoryPlace } from './isolated.js';
@@ -150,7 +151,7 @@ export function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFau
  * 1. 先读原绑定；读取失败或不可读时直接拒绝，绝不覆盖也不清空
  * 2. 读完、写入之前调用 beforeWrite 再核对一次（关闭、账号变化），不通过就不碰绑定
  * 3. 写入新绑定；即使写入本身抛错也尝试恢复原绑定
- * 4. 执行后续提交/核对；失败时按原绑定恢复（原为 bound 还原原值，原为 none 才清空）
+ * 4. 提交结果未知时为恢复保留绑定；明确失败按原绑定恢复（原为 bound 还原原值，原为 none 才清空）
  * 5. 回滚失败时记日志并抛出明确提示“网络出口未能恢复，请检查”
  */
 export async function withNetworkBindingRollback<T>(
@@ -200,7 +201,7 @@ export async function withNetworkBindingRollback<T>(
   try {
     return await work();
   } catch (workErr) {
-    await rollback();
+    if (!(workErr instanceof GuestCommitPending)) await rollback();
     throw workErr;
   }
 }
@@ -1216,6 +1217,10 @@ export class LoginFlowManager {
       } catch (err) {
         flow.committing = false;
         flow.commitPromise = null;
+        if (err instanceof Error && 'code' in err && err.code === 'ACCOUNT_ALREADY_AUTHORIZED' && !flow.code) {
+          flow.code = err.code;
+          this.assertUnique(flow, outcome);
+        }
         throw err;
       } finally {
         this.deps.accountLocks.release(lockOwnerId);

@@ -25,8 +25,7 @@ const key = ['api', 'a/b'] as const;
 const start = { kind: 'api', route, apiKey: 'demo-private' } as const;
 const requests: [string, (c: ManageClient) => Promise<unknown>, unknown?, boolean?][] = [
   ['accounts?kind=api', c => c.listAccounts('api')], ['capabilities', c => c.getCapabilities('api')],
-  ['imports?kind=api', c => c.localImports('api')], ['groups', c => c.groups()],
-  ['groups', c => c.changeGroup({ op: 'create', family: 'claude', name: 'g' }), { op: 'create', family: 'claude', name: 'g' }],
+  ['imports?kind=api', c => c.localImports('api')],
   ['active', c => c.setActive('api', null), { kind: 'api', accountId: null }],
   ['delegate-default', c => c.setDelegateDefault('api', 'a/b'), { group: 'api', accountId: 'a/b' }],
   ['dedupe', c => c.dedupe('claude'), { family: 'claude' }],
@@ -34,7 +33,7 @@ const requests: [string, (c: ManageClient) => Promise<unknown>, unknown?, boolea
   ['api-models', c => c.previewApiModels({ apiKey: 'demo-private' }), { apiKey: 'demo-private' }],
   [`${a}/label`, c => c.setLabel(...key, 'x'), { label: 'x' }], [`${a}/disabled`, c => c.setDisabled(...key, true), { disabled: true }],
   [`${a}/shown`, c => c.setShown(...key, false), { shown: false }], [`${a}/max-runs`, c => c.setMaxRuns(...key, null), { maxRuns: null }],
-  [`${a}/group`, c => c.setDisplayGroup(...key, null), { groupId: null }], [`${a}/place`, c => c.confirmInitialPlace(...key, 'vm'), { place: 'vm' }],
+  [`${a}/place`, c => c.confirmInitialPlace(...key, 'vm'), { place: 'vm' }],
   [`${a}/route`, c => c.setRoute(...key, route, { login: { method: 'oauth' } }), { route, login: { method: 'oauth' } }, true],
   [`${a}/removal`, c => c.previewRemove(...key)], [`${a}/remove`, c => c.removeAccount(...key), {}],
   [`${a}/purge`, c => c.purge(...key), { confirm: 'purge' }], [`${a}/test`, c => c.testAccount(...key), {}],

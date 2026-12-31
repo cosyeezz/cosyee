@@ -18,6 +18,7 @@ export interface VmFleet {
   list(target?: AccountRef): Promise<VmInstanceView[]>;
   action(body: unknown): Promise<void>;
   preflightRemove?: (ref: AccountRef, vmId: string) => void;
+  forgetGuestVm?: (id: string) => void;
   removeAccount?: (ref: AccountRef, vmId: string) => Promise<void>;
   boundAccounts?: (vmId: string) => { ref: AccountRef; label?: string }[];
   logins?: (id: string) => string[];
@@ -186,6 +187,8 @@ export async function openVmFleet(home: string, setting: string, sources: Placem
             }
             await checkRoster([]);
             await unregisterInstance(instance, home);
+            // 保留注册表条目直到意图清除成功，失败可再次删除。
+            fleet.forgetGuestVm?.(id);
             await registry.remove(id);
             units.delete(id);
             off.get(id)?.(); off.delete(id);
