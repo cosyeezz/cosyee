@@ -2776,11 +2776,15 @@ describe('Accounts', () => {
     const plainFollow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'wb' });
     const plainOwn = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'wb', models: own });
     const plainOther = await accounts.saveApi({ baseUrl: 'https://c.test', apiKey: 'sk-cccccccccc', tag: 'other' });
-    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const source = seedBuddy(store);
+    store.accountDb.write([{ op: 'patch', key: { family: 'codebuddy', id: source }, patch: { place: 'host' } }]);
+    const cbId = await accounts.addCodeBuddyMain(source, '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     accounts.registerModelMapSource({
       id: 'codebuddy', label: 'CodeBuddy 网关', autoUpdates: false, match: (c) => !!c.codebuddy, list: async () => ['m1'],
       restore: (id) => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
     });
+    for (const id of [plainFollow, plainOwn, plainOther, cbId])
+      store.accountDb.write([{ op: 'patch', key: { family: 'claude', id }, patch: { place: 'host' } }]);
     const modelsOf = (id: string) => accounts.list().list.find((x) => x.id === id)!.api!.models;
     const envOf = (id: string) => claudeEnv(dirOf(id));
 
