@@ -50,7 +50,7 @@ export function createGuestDriver(db: AccountDatabase, vmId = 'legacy') {
       const proc = { accountId, signal, finish, stopped: false };
       logins.push(proc);
       await hooks.start?.(accountId, signal);
-      setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\n'));
+      setImmediate(() => stdout.end('https://example.invalid/oauth/authorize?synthetic\nABCD-EFGH\nhttps://example.invalid/o/oauth2/auth?synthetic\n'));
       return { child: { stdout }, exited, stop: async () => {
         proc.stopped = true; finish(1); await gates.get('stop');
       } } as never;

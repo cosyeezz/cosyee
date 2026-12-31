@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import { familyOfKind } from '@cosyee/shared';
 import path from 'node:path';
-import { accountsRoot, codexAccountsRoot } from '../paths.js';
+import { accountsRoot, agyAccountsRoot, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot } from '../paths.js';
 import { verifyDirectoryPlace, vmAccountRoot } from './isolated.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { VmHost } from '../engine/contract.js';
@@ -17,12 +17,17 @@ function failure(error: string) {
 }
 function transaction({ engine, accountId, txId }: GuestIntent): AccountTx { return { engine, accountId, txId }; }
 
+const hostRoots: Partial<Record<AccountEngine, () => string>> = {
+  claude: accountsRoot, codex: codexAccountsRoot, agy: agyAccountsRoot,
+  codebuddy: codebuddyAccountsRoot, dsh: dshAccountsRoot, pi: piAccountsRoot,
+};
+
 // Independent of VM availability: a crash after SQL publication must not lose the old path.
 async function retryCleanup(db: AccountDatabase) {
   for (const { engine, id, dir } of db.guestCleanup()) {
     try {
       if (!Object.hasOwn(accountAuth, engine)) continue;
-      const hostRoot = engine === 'claude' ? accountsRoot() : engine === 'codex' ? codexAccountsRoot() : undefined;
+      const hostRoot = hostRoots[engine]?.();
       const place = dir === path.join(vmAccountRoot(engine), id) ? 'vm'
         : hostRoot && dir === path.join(hostRoot, id) ? 'host' : undefined;
       if (!place) continue;

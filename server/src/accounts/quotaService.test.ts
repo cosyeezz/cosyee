@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
+import { guestEngines } from './guestEngines.js';
 import { quotaAdviceUntil, type UsageInfo } from '@cosyee/shared';
 import { suggestSessionAccount } from './quotaAdvice.js';
 import { credFileIn } from './codebuddy-env.js';
@@ -409,7 +410,7 @@ it.each(['codex', 'agy', 'codebuddy', 'pi', 'dsh', 'claude', 'api', 'kiro', 'kir
     observe.mockRestore();
     expect(calls).toEqual([]);
     expect(ref).toBeNull();
-    const requiresLogin = (kind === 'claude' || kind === 'api' || kind === 'codex') && db.selectedPlace(target) === 'vm';
+    const requiresLogin = kind in guestEngines && db.selectedPlace(target) === 'vm';
     expect(rows.find(a => a.id === id)).toMatchObject({ loggedIn: !requiresLogin, active: true });
     expect(db.placeOf(target)).toBeNull();
   };

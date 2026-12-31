@@ -461,6 +461,7 @@ export class AgyAccounts {
   }
 
   private guestRow(id: string) {
+    if (!ACCOUNT_ID_RE.test(id)) return;
     const row = this.deps.store.accountDb.get({ family: 'agy', id });
     return row?.guest?.engine === 'agy' && row.removedAt === null && id !== 'default' ? row : undefined;
   }
@@ -1496,9 +1497,9 @@ export class AgyAccounts {
     return this.serial(async () => {
       const a = this.accountFor(id);
       if (!a && this.vm(id)) throw new HttpError(409, '请重新登录虚拟机账号');
-      if (!a) throw new HttpError(404, '账号不存在');
       const problem = this.deps.store.accountDb.directoryProblem({ family: 'agy', id });
       if (problem) throw new HttpError(problem.code, problem.error);
+      if (!a) throw new HttpError(404, '账号不存在');
       if (!a.guest && (!a.dir || !fs.existsSync(a.dir))) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
       if (this.deps.store.isAccountDisabled('agy', id)) throw new HttpError(400, '该账号已停用，先启用再切换');
       if (!this.loggedIn(id)) throw new HttpError(400, '该账号还没有登录');
