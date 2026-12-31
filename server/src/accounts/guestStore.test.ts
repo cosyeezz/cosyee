@@ -6,6 +6,7 @@ import type { AccountRequest } from '../vm/accountProtocol.js';
 import { emptyFields } from './account-migration.js';
 import { AccountDatabase } from './database.js';
 import { GuestStore, type GuestRequest } from './guestStore.js';
+import { AccountSites, guestClaudeSite } from '../engine/adapters/claude/accounts.js';
 
 const key = { family: 'claude', id: 'abc123' } as const;
 const data = { label: 'synthetic', identityHash: 'a'.repeat(64) };
@@ -36,6 +37,27 @@ function fixture(file = ':memory:') {
   const open = () => new GuestStore(db, vm, request as GuestRequest);
   return { store: open(), open, options, state: () => state };
 }
+
+it('uses only txId on login and refuses host fallback, legacy references and project mounts', async () => {
+  const { store } = fixture();
+  const tx = await store.begin(key.id);
+  const login = guestClaudeSite(tx.source, false);
+  expect(Object.keys(login.guestAccount!)).toEqual(['txId']);
+  expect(login.mounts).toEqual([]);
+  const dirFor = vi.fn(() => { throw Error('host path'); });
+  const accounts = { dirFor, guestAccount: () => ({ api: true, disabled: false, source: db.get(key)?.guest }) };
+  const sites = new AccountSites({ accounts, platform: 'linux' } as never);
+  await expect(sites.site(key.id, 'sandbox')).rejects.toThrow('重新登录');
+  await tx.commit({ label: 'synthetic', api: { kind: 'api' } });
+  await expect(sites.site(key.id, 'host')).rejects.toThrow('不可用');
+  const site = await sites.site(key.id, 'sandbox');
+  expect(site.guestAccount).toEqual({ engine: 'claude', accountId: key.id });
+  expect(site.mounts).toEqual([]);
+  expect(site.env.COSYEE_GUEST_API).toBe('1');
+  expect(site.env.ANTHROPIC_API_KEY).toBeUndefined();
+  expect(sites.projectMounts(key.id, { hostCwd: '/work', guestCwd: '/work' })).toEqual([]);
+  expect(dirFor).not.toHaveBeenCalled();
+});
 
 it('publishes a reference and replaces only its generation on relogin', async () => {
   const { store } = fixture();

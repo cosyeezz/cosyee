@@ -165,6 +165,7 @@ export interface AccountsDeps {
   /** 测试替换：连通性测试超时 */
   testTimeoutMs?: number;
   vmLogin?: VmLogin;
+  guestStatus?(id: string, api: boolean, signal: AbortSignal): Promise<Record<string, unknown>>;
   /** 虚拟机独立账号的连通性测试入口（在虚拟机内执行一次最小对话，绝不回落本机） */
   vmTestAccount?: (opts: { signal?: AbortSignal; id: string; model: string | null; prompt: string; timeoutMs: number }) => Promise<AccountTestResult>;
   /** 测试替换：重置探测调度定时器 */
@@ -714,7 +715,7 @@ export class Accounts {
   private isStoredLoggedIn(a: Pick<StoredAccount, 'id' | 'dir'>): boolean {
     const row = this.record(a.id);
     if (!row || row.directoryPlace) return false;
-    if (row?.place === 'vm') return row.observation?.login.status === 'loggedIn' && row.api?.kind !== 'kiro';
+    if (row?.place === 'vm') return !!row.guest && row.observation?.login.status === 'loggedIn';
     const meta = row?.api;
     if (!meta) {
       if (readApiConfig(a.dir)) return false;
@@ -744,6 +745,10 @@ export class Accounts {
       if (opts?.subscriptionOnly && this.isApi(a.id)) continue;
       if (!this.isStoredLoggedIn(a)) continue;
       return { id: a.id, dir: a.dir };
+    }
+    for (const row of this.db.snapshot().accounts) {
+      if (row.guest && row.id !== excludeId && !row.disabled && (!opts?.subscriptionOnly || !row.api)
+        && row.observation?.login.status === 'loggedIn') return { id: row.id, dir: null };
     }
     return null;
   }
@@ -777,7 +782,7 @@ export class Accounts {
 
   activeId(): string {
     const id = this.s.active;
-    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
+    if (id && (this.placed(id) || this.record(id)?.directoryPlace) && (this.find(id) || this.record(id)?.guest) && !this.deps.store.isAccountDisabled('claude', id)) return id;
     return this.firstUsableAccount()?.id ?? '';
   }
 
@@ -826,6 +831,16 @@ export class Accounts {
     if (this.disposed || signal.aborted || this.isLoggingIn(id)) return false;
     const row = this.record(id);
     if (!row || row.directoryPlace || row.disabled || row.generation !== generation) return false;
+    if (this.guestAccount(id)) {
+      if (!row.guest || !this.deps.guestStatus) return false;
+      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(() => null);
+      if (!status || signal.aborted || !this.current(id, generation)) return false;
+      const valid = status.loggedIn === true && (row.api || status.identityHash === row.identityHash);
+      this.db.write([{ op: 'observe', key: claudeKey(id), generation, value: {
+        at: this.now(), login: { status: valid ? 'loggedIn' : 'invalid' },
+      } }]);
+      return true;
+    }
     const dir = id === DEFAULT_ID ? null : row.dir;
     if (id !== DEFAULT_ID && !dir) return false;
     const at = this.now();
@@ -923,10 +938,15 @@ export class Accounts {
   /** 账号是否存在（可见的默认账号或列表里的） */
   has(id: string): boolean {
     if (id === DEFAULT_ID) return this.isDefaultVisible();
-    return !!this.find(id);
+    return !!this.find(id) || !!this.record(id)?.guest;
   }
 
-  /** 账号的配置目录（默认账号为 null）；不存在返回 undefined */
+  guestAccount(id: string) {
+    const row = this.record(id);
+    if (row?.place !== 'vm' || (row.api && row.api.kind !== 'api')) return;
+    return { source: row.guest, disabled: row.disabled, api: !!row.api };
+  }
+
   dirFor(id: string): string | null | undefined {
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? null : undefined;
     return this.find(id)?.dir;
@@ -934,9 +954,11 @@ export class Accounts {
 
   /** 校验目标账号是否存在、目录在、已登录（供单会话切换与 pin 解析共用） */
   validateTarget(id: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string } {
-    const dir = this.dirFor(id);
-    if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
     const row = this.record(id);
+    if (this.guestAccount(id) && (!row?.guest || row.observation?.login.status !== 'loggedIn'))
+      return { ok: false, code: 400, error: '虚拟机账号需要重新登录' };
+    const dir = row?.guest ? null : this.dirFor(id);
+    if (dir === undefined) return { ok: false, code: 404, error: '账号不存在' };
     if (row?.directoryPlace) {
       const problem = this.db.directoryProblem(row, '账号的配置目录不存在了，请移除后重新添加');
       if (problem) return { ok: false, ...problem };
@@ -964,6 +986,7 @@ export class Accounts {
     if (!row || row.disabled || row.hiddenIdentity || this.isLoggingIn(id)) return null;
     try { assertAccountAvailable(this.db, claudeKey(id)); } catch { return null; }
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? { id, dir: null } : null;
+    if (row.guest) return row.observation?.login.status === 'loggedIn' ? { id, dir: null } : null;
     const dir = row.dir;
     if (!dir || row.directoryPlace) return null;
     if (row.place === 'vm') return this.isStoredLoggedIn({ id, dir }) ? { id, dir } : null;
@@ -1025,6 +1048,7 @@ export class Accounts {
     const row = this.record(bound);
     if (!row || row.hiddenIdentity || row.disabled || this.isLoggingIn(bound)) return { id: bound, missing: true };
     try { assertAccountAvailable(this.db, claudeKey(bound)); } catch { return { id: bound, missing: true }; }
+    if (row.guest) return { id: bound, missing: row.observation?.login.status !== 'loggedIn' };
     if (row.directoryPlace === 'pending') return { id: bound, missing: false };
     const dir = bound === DEFAULT_ID ? null : row.dir;
     return { id: bound, missing: (!dir && bound !== DEFAULT_ID) || !this.fileUsable(bound, dir)
@@ -1036,6 +1060,8 @@ export class Accounts {
 
   /** 会话列表里显示的账号名：备注名优先（同一个人的几个账号显示名往往一样），其次显示名；缓存几秒 */
   displayName(id: string): string | null {
+    const row = this.record(id);
+    if (row?.guest) return row.label || row.observation?.name || id;
     if (!this.names || Date.now() - this.names.at > 5000) {
       const map = new Map<string, string>();
       map.set(DEFAULT_ID, localInfo(null).name ?? 'Claude 账号');
@@ -1057,7 +1083,7 @@ export class Accounts {
       const row = this.record(id);
       return !!row && (!!row.directoryPlace || row.place === 'vm' || fs.existsSync(dir));
     };
-    if (!active || !present(active.id, active.dir) || this.deps.store.isAccountDisabled('claude', active.id)) {
+    if (!(this.s.active && this.record(this.s.active)?.guest) && (!active || !present(active.id, active.dir) || this.deps.store.isAccountDisabled('claude', active.id))) {
       const next = this.firstUsableAccount()?.id ?? null;
       const id = next === DEFAULT_ID ? null : next;
       if (id !== this.s.active) changes.push({ op: 'active', family: 'claude', id });
@@ -1245,11 +1271,12 @@ export class Accounts {
   }
 
   /** 同步和异步列表均使用登记的登录观测，不探测未核实或隔离目录。 */
-  private storedListItem(a: StoredAccount, row?: AccountRecord) {
+  private storedListItem(a: StoredAccount | AccountRecord, row?: AccountRecord) {
     if (!row || (row.place !== 'vm' && !row.directoryPlace)) return;
     const info = buildLocalInfo(null, null, null);
     const vmKiro = row.api?.kind === 'kiro' && (row.place === 'vm' || row.directoryPlace === 'vm');
-    info.loggedIn = row.observation?.login.status === 'loggedIn' && !(vmKiro && this.isLoggingIn(a.id));
+    info.loggedIn = row.guest ? (row.observation?.login.status ?? 'loggedIn') === 'loggedIn'
+      : (row.place !== 'vm' || !!row.api && row.api.kind !== 'api') && row.observation?.login.status === 'loggedIn' && !(vmKiro && this.isLoggingIn(a.id));
     info.name = row.observation?.name ?? null;
     info.plan = row.observation?.plan ?? null;
     return { a, api: null, info, stored: row.api, vmKiro };
@@ -1268,6 +1295,7 @@ export class Accounts {
       const entry = this.listApiInfo(a.dir, row?.api, readApiConfig(a.dir), view?.groups);
       return entry ? { a, ...entry } : { a, api: null, info: subscriptionInfo(a.dir) };
     });
+    if (view) for (const row of view.metadata.values()) if (row.guest) items.push(this.storedListItem(row, row)!);
     return this.partitionRows(def, items, groups);
   }
 
@@ -1283,12 +1311,13 @@ export class Accounts {
         return entry ? { a, ...entry } : { a, api: null, info: await localInfoAsync(a.dir, null) };
       }),
     ]);
+    for (const row of metadata.values()) if (row.guest) items.push(this.storedListItem(row, row)!);
     return this.partitionRows(def, items, groups);
   }
 
   private partitionRows(
     def: LocalInfo,
-    items: Array<{ a: StoredAccount; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi; vmKiro?: boolean }>,
+    items: Array<{ a: StoredAccount | AccountRecord; info: LocalInfo; api: ApiConfig | null; stored?: AccountApi; vmKiro?: boolean }>,
     groups: ApiGroupMaps,
   ) {
     const active = this.activeId();
@@ -1349,7 +1378,7 @@ export class Accounts {
             e.codebuddy = { accountId: stored.codebuddyAccountId, loggedIn: i.loggedIn };
           }
         }
-      } else if (api?.kiro) {
+      } else if (api?.kiro && a.dir) {
         const ps = this.deps.kiroState?.(a.id, a.dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
         const email = kiroEmail(api.kiro) ?? null;
         Object.assign(e, {
@@ -1504,21 +1533,21 @@ export class Accounts {
    * 只写 active、更新当前配置目录并通知前端重新拉取账号列表。已经是默认账号时什么都不做。
    */
   setDefaultAccount(id: string): void {
-    const dir = this.dirOf(id);
+    const guest = this.guestAccount(id);
+    const dir = guest ? null : this.dirOf(id);
     if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再使用');
     const place = this.db.placeOf(claudeKey(id));
     if (dir && !place) throw new HttpError(400, '账号目录不可用');
     if (dir && place === 'host' && !fs.existsSync(dir)) throw new HttpError(410, '账号的配置目录不存在了，请移除后重新添加');
     if (id === this.activeId() && (this.s.active || DEFAULT_ID) === id) return;
-    if (!this.fileUsable(id, dir)) throw new HttpError(400, '该账号还没有登录');
+    if (guest ? !this.isAccountAvailable(id) : !this.fileUsable(id, dir)) throw new HttpError(400, '该账号还没有登录');
     this.db.write([{ op: 'active', family: 'claude', id: id === DEFAULT_ID ? null : id }]);
     setActiveConfigDir(dir);
     this.notifyChange({ notify: 'refresh' });
   }
 
   setLabel(id: string, label: unknown): void {
-    const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
+    if (!this.find(id) && !this.record(id)?.guest) throw new HttpError(404, '账号不存在');
     this.db.write([{ op: 'patch', key: claudeKey(id), patch: { label: cleanLabel(label) } }]);
     this.names = null;
   }
@@ -1938,6 +1967,8 @@ export class Accounts {
 
   private async prepareApi(opts: SaveApiInput, ctx?: AdapterLoginContext) {
       ctx?.signal.throwIfAborted();
+      if ((ctx?.route.place ?? opts.place) === 'vm' || typeof opts.id === 'string' && this.guestAccount(opts.id))
+        throw new HttpError(409, '请通过虚拟机登录流程保存账号');
       // 没传 models = 沿用原来的（改 Key 时前端可以不带映射）；传了就整体替换
       const models = opts.models === undefined ? undefined : normalizeModelMap(opts.models);
       // 没传 tag = 沿用；传了（含空 = 清空）就按传的
@@ -2008,20 +2039,17 @@ export class Accounts {
 
       const cfg = apiTarget(opts);
       const api = projectApi({ ...cfg, ...(models ? { models, modelsCustom: true } : {}), tag: tag ?? undefined });
-      const vm = (ctx ? ctx.route.place : opts.place) === 'vm';
-      const root = vm ? isolatedAccountsRoot('claude') : accountsRoot();
+      const root = accountsRoot();
       const id = ctx?.accountId ?? this.newAccountId(root);
       const dir = ctx?.dir ?? path.join(root, id);
-      if (this.isolated(dir) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
+      if (this.isolated(dir)) throw new HttpError(409, '账号目录与运行位置不符');
       const discard = () => {
         if (ctx) return;
         this.pendingSync.delete(dir);
         discardStagingDirSync({ dir, root, family: 'claude', db: () => this.db, isProtected: accId => this.isDirProtected(accId) });
       };
       try {
-        if (vm) {
-          fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        } else if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
+        if (ensureLinks(baseClaudeHome(), dir).includes('projects')) {
           throw new Error('无法在账号目录里创建共享链接');
         }
         writeApiConfig(dir, cfg);
@@ -2045,7 +2073,7 @@ export class Accounts {
           return id;
         },
         afterCommit: () => {
-          if (!vm) this.sync(dir);
+          this.sync(dir);
           this.names = null;
           if (ctx) this.notifyChange({ notify: 'refresh' });
         },
@@ -2084,7 +2112,7 @@ export class Accounts {
   remove(id: string, _opts?: { force?: boolean }): Promise<void> {
     return this.serial(async () => {
       const def = id === DEFAULT_ID ? localInfo(null) : null;
-      if (def ? !this.isDefaultVisible(def) : !this.find(id)) throw new HttpError(404, '账号不存在');
+      if (def ? !this.isDefaultVisible(def) : !this.has(id)) throw new HttpError(404, '账号不存在');
       this.assertIdle(id);
       const changes: AccountChange[] = [def
         ? { op: 'hideLocal', family: 'claude', identity: claudeLocalIdentity(def) }
@@ -2142,7 +2170,8 @@ export class Accounts {
     const problem = this.claudeLoginTypeProblem(row.api);
     if (problem) return problem;
     if (!row.place) return '请先选择运行位置';
-    if (this.isolated(row.dir) !== (row.place === 'vm')) return '账号目录与运行位置不符';
+    if (row.place === 'vm') return null;
+    if (this.isolated(row.dir)) return '账号目录与运行位置不符';
     if (id !== DEFAULT_ID && (!row.dir || !lstat(row.dir)?.isDirectory())) return '账号的配置目录不存在了，请移除后重新添加';
     if (!row.api && readApiConfig(row.dir)) return '账号配置与登记类型不符';
     return null;
@@ -2178,10 +2207,17 @@ export class Accounts {
 
   private launchLogin(attempt: ClaudeAttempt): LoginJob {
     const { ctx } = attempt;
-    const vm = ctx.route.place === 'vm';
+    if (ctx.route.place === 'vm' || this.isolated(ctx.dir)) {
+      if (ctx.mode === 'relogin') {
+        const row = this.record(ctx.accountId);
+        if (!row?.place) throw new HttpError(409, '请先选择运行位置');
+        if (row.place !== ctx.route.place || this.isolated(ctx.dir) !== (row.place === 'vm'))
+          throw new HttpError(409, '账号目录与运行位置不符');
+      }
+      throw new HttpError(409, '请通过虚拟机登录流程添加账号');
+    }
     if (this.disposed) throw new HttpError(409, '服务已关闭');
     if (this.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
-    if (vm && !this.deps.vmLogin) throw new HttpError(409, '虚拟机不可用');
     const target = ctx.mode === 'relogin' ? ctx.accountId : null;
     const dir = ctx.dir;
     if (target) {
@@ -2200,18 +2236,15 @@ export class Accounts {
       if (row.api || readApiConfig(d)) throw new HttpError(400, 'API 账号不需要登录，请直接修改它的 API Key');
       if (pathKey(dir) !== pathKey(d ?? baseClaudeHome())) throw new HttpError(409, '账号目录已变化');
       if (!row.place) throw new HttpError(409, '请先选择运行位置');
-      if (row.place !== ctx.route.place || this.isolated(d) !== vm) throw new HttpError(409, '账号目录与运行位置不符');
-      const blocked = vm ? undefined : this.deps.hostBlocked?.(target);
+      if (row.place !== ctx.route.place || this.isolated(d)) throw new HttpError(409, '账号目录与运行位置不符');
+      const blocked = this.deps.hostBlocked?.(target);
       if (blocked) throw new HttpError(409, blocked);
     }
     const backup = target ? captureLoginBackup(target === DEFAULT_ID ? null : dir, this.deps.subagentSpace ?? {}) : null;
     if (target !== DEFAULT_ID) {
-      if (!vm) {
-        const failed = ensureLinks(baseClaudeHome(), dir);
-        if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
-        // 新目录先拉一份 MCP 配置（不影响登录）
-        this.sync(dir);
-      }
+      const failed = ensureLinks(baseClaudeHome(), dir);
+      if (failed.includes('projects')) throw new HttpError(500, '无法在账号目录里创建共享链接');
+      this.sync(dir);
     }
 
     const id = ctx.accountId;
@@ -2225,10 +2258,6 @@ export class Accounts {
       owner: this.loginKey(id), generation: row?.generation, previousLoginAt: row?.observation?.login.lastLoginAt, lease: lease ?? undefined };
     this.login = job;
     loginOwners.set(job.owner, job);
-    if (vm) {
-      void this.runVmLogin(job, id, this.deps.vmLogin!, ctx.flowId);
-      return job;
-    }
     let proc: ChildProcess;
     try {
       const env = claudeEnv(target === DEFAULT_ID ? null : dir);
@@ -2261,49 +2290,6 @@ export class Accounts {
     proc.stdout?.on('data', onData);
     proc.stderr?.on('data', onData);
     proc.stdin?.on('error', () => {});
-  }
-
-  private async runVmLogin(job: LoginJob, id: string, vm: VmLogin, flowId: string): Promise<void> {
-    const abort = new AbortController();
-    const { signal } = abort;
-    job.stop = () => abort.abort();
-    let code: number | null = null;
-    let error: string | null = null;
-    try {
-      const proc = await vm.start(id, signal);
-      const stop = () => { void proc.stop().catch(() => {}); };
-      job.stop = () => { abort.abort(); stop(); };
-      if (signal.aborted) stop();
-      else {
-        let page: string | null = null;
-        try {
-          const shown = vm.page({ accountId: id, label: job.label || this.displayName(id) || id, flowId, page: () => page });
-          job.endPage = shown.end;
-          this.watchLogin(job, proc.child, url => { page = url; return shown.url; });
-        } catch {
-          error = '无法打开虚拟机登录页面';
-          stop();
-        }
-      }
-      ({ code } = await proc.exited.catch(async e => {
-        // 驱动无法确认退出时，不提前恢复凭据或授权门面删除目录。
-        const closed = new Promise<void>(resolve => proc.child.once('close', () => resolve()));
-        stop();
-        await closed;
-        throw e;
-      }));
-      if (!error && code === 0 && !signal.aborted) {
-        // 账号资料写在沙箱私有目录里，只取展示信息；取不到也要清掉上一个账号的
-        const profile = await vm.profile(id).catch(() => null);
-        const file = claudeJsonPath(job.dir);
-        if (profile) writeFileAtomic(file, JSON.stringify({ oauthAccount: profile }), 0o600);
-        else fs.rmSync(file, { force: true });
-      }
-    } catch (e) {
-      error = e instanceof EngineFault ? e.message : '无法在虚拟机里登录 Claude';
-    }
-    await job.endPage?.().catch(() => {});
-    this.finishLogin(job, code, job.error ?? error);
   }
 
   /** 把浏览器页面上显示的授权码交给 CLI */
@@ -2502,7 +2488,8 @@ export class Accounts {
     if (!row || row.hiddenIdentity) throw new HttpError(404, '账号不存在');
     if (!this.current(id, row.generation) || (!manual && row.disabled)) throw new HttpError(409, '账号状态已变化');
     if (!row.place) throw new HttpError(409, '请先选择运行位置');
-    const isolated = familyHasVmDirectory(row.family, row.dir);
+    if (!row.guest && this.guestAccount(id)) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+    const isolated = !!row.guest || familyHasVmDirectory(row.family, row.dir);
     if ((row.place === 'vm') !== isolated) throw new HttpError(409, '账号目录与运行位置不符');
     const blocked = isolated ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) throw new HttpError(409, blocked);
@@ -2517,16 +2504,16 @@ export class Accounts {
     const run = async () => {
       if (!this.current(id, row.generation)) throw new HttpError(409, '账号状态已变化');
       const dir = id === DEFAULT_ID ? null : row.dir;
-      if (id !== DEFAULT_ID && !dir) throw new HttpError(404, '账号不存在');
-      const apiCfg = this.resolveApi(id, dir);
-      if (row.api && !apiCfg) throw new HttpError(400, '账号配置不可用');
+      if (!row.guest && id !== DEFAULT_ID && !dir) throw new HttpError(404, '账号不存在');
+      const apiCfg = row.guest ? null : this.resolveApi(id, dir);
+      if (!row.guest && row.api && !apiCfg) throw new HttpError(400, '账号配置不可用');
       if (apiCfg?.codebuddy) {
         if (!this.deps.codebuddyInfo?.(apiCfg.codebuddy.accountId)?.loggedIn) {
           throw new HttpError(400, '绑定的 CodeBuddy 账号还没有登录');
         }
       } else if (apiCfg?.kiro && !this.kiroLoggedIn(dir, apiCfg.kiro)) {
         throw new HttpError(400, '该账号还没有登录');
-      } else if (!apiCfg && (readApiConfig(dir) || !localInfo(dir).loggedIn)) {
+      } else if (!row.guest && !apiCfg && (readApiConfig(dir) || !localInfo(dir).loggedIn)) {
         throw new HttpError(400, '该账号还没有登录');
       }
       let res: AccountTestResult & { usage?: UsageInfo | null };
@@ -2534,9 +2521,9 @@ export class Accounts {
         res = this.deps.vmTestKiro
           ? await this.deps.vmTestKiro(id, this.testTimeoutMs, signal)
           : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
-      } else if (isIsolatedDir(dir, 'claude')) {
-        const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: apiCfg?.models ?? null, isSubscription: !apiCfg });
-        const testFn = this.deps.vmTestAccount ?? this.deps.runTest;
+      } else if (row.guest || isIsolatedDir(dir, 'claude')) {
+        const chosenModel = pickClaudeTestModel({ cliModels: null, apiMap: row.api?.models ?? apiCfg?.models ?? null, isSubscription: !row.api });
+        const testFn = this.deps.vmTestAccount;
         res = testFn
           ? await testFn({ id, signal, model: chosenModel, prompt: TEST_PROMPT, timeoutMs: this.testTimeoutMs })
           : { ok: false, model: chosenModel ?? '', ms: 0, error: '虚拟机不可用，无法测试该账号' };
@@ -2548,7 +2535,8 @@ export class Accounts {
       if (this.current(id, row.generation)) {
         const at = this.now();
         const lastTest = toLastTest(res, at);
-        if (manual && !apiCfg && !row.disabled && !isIsolatedDir(dir, 'claude')) this.resetProbe.noteManualTest(id, res);
+        if (row.guest && !res.ok && res.error?.includes('虚拟机未运行')) return res;
+        if (manual && !row.guest && !apiCfg && !row.disabled && !isIsolatedDir(dir, 'claude')) this.resetProbe.noteManualTest(id, res);
         else this.notifyChange({ notify: 'refresh' });
         if (this.current(id, row.generation)) {
           this.db.write([{ op: 'observe', key, generation: row.generation, value: {

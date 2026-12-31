@@ -49,4 +49,7 @@ export async function forceDeleteAccount(ref: AccountRef, { db, purgeAccount, vm
     throw new HttpError(409, '清理期间账号已改变，请重新确认');
   }
   await purgeAccount({ ...key, confirm: 'purge' });
+  if (vmId && removed.guest) for (const intent of db.guestIntents(vmId)) {
+    if (intent.accountId === key.id && intent.operation === 'purge') db.forgetGuest(intent.txId);
+  }
 }

@@ -139,7 +139,7 @@ async function guestSetup(timeout = 5000, missing = false) {
     host: { open: async ({ site, namespaceId, updateCli }) => {
       if (missing) throw fault('VM_CLI_REQUIRED', shared.VM_CLI_REQUIRED_MESSAGE);
       expect(updateCli).toBe(true);
-      dir = network.loginTarget(namespaceId)!.dir;
+      dir = network.loginTarget(namespaceId)!.dir!;
       expect(path.dirname(dir)).toBe(vmAccountRoot(family));
       expect(hasStagingMarker(dir)).toBe(true);
       expect(site.mounts).toEqual([

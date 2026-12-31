@@ -91,6 +91,8 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
+import { guestProbe } from './accounts/guestEngines.js';
+import { guestStores } from './accounts/guestStore.js';
 import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
 import { loginPagePath, VmBrowserEntry } from './browser/vm/entry.js';
 import { ensureBrowserPlugin, shq } from './browser/skill.js';
@@ -1687,14 +1689,16 @@ async function assembleServer(
       if (closingAccounts) return null;
       let a: { id: string; dir: string | null };
       if (accountId) {
-        const dir = accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
+        const dir = accounts?.guestAccount(accountId)?.source ? null : accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
         if (dir === undefined) throw new HttpError(404, '账号不存在');
         a = { id: accountId, dir };
       } else {
         a = session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount();
       }
       if (!a.id) return null;
-      if (isIsolatedDir(a.dir, 'claude')) {
+      const guest = accounts?.guestAccount(a.id);
+      if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (guest || isIsolatedDir(a.dir, 'claude')) {
         const provider = providerFor(modelLists, () => new CliModelsProvider({
           id: a.id,
           fetcher: () => fetchIsolatedClaudeModels(vmBridge, a.id, true),
@@ -1778,19 +1782,22 @@ async function assembleServer(
   };
   // 管理器首次 init 在装配之前；后续重扫必须保护门面尚未提交的目录。
   let management: ReturnType<typeof assembleAccountManagement> | undefined;
+  const guestAccounts = owned && guestStores(accountDb, id => owned.fleet ? owned.fleet.forVm(id) : owned);
+  const claudeVmLogin: VmLogin = {
+    start: (id, signal) => dual.local.vmLogin.start('claude', id, signal),
+    profile: id => dual.local.vmLogin.profile('claude', id),
+    page: vmLoginPage('claude'),
+  };
   const activeStagingDirs = () => management?.facade.activeStagingDirs() ?? new Set<string>();
   accounts = new Accounts({
     store, activeStagingDirs,
     boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
-    vmLogin: {
-      start: (id, signal) => dual.local.vmLogin.start('claude', id, signal),
-      profile: id => dual.local.vmLogin.profile('claude', id),
-      page: vmLoginPage('claude'),
-    },
+    guestStatus: (id, api, signal) => guestProbe(api ? 'api' : 'claude', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'claude', accountId: id }, command, args, signal)),
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
-    vmTestAccount: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
+    vmTestAccount: o => runAccountTest(accountTestDeps, { ...o, type: 'claude', startVm: false }),
     running: claudeRunning,
     processes: (id) => {
       if (!id) return 0;
@@ -1841,6 +1848,7 @@ async function assembleServer(
   let unregisterRoutes: (() => void) | undefined;
   const detachAccounts = () => {
     closingAccounts = true;
+    guestAccounts?.dispose();
     try { stopSnapshots?.(); } finally { unregisterRoutes?.(); }
   };
   // 排空期间保留拒绝访问的解析器，避免在途调用退回独立模式读取凭据文件。
@@ -2671,6 +2679,7 @@ async function assembleServer(
   };
   const unavailable = async (): Promise<never> => { throw fault('ENGINE_UNAVAILABLE', '网络配置不可用'); };
   management = assembleAccountManagement({
+    guest: guestAccounts && { store: guestAccounts.store, login: claudeVmLogin },
     topology, routeResolver: placement.routing.route,
     forceRemove: ref => placement.routing.gate.exclusive(ref, '强制删除账号', () => forceDeleteAccount(ref, {
       db: accountDb, purgeAccount: request => accountSnapshots.purge(request),

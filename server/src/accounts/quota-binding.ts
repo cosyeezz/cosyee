@@ -27,7 +27,7 @@ function stamp(file: string): string | undefined {
   } catch { /* 缺证不能沿用旧样本 */ }
 }
 
-type Origin = Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'> & Partial<Pick<AccountRecord, 'place' | 'directoryPlace'>>;
+type Origin = Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'> & Partial<Pick<AccountRecord, 'place' | 'directoryPlace' | 'guest'>>;
 const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undefined>> = {
   claude({ id, dir, api }) {
     if (api) return api.kind === 'kiro' && dir ? stamp(path.join(dir, API_FILE)) : undefined;
@@ -57,6 +57,7 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
 };
 
 export function quotaBinding(row: Origin) {
+  if (row.guest) return `guest:${row.guest.vmId}:${row.id}:${row.guest.generation}`;
   if (row.place === 'vm' || row.directoryPlace || outsideHost(row.dir)) return;
   return bindings[row.family]?.(row);
 }

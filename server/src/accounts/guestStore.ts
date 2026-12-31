@@ -1,5 +1,10 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { verifyDirectoryPlace, vmAccountRoot } from './isolated.js';
 import { createHash, randomUUID } from 'node:crypto';
-import type { accountClient } from '../vm/accountClient.js';
+import type { VmHost } from '../engine/contract.js';
+import type { VmLifecycle } from '../vm/lifecycle.js';
+import { accountClient } from '../vm/accountClient.js';
 import { accountAuth, type AccountTx } from '../vm/accountProtocol.js';
 import type { AccountDatabase, GuestIntent, GuestLoginMetadata } from './database.js';
 
@@ -44,15 +49,31 @@ export class GuestStore {
         if (!this.active.has(tx.txId)) throw failure('rejected');
         // Never publish before a guest receipt. Metadata remains durable across a lost reply or failed SQL write.
         this.db.prepareGuest(tx.txId, data);
-        this.active.delete(tx.txId);
         const result = await this.request({ ...tx, op: 'commit' }, offline);
+        this.active.delete(tx.txId);
         if (!result.ok) {
           if (await this.settle(intent)) return;
           throw failure(result.error);
         }
-        this.db.write([{ op: 'publishGuest', txId: tx.txId, generation: result.result.generation }]);
+        await this.publish(intent, result.result.generation);
       },
     };
+  }
+
+  private async publish({ accountId: id, txId }: GuestIntent, generation: number) {
+    const legacy = this.db.get({ family: 'claude', id })?.dir;
+    this.db.write([{ op: 'publishGuest', txId, generation }]);
+    if (!legacy || legacy !== path.join(vmAccountRoot('claude'), id)) return;
+    // Never traverse a legacy tree, or delete anything before durable publication.
+    if (await verifyDirectoryPlace('claude', legacy) !== 'vm') return;
+    for (const name of accountAuth.claude.files) {
+      const file = path.join(legacy, name);
+      try {
+        if ((await fs.lstat(file)).isFile()) await fs.unlink(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('[guest-account] legacy cleanup failed');
+      }
+    }
   }
 
   private async settle(intent: GuestIntent) {
@@ -67,7 +88,7 @@ export class GuestStore {
     const { state, generation, txGeneration } = inspected.result;
     if (state === 'committed') {
       if (generation !== txGeneration) throw failure('rejected');
-      this.db.write([{ op: 'publishGuest', txId: tx.txId, generation }]);
+      await this.publish(intent, generation);
       return true;
     }
     if (state === 'ready' || state === 'verified') {
@@ -78,11 +99,42 @@ export class GuestStore {
     return false;
   }
 
-  async recover() {
+  private recovery?: Promise<void>;
+  recover() {
+    return this.recovery ??= this.reconcile().finally(() => { this.recovery = undefined; });
+  }
+  private async reconcile() {
     const recovered = await this.request({ op: 'recover' }, offline);
     if (!recovered.ok) throw failure(recovered.error);
     for (const intent of this.db.guestIntents(this.vmId)) {
       if (!this.active.has(intent.txId)) await this.settle(intent);
     }
   }
+}
+
+export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: VmHost; vmLifecycle: VmLifecycle }) {
+  const stores = new Map<string, { store: GuestStore; off: () => void }>();
+  function store(id: string) {
+    const cached = stores.get(id);
+    if (cached) return cached.store;
+    const { vm, vmLifecycle } = resolve(id);
+    const store = new GuestStore(db, id, accountClient(vm, vmLifecycle));
+    const off = vmLifecycle.onStatus(status => {
+      if (status.state === 'running') void store.recover().catch(() => {});
+    });
+    stores.set(id, { store, off });
+    return store;
+  }
+  function resume(id: string) {
+    try { void store(id).recover().catch(() => {}); } catch { /* unavailable VM: keep intent */ }
+  }
+  for (const id of db.pendingGuestVms()) resume(id);
+  const unsubscribe = db.subscribe(event => {
+    for (const key of event.keys) {
+      if (key.family !== 'claude') continue;
+      const row = db.get(key);
+      if (row?.guest && row.removedAt !== null) resume(row.guest.vmId);
+    }
+  });
+  return { store, dispose() { unsubscribe(); for (const entry of stores.values()) entry.off(); stores.clear(); } };
 }

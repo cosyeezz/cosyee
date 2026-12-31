@@ -1035,6 +1035,9 @@ export class AccountDatabase {
             id, vm, data.identityHash ?? null, data.label, Date.now());
         }
         if (data.api) this.setApi(id, data.api);
+        const at = Date.now();
+        const observation = mergeObservation('claude', undefined, { at, login: { status: 'loggedIn', lastLoginAt: at } });
+        this.run('INSERT INTO observations VALUES(?,?,?)', key.family, id, JSON.stringify(observation));
         this.forgetGuest(change.txId);
         affected.touch(key);
         affected.touchPlace(key);

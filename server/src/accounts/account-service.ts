@@ -79,7 +79,7 @@ type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 
   verified?: object;
   sampledAt?: number | null;
   binding?: string;
-  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'vmId' | 'directoryPlace'>;
+  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'vmId' | 'directoryPlace' | 'guest'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
@@ -304,7 +304,7 @@ export class AccountService implements AccountSnapshots {
     const old = this.targets.get(tag);
     // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
     const binding = row.observation?.quotaBinding;
-    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place, vmId: row.vmId, directoryPlace: row.directoryPlace } : undefined;
+    const origin = binding ? { family, id, dir: row.dir, api: row.api, guest: row.guest, place: row.place, vmId: row.vmId, directoryPlace: row.directoryPlace } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled && old.directoryPlace === row.directoryPlace) {
       if (old.binding !== binding || old.origin?.vmId !== origin?.vmId || old.sampledAt !== row.observation?.quota.fullAt) old.checking = old.verified = undefined;
       old.sampledAt = row.observation?.quota.fullAt;
@@ -663,6 +663,7 @@ export class AccountService implements AccountSnapshots {
     const isolated = row.place === 'vm';
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
+    if (isolated && !row.guest && !row.api) return null;
     const vmDir = isolated && !row.api && row.dir;
     const binding = vmDir ? await isolatedBinding(vmDir, row.identityHash) : quotaBinding(row);
     if (signal.aborted || (vmDir && row.identityHash && !binding)) return null;

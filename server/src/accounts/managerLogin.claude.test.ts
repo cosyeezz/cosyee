@@ -8,12 +8,15 @@ import { afterEach, expect, it, vi } from 'vitest';
 import type { AccountKind, AccountPlace, Route } from '@cosyee/shared';
 import { StateStore } from '../workspaces.js';
 import { loginDeps, occupyIdentity } from './managerLoginTestHelper.js';
-import { createClaudeAdapter } from './adapters/index.js';
+import { createClaudeAdapter, createApiAdapter } from './adapters/index.js';
+import { createManagerAdapterDeps } from './adapters/managers.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade } from './facade.js';
 import { createRouteResolver } from './route.js';
 import { AccountDatabase } from './database.js';
-import { Accounts } from './index.js';
+import { Accounts, type VmLogin } from './index.js';
+import { localHash } from '../account.js';
+import { GuestStore, type GuestRequest } from './guestStore.js';
 import { isolatedAccountsRoot } from './isolated.js';
 import { hasStagingMarker, cleanupStagingDirs } from './loginStaging.js';
 import type { AccountAdapter, AdapterLoginContext } from './types.js';
@@ -46,21 +49,30 @@ function setup(timeout = 5000) {
     proc.once('close', () => { running--; });
     return proc;
   };
-  const manager = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged,
-    spawnLogin: env => spawn(env.CLAUDE_CONFIG_DIR!), vmLogin: {
-      profile: async () => ({ accountUuid: 'one' }),
-      start: async id => {
-        const child = spawn(path.join(isolatedAccountsRoot('claude'), id));
+  const guestHash = localHash({ uuid: 'one', emailHash: null });
+  const guestLogin: VmLogin = {
+      profile: async () => ({ identityHash: guestHash }),
+      start: async () => {
+        const child = spawn('');
         return { child, stop: async () => { child.kill(); }, exited: new Promise(resolve => child.once('close', code => resolve({ code, signal: null }))) } as never;
       },
       page: () => { pages++; return { url: 'synthetic', end: async () => { pages--; } }; },
-    } });
+    };
+  let generation = 0;
+  const request = vi.fn(async (op: { op: string }) => {
+    if (op.op === 'commit') generation++;
+    return { ok: true, result: { generation } };
+  });
+  const guest = new GuestStore(db, 'legacy', request as unknown as GuestRequest);
+  const manager = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged,
+    spawnLogin: env => spawn(env.CLAUDE_CONFIG_DIR!) });
   const rootDir = (place: AccountPlace) => place === 'host' ? host : isolatedAccountsRoot('claude');
   const mapped = loginDeps('claude', manager, db);
   const adapter = createClaudeAdapter({ ...mapped, rootDir,
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
+  const api = createApiAdapter(createManagerAdapterDeps({ accounts: manager, accountDb: db } as never).api);
   const setNetworkBinding = vi.fn(), clearNetworkBinding = vi.fn();
-  const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
+  const facade = createAccountFacade({ db, guest: { store: () => guest, login: guestLogin }, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter, api } as Record<AccountKind, AccountAdapter>,
     routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }), vmIdOf: ref => db.vmIdOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
@@ -69,10 +81,14 @@ function setup(timeout = 5000) {
   close = async () => {
     await facade.dispose(); manager.dispose(); db.close();
     expect([leases, pages, running]).toEqual([0, 0, 0]);
-    if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) fs.rmSync(tmp, { recursive: true, force: true });
+    if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-')) {
+      console.info('removing', tmp);
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   };
   const start = (accountId?: string, route: Route = { place: 'host' }) => facade.startLogin({ kind: 'claude', method: 'oauth', label: 'note', accountId, route });
   const finish = (code = 0, accountUuid = 'one', emailAddress?: string) => {
+    if (!dir) { proc.emit('close', code); return; }
     fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { refreshToken: `fake${++count}` } }));
     fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid, emailAddress } }));
     proc.emit('close', code);
@@ -81,7 +97,7 @@ function setup(timeout = 5000) {
     await vi.waitFor(() => expect(facade.getLogin(flowId)?.status, facade.getLogin(flowId)?.error ?? status).toBe(status), { interval: 5 });
     return facade.getLogin(flowId)!.accountId!;
   };
-  return { start, finish, wait, db, facade, manager, onChanged, host, setNetworkBinding, clearNetworkBinding, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
+  return { start, finish, wait, db, guestLogin, guestHash, request, facade, manager, onChanged, host, setNetworkBinding, clearNetworkBinding, get ctx() { return ctx; }, get dir() { return dir; }, get proc() { return proc; } };
 }
 
 function subscription(dir: string, accountUuid?: string, emailAddress?: string) {
@@ -132,34 +148,32 @@ it.each(['缺失', '过期'])('Claude 登记%s时跨位置拒绝替换本机默�
   expect(h.manager.isDefaultVisible()).toBe(true);
 });
 
-it.each(['取消', '关闭', '同名并发'])('Claude 核验暂存目录期间%s回滚网络绑定、暂存和登记', async mode => {
+it.each(['取消', '关闭', '同名并发'])('Claude 核验客体身份期间%s回滚暂存和登记', async mode => {
   const h = setup();
   const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
   const { flowId } = h.start(undefined, route);
   await h.wait(flowId, 'waiting');
-  const original = fs.promises.realpath;
   let release!: (dir: string) => void;
   const gate = new Promise<string>(resolve => { release = resolve; });
   const entered = vi.fn();
-  const spy = vi.spyOn(fs.promises, 'realpath').mockImplementation(async file => {
-    if (String(file) !== h.dir) return original(file);
-    entered(); return gate;
+  const spy = vi.spyOn(h.guestLogin, 'profile').mockImplementation(async () => {
+    entered(); await gate; return { identityHash: h.guestHash };
   });
   try {
     h.finish();
     await vi.waitFor(() => expect(entered).toHaveBeenCalled());
-    expect(h.setNetworkBinding).toHaveBeenCalledOnce();
+    expect(h.setNetworkBinding).not.toHaveBeenCalled();
     if (mode === '同名并发') {
-      const dir = h.dir + 'other';
+      const dir = path.join(isolatedAccountsRoot('claude'), 'duplicate1');
       subscription(dir, 'one');
       h.db.write([{ op: 'add', place: 'vm', vmId: 'legacy', directoryPlace: 'vm', family: 'claude',
-        account: { id: 'duplicate1', dir, label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
+        account: { id: 'duplicate1', dir, label: 'other', createdAt: 1, identityHash: h.guestHash! } }]);
     }
     const before = h.db.snapshot();
     const stop = mode === '取消' ? h.facade.cancelLogin(flowId) : mode === '关闭' ? h.facade.dispose() : h.wait(flowId, 'failed');
     release(h.dir);
     await stop;
-    expect(h.clearNetworkBinding).toHaveBeenCalledOnce();
+    expect(h.request.mock.calls.map(([r]) => r.op)).toContain('rollback');
     expect(h.db.snapshot()).toEqual(before);
     expect(fs.existsSync(h.dir)).toBe(false);
     expect(h.facade.activeStagingDirs().size).toBe(0);
@@ -254,23 +268,38 @@ it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆
   }
 });
 
-it('Claude 虚拟机重登取消和写库失败都恢复原件', async () => {
+it('Claude 虚拟机重登取消和提交意图落库失败都保留代次', async () => {
   const h = setup();
   const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
   const first = h.start(undefined, route);
   await h.wait(first.flowId, 'waiting'); h.finish();
   const id = await h.wait(first.flowId, 'done');
-  const file = path.join(h.dir, '.credentials.json');
-  const original = fs.readFileSync(file);
+  const key = { family: 'claude', id } as const;
+  expect(h.db.get(key)).toMatchObject({ dir: null, guest: { generation: 1 } });
   for (const mode of ['取消', '写库', '成功']) {
     const { flowId } = h.start(id, route);
     await h.wait(flowId, 'waiting');
-    if (mode === '写库') vi.spyOn(h.db, 'write').mockImplementationOnce(() => { throw new Error('拒绝'); });
-    if (mode === '取消') { fs.writeFileSync(file, '{'); await h.facade.cancelLogin(flowId); }
+    if (mode === '写库') vi.spyOn(h.db, 'prepareGuest').mockImplementationOnce(() => { throw new Error('拒绝'); });
+    if (mode === '取消') await h.facade.cancelLogin(flowId);
     else h.finish();
     await h.wait(flowId, mode === '成功' ? 'done' : 'failed');
-    expect(fs.readFileSync(file).equals(original)).toBe(mode !== '成功');
+    expect(h.db.get(key)?.guest?.generation).toBe(mode === '成功' ? 2 : 1);
   }
+});
+
+it('虚拟机 API 只 put 一次，留空编辑不回读密钥', async () => {
+  const h = setup();
+  const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
+  const start = (apiKey: string, accountId?: string) => h.facade.startLogin({
+    kind: 'api', method: 'apiKey', label: 'synthetic', route, apiKey, accountId, baseUrl: 'https://example.invalid',
+  });
+  const sentinel = 'synthetic-guest-only-secret';
+  const id = await h.wait(start(sentinel).flowId, 'done');
+  expect(await h.wait(start('', id).flowId, 'done')).toBe(id);
+  expect(h.request.mock.calls.map(([r]) => r.op)).toEqual(['begin', 'put', 'commit', 'begin', 'commit']);
+  expect(JSON.stringify(h.db.snapshot())).not.toContain(sentinel);
+  expect(h.manager.isAccountAvailable(id)).toBe(true);
+  expect(fs.existsSync(h.host)).toBe(false);
 });
 
 it('Claude 取消后可再登录，执行中阻止并发句柄' , async () => {

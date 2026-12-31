@@ -242,19 +242,22 @@ describe('独立账号目录（isolated）', () => {
       const baseBefore = snapshotTree(base);
       const localBefore = snapshotTree(accountsRoot());
 
-      // 1. 新建 API 账号：落在独立根，无共享链接，不同步本机 MCP
-      const apiId = await accounts.saveApi({
+      // 原本机入口不得替虚拟机落盘；下面用历史登记验证独立根仍可清理。
+      const before = snapshotTree(isolatedAccountsRoot('claude'));
+      await expect(accounts.saveApi({
         place: 'vm', label: '隔离API',
         baseUrl: 'https://iso.example.invalid',
         apiKey: 'sk-synthetic-iso-5678',
-      });
+      })).rejects.toThrow('请通过虚拟机登录流程');
+      expect(snapshotTree(isolatedAccountsRoot('claude'))).toEqual(before);
+      const apiId = existingVmAccount(store, '旧独立账号');
       const apiDir = accounts.dirFor(apiId)!;
       expect(isIsolatedDir(apiDir, 'claude')).toBe(true);
       expect(listLinks(apiDir)).toEqual([]);
       expect(fs.existsSync(path.join(apiDir, '.claude.json'))).toBe(false);
 
       await expect(accounts.beginClaudeLogin({ flowId: 'vm', kind: 'claude', mode: 'add', accountId: 'newvm', dir: apiDir,
-        route: { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting() {} })).rejects.toThrow('虚拟机不可用');
+        route: { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting() {} })).rejects.toThrow('请通过虚拟机登录流程');
       expect(spawnCalls).toHaveLength(0);
 
       // 3. discardStagingDirSync 不得删除本机账号目录

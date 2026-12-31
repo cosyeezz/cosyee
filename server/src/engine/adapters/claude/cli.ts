@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -39,6 +40,13 @@ export const claudeLaunch = Symbol('claudeLaunch');
 export function execute(ctx: DriverContext, args: string[], cwd: string, account?: DriverAccount, sessionId?: string) {
   try {
     const options = { cwd, env: account && environment(account), [claudeLaunch]: { account, sessionId } };
+    if (options.env?.COSYEE_GUEST_API === '1') {
+      if (ctx.cli?.command !== '/cli/bin/claude' || account?.home !== '/home/self/.claude') throw fault('ACCOUNT_UNAVAILABLE', '需要客体账号沙箱');
+      const cfg = JSON.parse(readFileSync('/home/self/.claude/cosyee-api.json', 'utf8'));
+      if (typeof cfg.apiKey !== 'string' || !cfg.apiKey) throw fault('ACCOUNT_UNAVAILABLE', '接口账号需要重新登录');
+      options.env[cfg.authType === 'authToken' ? 'ANTHROPIC_AUTH_TOKEN' : 'ANTHROPIC_API_KEY'] = cfg.apiKey;
+      if (cfg.baseUrl) options.env.ANTHROPIC_BASE_URL = cfg.baseUrl;
+    }
     return ctx.spawn(ctx.cli?.command ?? 'claude', [...ctx.cli?.args ?? [], ...args], options);
   } catch (error) {
     if (error instanceof EngineFault) throw error;
@@ -144,7 +152,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
   const prompt = promptText(spec);
   if (prompt) args.push('--append-system-prompt', prompt);
   // API 账号不用用户/项目 settings 中的 env 覆盖登录和上游，凭据只随环境传递。
-  const api = spec.account.env.ANTHROPIC_API_KEY || spec.account.env.ANTHROPIC_AUTH_TOKEN;
+  const api = spec.account.env.COSYEE_GUEST_API || spec.account.env.ANTHROPIC_API_KEY || spec.account.env.ANTHROPIC_AUTH_TOKEN;
   const once = Boolean(sessionSpec.launch.textOnly);
   const sources = sessionSpec.launch.settingSources;
   if (api || sources) args.push('--setting-sources', api ? '' : sources!.join(','));
