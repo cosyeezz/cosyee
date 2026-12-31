@@ -17,7 +17,7 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
   id: string, flowId: string, signal: AbortSignal, waiting: AdapterLoginContext['onWaiting']): Promise<FlowHandle> {
   const family = familyOfKind(input.kind), old = db.get({ family, id });
   const declaration = guestEngines[input.kind]!;
-  const method = declaration.method(input);
+  const method = declaration.method(input, old ?? undefined);
   if (old?.guest && !!old.api !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
   function outcome(identityHash: string | null, api?: AccountApi): GuestOutcome {
     return {
@@ -27,13 +27,17 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
         if (!row || !identityHash || row.api) return false;
         return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
-      publish: (label, origin) => tx.commit({ label, identityHash: identityHash ?? undefined, api, origin }),
+      publish: (label, origin) => tx.commit({ label, identityHash: identityHash ?? undefined, api, origin, piProvider: method.piProvider }),
     };
   }
   if (method.login === 'put') {
-    return { done: method.write(tx, input, old ?? undefined).then(api => outcome(api.endpointHash ?? null, api)), cancel() {} };
+    return { done: method.write(tx, input, old ?? undefined).then(async api => {
+      signal.throwIfAborted();
+      if (method.verify && (await login.profile(id))?.loggedIn !== true) throw new Error('虚拟机验证 API Key 失败');
+      return outcome(api.endpointHash ?? null, api);
+    }), cancel() {} };
   }
-  const proc = await login.start(id, signal);
+  const proc = await login.start(id, signal, method.login === 'interactive' ? method.args : undefined);
   const cancel = async () => { await proc.stop().catch(() => {}); };
   if (signal.aborted) { await cancel(); signal.throwIfAborted(); }
   let page: string | null = null, output = '';
@@ -65,7 +69,10 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
     } catch { await cancel(); throw new Error('虚拟机登录失败'); }
     finally { await shown.end().catch(() => {}); }
   })();
-  if (method.login === 'interactive') return { done, cancel };
+  if (method.login === 'interactive') return { done, cancel, submitAnswer: method.answer && (value => {
+    const answer = value as { promptId?: string; value?: string };
+    method.answer!(answer?.promptId ?? '', answer?.value ?? '');
+  }) };
   return { done, cancel, submitCode(code) {
     if (!code.trim() || /[\r\n\0]/.test(code) || code.length > 2000 || !proc.child.stdin?.writable) throw new Error('授权码无效');
     proc.child.stdin.write(code.trim() + '\n');

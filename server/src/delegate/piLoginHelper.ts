@@ -86,10 +86,11 @@ try {
   const tmp = file + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(cur, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
+  if (env.COSYEE_PI_GUEST_LOGIN === '1') fs.writeFileSync(path.join(path.dirname(file), 'pi-provider.json'), JSON.stringify(env.COSYEE_PI_LOGIN_PROVIDER), { mode: 0o600 });
   out({ t: 'done' });
   finish(0);
 } catch (e) {
-  out({ t: 'error', message: ac.signal.aborted ? 'cancelled' : String(e && e.message ? e.message : e).slice(0, 300) });
+  out({ t: 'error', message: ac.signal.aborted ? 'cancelled' : env.COSYEE_PI_GUEST_LOGIN === '1' ? 'login failed' : String(e && e.message ? e.message : e).slice(0, 300) });
   finish(ac.signal.aborted ? 2 : 1);
 }
 `;
@@ -104,6 +105,7 @@ process.env.COSYEE_PI_LOGIN_MODULE = fs.existsSync(nested) ? nested : root + mod
 process.env.COSYEE_PI_LOGIN_EXPORT = ${JSON.stringify(oauth.exportName)};
 process.env.COSYEE_PI_LOGIN_PROVIDER = ${JSON.stringify(provider)};
 process.env.COSYEE_PI_LOGIN_AUTH = path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json');
+process.env.COSYEE_PI_GUEST_LOGIN = '1';
 ${PI_LOGIN_HELPER_SOURCE}` : `
 import fs from 'node:fs';
 import path from 'node:path';

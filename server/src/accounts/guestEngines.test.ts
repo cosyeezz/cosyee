@@ -31,6 +31,19 @@ it('Codex 与 Agy 的身份结果保留认证方式和退出状态', async () =>
   await expect(probe('identity', { loggedIn: true, authMode: 'other', identityHash }, 'codex')).rejects.toThrow('虚拟机账号探测失败');
 });
 
+it('Pi 与 DSH 只放行声明的模型范围和余额字段', async () => {
+  const identityHash = 'c'.repeat(64);
+  expect(await probe('identity', { loggedIn: true, key: 'hidden' }, 'pi')).toEqual({ loggedIn: true });
+  expect(await probe('identity', { loggedIn: true, identityHash }, 'pi')).toEqual({ loggedIn: true, identityHash });
+  expect(await probe('models', { range: 'specified', models: ['a/b'], key: 'hidden' }, 'pi')).toEqual({ range: 'specified', models: ['a/b'] });
+  await expect(probe('models', { models: ['a'] }, 'pi')).rejects.toThrow('虚拟机账号探测失败');
+  const info = { currency: 'CNY', total_balance: '1.50', granted_balance: null, topped_up_balance: '1.50' };
+  expect(await probe('quota', { loggedIn: true, key: 'hidden', balance: { is_available: true, balance_infos: [{ ...info, note: 'hidden' }] } }, 'dsh'))
+    .toEqual({ loggedIn: true, balance: { is_available: true, balance_infos: [info] } });
+  expect(await probe('quota', { loggedIn: false }, 'dsh')).toEqual({ loggedIn: false });
+  await expect(probe('quota', { loggedIn: true, balance: { is_available: true, balance_infos: [{ ...info, total_balance: 'sk-hidden' }] } }, 'dsh')).rejects.toThrow('虚拟机账号探测失败');
+});
+
 it('拒绝错误类型、格式、超限及被截断的尾部', async () => {
   for (const [op, data] of [
     ['identity', { loggedIn: true, identityHash: 'z'.repeat(64) }], ['identity', { loggedIn: 1 }],

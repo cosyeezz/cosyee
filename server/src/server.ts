@@ -1801,7 +1801,7 @@ async function assembleServer(
   function guestVmLogin(kind: keyof typeof ACCOUNT_KIND_ENGINE): VmLogin {
     const type = ACCOUNT_KIND_ENGINE[kind];
     return {
-      start: (id, signal) => dual.local.vmLogin.start(type, id, signal),
+      start: (id, signal, args) => dual.local.vmLogin.start(type, id, signal, args),
       profile: id => dual.local.vmLogin.profile(type, id),
       page: opts => {
         if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
@@ -2195,7 +2195,8 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
-    vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    guestQuota: (id, signal) => guestProbe('dsh', 'quota', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'dsh', accountId: id }, command, args, signal)),
     ...vmIO.dsh,
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
@@ -2222,6 +2223,9 @@ async function assembleServer(
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
     ...vmIO.pi,
+    guestProbe: (id, request, signal) => guestProbe('pi', request ? 'models' : 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'pi', accountId: id }, command,
+        request ? [...args, JSON.stringify(request)] : args, signal)),
     loginBlocked: loginBlocked('pi'),
     vmLogin: {
       start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),

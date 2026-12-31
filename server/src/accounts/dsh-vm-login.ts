@@ -67,7 +67,8 @@ async function begin() {
       if (ended) return;
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }).end('授权完成，请返回应用。');
       server.close();
-      send({ token, profile });
+      if (typeof profile?.id !== 'string' || !/^[\w-]{1,128}$/.test(profile.id) || profile.id.includes(token)) throw Error();
+      send({ profile: { id: profile.id } });
     })().catch(fail);
   });
   server.on('error', fail);
@@ -99,7 +100,7 @@ export async function guestLogin(vm: DshVmLogin, id: string, signal: AbortSignal
   signal.throwIfAborted();
   const proc = await vm.start(id, signal);
   const { stdin, stdout, stderr } = proc.child;
-  let result: { balance?: unknown; token?: string; profile?: unknown } | undefined;
+  let result: { balance?: unknown; profile?: { id: string } } | undefined;
   let buffer = '', shown = false, failed = false;
   const stop = () => {
     if (failed) return;
@@ -123,8 +124,8 @@ export async function guestLogin(vm: DshVmLogin, id: string, signal: AbortSignal
           waiting!(msg.url);
           return;
         }
-        if (input.method === 'account' ? typeof msg.token !== 'string' || !/^[\x21-\x7e]+$/.test(msg.token) : !('balance' in msg)) return stop();
-        result = msg;
+        if (input.method === 'account' ? typeof msg.profile?.id !== 'string' : !('balance' in msg)) return stop();
+        result = input.method === 'account' ? { profile: { id: msg.profile.id } } : { balance: msg.balance };
         stdin!.write('ok\n');
       } catch { stop(); }
     });

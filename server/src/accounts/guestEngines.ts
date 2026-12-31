@@ -5,6 +5,8 @@ import type { AccountApi, AccountRecord } from './database.js';
 import type { GuestAttempt } from './guestLogin.js';
 import type { AdapterLoginContext } from './types.js';
 import { agyGuest } from './guestAgy.js';
+import { dshGuest } from './guestDsh.js';
+import { piGuest } from './guestPi.js';
 import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
 
@@ -15,8 +17,8 @@ export type GuestAuthorization = {
 };
 export type GuestMethod =
   | { login: 'browser'; url(output: string): string | null | undefined }
-  | { login: 'interactive'; authorize(ctx: GuestAuthorization): Promise<void> }
-  | { login: 'put'; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
+  | { login: 'interactive'; args?: string[]; authorize(ctx: GuestAuthorization): Promise<void>; answer?(id: string, value: string): void }
+  | { login: 'put'; verify?: boolean; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
 export interface GuestEngine {
   engine: AccountEngine;
   home: string;
@@ -26,9 +28,9 @@ export interface GuestEngine {
   project?: Partial<Record<ProbeOp, (row: Record<string, unknown>) => Record<string, unknown> | undefined>>;
   site(source: NonNullable<AccountSite['guestAccount']>, api: boolean): AccountSite;
   hostIdentity(row: AccountRecord): string | null | undefined;
-  method(input: StartLoginInput): GuestMethod;
+  method(input: StartLoginInput, old?: AccountRecord): GuestMethod & { piProvider?: string };
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest, pi: piGuest, dsh: dshGuest };
 
 function projectProbe(kind: AccountKind, op: ProbeOp, value: unknown): Record<string, unknown> {
   const invalid = () => { throw new Error('虚拟机账号探测失败'); };

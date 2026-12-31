@@ -40,6 +40,7 @@ export interface DisplayGroup extends AccountKey { name: string; position: numbe
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface GuestLoginMetadata {
   label: string; identityHash?: string; api?: AccountApi;
+  piProvider?: string;
   origin?: { id: string; generation: number };
 }
 export interface GuestIntent {
@@ -1004,6 +1005,10 @@ export class AccountDatabase {
   prepareGuest(txId: string, data: GuestLoginMetadata) {
     const metadata: GuestLoginMetadata = { label: text(data.label, 40) };
     if (data.origin) metadata.origin = { id: accountId(data.origin.id), generation: natural(data.origin.generation) };
+    if (data.piProvider !== undefined) {
+      check(/^[a-z0-9_-]{1,80}$/.test(data.piProvider));
+      metadata.piProvider = data.piProvider;
+    }
     if (data.api) {
       check(data.api.kind === 'api');
       metadata.api = apiProjection(data.api);
@@ -1060,6 +1065,10 @@ export class AccountDatabase {
           this.run(`INSERT INTO accounts(family,id,place,vm_id,guest_engine,guest_generation,identity_hash,label,created,position)
             SELECT ?,?,'vm',?,?,1,?,?,?,coalesce(max(position),0)+1 FROM accounts WHERE family=?`,
             family, id, vm, engine, data.identityHash ?? null, data.label, Date.now(), family);
+        }
+        if (family === 'pi' && data.piProvider) {
+          this.run('UPDATE accounts SET provider=?,auth_type=?,origin=? WHERE family=? AND id=?', data.piProvider,
+            data.api ? (data.api.origin ? 'custom' : 'apiKey') : 'oauth', data.api?.origin ?? null, family, id);
         }
         if (data.api) this.setApi(id, data.api, family);
         const at = Date.now();

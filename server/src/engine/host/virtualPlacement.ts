@@ -74,7 +74,7 @@ export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> 
     manualTest(deps: AccountTestDeps, type: 'pi' | 'codebuddy', o: { account: { id: string }; signal: AbortSignal },
         pickModel: RunAccountTestOptions['pickModel']) {
       return runAccountTest(deps, {
-        type, id: o.account.id, startVm: true, signal: o.signal, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, pickModel,
+        type, id: o.account.id, startVm: !('guest' in o.account && o.account.guest), signal: o.signal, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, pickModel,
       });
     },
     codex: { vmRunning: runningFor('codex') },

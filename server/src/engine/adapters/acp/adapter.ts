@@ -112,6 +112,7 @@ export function adapter(type: Family, o: AdapterOptions,
     async site(id, where) {
       const a = await account(id, where === 'sandbox');
       const site = a.guest ? await guestRuntimeSite(type, id, a.guest, !!a.api, where === 'sandbox') : makeSite(a, where === 'sandbox');
+      if (a.guest && type === 'pi' && a.provider) site.env.COSYEE_PI_PROVIDER = a.provider;
       site.unset = [...new Set([...unsetIdentity(), ...site.unset ?? []])];
       if (where === 'sandbox' && a.loopback?.length) site.loopback = a.loopback;
       return site;

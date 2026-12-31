@@ -49,6 +49,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
   const piAdapter = createPiAdapter({
     machine, install, locate: async () => locate(),
     async prepare(id, opts) {
+      if (current(id)?.guest) return;
       const dir = current(id)?.dir;
       if (!dir) return;
       const ticket = ++seq;
@@ -69,12 +70,14 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       return { ticket };
     },
     checkDir(id) {
+      if (current(id)?.guest) return;
       const dir = current(id)?.dir;
       if (!dir) return;
       try { plainPiAccountDir(dir, guest(id) ? vmAccountRoot('pi') : piAccountsRoot(), true); }
       catch (e) { rethrowPiFault(e); }
     },
     noteModels(id, { ticket, refresh, models }) {
+      if (current(id)?.guest) return;
       const dir = current(id)?.dir;
       if (!dir || !models.length) return;
       const vm = guest(id);
@@ -102,7 +105,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       return snapshot.list.flatMap(entry => {
         const ref = eligible(accounts, snapshot, entry);
         if (!ref) return [];
-        return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider,
+        return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider, guest: ref.guest,
           state: entry.disabled ? 'disabled' as const : 'ready' as const, isDefault: entry.delegateDefault === true }];
       });
     },
