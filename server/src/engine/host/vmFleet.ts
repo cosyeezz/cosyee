@@ -1,3 +1,6 @@
+import { LineService } from '../../egress/lines.js';
+import { migrateLines } from '../../egress/lineStore.js';
+import { TopologyStore } from '../../egress/store.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { AccountRef, VmDirectory, VmInstanceView } from '@cosyee/shared';
 import { fault, type RouteResolver } from '../contract.js';
@@ -24,6 +27,12 @@ export interface VmFleet {
 /** 单个服务持有根拓扑锁。各机使用独立拓扑、生命周期、命令行管理器与磁盘，账号互斥锁跨机共享。 */
 export async function openVmFleet(home: string, setting: string, sources: PlacementSources): Promise<ProcessPlacement> {
   const registry = await VmRegistry.open(home);
+  const store = new TopologyStore(home, 'global');
+  const unlock = await store.hold();
+  const initial = await migrateLines(store, [home, ...registry.list().map(row => registry.homeFor(row.id))])
+    .catch(async error => { await unlock(); throw error; });
+  let lines: LineService | undefined;
+  const library = () => lines?.config ?? initial;
   const gate = new RuntimeGate();
   const units = new Map<string, Unit>();
   const listeners = new Set<(refs: AccountRef[]) => void>();
@@ -107,7 +116,7 @@ export async function openVmFleet(home: string, setting: string, sources: Placem
       }));
     },
     async action(body) {
-      if (busy || closed) throw fault('CONFLICT', '虚拟机管理操作进行中');
+      if (busy || closed || lines?.applying) throw fault('CONFLICT', '虚拟机管理操作进行中');
       if (!body || typeof body !== 'object') throw fault('INVALID_ARGUMENT', '无效的虚拟机操作');
       const { id, action, force, name, directories, expected } = body as Record<string, unknown>;
       if (typeof id !== 'string' || typeof action !== 'string') throw fault('INVALID_ARGUMENT', '请选择虚拟机');
@@ -188,13 +197,14 @@ export async function openVmFleet(home: string, setting: string, sources: Placem
   };
   function attach(id: string, unit: Unit) {
     unit.topology.fleet = fleet;
+    unit.topology.lines = lines;
     units.set(id, unit);
     off.set(id, unit.route.onChange(notify));
   }
   async function add(id: string) {
     const instance = registry.get(id);
     const unit = await openProcessPlacement(registry.homeFor(id), setting, {
-      ...sources, sharedGate: gate, instanceId: id, instanceHost: createInstanceHost(instance, home), instanceName: () => registry.get(id).name,
+      ...sources, library, sharedGate: gate, instanceId: id, instanceHost: createInstanceHost(instance, home), instanceName: () => registry.get(id).name,
       accounts: () => accounts(id), directories: () => registry.get(id).directories,
       browsers: { list: async () => [], byProfiles: async () => [], stop: async () => {}, onChange: () => () => {} }, push: undefined,
     });
@@ -202,16 +212,21 @@ export async function openVmFleet(home: string, setting: string, sources: Placem
     attach(id, unit);
   }
   const legacy = registry.list().find(row => row.id === 'legacy');
-  root = await openProcessPlacement(home, setting, { ...sources, sharedGate: gate, instanceId: 'legacy',
+  root = await openProcessPlacement(home, setting, { ...sources, library, sharedGate: gate, instanceId: 'legacy',
     instanceHost: legacy ? sources.instanceHost : blockedVm('原虚拟机已删除'),
     instanceName: () => legacy && units.has('legacy') ? registry.get('legacy').name : '原虚拟机', accounts: () => accounts('legacy'),
-    directories: () => registry.get('legacy').directories });
+    directories: () => registry.get('legacy').directories }).catch(async error => { await unlock(); throw error; });
   root.topology.fleet = fleet;
+  lines = root.topology.lines = new LineService(store, initial, root.topology,
+    () => new Map([...units].map(([id, unit]) => [id, unit.topology])),
+    () => !busy && !closed && registry.list().length === units.size);
   const close = async () => {
     if (closed) return;
     closed = true;
     for (const unsubscribe of off.values()) unsubscribe();
+    lines?.close();
     await Promise.allSettled([...new Set([root, ...units.values()])].map(u => u.close()));
+    await unlock();
   };
   try {
     for (const row of registry.list()) {

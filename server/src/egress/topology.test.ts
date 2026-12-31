@@ -30,6 +30,8 @@ import type { Gateway, GatewayDriver, Outbound } from './gateway.js';
 import type { TopologyOptions } from './topology.js';
 import { acquireLock } from './lock.js';
 import { TopologyStore } from './store.js';
+import { LineService } from './lines.js';
+import type { LineChange } from '@cosyee/shared';
 import { TopologyService, type TopologyAccount } from './topology.js';
 
 const NODE_SECRET = 'NODE_SECRET_111';
@@ -199,7 +201,11 @@ describe('TopologyService', () => {
   });
   afterEach(async () => {
     for (const s of services.splice(0).reverse()) await s.close().catch(() => {});
-    for (const h of homes.splice(0)) await rm(h, { recursive: true, force: true });
+    for (const h of homes.splice(0)) {
+      if (!h.startsWith(path.join(tmpdir(), 'cosyee-egress-topo-'))) throw Error('unexpected path');
+      console.log('cleanup', h);
+      await rm(h, { recursive: true, force: true });
+    }
   });
 
   async function tempHome() {
@@ -242,11 +248,22 @@ describe('TopologyService', () => {
       legacy: options.legacy,
       push: options.push,
     });
+    const store = new TopologyStore(home, 'global');
+    service.lines = new LineService(store, await store.read(), service, () => new Map(), () => true);
     services.push(service);
     return { home, service, accounts, gateFake, browserFake, sessionFake, vmFake, gatewayFake };
   }
 
   async function applyChanges(service: TopologyService, version: number, changes: TopologyChange[]) {
+    const lines = changes.filter((c): c is LineChange => /^(node|subscription|legacy)\./.test(c.op));
+    if (lines.length) {
+      const library = service.lines!;
+      const request = { version: library.config.version, changes: lines };
+      const impact = await library.preview(request);
+      await library.apply({ ...request, token: impact.token });
+      changes = changes.filter(c => !lines.includes(c as LineChange));
+      if (!changes.length) return { impact, view: await service.view() };
+    }
     const impact = await service.preview({ version, changes });
     const view = await service.apply({ version, changes, token: impact.token });
     return { impact, view };
@@ -626,7 +643,7 @@ describe('TopologyService', () => {
     const subsBefore = await readFile(path.join(home, 'proxy', 'subscriptions.json'), 'utf8');
     const imported = await applyChanges(service, 1, [{ op: 'legacy.import' }]);
     expect(imported.impact.moves).toEqual([]);
-    expect(imported.view.version).toBe(2);
+    expect(imported.view.version).toBe(1);
     expect(imported.view.importable).toEqual({ subscriptions: 0, nodes: 0 });
     expect(imported.view.subscriptions).toHaveLength(1);
     expect(imported.view.subscriptions[0]).toMatchObject({ name: '订阅 ***', nodeCount: 1 });
@@ -742,9 +759,7 @@ describe('TopologyService', () => {
     });
     const { service, gateFake } = env;
     await applyChanges(service, 0, baselineV0);
-    await applyChanges(service, 1, [
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'b1' }, namespaceId: 'ns1' },
-    ]);
+    await applyChanges(service, 1, [{ op: 'namespace.rename', id: 'ns1', name: '新名' }]);
     const changes: TopologyChange[] = [
       { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'b1' }, namespaceId: 'ns2' },
     ];
@@ -758,7 +773,7 @@ describe('TopologyService', () => {
     expect(body.view.version).toBe(2);
     expect(body.impact.token).not.toBe(preview.token);
     expect(body.impact.moves).toHaveLength(1);
-    expect(body.impact.moves[0]).toMatchObject({ from: 'ns1', to: 'ns2' });
+    expect(body.impact.moves[0]).toMatchObject({ from: null, to: 'ns2' });
     const retried = await service.handle('POST', TOPOLOGY_ROUTES.apply, {
       version: 2, changes, token: body.impact.token,
     });
@@ -800,15 +815,17 @@ describe('TopologyService', () => {
     const offAccount = service.bindings.onChange(refs => accountEvents.push(refs));
     const offBrowsers = service.browserEgress.onChange(ids => browserEvents.push(ids));
     const nodeChange: TopologyChange[] = [{ op: 'namespace.node', id: 'ns1', nodeId: 'n2' }];
-    const impact = await service.preview({ version: 3, changes: nodeChange });
-    expect(impact.moves).toEqual([]);
+    await expect(service.preview({ version: 3, changes: nodeChange })).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+    const before = service.lineSource().config;
+    const updated = structuredClone(before);
+    updated.nodes[0].proxy.server = '203.0.113.2';
+    const impact = await service.lineImpact(updated);
     expect(impact.sessions.map(s => [s.sessionId, s.effect])).toEqual([
       ['s1', 'reconnect'], ['s2', 'reconnect'], ['s3', 'reconnect'],
     ]);
     expect(impact.browsers).toEqual([{ profileId: 'p1', label: '浏览器', tabs: 1, effect: 'reconnect' }]);
-    expect(impact.warnings).toEqual([]);
-    const view = await service.apply({ version: 3, changes: nodeChange, token: impact.token });
-    expect(view.version).toBe(4);
+    await service.switchLines(updated, before, async publish => publish());
+    expect((await service.view()).version).toBe(3);
     const second = await service.network.ensure('ns1');
     expect(second.netns).toBe(first.netns);
     expect(gatewayFake.starts).toHaveLength(2);
@@ -827,24 +844,15 @@ describe('TopologyService', () => {
     const moveB1: TopologyChange[] = [
       { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'b1' }, namespaceId: 'ns2' },
     ];
-    const b1Impact = await service.preview({ version: 4, changes: moveB1 });
-    expect(b1Impact.moves).toEqual([
-      { member: { kind: 'account', type: 'claude', accountId: 'b1' }, label: 'claude-b1', from: 'ns1', to: 'ns2', linked: false },
-    ]);
-    expect(b1Impact.sessions).toEqual([
-      { effect: 'stop', sessionId: 's3', kind: 'chat', type: 'claude', accountId: 'b1', running: true },
-    ]);
-    expect(b1Impact.browsers).toEqual([]);
-    await service.apply({ version: 4, changes: moveB1, token: b1Impact.token });
-    expect(gateFake.calls.at(-1)).toEqual({ ref: refOf('claude', 'b1'), reason: '网络出口变更' });
-    expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
+    await expect(service.preview({ version: 3, changes: moveB1 })).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+    expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns1');
 
     expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
     const release = service.loginTargets.register({ ...refOf('claude', 'b1'), execution: createClaudeAdapter({} as never).vmLogin('oauth'), flowId: 'f', attempt: 1, generation: 2,
       dir: 'test', signal: new AbortController().signal, route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' } });
     const loginId = service.browserEgress.namespaceOf('login-claude-b1')!;
     expect(service.network.view(loginId).nodeId).toBe('n1');
-    expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
+    expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns1');
     release();
     expect(service.browserEgress.info('login-claude-b1').state).toBe('blocked');
     expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
@@ -859,12 +867,12 @@ describe('TopologyService', () => {
     const moveBrowser: TopologyChange[] = [
       { op: 'bind', member: { kind: 'browser', profileId: 'p1' }, namespaceId: 'ns2' },
     ];
-    const browserImpact = await service.preview({ version: 5, changes: moveBrowser });
+    const browserImpact = await service.preview({ version: 3, changes: moveBrowser });
     expect(browserImpact.browsers).toEqual([{ profileId: 'p1', label: '浏览器', tabs: 1, effect: 'stop' }]);
     expect(browserImpact.moves).toEqual([
       { member: { kind: 'browser', profileId: 'p1' }, label: '浏览器', from: 'ns1', to: 'ns2', linked: false },
     ]);
-    await service.apply({ version: 5, changes: moveBrowser, token: browserImpact.token });
+    await service.apply({ version: 3, changes: moveBrowser, token: browserImpact.token });
     expect(browserFake.stopped.slice(browserStopsBefore)).toEqual(['p1']);
     expect(service.browserEgress.namespaceOf('p1')).toBe('ns2');
     expect(browserEvents.at(-1)).toEqual(['p1']);
@@ -872,33 +880,27 @@ describe('TopologyService', () => {
     const moveShared: TopologyChange[] = [
       { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: 'ns2' },
     ];
-    const sharedImpact = await service.preview({ version: 6, changes: moveShared });
-    expect(sharedImpact.moves.map(m => [m.member.kind === 'account' && m.member.accountId, m.linked])).toEqual([
-      ['a1', false], ['a2', true],
-    ]);
-    expect(sharedImpact.sessions.map(s => [s.sessionId, s.effect])).toEqual([['s1', 'stop'], ['s2', 'stop']]);
-    await service.apply({ version: 6, changes: moveShared, token: sharedImpact.token });
-    expect(gateFake.calls.slice(-2).map(c => c.ref.accountId)).toEqual(['a1', 'a2']);
-    expect(service.bindings.namespaceOf(refOf('claude', 'a1'))).toBe('ns2');
-    expect(service.bindings.namespaceOf(refOf('kiro-cli', 'a2'))).toBe('ns2');
+    await expect(service.preview({ version: 4, changes: moveShared })).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+    expect(service.bindings.namespaceOf(refOf('claude', 'a1'))).toBe('ns1');
+    expect(service.bindings.namespaceOf(refOf('kiro-cli', 'a2'))).toBe('ns1');
     offAccount();
     offBrowsers();
   });
 
-  it('解绑出口等占用会话真正退出后才生效，期间新会话排队，排空失败则绑定不变', async () => {
+  it('首次绑定等占用会话真正退出后才生效，期间新会话排队，排空失败则绑定不变', async () => {
     const gate = new RuntimeGate();
     const { service } = await setup({ accounts: [account('claude', 'a1')], gate });
     await applyChanges(service, 0, baselineV0);
     const ref = refOf('claude', 'a1');
     const member = { kind: 'account', type: 'claude', accountId: 'a1' } as const;
-    await applyChanges(service, 1, [{ op: 'bind', member, namespaceId: 'ns1' }]);
-    const unbind: TopologyChange[] = [{ op: 'bind', member, namespaceId: null }];
+    await applyChanges(service, 1, [{ op: 'namespace.rename', id: 'ns1', name: '新名' }]);
+    const unbind: TopologyChange[] = [{ op: 'bind', member, namespaceId: 'ns1' }];
 
     // 停不下来：绑定和版本都保持原样，门闩放开。
     const leaveBroken = await gate.enter(ref, { label: '卡住的会话', async stop() { throw new Error('stop failed'); } });
     const failed = await service.preview({ version: 2, changes: unbind });
     await expect(service.apply({ version: 2, changes: unbind, token: failed.token })).rejects.toThrow();
-    expect(service.bindings.namespaceOf(ref)).toBe('ns1');
+    expect(service.bindings.namespaceOf(ref)).toBeNull();
     expect((await service.view()).version).toBe(2);
     leaveBroken();
 
@@ -918,14 +920,14 @@ describe('TopologyService', () => {
     for (let i = 0; i < 5; i++) await flush();
     expect(applied).toBe(false);
     expect(seen).toBeUndefined();
-    expect(service.bindings.namespaceOf(ref)).toBe('ns1');
+    expect(service.bindings.namespaceOf(ref)).toBeNull();
 
     exit();
     leave();
     expect((await applying).version).toBe(3);
     const done = await entering;
     // 排队的会话进来时看到的已经是新绑定，不会用旧出口开工
-    expect(seen).toBeNull();
+    expect(seen).toBe('ns1');
     done();
   });
 
@@ -991,9 +993,10 @@ describe('TopologyService', () => {
     await service.network.ensure('direct');
     expect(gatewayFake.starts.map(s => s.proxy)).toEqual(['direct']);
 
-    await applyChanges(service, 2, [{ op: 'assign', member: A1, nodeId: 'n1' },
-      { op: 'assign', member: { kind: 'browser', profileId: 'p1' }, nodeId: null }]);
-    expect(service.bindings.namespaceOf(refOf('claude', 'a1'))).toBe('ns1');
+    const accountRef = refOf('claude', 'a1');
+    await service.clearNetworkBinding(accountRef, { expected: await service.readNetworkBinding(accountRef) });
+    await applyChanges(service, 3, [{ op: 'assign', member: { kind: 'browser', profileId: 'p1' }, nodeId: null }]);
+    expect(service.bindings.namespaceOf(accountRef)).toBeNull();
     expect(service.browserEgress.namespaceOf('p1')).toBeNull();
     expect((await service.view()).namespaces.map(n => n.id)).toEqual(['ns1', 'ns2']);
     expect(gatewayFake.gateways[0].stop).toHaveBeenCalled();
@@ -1015,7 +1018,7 @@ describe('TopologyService', () => {
       { mode: 'direct', placement: 'vm', label: '直连', state: 'fault', reason: '本机网络不通，已断网' });
     gatewayFake.setFailure(null);
     gatewayFake.starts.length = 0;
-    await applyChanges(service, 2, [{ op: 'node.remove', id: 'n1', replaceWith: null }]);
+    await applyChanges(service, 2, [{ op: 'node.remove', id: 'n1', force: true }]);
     expect(service.bindings.info(refOf('claude', 'a1'))).toMatchObject({ mode: 'proxy', state: 'blocked' });
     await faultOf(() => service.network.ensure('ns1'));
     expect(gatewayFake.starts.map(s => s.proxy)).not.toContain('direct');
@@ -1031,7 +1034,9 @@ describe('TopologyService', () => {
       { op: 'assign', member: A1, direct: true, nodeId: 'n1' }, { op: 'assign', member: A1, direct: false },
       { op: 'assign', member: A1 },
     ]) {
-      expect((await faultOf(() => service.preview({ version: 2, changes: [change as TopologyChange] }))).code).toBe('INVALID_ARGUMENT');
+      const fixed = ['namespace.node', 'namespace.remove', 'assign'].includes(change.op);
+      expect((await faultOf(() => service.preview({ version: 2, changes: [change as TopologyChange] }))).code)
+        .toBe(fixed ? 'ACCOUNT_ROUTE_FIXED' : 'INVALID_ARGUMENT');
     }
   });
 
@@ -1100,6 +1105,8 @@ describe('TopologyService', () => {
     expect(view.status).toBe(200);
     expect((view.body as TopologyView).version).toBe(1);
 
+    service.lines = undefined;
+    await service.lifecycle.start();
     const tested = await service.handle('POST', TOPOLOGY_ROUTES.test, { nodeId: 'n1' });
     expect(tested.status).toBe(200);
     expect(tested.body).toMatchObject({
@@ -1127,7 +1134,7 @@ describe('TopologyService', () => {
     const badSub = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
       version: 1, changes: [{ op: 'subscription.add', id: 's1', url: LEGACY_URL }],
     });
-    expect(badSub.status).toBe(503);
+    expect(badSub.status).toBe(400);
     expect(JSON.stringify(badSub.body)).not.toContain(SUB_SECRET);
     expect(JSON.stringify(badSub.body)).not.toContain(LEGACY_URL);
 
@@ -1171,7 +1178,7 @@ describe('TopologyService', () => {
     expect(e.code).toBe('EGRESS_BLOCKED');
   });
 
-  it('readOnly 下允许解除账号（含共用登录态）与浏览器绑定，绑定到 Namespace、改 Namespace、混合批次、启停虚拟机均 403', async () => {
+  it('readOnly 下拒绝改绑账号，允许解除浏览器绑定，混合批次及启停虚拟机均 403', async () => {
     const home = await tempHome();
     const store = new TopologyStore(home);
     await store.write({
@@ -1185,6 +1192,7 @@ describe('TopologyService', () => {
       bindings: [
         { kind: 'account', type: 'claude', accountId: 'a1', namespaceId: 'ns1' },
         { kind: 'account', type: 'kiro-cli', accountId: 'a2', namespaceId: 'ns1' },
+        { kind: 'browser', profileId: 'p2', namespaceId: 'ns1' },
         { kind: 'browser', profileId: 'p1', namespaceId: 'ns1' },
       ],
     });
@@ -1251,26 +1259,20 @@ describe('TopologyService', () => {
     expect(vmFake.ensure).not.toHaveBeenCalled();
     expect(await readFile(store.file, 'utf8')).toBe(diskBefore);
 
-    // 单个账号解除：共用登录态的成员一并列出，预览带“解除后该账号走本机网络”
     const unbindAcct: TopologyChange[] = [
-      { op: 'bind', member: { kind: 'account', type: 'claude', accountId: 'a1' }, namespaceId: null },
+      { op: 'bind', member: { kind: 'browser', profileId: 'p2' }, namespaceId: null },
     ];
     const pre1 = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbindAcct });
     expect(pre1.status).toBe(200);
     const impact1 = pre1.body as TopologyImpact;
     expect(impact1.blocked).toBeUndefined();
-    expect(impact1.warnings).toContain('解除后该账号走本机网络');
-    expect(impact1.moves).toEqual(expect.arrayContaining([
-      expect.objectContaining({ member: { kind: 'account', type: 'claude', accountId: 'a1' }, from: 'ns1', to: null }),
-      expect.objectContaining({ member: { kind: 'account', type: 'kiro-cli', accountId: 'a2' }, from: 'ns1', to: null, linked: true }),
-    ]));
+    expect(impact1.warnings).toContain('解除后该浏览器走本机网络');
 
     // 配置页的“不使用节点”与解除绑定等价
     const clear = await service.handle('POST', TOPOLOGY_ROUTES.preview, {
       version: 1, changes: [{ op: 'assign', member: { kind: 'account', type: 'claude', accountId: 'a1' }, nodeId: null }],
     });
-    expect(clear.status).toBe(200);
-    expect((clear.body as TopologyImpact).moves).toEqual(impact1.moves);
+    expect(clear).toMatchObject({ status: 409, body: { error: { code: 'ACCOUNT_ROUTE_FIXED' } } });
 
     // 写锁被外部占用时不写入
     const held = await acquireLock(store.file + '.lock', 'other');
@@ -1311,7 +1313,7 @@ describe('TopologyService', () => {
 
     const reread = await new TopologyStore(home).read();
     expect(reread.version).toBe(3);
-    expect(reread.bindings).toEqual([]);
+    expect(reread.bindings.map(b => b.kind)).toEqual(['account', 'account']);
   });
 
   describe('虚拟机启停统一经由 VmLifecycle', () => {
@@ -1366,14 +1368,11 @@ describe('TopologyService', () => {
         gateways: gateways.driver,
       });
       services.push(service);
-      const change = async (...changes: TopologyChange[]) => {
-        const { version } = await service.view();
-        const preview = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version, changes });
-        expect(preview.status).toBe(200);
-        const { token } = preview.body as TopologyImpact;
-        const applied = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version, changes, token });
-        expect(applied.status).toBe(200);
-        return applied.body as TopologyView;
+      const store = new TopologyStore(home, 'global');
+      const library = new LineService(store, await store.read(), service, () => new Map(), () => true);
+      const change = async (...changes: LineChange[]) => {
+        const request = { version: library.config.version, changes };
+        return library.apply({ ...request, token: (await library.preview(request)).token });
       };
       return { home, service, gateways, change };
     }
@@ -1424,7 +1423,8 @@ describe('TopologyService', () => {
       const status = vi.spyOn(fake.vm, 'status');
       for (const vm of [{ state: 'missing' }, { state: 'stopped' }] as const) {
         status.mockResolvedValue({ kind: 'wsl2', ...vm });
-        expect(await test('n1')).toMatchObject({ status: 503, body: { error: { message: '请先安装虚拟机' } } });
+        expect(await test('n1')).toMatchObject({ status: 503 });
+        expect(fake.ensure).not.toHaveBeenCalled();
       }
       expect((await service.view()).nodes[0].state).not.toBe('failed');
       expect(service.lifecycle.activeUses()).toBe(0);
@@ -1432,6 +1432,7 @@ describe('TopologyService', () => {
 
       status.mockRestore();
       fake.setStatus({ kind: 'wsl2', state: 'stopped', version: '1' });
+      await service.lifecycle.start();
       let release!: () => void;
       const hold = new Promise<void>(resolve => { release = resolve; });
       const start = gateways.driver.start;
@@ -1490,22 +1491,21 @@ describe('TopologyService', () => {
         version: 1,
         changes: [{ op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: 'ns2' }],
       });
-      expect(bindGone.status).toBe(readOnly ? 403 : 400);
+      expect(bindGone.status).toBe(readOnly ? 403 : 409);
 
-      // 解除残留账号与残留浏览器绑定均成功
+      // 残留账号通过删除流程内部清除，浏览器仍可解除。
       const unbind: TopologyChange[] = [
-        { op: 'bind', member: { kind: 'account', type: 'codex', accountId: 'gone-a' }, namespaceId: null },
         { op: 'bind', member: { kind: 'browser', profileId: 'gone-b' }, namespaceId: null },
       ];
       const pre = await service.handle('POST', TOPOLOGY_ROUTES.preview, { version: 1, changes: unbind });
       expect(pre.status).toBe(200);
       const impact = pre.body as TopologyImpact;
       // 虚拟机账号解除绑定后会被阻断，不会走本机网络
-      expect(impact.warnings).toEqual(readOnly
-        ? ['解除后该账号走本机网络', '解除后该浏览器走本机网络']
-        : ['解除后虚拟机账号将无法联网', '解除后该浏览器走本机网络']);
+      expect(impact.warnings).toEqual(['解除后该浏览器走本机网络']);
       const app = await service.handle('POST', TOPOLOGY_ROUTES.apply, { version: 1, changes: unbind, token: impact.token });
       expect(app.status).toBe(200);
+      const orphan = refOf('codex', 'gone-a');
+      await service.clearNetworkBinding(orphan, { expected: await service.readNetworkBinding(orphan) });
       expect((await new TopologyStore(home).read()).bindings).toEqual([]);
     }
   });

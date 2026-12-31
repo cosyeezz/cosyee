@@ -14,6 +14,7 @@ export interface Configuration {
   nodes: NodeEntry[];
   subscriptions: Subscription[];
   bindings: TopologyBinding[];
+  deleted?: string[];
 }
 
 export function memberOf(m: TopologyMember): TopologyMember {
@@ -45,6 +46,9 @@ export function validate(c: Configuration) {
   check([c.namespaces, c.nodes, c.subscriptions, c.bindings].every(Array.isArray));
   check(c.nodes.length <= maxNodes && c.subscriptions.length <= 256 && c.namespaces.length <= 256);
   const nodes = ids(c.nodes);
+  check(c.deleted === undefined || Array.isArray(c.deleted));
+  const deleted = new Set(c.deleted ?? []);
+  for (const id of deleted) { validId(id); check(!nodes.has(id), '已删除的线路标识不能复用'); }
   const namespaces = ids(c.namespaces);
   const subs = ids(c.subscriptions);
   const members = new Set<string>();
@@ -54,7 +58,7 @@ export function validate(c: Configuration) {
     // 直连只认保留标识加类型，缺一个都不能让别的分组变成直连。
     check((n.kind === 'direct') === (n.id === DIRECT_NAMESPACE_ID), '直连分组不合法');
     check(n.kind !== 'direct' || n.nodeId === null, '直连不能使用节点');
-    check(n.nodeId === null || nodes.has(n.nodeId), '节点不存在');
+    check(n.nodeId === null || nodes.has(n.nodeId) || deleted.has(n.nodeId), '节点不存在');
   }
   for (const b of c.bindings) {
     const key = topologyMemberKey(memberOf(b));
@@ -64,12 +68,15 @@ export function validate(c: Configuration) {
   for (const node of c.nodes) {
     label(node.name);
     proxySpec(node.proxy);
+    check(node.stale === undefined || typeof node.stale === 'boolean');
+    if (node.feedId !== undefined) validId(node.feedId);
     check(['manual', 'subscription', 'imported'].includes(node.source));
     check(node.subscriptionId === undefined || subs.has(node.subscriptionId));
   }
   for (const s of c.subscriptions) {
     label(s.name);
     if (s.url !== undefined) subscriptionUrl(s.url);
+    if (s.feedId !== undefined) validId(s.feedId);
     for (const n of [s.nodeCount, s.updatedAt, s.expiresAt, s.usedBytes, s.totalBytes]) {
       check(n === undefined || Number.isSafeInteger(n) && n >= 0);
     }
@@ -127,8 +134,8 @@ export class TopologyStore {
   readonly file: string;
   /** 不能以 network-topology.json 开头，否则临时文件会被 write() 当作遗留清掉 */
   private readonly vmFile: string;
-  constructor(readonly home: string) {
-    this.file = path.join(home, 'network-topology.json');
+  constructor(readonly home: string, readonly library?: 'global' | (() => Configuration)) {
+    this.file = path.join(home, library === 'global' ? 'network-lines.json' : 'network-topology.json');
     this.vmFile = path.join(home, 'engine-vm.json');
   }
 
@@ -214,16 +221,31 @@ export class TopologyStore {
     };
   }
 
+  private join(data: Configuration): Configuration {
+    if (typeof this.library !== 'function') return data;
+    const { nodes, subscriptions, deleted } = this.library();
+    return { version: data.version, namespaces: data.namespaces, bindings: data.bindings, nodes, subscriptions, ...(deleted && { deleted }) };
+  }
+
   async read(): Promise<Configuration> {
     try {
-      if ((await stat(this.file)).size > maxBytes) throw new Error();
+      const info = await stat(this.file).catch(e => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+      if (!info) return this.join({ version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] });
+      if (info.size > maxBytes) throw new Error();
       const data = JSON.parse(await readFile(this.file, 'utf8'));
-      validate(data);
-      return data;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { version: 0, namespaces: [], nodes: [], subscriptions: [], bindings: [] };
+      if (data.globalLines === true) {
+        check(typeof this.library === 'function' && !('nodes' in data) && !('subscriptions' in data));
+        check(this.library().version > 0, '全局线路库丢失');
+        const joined = this.join(data);
+        validate(joined);
+        return joined;
       }
+      validate(data);
+      if (this.library === 'global') check(data.version > 0 && !data.namespaces.length && !data.bindings.length);
+      return data;
+    } catch {
       // 不能把读取失败当作空拓扑，否则所有绑定都会丢失。
       throw fault('EGRESS_BLOCKED', '虚拟机与网络配置无法读取，已阻止启动');
     }
@@ -232,7 +254,8 @@ export class TopologyStore {
   /** 先占写锁、复核版本、准备好完整文件，再让调用方排空使用者。 */
   async write(next: Configuration, around: (commit: () => Promise<void>) => Promise<void> = commit => commit()) {
     validate(next);
-    const data = JSON.stringify(next);
+    const data = JSON.stringify(typeof this.library === 'function'
+      ? { version: next.version, globalLines: true, namespaces: next.namespaces, bindings: next.bindings } : next);
     check(Buffer.byteLength(data) <= maxBytes, '拓扑配置过大');
     await mkdir(this.home, { recursive: true, mode: 0o700 });
     const lock = this.file + '.lock';

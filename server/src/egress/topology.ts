@@ -54,6 +54,7 @@ interface Entry extends Awaited<ReturnType<typeof plan>> {
   scope: string;
   impact: TopologyImpact;
   expires: number;
+  lineVersion?: number;
   requestId: string;
 }
 type Account = Extract<TopologyMember, { kind: 'account' }>;
@@ -203,6 +204,43 @@ export class TopologyService {
   get loginTargets() { return this.network.loginTargets; }
 
   fleet?: import('../engine/host/vmFleet.js').VmFleet;
+  lines?: import('./lines.js').LineService;
+
+  lineSource() {
+    return { config: this.config, name: this.o.instanceName?.() ?? '原虚拟机', fetch: this.o.subscriptionFetch,
+      legacy: () => this.legacy(), members: async () => (await this.catalog(this.lifecycle.status())).members };
+  }
+
+  async lineImpact(next: Configuration) {
+    const spaces = changedSpaces(this.config, { ...this.config, nodes: next.nodes });
+    const affected: TopologyMember[] = this.config.bindings.filter(b => spaces.has(b.namespaceId));
+    const refs = affected.filter(account).map(a => this.ref(a));
+    const profiles = affected.filter(browser).map(b => b.profileId);
+    const [sessions, browsers] = await Promise.all([
+      refs.length ? this.o.sessions.byAccounts(refs) : [], profiles.length ? this.o.browsers.byProfiles(profiles) : [],
+    ]);
+    return {
+      sessions: sessions.map(({ sessionId, title, kind, type, accountId, running }) =>
+        ({ sessionId, title, kind, type, accountId, running, effect: 'reconnect' as const })),
+      browsers: browsers.map(({ profileId, label, tabs }) => ({ profileId, label, tabs, effect: 'reconnect' as const })),
+    };
+  }
+
+  /** 所有实例先暂停受影响出口，最内层原子提交并同步发布所有内存快照后才恢复。 */
+  async switchLines(lines: Configuration, expected: Configuration, run: (publish: () => void) => Promise<void>) {
+    if (this.closed || this.applying || this.config !== expected) throw fault('CONFLICT', '拓扑已变化');
+    const next = { ...expected, nodes: lines.nodes, subscriptions: lines.subscriptions, deleted: lines.deleted };
+    const spaces = this.network.lineChanges(expected, next);
+    this.applying = true;
+    try {
+      await this.network.switch(spaces, () => run(() => {
+        this.config = next;
+        this.previews.clear();
+        this.tests.clear();
+        this.notify(next.bindings.filter(b => spaces.has(b.namespaceId)));
+      }));
+    } finally { this.applying = false; }
+  }
   forVm(id: string): TopologyService {
     if (this.fleet) return this.fleet.forVm(id).topology;
     if (id !== 'legacy') throw fault('EGRESS_BLOCKED', '指定虚拟机不存在');
@@ -260,6 +298,7 @@ export class TopologyService {
   nodeIdOf(namespaceId: string): string | null {
     const ns = this.config.namespaces.find(n => n.id === namespaceId);
     if (!ns || !ns.nodeId) return null;
+    if (this.config.deleted?.includes(ns.nodeId)) throw fault('EGRESS_BLOCKED', '线路已删除');
     return this.config.nodes.some(n => n.id === ns.nodeId) ? ns.nodeId : null;
   }
 
@@ -271,11 +310,12 @@ export class TopologyService {
     if (this.closed || this.o.blocked !== undefined || this.o.readOnly)
       return { ok: false, code: 'config-broken', reason: '网络配置不可用' };
     const proxy = route.via === 'direct' ? 'direct' : this.config.nodes.find(n => n.id === route.nodeId)?.proxy;
-    if (!proxy) return { ok: false, code: 'config-broken', reason: '所选节点不存在' };
-    const version = this.config.version;
+    if (!proxy) return { ok: false, code: 'config-broken',
+      reason: route.via === 'node' && this.config.deleted?.includes(route.nodeId) ? '线路已删除' : '所选节点不存在' };
+    const snapshot = this.config;
     try {
       await this.network.test(proxy, signal);
-      if (version !== this.config.version || this.closed) return { ok: false, reason: '网络配置已变化，请重试' };
+      if (snapshot !== this.config || this.closed) return { ok: false, reason: '网络配置已变化，请重试' };
       if (!signal.aborted) return { ok: true };
     } catch { /* 不透传驱动异常 */ }
     return signal.aborted ? { ok: false, reason: '已取消核验' }
@@ -296,7 +336,8 @@ export class TopologyService {
       const id = this.bindings.namespaceOf(ref);
       let result: RawNetworkBinding = { status: 'none' };
       if (id !== null) {
-        const nodeId = this.nodeIdOf(id);
+        const nodeId = this.config.namespaces.find(n => n.id === id)?.nodeId;
+        // 强删保留原路由供登录回滚；运行时由 nodeIdOf 阻断，不能当成未配置或文件损坏。
         if (!nodeId && id !== DIRECT_NAMESPACE_ID) return unreadable;
         const vmId = this.o.instanceId ?? 'legacy';
         result = { status: 'bound', route: nodeId ? { place: 'vm', vmId, via: 'node', nodeId } : { place: 'vm', vmId, via: 'direct' } };
@@ -342,8 +383,8 @@ export class TopologyService {
     } else changes.push({ op: 'assign', member, direct: true });
     const request = { version: this.config.version, changes };
     const staged = this.loginTargets.permitsCommit(ref, write.permit) ? member : undefined;
-    const preview = await this.prepare(request, undefined, staged);
-    const p = await this.prepare(request, preview, staged);
+    const preview = await this.prepare(request, undefined, staged, true);
+    const p = await this.prepare(request, preview, staged, true);
     if (preview.expires <= Date.now() || preview.scope !== p.scope || preview.catalogId !== p.catalogId ||
         p.blocked || p.moves.some(m => key(m.member) !== key(member)) || p.impact.browsers.length ||
         p.impact.sessions.some(s => s.running) || (p.moves.length && this.o.gate.holders(ref).length) ||
@@ -466,7 +507,7 @@ export class TopologyService {
       manuallyStopped: this.lifecycle.manuallyStopped(),
       vmUses: this.lifecycle.occupants(),
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
-      nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
+      nodes: c.nodes.map(n => this.lines?.results.get(n.id) ?? this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),
       importable: { subscriptions: legacy.length, nodes: legacy.reduce((count, row) => count + row.nodes.length, 0) },
     };
@@ -475,12 +516,14 @@ export class TopologyService {
   private version(request: TopologyRequest) {
     check(request && Number.isSafeInteger(request.version) && Array.isArray(request.changes) &&
       request.changes.length > 0 && request.changes.length <= 128, '无效的拓扑变更');
+    check(!request.changes.some(c => nodeOps.has(c?.op)), '请使用全局线路库');
     if (request.version !== this.config.version || this.applying) throw fault('CONFLICT', '拓扑已变化，请重新预览');
   }
 
   /** 不从客户端接收候选配置。只留有时限、数量受限的一次性快照，应用时不再次下载订阅。 */
-  private async prepare(request: TopologyRequest, previous?: Entry, staged?: Account): Promise<Entry> {
+  private async prepare(request: TopologyRequest, previous?: Entry, staged?: Account, internal = false): Promise<Entry> {
     this.version(request);
+    const snapshot = this.config;
     const { members } = await this.catalog(this.lifecycle.status());
     if (staged) {
       const prior = members.find(m => key(m.member) === key(staged));
@@ -490,9 +533,10 @@ export class TopologyService {
         namespaceId: prior?.namespaceId ?? null, active: 0 });
     }
     const catalogId = digest(members.map(({ active, ...m }) => m));
+    if (previous && previous.lineVersion !== this.lines?.config.version) throw fault('CONFLICT', '线路已变化');
     const reuse = previous && previous.catalogId === catalogId;
     const { next, moves, blocked } = reuse ? previous : await plan(this.config, request.changes, members, {
-      fetch: this.o.subscriptionFetch, legacy: await this.legacy(),
+      fetch: this.o.subscriptionFetch, legacy: [], internal,
     });
     const spaces = changedSpaces(this.config, next);
     const effects = new Map<string, 'stop' | 'reconnect'>();
@@ -532,9 +576,10 @@ export class TopologyService {
     const holders = stop.filter(account).map(m => this.o.gate.holders(this.ref(m)));
     const scope = digest([{ ...impact, token: '' }, holders, stop]);
     this.version(request);
+    if (snapshot !== this.config) throw fault('CONFLICT', '线路已变化');
     return {
       next, moves, blocked, catalogId, spaces, stop, scope, impact,
-      expires: Date.now() + 120_000, requestId: digest([request.version, request.changes]),
+      lineVersion: this.lines?.config.version, expires: Date.now() + 120_000, requestId: digest([request.version, request.changes]),
     };
   }
 
@@ -564,7 +609,7 @@ export class TopologyService {
 
   /** idle：没有经用户确认的改动，取得独占时账号必须空闲，不能停掉刚进入的会话。 */
   private async publishPlan(p: Entry, idle = false) {
-    if (this.closed || this.applying || this.config.version + 1 !== p.next.version) throw fault('CONFLICT', '拓扑已变化，请重新预览');
+    if (this.closed || this.applying || this.config.version + 1 !== p.next.version || this.lines?.config.version !== p.lineVersion) throw fault('CONFLICT', '拓扑已变化，请重新预览');
     check(!p.impact.blocked, '当前变更无法应用');
     this.applying = true;
     try {
@@ -611,7 +656,7 @@ export class TopologyService {
     };
   }
 
-  async test(nodeId: string) {
+  async test(nodeId: string, signal = new AbortController().signal, background = false) {
     validId(nodeId);
     const node = this.config.nodes.find(n => n.id === nodeId);
     check(node, '节点不存在');
@@ -620,18 +665,19 @@ export class TopologyService {
     result.state = 'testing';
     this.testing++;
     this.tests.set(nodeId, result);
-    this.changed();
+    if (!background) this.changed();
     try {
       let lease: Awaited<ReturnType<VmLifecycle['acquire']>>;
       try {
-        lease = await this.lifecycle.acquire({ kind: 'node-test', id: `node-test:${nodeId}` }, { start: true });
+        lease = await this.lifecycle.acquire({ kind: 'node-test', id: `node-test:${nodeId}` }, { start: false });
       } catch (err) {
         if (isInstallRequiredError(err)) throw new Shown('请先安装虚拟机');
         const reason = this.lifecycle.status().reason;
         throw new Shown(reason || (err instanceof EngineFault ? err.message : '虚拟机启动失败'));
       }
       try {
-        Object.assign(result, await this.network.test(node.proxy));
+        Object.assign(result, await this.network.test(node.proxy, signal));
+        result.region = result.exit?.country ?? result.region;
       } finally {
         lease.release();
       }
@@ -648,7 +694,7 @@ export class TopologyService {
     } finally {
       result.checkedAt = Date.now();
       this.testing--;
-      this.changed();
+      if (!background) this.changed();
     }
     return result;
   }
@@ -668,7 +714,10 @@ export class TopologyService {
       check(method === 'POST' && body && typeof body === 'object');
       if (path === routes.preview) return { status: 200, body: await this.preview(body as TopologyRequest) };
       if (path === routes.apply) return { status: 200, body: await this.apply(body as TopologyApply) };
-      if (path === routes.test) return { status: 200, body: await this.test((body as { nodeId: string }).nodeId) };
+      if (path === routes.test) {
+        const { nodeId } = body as { nodeId: string };
+        return { status: 200, body: this.lines ? await this.lines.test({ nodeId, vmId: this.o.instanceId }) : await this.test(nodeId) };
+      }
       check(path === routes.vm);
       const { action, force } = body as { action: string; force?: boolean };
       check(action === 'stop' || action === 'sleep' || action === 'install' || action === 'start');
@@ -689,6 +738,7 @@ export class TopologyService {
       }
       return { status: 200, body: await this.currentVmStatus(true) };
     } catch (e) {
+      if (e instanceof EngineFault && e.code === 'ACCOUNT_ROUTE_FIXED') return { status: 409, body: { error: e.error } };
       if (e instanceof EngineFault && e.code === 'CONFLICT') {
         try {
           const view = await this.view();

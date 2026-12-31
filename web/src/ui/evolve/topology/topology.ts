@@ -1,6 +1,6 @@
 import {
   DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, topologyMemberKey,
-  type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange,
+  type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange as SharedChange,
   type TopologyConflict, type TopologyImpact, type TopologyNode, type TopologyRequest, type TopologyView,
 } from '@cosyee/shared';
 import { socket } from '../../../core/api';
@@ -67,6 +67,8 @@ export function plainText(text: string) {
 }
 
 // 重放时重新解析对象和名称。撤销申请、锁定账号、目标消失时，绝不把旧凭据用于新操作。
+// 仅兼容旧编辑器的本地审阅模型，全局线路协议不支持替换。
+export type TopologyChange = SharedChange & { replaceWith?: string | null };
 function describe(view: TopologyView, change: TopologyChange): Review {
   const node = (id: string | null | undefined) => view.nodes.find(n => n.id === id);
   const ns = (id: string) => view.namespaces.find(n => n.id === id);

@@ -60,7 +60,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       if (this.closed || route.place !== 'vm' || (route.via !== 'direct' && route.via !== 'node')) throw blocked();
       const proxy = route.via === 'direct' ? 'direct' : this.config().nodes.find(n => n.id === route.nodeId)?.proxy;
       if (!proxy) throw blocked();
-      this.temporary.set(id, { target, proxy, space: { id, name: '登录出口', kind: route.via,
+      this.temporary.set(id, { target, space: { id, name: '登录出口', kind: route.via,
         nodeId: route.via === 'node' ? route.nodeId : null } });
     } else {
       this.temporary.delete(id);
@@ -71,7 +71,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
     this.loginChanged(target);
   });
-  private readonly temporary = new Map<string, { target: ActiveLogin; proxy: Outbound; space: Namespace }>();
+  private readonly temporary = new Map<string, { target: ActiveLogin; space: Namespace }>();
   private readonly retiring = new Set<Promise<void>>();
 
   constructor(private driver: GatewayDriver, private config: () => Configuration,
@@ -86,9 +86,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
   /** 没有出口时返回空值；只有内置直连分组才会得到直连，节点缺失不会。 */
   private proxy(id: string): Outbound | null | undefined | '' {
     const c = this.config();
-    const login = this.temporary.get(id);
-    if (login) return login.proxy;
-    const space = c.namespaces.find(n => n.id === id);
+    const space = this.namespace(id);
     if (space?.kind === 'direct') return 'direct';
     const nodeId = space?.nodeId;
     return nodeId && c.nodes.find(n => n.id === nodeId)?.proxy;
@@ -160,7 +158,8 @@ export class NamespaceNetworks implements NamespaceNetwork {
   view(id: string): TopologyNamespace {
     const { name, nodeId, kind } = this.namespace(id)!;
     const state = this.state(id);
-    const reason = state === 'blocked' ? '没有可用节点，已断网'
+    const reason = nodeId && this.config().deleted?.includes(nodeId) ? '线路已删除'
+      : state === 'blocked' ? '没有可用节点，已断网'
       : state === 'fault' ? kind === 'direct' ? '本机网络不通，已断网' : '网关或节点故障，已断网' : undefined;
     return { id, name, ...(kind && { kind }), nodeId, state, reason, exit: this.spaces.get(id)?.exit };
   }
@@ -354,6 +353,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
     });
   }
 
+  lineChanges(before: Configuration, after: Configuration) {
+    const spaces = [...this.temporary.values()].map(t => t.space);
+    return changedSpaces({ ...before, namespaces: before.namespaces.concat(spaces) },
+      { ...after, namespaces: after.namespaces.concat(spaces) });
+  }
+
   /** 先撤老 TUN，保留 netns 和正在运行的进程，提交后仅重建变过的出口。 */
   async switch(ids: Set<string>, commit: () => Promise<void>) {
     const active = [...ids].filter(id => this.spaces.has(id));
@@ -371,7 +376,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
       for (const id of active) {
         const s = this.spaces.get(id);
         if (!s) continue;
-        if (!this.config().namespaces.some(n => n.id === id)) {
+        if (!this.namespace(id)) {
           this.spaces.delete(id);
           this.faults.delete(id);
           if (s.netns) await this.driver.remove(s.netns).catch(() => {});

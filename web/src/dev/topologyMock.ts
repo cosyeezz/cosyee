@@ -4,7 +4,7 @@ import {
   topologyMemberKey,
   type EngineVmStatus,
   type TopologyApply,
-  type TopologyChange,
+
   type TopologyImpact,
   type TopologyMemberInfo,
   type TopologyNode,
@@ -300,7 +300,7 @@ function buildImpact(view: TopologyView, req: TopologyRequest): TopologyImpact {
   };
 }
 
-function applyChanges(view: TopologyView, changes: TopologyChange[]): TopologyView {
+function applyChanges(view: TopologyView, changes: import('../ui/evolve/topology/topology').TopologyChange[]): TopologyView {
   let namespaces = view.namespaces.map((ns) => ({ ...ns }));
   let nodes = view.nodes.map((n) => ({ ...n }));
   let subscriptions = view.subscriptions.map((s) => ({ ...s }));

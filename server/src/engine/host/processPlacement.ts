@@ -165,6 +165,7 @@ export interface AccountPlacesSource {
 
 type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push' | 'instanceName' | 'instanceId'>> & {
   guestArch?: GuestArch; instanceHost?: VmHost; sharedGate?: RuntimeGate;
+  library?: () => import('../../egress/store.js').Configuration;
 };
 
 /** 按后端选客体镜像，不按运行服务的 Node 架构推断（可能经 Rosetta）。 */
@@ -197,7 +198,7 @@ export async function openProcessTopology(home: string, sources: TopologySources
 
 export async function openProcessPlacement(homeDir: string, setting: string, sources: PlacementSources): Promise<ProcessPlacement & { topology: TopologyService }> {
   const choice = parsePlacement(setting);
-  const store = new TopologyStore(homeDir);
+  const store = new TopologyStore(homeDir, sources.library);
   const release = await store.hold();
   let shutdown: (() => Promise<void>) | undefined;
   let closing: Promise<void> | undefined;

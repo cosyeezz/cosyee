@@ -75,7 +75,7 @@ describe('拓扑变更规划 plan', () => {
     ]);
 
     const before = config({ bindings: next.bindings });
-    const removed = await plan(before, [{ op: 'bind', member: a2.member, namespaceId: null }], [a1, a2], noImports());
+    const removed = await plan(before, [{ op: 'bind', member: a2.member, namespaceId: null }], [a1, a2], { ...noImports(), internal: true });
     expect(removed.next.bindings).toEqual([]);
     expect(removed.moves).toEqual([
       { member: a1.member, label: 'a1', from: 'ns1', to: null, linked: true },
@@ -113,7 +113,7 @@ describe('拓扑变更规划 plan', () => {
       { op: 'namespace.rename', id: 'ns1', name: '改名' },
       { op: 'namespace.node', id: 'ns2', nodeId: 'n1' },
       { op: 'namespace.remove', id: 'ns1' },
-    ], [a1, p1], noImports());
+    ], [a1, p1], { ...noImports(), internal: true });
     expect(next.namespaces).toEqual([
       { id: 'ns2', name: '出口二', nodeId: 'n1' },
       { id: 'ns3', name: '新出口', nodeId: 'n1' },
@@ -122,21 +122,13 @@ describe('拓扑变更规划 plan', () => {
     expect(moves).toEqual([{ member: a1.member, label: 'a1', from: 'ns1', to: null, linked: false }]);
   });
 
-  it('删除节点或订阅前必须先指定替换节点或明确断开', async () => {
+  it('占用线路和订阅需强删，保留原始引用', async () => {
     const members = [member('a1')];
-    const needReplace = await faultOf(() => plan(config(), [{ op: 'node.remove', id: 'n1' }], members, noImports()));
-    expect(needReplace.code).toBe('INVALID_ARGUMENT');
-    expect(needReplace.message).toContain('替换节点');
-    const missing = await faultOf(() => plan(config(), [{ op: 'node.remove', id: 'n1', replaceWith: 'nope' }], members, noImports()));
-    expect(missing.code).toBe('INVALID_ARGUMENT');
-    const same = await faultOf(() => plan(config(), [{ op: 'node.remove', id: 'n1', replaceWith: 'n1' }], members, noImports()));
-    expect(same.message).toContain('替换节点也将被删除');
-
-    const replaced = await plan(config(), [{ op: 'node.remove', id: 'n1', replaceWith: 'n2' }], members, noImports());
-    expect(replaced.next.nodes.map(n => n.id)).toEqual(['n2']);
-    expect(replaced.next.namespaces.find(n => n.id === 'ns1')!.nodeId).toBe('n2');
-    const disconnected = await plan(config(), [{ op: 'node.remove', id: 'n1', replaceWith: null }], members, noImports());
-    expect(disconnected.next.namespaces.find(n => n.id === 'ns1')!.nodeId).toBeNull();
+    const bindings = [{ ...members[0].member, namespaceId: 'ns1' }];
+    const before = config({ bindings });
+    await expect(plan(before, [{ op: 'node.remove', id: 'n1' }], members, noImports())).rejects.toMatchObject({ code: 'CONFLICT' });
+    const disconnected = await plan(before, [{ op: 'node.remove', id: 'n1', force: true }], members, noImports());
+    expect(disconnected.next).toMatchObject({ bindings, deleted: ['n1'] });
     const unused = await plan(config({ namespaces: [{ id: 'ns2', name: '出口二', nodeId: 'n2' }] }), [
       { op: 'node.remove', id: 'n1' },
     ], members, noImports());
@@ -144,16 +136,16 @@ describe('拓扑变更规划 plan', () => {
 
     const sub = { id: 's1', name: '订阅', nodeCount: 1 };
     const subBefore = config({
-      subscriptions: [sub],
+      subscriptions: [sub], bindings,
       nodes: [{ ...proxyNode('x1'), source: 'subscription', subscriptionId: 's1' }, proxyNode('n2')],
       namespaces: [{ id: 'ns1', name: '出口', nodeId: 'x1' }],
     });
     const subNeed = await faultOf(() => plan(subBefore, [{ op: 'subscription.remove', id: 's1' }], members, noImports()));
-    expect(subNeed.code).toBe('INVALID_ARGUMENT');
-    const subRemoved = await plan(subBefore, [{ op: 'subscription.remove', id: 's1', replaceWith: 'n2' }], members, noImports());
+    expect(subNeed.code).toBe('CONFLICT');
+    const subRemoved = await plan(subBefore, [{ op: 'subscription.remove', id: 's1', force: true }], members, noImports());
     expect(subRemoved.next.subscriptions).toEqual([]);
     expect(subRemoved.next.nodes.map(n => n.id)).toEqual(['n2']);
-    expect(subRemoved.next.namespaces[0].nodeId).toBe('n2');
+    expect(subRemoved.next.namespaces[0].nodeId).toBe('x1');
   });
 
   it('订阅新增与刷新解析节点、保留改名并删掉消失的节点', async () => {
@@ -195,10 +187,24 @@ describe('拓扑变更规划 plan', () => {
     expect(refreshed.next.nodes.some(n => n.name === 'B')).toBe(false);
     expect(refreshed.next.nodes.some(n => n.name === 'C')).toBe(true);
 
-    const dropped = await plan(refreshed.next, [{ op: 'subscription.refresh', id: 's1' }], [], imports);
+    responses.push(yaml(nodeLine('C', '198.51.100.3')));
+    const stale = await plan(refreshed.next, [{ op: 'subscription.refresh', id: 's1' }], [], { ...imports, used: new Set([nodeA.id]) });
+    expect(stale.next.nodes.find(n => n.id === nodeA.id)).toEqual({ ...kept, stale: true });
+    const dropped = await plan(stale.next, [{ op: 'subscription.refresh', id: 's1' }], [], imports);
     expect(dropped.next.nodes.some(n => n.id === nodeA.id)).toBe(false);
-    expect(dropped.next.namespaces.find(n => n.id === 'ns1')!.nodeId).toBeNull();
-    expect(dropped.next.namespaces.find(n => n.id === 'ns3')!.nodeId).toBeNull();
+    expect(dropped.next.deleted).toContain(nodeA.id);
+
+    // 迁移中订阅和节点同时重分配了 id，重新下载仍要指向同一个全局对象。
+    const migrated = structuredClone(added.next);
+    Object.assign(migrated.subscriptions[0], { id: 'global-sub', feedId: 's1' });
+    for (const item of migrated.nodes.filter(n => n.subscriptionId === 's1')) {
+      Object.assign(item, { subscriptionId: 'global-sub', feedId: item.id, id: `global-${item.name}` });
+    }
+    responses.push(yaml(nodeLine('A', '198.51.100.1') + nodeLine('C', '198.51.100.3')));
+    const again = await plan(migrated, [{ op: 'subscription.refresh', id: 'global-sub' }], [], imports);
+    const feed = again.next.nodes.filter(n => n.subscriptionId === 'global-sub');
+    expect(feed).toHaveLength(2);
+    expect(feed.find(n => n.name === 'A')?.id).toBe('global-A');
     expect(dropped.next.subscriptions[0].nodeCount).toBe(1);
   });
 
@@ -281,6 +287,11 @@ describe('拓扑变更规划 plan', () => {
 
     it('A 换节点时 B 不动，也不改任何分组的节点', async () => {
       const before = config({ bindings: [bound('a', 'ns1'), bound('b', 'ns1')] });
+      for (const change of [pick('a', 'n2'), { op: 'bind', member: accounts[0].member, namespaceId: null },
+        { op: 'namespace.remove', id: 'ns1' }, { op: 'namespace.node', id: 'ns1', nodeId: 'n2' }] as TopologyChange[]) {
+        await expect(plan(before, [change], accounts, noImports())).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+      }
+      before.nodes.shift(); before.deleted = ['n1'];
       const { next, moves } = await plan(before, [pick('a', 'n2')], accounts, noImports());
       expect([where(next, 'a'), where(next, 'b')]).toEqual(['ns2', 'ns1']);
       expect(next.namespaces).toEqual(before.namespaces);
@@ -290,7 +301,7 @@ describe('拓扑变更规划 plan', () => {
     it('换到还没有分组在用的节点时另建一组，原组的节点和同组账号不动', async () => {
       const hand = { id: 'ns1', name: '手工', nodeId: 'n1' };
       const { next, moves } = await plan(config({ namespaces: [hand], bindings: [bound('a', 'ns1'), bound('b', 'ns1')] }),
-        [pick('a', 'n2')], accounts, noImports());
+        [pick('a', 'n2')], accounts, { ...noImports(), internal: true });
       expect(next.namespaces).toEqual([hand, { id: expect.stringMatching(/^auto-/), name: expect.any(String), nodeId: 'n2' }]);
       expect([where(next, 'a'), where(next, 'b')]).toEqual([next.namespaces[1].id, 'ns1']);
       expect(moves).toHaveLength(1);
@@ -299,7 +310,7 @@ describe('拓扑变更规划 plan', () => {
     it('已经在用这个节点就不变；多个分组用同一节点时留在原组', async () => {
       const namespaces = [{ id: 'x', name: '甲', nodeId: 'n1' }, { id: 'y', name: '乙', nodeId: 'n1' }];
       const { next, moves } = await plan(config({ namespaces, bindings: [bound('a', 'y')] }),
-        [pick('a', 'n1'), pick('b', 'n1')], accounts, noImports());
+        [pick('a', 'n1'), pick('b', 'n1')], accounts, { ...noImports(), internal: true });
       expect([where(next, 'a'), where(next, 'b')]).toEqual(['y', 'x']);
       expect(moves).toHaveLength(1);
     });
@@ -307,7 +318,7 @@ describe('拓扑变更规划 plan', () => {
     it('搬空的自动分组删掉，手工分组保留', async () => {
       const namespaces = [{ id: 'auto-1', name: '自动', nodeId: 'n1' }, { id: 'hand', name: '手工', nodeId: 'n1' }];
       const { next } = await plan(config({ namespaces, bindings: [bound('a', 'auto-1'), bound('b', 'hand')] }),
-        [pick('a', null), pick('b', null)], accounts, noImports());
+        [pick('a', null), pick('b', null)], accounts, { ...noImports(), internal: true });
       expect(next.namespaces.map(n => n.id)).toEqual(['hand']);
       expect(next.bindings).toEqual([]);
     });

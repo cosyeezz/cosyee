@@ -37,6 +37,7 @@ export type EngineErrorCode =
   | 'VM_CLI_REQUIRED'
   /** 绑定了 Namespace 但没有节点或出口故障；绝不改走直连 */
   | 'EGRESS_BLOCKED'
+  | 'ACCOUNT_ROUTE_FIXED'
   | 'UNSUPPORTED'
   /** 指定的账号 ID 在该引擎下不存在（从未有过或已删除）；不换号 */
   | 'ACCOUNT_NOT_FOUND'
