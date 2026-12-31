@@ -1,5 +1,6 @@
 // 统一配置页本地预览：?dev=manage&scene=<scene>&theme=<dark|light>&tab=<user|nodes|vm|models|accounts|usage>
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { installManageMocks } from './manage/githubMock';
 import type { LoginFlowView } from '@cosyee/shared';
 import { ManageDialog } from '../ui/manage/ManageDialog';
 import { kindTitle, placeLabel } from '../ui/manage/logic';
@@ -101,6 +102,7 @@ function detectTheme(): 'dark' | 'light' {
 }
 
 export default function ManageDevPage() {
+  useLayoutEffect(installManageMocks, []);
   const [scene, setScene] = useState<MockScene>(() => readScene());
   const [seed, setSeed] = useState(0);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => detectTheme());

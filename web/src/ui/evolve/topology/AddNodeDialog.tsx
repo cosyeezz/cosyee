@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import type { TopologyChange } from '@cosyee/shared';
+import { useMemo, useState } from 'react';
+import type { LineChange as TopologyChange } from '@cosyee/shared';
 import { uuid } from '../../../core/browser';
 import { Button, Dialog } from '../../kit';
 
@@ -25,16 +25,16 @@ export function AddNodeBox({ busy, submitLabel = '添加', onSubmit }: {
   busy: boolean; submitLabel?: string; onSubmit: (changes: TopologyChange[]) => void;
 }) {
   const [text, setText] = useState('');
-  const parsed = parseNodeInput(text);
+  const parsed = useMemo(() => parseNodeInput(text), [text]);
   return (
     <div className="ntc-add">
       <textarea
         className="ui-textarea ntc-add__box" data-autofocus rows={5} value={text} onChange={e => setText(e.target.value)}
-        placeholder="粘贴节点链接或订阅地址，可一次粘贴多行" aria-label="节点内容" spellCheck={false} autoComplete="off"
+        placeholder="粘贴分享链接、Clash 节点配置或订阅地址，链接可一行一个" aria-label="节点内容" spellCheck={false} autoComplete="off"
       />
       <div className="ntc-add__foot">
         <span className="ntc-add__kind" role="status">{parsed?.label}</span>
-        <Button variant="primary" disabled={!parsed} loading={busy} onClick={() => parsed && onSubmit(parsed.changes)}>{submitLabel}</Button>
+        <Button size="sm" variant="primary" disabled={!parsed} loading={busy} onClick={() => parsed && onSubmit(parsed.changes)}>{submitLabel}</Button>
       </div>
     </div>
   );

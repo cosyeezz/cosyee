@@ -1,0 +1,4 @@
+.cz-mc-body.cz-usage { padding: 0; overflow: hidden; scrollbar-gutter: auto; }
+.cz-usage .cz-uov.is-inline { height: 100%; border: 0; border-radius: 0; box-shadow: none; background: transparent; backdrop-filter: none; -webkit-backdrop-filter: none; }
+.cz-usage .cz-uov__row[aria-selected="true"] { background: var(--am-on); font-weight: 600; border-radius: var(--r-md); }
+.cz-usage .cz-uov__row[aria-selected="true"]::before { content: none; }

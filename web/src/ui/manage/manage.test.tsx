@@ -32,6 +32,7 @@ import { openNetworkPanel } from '../network/open';
 import { BROWSER_OPEN_EVENT } from '../browser/links';
 import type { ManageTab } from './types';
 import * as vmApi from './vmApi';
+import { linesApi } from './linesApi';
 import * as vmServiceApi from './vmServices';
 
 beforeEach(() => {
@@ -1692,6 +1693,7 @@ describe('统一管理的旧行为', () => {
   });
 
   it('节点页内层 Esc 只关添加弹窗，管理面板保留并还焦', async () => {
+    vi.spyOn(linesApi, 'view').mockResolvedValue({ version: 1, nodes: [], subscriptions: [] });
     await mountDialog('default', {}, { initialTab: 'nodes' });
     const add = findButton('添加节点');
     add.focus();
@@ -1920,13 +1922,14 @@ describe('登录归属与输入契约', () => {
     try { await clickButton('在虚拟机浏览器里打开'); } finally { window.removeEventListener(BROWSER_OPEN_EVENT, opened); }
     expect((opened.mock.calls[0]![0] as CustomEvent).detail).toEqual({ url: window.location.origin + url, profile: 'login-agy-g1' });
   });
-  it('网络配置读不到时本机账号照常显示，只锁住代理节点页', async () => {
+  it('虚拟机配置读不到时账号和全局线路仍可独立读取', async () => {
+    vi.spyOn(linesApi, 'view').mockResolvedValue({ version: 1, nodes: [], subscriptions: [] });
     const base = createMockManageClient('default');
     await mountWithClient({ ...base, getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); } });
     expect(document.querySelector('[data-row="default"]')).not.toBeNull();
     expect(bodyText()).not.toContain('读取账号列表失败');
     await clickButton('代理节点');
-    expect(bodyText()).toContain('虚拟机与网络不可用');
+    expect(bodyText()).toContain('还没有节点');
   });
   it('网络配置先读失败、账号还没读完时收到恢复推送，不被旧的失败结果盖掉', async () => {
     const base = createMockManageClient('default');
@@ -1937,6 +1940,7 @@ describe('登录归属与输入契约', () => {
     await mountWithClient({ ...base, subscribeState: l => { push = l; return () => {}; },
       getEnvironment: async () => { throw new Error('虚拟机与网络不可用'); },
       listAccounts: async () => { await gate; return base.listAccounts(); } });
+    vi.spyOn(linesApi, 'view').mockResolvedValue({ version: 1, nodes: view.nodes.map(n => ({ ...n, usedBy: [] })), subscriptions: [] });
     await act(async () => { push(view as never); });
     await act(async () => { release(); await gate; });
     await clickButton('代理节点');
@@ -2154,10 +2158,9 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
         if (listCalls === 1) return firstList.promise;
         return base.listAccounts();
       },
-      refreshSubscription: async () => {
-        throw new Error('订阅地址连接失败');
-      },
     };
+    vi.spyOn(linesApi, 'view').mockResolvedValue({ version: 1, nodes: [], subscriptions: [{ id: 's', name: '订阅', nodeCount: 0, usedBy: [] }] });
+    vi.spyOn(linesApi, 'preview').mockRejectedValue(new Error('订阅地址连接失败'));
     const stop = vi.spyOn(vmApi, 'vmAction').mockRejectedValue(new Error('虚拟机停止被拒绝'));
 
     await mountWithClient(client);
