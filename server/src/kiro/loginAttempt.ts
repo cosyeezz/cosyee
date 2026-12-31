@@ -7,7 +7,7 @@ import { cleanLabel } from '../accounts/label.js';
 import { commitStagedAccount, type LoginCommit } from '../accounts/loginStaging.js';
 import type { AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from '../accounts/types.js';
 
-/** 新增可在等待重复确认时让出登录入口；重登必须独占到换入或回滚完成。 */
+/** 重登必须独占登录入口到换入或回滚完成。 */
 export class KiroAttempt {
   private resolve!: (outcome: AdapterLoginOutcome) => void;
   private reject!: (error: Error) => void;

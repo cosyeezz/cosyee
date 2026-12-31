@@ -1,5 +1,5 @@
 import { groupOf } from '../accountSnapshotMock';
-// 统一配置页假实现：实现 ManageClient 接口，覆盖全部登录流程状态、换位置遇重复、已有流程、节点不通与各种失败。
+// 统一配置页假实现：实现 ManageClient 接口，覆盖全部登录流程状态、已有流程、节点不通与各种失败。
 // 仅用于本地预览与单元测试；不包含任何真实邮箱、密钥或真实账号，也不做按引擎名的分支判断。
 import {
   ACCOUNT_KIND_FAMILY,
@@ -9,7 +9,6 @@ import {
   type AccountActionPayloadMap,
   type AccountCapabilities,
   type AccountKind,
-  type AccountPlace,
   type AccountRemovalCheck,
   type AccountTestResult,
   type DelegateAccountGroup,
@@ -20,7 +19,6 @@ import {
   type LoginFlowView,
   type ManagedAccountView,
   type Route,
-  type RouteChangeOptions,
   type RouteChangeResult,
   type StartLoginInput,
   type TopologyChange,
@@ -38,7 +36,6 @@ export type MockScene =
   | 'stress'
   | 'list-error'
   | 'relocate-waiting'
-  | 'relocate-duplicate'
   | 'quota-75'
   | 'quota-90'
   | 'quota-rejected'
@@ -52,7 +49,6 @@ export type MockScene =
   | 'login-stopping'
   | 'waiting-code'
   | 'waiting-prompt'
-  | 'duplicate'
   | 'done'
   | 'done-warning'
   | 'failed';
@@ -63,12 +59,8 @@ export interface MockManageOptions {
   capabilitiesOverride?: Partial<Record<AccountKind, Partial<AccountCapabilities>>>;
   /** 是否返回空能力列表 */
   emptyCapabilities?: boolean;
-  /** 模拟换位置遇到目标处已有同账号重复：key 为 accountId */
-  relocateDuplicateMap?: Record<string, { existingAccountId: string; existingPlace: AccountPlace }>;
   /** 模拟换位置目标处有以前登录可直接恢复：key 为 accountId */
   relocateRestorableMap?: Record<string, { existingAccountId: string }>;
-  /** 模拟换位置登录中途目标处新出现同账号重复：key 为 accountId */
-  relocateMidwayDuplicateMap?: Record<string, { existingAccountId: string; existingPlace: AccountPlace; emailHint?: string }>;
   /** 模拟正在运行任务的账号（阻止删除和换位置） */
   runningAccountIds?: string[];
   /** 强制 startLogin 进入的流程状态 */
@@ -88,12 +80,13 @@ export interface MockManageOptions {
 }
 
 export interface MockManageClient extends ManageClient {
+  publishLines(view: import('@cosyee/shared').LinesView): void;
   /** 当前场景打开时建议直接展开的流程 ID */
   readonly initialFlowId: string | null;
-  /** 模拟浏览器端完成授权或进入重复/失败态 */
+  /** 模拟浏览器端完成授权或进入失败态 */
   simulateAuthorize(
     flowId: string,
-    opts?: { duplicate?: boolean; warning?: string; fail?: string },
+    opts?: { warning?: string; fail?: string },
   ): LoginFlowView | null;
   /** 模拟虚拟机安装完成或失败 */
   simulateVmInstallResult(flowId: string, result: 'ready' | 'restart' | 'failed'): LoginFlowView | null;
@@ -154,7 +147,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
             { value: 'authToken', label: 'Bearer（多数兼容服务）' },
           ] },
           { name: 'label', label: '备注名', type: 'text', required: false },
-          { name: 'tag', label: '分组标签', type: 'text', required: false },
           { name: 'models', label: '模型映射', type: 'json', required: false },
         ],
       },
@@ -435,7 +427,7 @@ function makeInitialSubs(): TopologySubscription[] {
 function makeInitialAccounts(
   getCapFor: (kind: AccountKind) => AccountCapabilities,
 ): { accounts: ManagedAccountView[]; meta: Record<string, AccountDisplayMeta> } {
-  const accounts: Omit<ManagedAccountView, 'reloginProblem'>[] = [
+  const accounts: Omit<ManagedAccountView, 'reloginProblem' | 'authClass'>[] = [
     {
       id: 'default',
       family: 'claude',
@@ -459,7 +451,7 @@ function makeInitialAccounts(
       kind: 'claude',
       label: '工作副号',
       place: 'vm',
-      route: { place: 'vm', via: 'node', nodeId: 'node-jp' },
+      route: { place: 'vm', vmId: 'vm-dev', via: 'node', nodeId: 'node-jp' },
       disabled: false,
       loggedIn: true,
       isDefault: false,
@@ -476,7 +468,7 @@ function makeInitialAccounts(
       kind: 'claude',
       label: '节点超时号',
       place: 'vm',
-      route: { place: 'vm', via: 'node', nodeId: 'node-sg' },
+      route: { place: 'vm', vmId: 'vm-dev', via: 'node', nodeId: 'node-sg' },
       routeProblem: '节点「新加坡节点」连接超时',
       disabled: false,
       loggedIn: false,
@@ -596,7 +588,7 @@ function makeInitialAccounts(
     },
     'acc-claude-err': { title: 'demo-node-down@example.test', plan: 'Pro', summary: { kind: 'fail' } },
     'acc-claude-relogin': { title: 'demo-expired@example.test', plan: 'Pro', summary: { kind: 'fail' } },
-    'acc-api-1': { title: 'api.example.test', plan: 'API', summary: { kind: 'none' } },
+    'acc-api-1': { title: '网关备用', plan: 'API', summary: { kind: 'none' } },
     'acc-kiro-1': {
       title: 'demo-kiro@example.test',
       plan: 'Free',
@@ -611,7 +603,7 @@ function makeInitialAccounts(
     },
     'acc-dsh-1': { title: 'demo-dsh@example.test', plan: 'Standard', summary: { kind: 'money', text: '¥42.50' } },
   };
-  return { accounts: accounts.map(a => ({ ...a, reloginProblem: null })), meta };
+  return { accounts: accounts.map(a => ({ ...a, authClass: a.kind === 'api' ? 'api' : 'oauth', reloginProblem: null })), meta };
 }
 
 function isTerminal(status: LoginFlowStatus): boolean {
@@ -631,7 +623,6 @@ function makeFlowSummary(flow: LoginFlowView): LoginFlowSummary {
     accountId: flow.accountId,
     status: flow.status,
     hasWaitingPrompt: Boolean(flow.waiting?.prompt),
-    hasDuplicate: Boolean(flow.duplicate),
     error: flow.error,
     warning: flow.warning,
     createdAt: flow.createdAt,
@@ -650,7 +641,6 @@ function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
     accountId: flow.accountId,
     status: flow.status,
     hasWaitingPrompt: Boolean(flow.waiting?.prompt),
-    hasDuplicate: Boolean(flow.duplicate),
     error: flow.error,
     warning: flow.warning,
     updatedAt: flow.updatedAt,
@@ -660,6 +650,7 @@ function makeFlowEvent(flow: LoginFlowView): LoginFlowEvent {
 function buildPresetFlow(scene: MockScene): LoginFlowView | null {
   const now = Date.now();
   const base = {
+    authClass: 'oauth' as const,
     flowId: `flow-preset-${scene}`,
     stopping: false,
     kind: 'claude' as AccountKind,
@@ -766,17 +757,6 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
           },
         },
       };
-    case 'duplicate':
-      return {
-        ...base,
-        status: 'duplicate',
-        duplicate: {
-          existingAccountId: 'default',
-          existingPlace: 'host',
-          emailHint: 'd***@example.test',
-          message: '这个账号已经在本机登录过，请选择保留原位置还是改用虚拟机位置。',
-        },
-      };
     case 'done':
       return {
         ...base,
@@ -801,20 +781,6 @@ function buildPresetFlow(scene: MockScene): LoginFlowView | null {
           authCode: 'optional',
           input: 'code', openIn: null, url: 'https://auth.example.test/relocate/demo-session',
           progress: '正在目标位置重新登录以完成换位置，原账号暂不变更',
-        },
-      };
-    case 'relocate-duplicate':
-      return {
-        ...base,
-        mode: 'relocate',
-        targetAccountId: 'acc-claude-vm',
-        route: { place: 'host' },
-        status: 'duplicate',
-        duplicate: {
-          existingAccountId: 'default',
-          existingPlace: 'host',
-          emailHint: 'd***@example.test',
-          message: '换位置登录中途发现本机已有同一个账号，请选择改用新登录或放弃本次换位置。',
         },
       };
     case 'failed':
@@ -849,7 +815,7 @@ export function createMockManageClient(
   if (options.snapshot) {
     for (const row of options.snapshot.rows) {
       const kind = groupOf(row);
-      accounts.push({ kind, family: row.family, id: row.id, label: row.label, place: row.place,
+      accounts.push({ kind, authClass: kind === 'api' ? 'api' : 'oauth', family: row.family, id: row.id, label: row.label, place: row.place,
         route: row.place === 'vm' ? { place: 'vm', via: 'unset' } : row.place ? { place: 'host' } : null,
         disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
         delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
@@ -877,7 +843,7 @@ export function createMockManageClient(
         label: `超长演示账号名称第${idx + 1}号-用于380窄屏溢出压力测试`,
         place: isRouteErr ? 'vm' : 'host',
         route: isRouteErr ? { place: 'vm', via: 'node', nodeId: 'node-sg' } : { place: 'host' },
-        routeProblem: longErr,
+        authClass: 'oauth', routeProblem: longErr,
         disabled: idx % 7 === 0,
         loggedIn: !isRouteErr && idx % 5 !== 0,
         isDefault: idx === 0,
@@ -934,9 +900,7 @@ export function createMockManageClient(
 
   const nodeDownSet = new Set<string>(options.nodeDownIds ?? ['node-sg']);
   const runningSet = new Set<string>(options.runningAccountIds ?? []);
-  const relocateDupMap = options.relocateDuplicateMap ?? {};
   const relocateRestorableMap = options.relocateRestorableMap ?? {};
-  const relocateMidwayDupMap = options.relocateMidwayDuplicateMap ?? {};
   const listLoginsError = options.forceListLoginsError ?? (scene === 'list-error' ? '无法读取登录进程列表：本地服务连接超时' : undefined);
 
   const flows = new Map<string, LoginFlowView>();
@@ -974,6 +938,7 @@ export function createMockManageClient(
     const label = inputLabel?.trim() || `${kindTitle(flow.kind)} 新账号 ${seq - 1}`;
     const hasSameKind = accounts.some((a) => a.kind === flow.kind);
     const created: ManagedAccountView = {
+      authClass: flow.authClass,
       id,
       family: ACCOUNT_KIND_FAMILY[flow.kind],
       kind: flow.kind,
@@ -1013,6 +978,11 @@ export function createMockManageClient(
 
   const catalogs = new Map<string, Awaited<ReturnType<ManageClient['accountModels']>>>();
   const client: MockManageClient = {
+    publishLines(view) {
+      nodes = view.nodes;
+      subscriptions = view.subscriptions;
+      emitState();
+    },
     initialFlowId,
 
     async listAccounts(kind?: AccountKind): Promise<ManagedAccountView[]> {
@@ -1047,8 +1017,6 @@ export function createMockManageClient(
     async confirmInitialPlace() {},
     async purge() {},
     async dedupe() { return { removed: 0, skipped: 0 }; },
-    async groups() { return options.snapshot?.displayGroups ?? []; },
-    async changeGroup() {},
     async models() { return []; },
     async accountModels(backend, account, edit) {
       const key = `${backend}:${account}`;
@@ -1063,9 +1031,7 @@ export function createMockManageClient(
       catalogs.set(key, data);
       return data;
     },
-    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
-    async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
-    async saveGroupModelMap() {},
+    async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: ['demo/fast', 'demo/pro', 'local/pro'] }; },
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },
     async vmCli(type, method) {
       if (method === 'POST') cliReady.set(type, Date.now() + 2000);
@@ -1097,6 +1063,7 @@ export function createMockManageClient(
         }
       }
 
+      const authClass = input.kind === 'api' || input.method === 'apiKey' || input.method === 'custom' ? 'api' : 'oauth';
       const cap = getCapFor(input.kind);
       const methodSpec = cap.loginMethods.find((m) => m.id === input.method);
       const flowId = `flow-${seq++}`;
@@ -1106,6 +1073,7 @@ export function createMockManageClient(
 
       if (options.forceStartStatus) {
         const forced: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1122,13 +1090,6 @@ export function createMockManageClient(
           error: (options.forceStartStatus === 'node-down' || options.forceStartStatus === 'failed' || options.forceStartStatus === 'install-failed')
             ? '模拟连接失败'
             : undefined,
-          duplicate: options.forceStartStatus === 'duplicate'
-            ? {
-                existingAccountId: accounts[0]?.id ?? 'default',
-                existingPlace: 'host',
-                message: '这个账号已经存在，请选择保留原位置或改用新位置。',
-              }
-            : undefined,
           createdAt: now,
           updatedAt: now,
         };
@@ -1140,6 +1101,7 @@ export function createMockManageClient(
 
       if (route.place === 'vm' && vm.state === 'missing') {
         const needVm: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1162,6 +1124,7 @@ export function createMockManageClient(
       if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         const node = nodes.find((n) => n.id === route.nodeId);
         const downFlow: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1171,7 +1134,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'node-down',
-          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请重试、更换节点或改用直连。`,
+          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请稍后重试。`,
           createdAt: now,
           updatedAt: now,
         };
@@ -1185,6 +1148,7 @@ export function createMockManageClient(
       const isDirectImport = input.method === 'importLocal';
       if (hasSecretField || isDirectImport) {
         const doneFlow: LoginFlowView = {
+          authClass,
           stopping: false,
           flowId,
           kind: input.kind,
@@ -1207,6 +1171,7 @@ export function createMockManageClient(
 
       const isDevice = input.method === 'deviceAuth';
       const waitingFlow: LoginFlowView = {
+        authClass,
         stopping: false,
         flowId,
         kind: input.kind,
@@ -1295,7 +1260,7 @@ export function createMockManageClient(
       if (cur.route.place === 'vm' && cur.route.via === 'node' && nodeDownSet.has(cur.route.nodeId)) {
         return updateFlow(flowId, {
           status: 'node-down',
-          error: '该代理节点依然无法连通，请更换节点或改用直连。',
+          error: '该代理节点依然无法连通，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1316,7 +1281,7 @@ export function createMockManageClient(
         return updateFlow(flowId, {
           route: { ...route },
           status: 'node-down',
-          error: '新选的代理节点暂时连不上，请换一个节点或改用直连。',
+          error: '新选的代理节点暂时连不上，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1328,57 +1293,6 @@ export function createMockManageClient(
           input: 'none', openIn: null, url: `https://auth.example.test/route/${flowId}`,
           progress: '已切换到新线路，请在浏览器中完成授权',
         },
-      })!;
-    },
-
-    async resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView> {
-      const cur = flows.get(flowId);
-      if (!cur) throw new Error('登录流程已结束');
-      if (decision === 'use-new') {
-        const existingId = cur.duplicate?.existingAccountId;
-        const sourceAcc = cur.mode === 'relocate' && cur.targetAccountId
-          ? accounts.find((a) => a.id === cur.targetAccountId)
-          : undefined;
-        if (existingId) {
-          accounts = accounts.map((a) => {
-            if (sourceAcc && a.id === sourceAcc.id && sourceAcc.id !== existingId) {
-              return { ...a, movedTo: existingId, isDefault: false, delegateDefaults: [] };
-            }
-            if (a.id === existingId) {
-              return {
-                ...a,
-                place: cur.route.place,
-                route: { ...cur.route },
-                routeProblem: null,
-                loggedIn: true,
-                ...(sourceAcc
-                  ? {
-                    label: sourceAcc.label,
-                    isDefault: sourceAcc.isDefault || a.isDefault,
-                    displayGroup: sourceAcc.displayGroup ?? a.displayGroup,
-                    delegateDefaults: sourceAcc.delegateDefaults.length > 0 ? sourceAcc.delegateDefaults : a.delegateDefaults,
-                    disabled: sourceAcc.disabled,
-                    shown: sourceAcc.shown,
-                  }
-                  : {}),
-              };
-            }
-            if (sourceAcc?.isDefault && a.kind === sourceAcc.kind) {
-              return { ...a, isDefault: false };
-            }
-            return a;
-          });
-        }
-        return updateFlow(flowId, {
-          status: 'done',
-          accountId: existingId ?? cur.accountId,
-          duplicate: undefined,
-        })!;
-      }
-      return updateFlow(flowId, {
-        status: 'failed',
-        duplicate: undefined,
-        error: '已保留原账号，本次登录已放弃。',
       })!;
     },
 
@@ -1408,7 +1322,6 @@ export function createMockManageClient(
     async setRoute(
       _kind: AccountKind, accountId: string,
       route: Route,
-      routeOptions?: RouteChangeOptions,
     ): Promise<RouteChangeResult> {
       if (options.forceSetRouteError) {
         throw new Error(options.forceSetRouteError);
@@ -1472,26 +1385,7 @@ export function createMockManageClient(
         return { status: 'updated', accountId, route: { ...route } };
       }
 
-      // 跨位置 1：目标处已有同一账号 → duplicate，或带 onDuplicate 改用那一个并返回 restored
-      const dup = relocateDupMap[accountId];
-      if (dup) {
-        if (routeOptions?.onDuplicate === 'use-existing') {
-          transferAccountToExisting(dup.existingAccountId);
-          return {
-            status: 'restored',
-            accountId: dup.existingAccountId,
-            previousAccountId: accountId,
-            route: { ...route },
-          };
-        }
-        return {
-          status: 'duplicate',
-          existingAccountId: dup.existingAccountId,
-          existingPlace: dup.existingPlace,
-        };
-      }
-
-      // 跨位置 2：目标处有以前的登录可直接恢复 → restored
+      // 跨位置 1：目标处有以前的登录可直接恢复 → restored
       const restorable = relocateRestorableMap[accountId];
       if (restorable) {
         transferAccountToExisting(restorable.existingAccountId);
@@ -1503,7 +1397,7 @@ export function createMockManageClient(
         };
       }
 
-      // 跨位置 3：一般情况必须走目标处登录（login-started），登录成功后才换账号；失败或取消原账号不变
+      // 跨位置 2：一般情况必须走目标处登录（login-started），登录成功后才换账号；失败或取消原账号不变
       const flowId = `flow-relocate-${seq++}`;
       const now = Date.now();
       let status: LoginFlowStatus = 'waiting';
@@ -1520,9 +1414,10 @@ export function createMockManageClient(
       } else if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         status = 'node-down';
         waiting = undefined;
-        error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
+        error = '所选代理节点暂时连不上，请稍后重试。';
       }
       const relocateFlow: LoginFlowView = {
+        authClass: 'oauth',
         stopping: false,
         flowId,
         kind: target.kind,
@@ -1582,13 +1477,6 @@ export function createMockManageClient(
         // 无快照的演示场景用固定标题模拟登录身份。
         metaMap[accountId] = { ...meta, ...accountDisplayName({ id: accountId, name: meta.title, label }) };
       }
-      emitState();
-    },
-
-    async setDisplayGroup(kind: AccountKind, accountId: string, group: string | null): Promise<void> {
-      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, displayGroup: group } : a);
-      const meta = metaMap[`${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`];
-      if (meta?.row) meta.row = { ...meta.row, displayGroupId: group };
       emitState();
     },
 
@@ -1741,26 +1629,6 @@ export function createMockManageClient(
       if (!cur) return null;
       if (opts?.fail) {
         return updateFlow(flowId, { status: 'failed', error: opts.fail, waiting: undefined });
-      }
-      const midwayDup = cur.mode === 'relocate' && cur.targetAccountId
-        ? relocateMidwayDupMap[cur.targetAccountId]
-        : undefined;
-      if (opts?.duplicate || midwayDup) {
-        const existing = midwayDup
-          ? accounts.find((a) => a.id === midwayDup.existingAccountId)
-          : (accounts.find((a) => a.kind === cur.kind && a.id !== cur.targetAccountId) ?? accounts[0]);
-        return updateFlow(flowId, {
-          status: 'duplicate',
-          waiting: undefined,
-          duplicate: {
-            existingAccountId: midwayDup?.existingAccountId ?? existing?.id ?? 'default',
-            existingPlace: midwayDup?.existingPlace ?? existing?.place ?? cur.route.place,
-            emailHint: midwayDup?.emailHint ?? 'd***@example.test',
-            message: cur.mode === 'relocate'
-              ? '换位置登录中途发现目标处已有同一个账号，请选择改用这次新登录或放弃。'
-              : '这个账号已经存在，请选择保留原位置或改用新位置。',
-          },
-        });
       }
       const saved = finalizeAccountForFlow(cur);
       return updateFlow(flowId, {

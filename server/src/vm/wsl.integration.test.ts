@@ -240,7 +240,7 @@ describe.runIf(enabled)('真实 WSL2 专用发行版集成（H 组）', () => {
       const transport = fileURLToPath(new URL('../engine/transport/index.ts', import.meta.url));
       const manifest = await bundleHost(bundle, transport, { fake: driverFile });
       expect(manifest.some(name => /claude\/manager|delegate\/jobs|node:sqlite|sqlite/.test(name))).toBe(false);
-      const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];
+      const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'];
       const contents = await Promise.all(files.map(file => readFile(join(bundle, file))));
       deployedHost = '/opt/engine/host-' + digest(contents.map(digest).join(':'));
 

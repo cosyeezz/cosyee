@@ -14,7 +14,7 @@ type Sources = Parameters<typeof createManagerAdapterDeps>[0] & {
   accountSnapshots: Pick<AccountService, 'revision' | 'result' | 'accountUsage' | 'purge'>;
 };
 
-export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeResolver' | 'vmLifecycle' | 'onDelegateDefaultChanged'> & {
+export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeResolver' | 'vmLifecycle' | 'onDelegateDefaultChanged' | 'guest'> & {
   topology: TopologyService | undefined;
   forceRemove?(ref: import('@cosyee/shared').AccountRef): Promise<void>;
   sources: Sources;
@@ -31,7 +31,7 @@ export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeR
     adapterDeps: createManagerAdapterDeps(sources), management: createManagementSources(sources),
     checkUsage: key => readAccountUsage(usage, db, key, o.boundSessionCount),
     updateLimit: (key, limit) => delegateLimiter.updateLimit(accountLimiterKey(key.family, key.id), limit),
-    forceRemove: o.forceRemove,
+    forceRemove: o.forceRemove, guest: o.guest,
     purgeAccount: request => accountSnapshots.purge(request),
     onLoginEvent: event => o.broadcast(loginPush(event)),
   });

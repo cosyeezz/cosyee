@@ -27,14 +27,14 @@ paths:
 
 - 独立服务打包默认生成通用包。客户端源码编译传非空 `COSYEE_BUNDLE_OUT`，也可显式设 `COSYEE_BUNDLE_LOCAL=1`：仅非 Windows 本机包跳过 secure-pipe.node 和 Windows koffi，仍构建 engine-host、入口与静态资源。Windows x64 非 CI 本机包缺管道组件时使用 Koffi 兼容路径（VM 宿主不引入此实现）；需恢复原生组件时运行 `node server/scripts/build-acp-pipe.mjs`。server-dist 直接执行 `npm run pack:server`，依赖默认通用模式，不显式设置 `COSYEE_BUNDLE_UNIVERSAL`。需要覆盖本机选项时可设 `COSYEE_BUNDLE_UNIVERSAL=1`；通用包在任何平台都必须带齐 Windows 组件。
 
-- 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 分别挂载 auth 和 `.codebuddy`，`assemble.directory` 复核 `site.isolatedRoot` 后以隔离账号根定位原生记录，不拿子挂载当 HOME。
-- `virtualPlacement.accountVmIO` 为 Pi 模型、DeepSeek 余额和 CodeBuddy 签到装配 `placement.vmFetch`，为 CodeBuddy 探测装配 `vmProbe`，与 Codex 共用运行状态。`backgroundGate` 取得账号和后台占用，`backgroundClient` 复核客体位置和出口；缺少客体网络或位置变化即拒绝，不回落本机。建沙箱传 `startVm: false`，占用保持到响应体读完、取消或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
+- 仅声明 `skillLoopback` 的 Claude 适配器获技能端口。CodeBuddy 通过客体账号引用挂载 HOME，仅将宿主 `.codebuddy/projects` 挂入；`assemble.directory` 用 `guestSessionRoot` 定位原生记录。
+- `virtualPlacement.accountVmIO` 提供虚拟机状态，CodeBuddy 探测和[签到](../accounts/quota.md)在 `server.ts` 装配 `placement.vmProbe`，与 Codex 共用运行状态。`backgroundGate` 取得账号和后台占用，`backgroundClient` 复核客体位置和出口；缺少客体网络或位置变化即拒绝，不回落本机。建沙箱传 `startVm: false`，占用保持到响应体读完、取消或进程退出；`withSandboxIO` 的后台 spawn 也不得申请启动。
 - 虚拟机技能接口：`runtime/sandbox.ts` 仅为带技能的持久会话接受 `host.api`，经宿主归属校验后按会话授权。`vm/sandbox.ts` 启动时预留宿主指定端口的 uid 规则，授权后才让 `engine-host/ports.ts` 监听，客体访问 127.0.0.1 经 DNAT 和 `vm.loopback` 到宿主；最后一个授权释放时断流并撤监听。指定非回环网卡时提示原因，不发地址或令牌。目前仅 Claude 驱动请求这对环境变量。
 - `engine/resources/external.ts` 对客体外部 MCP 逐项检查，回环地址、Windows 可执行文件和挂载外的完整 Windows 路径在清单显示失败原因，不影响其他服务。项目和常驻技能目录内的路径转换为客体路径，裸命令由客体查找，不替换正文。
 
 服务始终运行新引擎（`server/src/engine/`），主会话与七种委派均走新引擎链路。
 
-- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro 已开放。CodeBuddy 主会话与委派各自按账号位置运行，模型读取停机保留缓存，主动测试可启动虚拟机。Pi 主会话与委派可跨位置，虚拟机挂载账号隔离目录为 `/home/engine/.pi/agent`，原生会话头使用客体工作目录，续聊仍用原账号的 sessions。DeepSeek 已开放双位置，主会话、委派和余额按账号选择出口。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
+- 账号能否使用虚拟机只看 `shared/src/protocol.ts` 中的 `MAIN_ENGINES.vm`（`supportsVm`），不看是否已有客体驱动或安装包。Claude、Antigravity、Kiro 已开放。CodeBuddy 主会话与委派各自按账号位置运行，模型读取停机保留缓存，停机时测试与签到均提示虚拟机未运行。Pi 主会话与委派可跨位置，虚拟机挂载账号隔离目录为 `/home/engine/.pi/agent`，原生会话头使用客体工作目录，续聊仍用原账号的 sessions。DeepSeek 已开放双位置，主会话、委派和余额按账号选择出口。Codex 主会话与委派各自按账号选择位置，虚拟机使用客体 CLI、隔离的 CODEX_HOME 和换算后的工作目录，出口故障不改走本机。`RouteResolver` 先拒绝未登记引擎；未开放引擎被写成虚拟机时明确报错，不改走本机。不得从请求体或会话参数构造适配器。
 - server/src/vm/runtimeBridge.ts 返回 machine、gate、bindings、sandbox、cliManager。server/src/engine/host/assemble.ts 只接受本机及同一账号闸门，经 RuntimeRegistry 的 placement 校验每个账号。direct 模式下无命名空间为宿主执行，不代表宿主绕开系统代理；虚拟机账号未选择出口则拒绝执行，不回落宿主。绑定代理时缺失沙箱或网关故障必须拒绝。
 - server/src/engine/host/bindLocalDelegates.ts 在监听与恢复前一起替换两项后端。登记时读取账号，不启动驱动探测。可用性缓存仅供路由参考，实际运行仍由 Runtime 复查。delegateBackend.ts 通过 consumers/session.ts 和 turn.ts 使用公开会话，恢复须核对用途、账号及目录。
 - engine/host/appTools.ts 处理无人值守委派的独立资源。首次 open 在分配会话编号前先解析策略。此时无主会话工具、技能目录或默认 MCP。未经授权的附加服务和技能拒绝。engine/resources/application.ts 将客体常驻技能目录映射到客体路径，项目内使用现有挂载，项目外申请只读挂载。按需正文完整目录交付仍须联验。

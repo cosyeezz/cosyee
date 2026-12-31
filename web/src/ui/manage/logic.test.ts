@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { AccountCapabilities, Route, TopologyNode } from '@cosyee/shared';
-import { ACCOUNT_KIND_CONTINUITY, ACCOUNT_KINDS } from '@cosyee/shared';
+import { ACCOUNT_KINDS } from '@cosyee/shared';
 import {
   effectiveRoute,
   kindTitle,
@@ -8,7 +8,6 @@ import {
   methodsForPlace,
   needsRelogin,
   parseProgressRatio,
-  relocateContinuityText,
   routeLabel,
   sameRoute,
   type MapAccountItem,
@@ -106,13 +105,6 @@ describe('能力与换位置说明', () => {
 
   it('位置未选择不回落本机或隐式直连', () => {
     expect(routeLabel(effectiveRoute({ place: null, route: null }), [])).toBe('未选位置和出口');
-  });
-
-  it('relocateContinuityText 依据 ACCOUNT_KIND_CONTINUITY 区分 native 与 notes', () => {
-    const nativeKind = ACCOUNT_KINDS.find((k) => ACCOUNT_KIND_CONTINUITY[k] === 'native')!;
-    const notesKind = ACCOUNT_KINDS.find((k) => ACCOUNT_KIND_CONTINUITY[k] === 'notes')!;
-    expect(relocateContinuityText(nativeKind)).toContain('直接接着聊');
-    expect(relocateContinuityText(notesKind)).toContain('整理好的说明');
   });
 
   it('kindTitle 覆盖全部 8 种账号类型且 parseProgressRatio 正确解析百分比', () => {

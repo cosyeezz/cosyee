@@ -6,18 +6,19 @@ import { DELEGATE_UI, KIND_UI } from './kindUi';
 import { kindTitle } from './logic';
 
 it.each([
-  // 类型、默认可改名、过期可测、续期、本机探测、虚拟机探测、虚拟机映射、安装入口
-  ['claude', false, false, true,  true,  true,  true,  'claude'],
-  ['api',    false, true,  false, false, false, true,  'claude'],
-  ['kiro',   false, true,  false, false, false, false, 'enginePanel'],
-  ['agy',    true,  true,  false, true,  false, true,  'agy'],
-  ['codex',  false, true,  false, true,  true,  true,  'codex'],
-  ['pi',     true,  true,  false, false, false, true,  'pi'],
-  ['codebuddy', true, true, false, false, false, true, 'codebuddy'],
-  ['dsh',    true,  true,  false, false, false, true,  'dsh'],
-] as const)('%s 账号行与登录规则', (kind, rename, expired, renew, hostProbe, vmProbe, vmMap, install) => {
+  // 类型、默认可改名、过期可测、本机探测、虚拟机探测、虚拟机映射、安装入口
+  ['claude', false, false,  true,  true,  true,  'claude'],
+  ['api',    false, true, false, false, true,  'claude'],
+  ['kiro',   false, true, false, false, false, 'enginePanel'],
+  ['agy',    true,  true, true,  false, true,  'agy'],
+  ['codex',  false, true, true,  true,  true,  'codex'],
+  ['pi',     true,  true, false, false, true,  'pi'],
+  ['codebuddy', true, true, false, false, true, 'codebuddy'],
+  ['dsh',    true,  true, false, false, true,  'dsh'],
+] as const)('%s 账号行与登录规则', (kind, rename, expired, hostProbe, vmProbe, vmMap, install) => {
   const ui = KIND_UI[kind];
   const account: ManagedAccountView = {
+    authClass: kind === 'api' ? 'api' : 'oauth',
     id: 'default', label: '', kind, family: familyOfKind(kind), place: 'host', loggedIn: true,
     disabled: false, isDefault: true, delegateDefaults: [], route: null, displayGroup: null,
     maxRuns: null, shown: true, movedTo: null, reloginProblem: null,
@@ -39,7 +40,6 @@ it.each([
       ...(probe ? ['reset-probe', 'reset-probe-enabled'] : []), ...(map ? ['model-map'] : []),
     ]);
   }
-  expect(!!ui.showRenew).toBe(renew);
   expect(typeof ui.install === 'string' ? ui.install : ui.install.id).toBe(install);
   expect(DELEGATE_UI[kind]).toEqual({ title: kindTitle(kind) });
   const extras = {

@@ -6,15 +6,12 @@ import type {
   AccountUsage,
   ApiModelMap,
   ApiAuthType,
-  ModelMapOptions,
   DelegateAccountGroup,
 } from './protocol.ts';
 
 export interface LocalImportStatus { method: string; available: boolean; added: boolean; reason?: string }
 export interface PreviewApiModelsInput { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }
-export type ModelMapQuery = { kind: AccountKind; id: string } | { tag: string };
-export interface GroupModelMapOptions { tag: string; models: ApiModelMap | null; members: number; options: string[] }
-export type ManageModelMapOptions = ModelMapOptions | GroupModelMapOptions;
+export type ModelMapQuery = { kind: AccountKind; id: string };
 
 export type AccountPlace = 'host' | 'vm';
 
@@ -160,7 +157,6 @@ export type LoginFlowStatus =
   | 'preparing'
   | 'node-down'
   | 'waiting'
-  | 'duplicate'
   | 'done'
   | 'failed';
 
@@ -176,16 +172,19 @@ export interface LoginWaitingPayload {
   method?: string | null;
 }
 
-export interface LoginDuplicateInfo {
-  existingAccountId: string;
-  existingPlace: AccountPlace;
-  /** 仅允许展示邮箱提示，不得含其他账号信息；绝不写入日志、列表或广播 */
-  emailHint?: string | null;
-  message: string;
+/** 返回给发起登录界面的完整流程视图（仅 getLogin/操作返回值携带敏感提示字段） */
+export type AuthClass = 'oauth' | 'api';
+export interface AuthorizedAccount {
+  family: AccountFamily;
+  accountId: string;
+  label: string;
+  route: Route | null;
 }
 
-/** 返回给发起登录界面的完整流程视图（仅 getLogin/操作返回值携带敏感提示字段） */
 export interface LoginFlowView {
+  authClass: AuthClass;
+  code?: 'ACCOUNT_ALREADY_AUTHORIZED' | 'ACCOUNT_ROUTE_FIXED';
+  details?: AuthorizedAccount;
   flowId: string;
   kind: AccountKind;
   family: AccountFamily;
@@ -200,7 +199,6 @@ export interface LoginFlowView {
   stopping: boolean;
   install?: { percent: number | null; text?: string };
   waiting?: LoginWaitingPayload;
-  duplicate?: LoginDuplicateInfo;
   error?: string | null;
   /** 非致命告警（例如写库成功后清理暂存标记失败） */
   warning?: string | null;
@@ -211,7 +209,7 @@ export interface LoginFlowView {
 /** 只有发起界面可取得完整视图，其他界面取消后只返回状态。 */
 export type CancelLoginResult = LoginFlowView | Pick<LoginFlowView, 'status'>;
 
-/** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt、emailHint） */
+/** 脱敏流程摘要（供列表查询使用，不含 url、userCode、prompt） */
 export interface LoginFlowSummary {
   mine: boolean;
   flowId: string;
@@ -225,7 +223,6 @@ export interface LoginFlowSummary {
   /** 已取消或超时，正在等登录进程退出；此时不能续接，账号仍被占用 */
   stopping: boolean;
   hasWaitingPrompt: boolean;
-  hasDuplicate: boolean;
   error?: string | null;
   warning?: string | null;
   createdAt: number;
@@ -244,7 +241,6 @@ export interface LoginFlowEvent {
   /** 已取消或超时，正在等登录进程退出；此时不能续接，账号仍被占用 */
   stopping: boolean;
   hasWaitingPrompt: boolean;
-  hasDuplicate: boolean;
   error?: string | null;
   warning?: string | null;
   updatedAt: number;
@@ -264,6 +260,7 @@ export interface StartLoginInput {
 }
 
 export interface ManagedAccountView {
+  authClass: AuthClass;
   id: string;
   family: AccountFamily;
   kind: AccountKind;
@@ -292,12 +289,9 @@ export interface AccountRemovalCheck {
 export type RouteChangeResult =
   | { status: 'updated'; accountId: string; route: Route }
   | { status: 'restored'; accountId: string; previousAccountId: string; route: Route }
-  | { status: 'login-started'; flow: LoginFlowView }
-  /** 目标处已有同一账号：什么都还没改，等用户选“改用那一个”（带 onDuplicate 再调一次）或取消 */
-  | { status: 'duplicate'; existingAccountId: string; existingPlace: AccountPlace };
+  | { status: 'login-started'; flow: LoginFlowView };
 
 export interface RouteChangeOptions {
-  onDuplicate?: 'use-existing';
   /** 仅在需要重新登录时使用，密钥必须由用户重新输入。 */
   login?: Pick<StartLoginInput, 'method' | 'apiKey' | 'extra' | 'provider' | 'baseUrl'>;
 }

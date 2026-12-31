@@ -1,23 +1,20 @@
-// 虚拟机 Antigravity 账号：独立目录、先登记再登录、失败恢复凭据，任何入口都不在本机启动 agy。
+// 虚拟机 Antigravity 账号：登录信息只在虚拟机里，任何入口都不在本机启动 agy。登录流程见 managerLogin.agy.test.ts。
 import type { ChildProcess } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { AgyQuota } from '@cosyee/shared';
+import type { AgyQuota, Route } from '@cosyee/shared';
 import { AgyAccounts, type AgyAccountsDeps } from './accounts/agy.js';
 import { agyAccountArgs, agyAccountEnv } from './accounts/agy-env.js';
+import { GuestStore } from './accounts/guestStore.js';
+import { hashEmail } from './accounts/fs.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
-import { fault } from './engine/contract.js';
 import { quotaInfoToAgy } from './usage.js';
 import { StateStore } from './workspaces.js';
 
 const TOKEN = 'antigravity-oauth-token';
 const STATE = 'acp-auth-state.json';
-const REAL_URL = 'https://accounts.google.com/o/oauth2/auth?client_id=test&state=xyz';
-const PUBLIC_URL = '/api/login-page/abc';
 
 let tmp: string;
 const saved: Record<string, string | undefined> = {};
@@ -54,17 +51,6 @@ async function until(cond: () => boolean, ms = 2000) {
 const loginOpen = (accounts: AgyAccounts) =>
   accounts.list({ probe: false }).list.some(row => accounts.isLoggingIn(row.id));
 
-class FakeProc extends EventEmitter {
-  stdin = new PassThrough();
-  stdout = new PassThrough();
-  stderr = new PassThrough();
-  pid = 1;
-  finish!: (code: number | null) => void;
-  exited = new Promise<{ code: number | null; signal: null }>(r => { this.finish = code => r({ code, signal: null }); });
-  stop = vi.fn(async () => { this.finish(null); });
-  driver = { child: this as unknown as ChildProcess, pid: 1, exited: this.exited, stop: this.stop };
-}
-
 const token = (email: string, mark = 'new') =>
   JSON.stringify({ token: { access_token: mark, refresh_token: 'r' }, auth_method: 'oauth', id_token_email: email });
 const quota: AgyQuota = { groups: [{ name: 'Gemini', buckets: [{ window: '5h', percent: 40, severity: 'normal', resetsAt: null }] }], at: 5 };
@@ -72,16 +58,12 @@ const quota: AgyQuota = { groups: [{ name: 'Gemini', buckets: [{ window: '5h', p
 function harness(o: Partial<AgyAccountsDeps> = {}) {
   const deps = o;
   const store = new StateStore(path.join(tmp, 'state.json'));
-  const procs: FakeProc[] = [];
-  const pages: Array<() => string | null> = [];
-  const end = vi.fn(async () => {});
   const host = {
     resolve: vi.fn(() => '/fake/agy'),
     login: vi.fn((): ChildProcess => { throw new Error('不该在本机登录'); }),
     probe: vi.fn((): ChildProcess => { throw new Error('不该在本机探测'); }),
     status: vi.fn(async () => null),
   };
-  const start = vi.fn(async () => { const p = new FakeProc(); procs.push(p); return p.driver; });
   const vmQuota = vi.fn(async (): Promise<AgyQuota | null> => quota);
   const vmTest = vi.fn(async () => ({ ok: true, model: 'gemini-4-hydrogen', ms: 1 }));
   const resetAccount = vi.fn();
@@ -89,7 +71,8 @@ function harness(o: Partial<AgyAccountsDeps> = {}) {
     store, resetAccount,
     livePids: () => [123],
     resolveAgy: host.resolve, spawnLogin: host.login, spawnProbe: host.probe, probeStatus: host.status,
-    vmLogin: { start, page: l => { pages.push(l.page); return { url: PUBLIC_URL, end }; } },
+    vmRunning: () => true,
+    guestStatus: async id => ({ loggedIn: true, identityHash: store.accountDb.get({ family: 'agy', id })?.identityHash }),
     vmQuota, vmTest, ...deps,
   });
   open.push({ store, accounts });
@@ -98,128 +81,42 @@ function harness(o: Partial<AgyAccountsDeps> = {}) {
     expect(host.probe).not.toHaveBeenCalled();
     expect(host.status).not.toHaveBeenCalled();
   };
-  return { store, accounts, procs, pages, end, host, start, vmQuota, vmTest, resetAccount, noHost };
+  return { store, accounts, host, vmQuota, vmTest, resetAccount, noHost };
 }
 type H = ReturnType<typeof harness>;
 
-function add(h: H, id: string, o: { email?: string; host?: boolean } = {}): string {
+function add(h: H, id: string, o: { email?: string; host?: boolean; unset?: boolean } = {}): string {
   const dir = path.join(o.host ? process.env.COSYEE_AGY_ACCOUNTS_DIR! : isolatedAccountsRoot('agy'), id);
   fs.mkdirSync(dir, { recursive: true });
   if (o.email) {
     fs.writeFileSync(path.join(dir, TOKEN), token(o.email, 'old'));
     fs.writeFileSync(path.join(dir, STATE), 'old-state');
   }
-  h.store.accountDb.write([{ op: 'add', family: 'agy', directoryPlace: o.host ? 'host' : 'vm', account: { id, label: id, dir, createdAt: 1 } }]);
+  h.store.accountDb.write([{ op: 'add', family: 'agy', ...(o.host && !o.unset && { place: 'host' as const }), directoryPlace: o.host ? 'host' : 'vm', account: { id, label: id, dir, createdAt: 1 } }]);
   return dir;
 }
 
-async function begin(h: H, id: string, onWaiting: (prompt: unknown) => void = () => {}, host = false) {
+/** 按正式登录的提交方式登记虚拟机账号，宿主没有目录 */
+async function addGuest(h: H, id: string, email: string): Promise<void> {
+  const request = async () => ({ ok: true, result: { generation: 1, txGeneration: 1, state: 'committed' } });
+  const tx = await new GuestStore(h.store.accountDb, 'legacy', request as never).begin(id, 'agy');
+  await tx.commit({ label: id, identityHash: hashEmail(email)! });
+}
+
+async function begin(h: H, id: string, route: Route = { place: 'host' }) {
   const handle = await h.accounts.beginAccountLogin({ flowId: 'agy-flow', kind: 'agy', mode: 'relogin', accountId: id,
-    dir: h.store.accountDb.get({ family: 'agy', id })!.dir!, route: host ? { place: 'host' } : { place: 'vm', via: 'direct' }, signal: new AbortController().signal, onWaiting });
+    dir: h.store.accountDb.get({ family: 'agy', id })!.dir!, route, signal: new AbortController().signal, onWaiting: () => {} });
   void handle.done.catch(() => {});
   return handle;
 }
-async function openPage(h: H, id: string) {
-  let prompt: unknown;
-  const handle = await begin(h, id, value => { prompt = value; });
-  await until(() => h.procs.length > 0);
-  h.procs.at(-1)!.stdout.write(`Open this link in a browser to log in with Google:\n\n  ${REAL_URL}\n\nThen paste the authorization code:\n`);
-  await until(() => !!prompt);
-  return { prompt, handle, proc: h.procs.at(-1)! };
-}
-const files = (dir: string) => fs.readdirSync(dir).filter(n => n.startsWith(TOKEN) || n.startsWith(STATE)).sort();
-const keepsOld = (dir: string) => {
-  expect(files(dir)).toEqual([STATE, TOKEN].sort());
-  expect(fs.readFileSync(path.join(dir, TOKEN), 'utf8')).toBe(token('a@x.io', 'old'));
-  expect(fs.readFileSync(path.join(dir, STATE), 'utf8')).toBe('old-state');
-};
-
-describe('虚拟机里的登录', () => {
-  it('虚拟机账号拒绝本机登录，也不动原凭据', async () => {
-    const h = harness();
-    const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow(/账号目录/);
-    expect(h.start).not.toHaveBeenCalled();
-    keepsOld(dir);
-    h.noHost();
-  });
-
-  it('登录成功：真实地址只给虚拟机浏览器，凭据写进独立目录并清掉备份', async () => {
-    const h = harness();
-    const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    const { prompt, proc, handle } = await openPage(h, 'aaaa1111');
-    const seen = JSON.stringify([prompt, h.accounts.list()]);
-    expect(seen).toContain(PUBLIC_URL);
-    expect(seen).not.toContain('google.com');
-    expect(h.pages[0]!()).toBe(REAL_URL);
-
-    await handle.submitCode!('4/code');
-    fs.writeFileSync(path.join(dir, TOKEN), token('a@x.io'));
-    proc.finish(0);
-    await until(() => !loginOpen(h.accounts));
-    const outcome = await handle.done;
-    await outcome.swapCredentials!(() => { outcome.commitAccount({ id: 'aaaa1111', dir, place: 'vm', label: '', identityHash: outcome.identityHash, replaces: [] }); });
-    outcome.afterCommit?.();
-    expect(files(dir)).toEqual([TOKEN]);
-    expect(h.accounts.loggedIn('aaaa1111')).toBe(true);
-    expect(h.resetAccount).toHaveBeenCalledWith('aaaa1111');
-    expect(h.end).toHaveBeenCalledTimes(1);
-    h.noHost();
-  });
-
-  it.each([
-    ['取消', async (_h: H, handle: Awaited<ReturnType<typeof begin>>) => handle.cancel(), '已取消'],
-    ['命令失败', async (h: H) => h.procs[0]!.finish(1), '登录进程异常退出'],
-    ['没写出凭据', async (h: H) => h.procs[0]!.finish(0), '登录没有完成'],
-  ] as const)('%s后恢复登录前的凭据，并能再次登录', async (name, act, error) => {
-    const h = harness();
-    const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    const { handle } = await openPage(h, 'aaaa1111');
-    expect(files(dir).every(n => n.endsWith('.cosyee-prev'))).toBe(true);
-    // 半途写出的凭据不能留下
-    if (name === '取消') fs.writeFileSync(path.join(dir, TOKEN), token('b@x.io'));
-    await act(h, handle);
-    await until(() => !loginOpen(h.accounts));
-    await expect(handle.done).rejects.toThrow(error);
-    keepsOld(dir);
-    expect(h.end).toHaveBeenCalledTimes(1);
-    await (await begin(h, 'aaaa1111')).cancel();
-    h.noHost();
-  });
-
-  it('虚拟机启动失败时恢复凭据，只有引擎自己的中文原因会显示', async () => {
-    for (const [thrown, error] of [
-      [fault('ACCOUNT_UNAVAILABLE', '网络没有启动'), '网络没有启动'],
-      [new Error(`spawn ${REAL_URL}`), '无法在虚拟机里登录 Antigravity'],
-    ] as const) {
-      const h = harness({ vmLogin: { start: async () => { throw thrown; }, page: () => ({ url: '', end: async () => {} }) } });
-      const id = 'aaaa00' + String(error.length).padStart(2, '0');
-      const dir = add(h, id, { email: 'a@x.io' });
-      const handle = await begin(h, id);
-      await until(() => !loginOpen(h.accounts));
-      await expect(handle.done).rejects.toThrow(error);
-      keepsOld(dir);
-    }
-  });
-
-  it('服务在登录中途退出，下次启动换回原凭据', () => {
-    const h = harness();
-    const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
-    for (const name of [TOKEN, STATE]) fs.renameSync(path.join(dir, name), path.join(dir, name + '.cosyee-prev'));
-    fs.writeFileSync(path.join(dir, TOKEN), token('b@x.io'));
-    h.accounts.init();
-    keepsOld(dir);
-  });
-
-});
 
 describe('虚拟机账号不启动本机 agy', () => {
   it('列表、额度、测试、重置探测和后台刷新都不碰本机', async () => {
     const h = harness();
-    const dir = add(h, 'aaaa1111', { email: 'a@x.io' });
+    await addGuest(h, 'aaaa1111', 'a@x.io');
     h.accounts.init();
     h.accounts.list({ refresh: true });
-    await h.accounts.triggerRefresh('aaaa1111', dir);
+    await h.accounts.triggerRefresh('aaaa1111', path.join(isolatedAccountsRoot('agy'), 'aaaa1111'));
     await h.accounts.refreshFromLiveProc('aaaa1111', 123);
     const { generation } = h.store.accountDb.get({ family: 'agy', id: 'aaaa1111' })!;
     expect(h.accounts.supportsSnapshotRefresh('aaaa1111')).toBe(true);
@@ -238,7 +135,7 @@ describe('虚拟机账号不启动本机 agy', () => {
 
   it('虚拟机里取不到额度时保留原值', async () => {
     const h = harness();
-    add(h, 'aaaa1111', { email: 'a@x.io' });
+    await addGuest(h, 'aaaa1111', 'a@x.io');
     const { generation } = h.store.accountDb.get({ family: 'agy', id: 'aaaa1111' })!;
     const refresh = () => h.accounts.refreshSnapshot('aaaa1111', generation, new AbortController().signal);
     expect(await refresh()).toBe(true);
@@ -250,7 +147,7 @@ describe('虚拟机账号不启动本机 agy', () => {
   it('同一服务列出两处账号，默认按添加顺序', async () => {
     const vm = harness();
     add(vm, 'cccc3333', { email: 'a@x.io', host: true });
-    add(vm, 'bbbb2222', { email: 'b@x.io' });
+    await addGuest(vm, 'bbbb2222', 'b@x.io');
     expect(vm.accounts.activeId()).toBe('cccc3333');
     expect(vm.accounts.accountFor('cccc3333')).toMatchObject({ id: 'cccc3333' });
     expect(vm.accounts.list({ probe: false }).list.map(a => a.loggedIn)).toEqual([true, true]);
@@ -268,7 +165,7 @@ describe('虚拟机账号不启动本机 agy', () => {
     expect(h.accounts.supportsSnapshotRefresh('bbbb2222')).toBe(false);
     await h.accounts.triggerRefresh('bbbb2222', iso);
     await expect(h.accounts.testAccount('bbbb2222')).rejects.toThrow('账号目录');
-    await expect(begin(h, 'bbbb2222', undefined, true)).rejects.toThrow('账号目录');
+    await expect(begin(h, 'bbbb2222')).rejects.toThrow('账号目录');
     h.noHost();
 
     expect(h.accounts.accountFor('cccc3333')).toMatchObject({ id: 'cccc3333' });
@@ -280,15 +177,15 @@ describe('虚拟机账号不启动本机 agy', () => {
   it('没选位置的账号只列出来，不当作可用账号，也不能登录或测试', async () => {
     const h = harness();
     h.store.accountDb.setNodeBindingCheck(() => 'node');
-    add(h, 'aaaa1111', { email: 'a@x.io', host: true });
+    add(h, 'aaaa1111', { email: 'a@x.io', host: true, unset: true });
     expect(h.store.accountDb.placeOf({ family: 'agy', id: 'aaaa1111' })).toBeNull();
     expect(h.accounts.activeId()).toBeNull();
     expect(h.accounts.accountFor('aaaa1111')).toBeNull();
     expect(h.accounts.list({ probe: false }).list).toEqual([expect.objectContaining({ id: 'aaaa1111', loggedIn: false, active: false })]);
     await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('请先选择运行位置');
-    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow('请先选择运行位置');
+    await expect(begin(h, 'aaaa1111')).rejects.toThrow('请先选择运行位置');
     // 后面有能用的账号时跳过它
-    add(h, 'bbbb2222', { email: 'b@x.io' });
+    await addGuest(h, 'bbbb2222', 'b@x.io');
     expect(h.accounts.activeId()).toBe('bbbb2222');
     h.noHost();
   });
@@ -296,18 +193,17 @@ describe('虚拟机账号不启动本机 agy', () => {
   it('本机网络不可用只拦本机账号', async () => {
     const h = harness({ hostBlocked: () => '本机网络不可用' });
     add(h, 'aaaa1111', { email: 'a@x.io', host: true });
-    add(h, 'bbbb2222', { email: 'b@x.io' });
+    await addGuest(h, 'bbbb2222', 'b@x.io');
     await expect(h.accounts.testAccount('aaaa1111')).rejects.toThrow('本机网络不可用');
-    await expect(begin(h, 'aaaa1111', undefined, true)).rejects.toThrow('本机网络不可用');
+    await expect(begin(h, 'aaaa1111')).rejects.toThrow('本机网络不可用');
     expect(await h.accounts.testAccount('bbbb2222')).toMatchObject({ ok: true });
-    await openPage(h, 'bbbb2222');
     h.noHost();
   });
 
-  it('列表不从虚拟机账号的凭据里读邮箱', () => {
+  it('列表不从虚拟机账号的凭据里读邮箱', async () => {
     const h = harness();
     add(h, 'aaaa1111', { email: 'a@x.io', host: true });
-    add(h, 'bbbb2222', { email: 'b@x.io' });
+    await addGuest(h, 'bbbb2222', 'b@x.io');
     expect(h.accounts.list({ probe: false }).list.map(a => a.email)).toEqual(['a@x.io', null]);
   });
 

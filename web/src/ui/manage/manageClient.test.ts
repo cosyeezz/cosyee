@@ -25,18 +25,16 @@ const key = ['api', 'a/b'] as const;
 const start = { kind: 'api', route, apiKey: 'demo-private' } as const;
 const requests: [string, (c: ManageClient) => Promise<unknown>, unknown?, boolean?][] = [
   ['accounts?kind=api', c => c.listAccounts('api')], ['capabilities', c => c.getCapabilities('api')],
-  ['imports?kind=api', c => c.localImports('api')], ['groups', c => c.groups()],
-  ['groups', c => c.changeGroup({ op: 'create', family: 'claude', name: 'g' }), { op: 'create', family: 'claude', name: 'g' }],
+  ['imports?kind=api', c => c.localImports('api')],
   ['active', c => c.setActive('api', null), { kind: 'api', accountId: null }],
   ['delegate-default', c => c.setDelegateDefault('api', 'a/b'), { group: 'api', accountId: 'a/b' }],
   ['dedupe', c => c.dedupe('claude'), { family: 'claude' }],
-  ['model-map?kind=api&id=a%2Fb', c => c.modelMap(...key)], ['model-map?tag=a%26b', c => c.groupModelMap('a&b')],
-  ['model-map', c => c.saveGroupModelMap('x', null), { tag: 'x', models: null }],
+  ['model-map?kind=api&id=a%2Fb', c => c.modelMap(...key)],
   ['api-models', c => c.previewApiModels({ apiKey: 'demo-private' }), { apiKey: 'demo-private' }],
   [`${a}/label`, c => c.setLabel(...key, 'x'), { label: 'x' }], [`${a}/disabled`, c => c.setDisabled(...key, true), { disabled: true }],
   [`${a}/shown`, c => c.setShown(...key, false), { shown: false }], [`${a}/max-runs`, c => c.setMaxRuns(...key, null), { maxRuns: null }],
-  [`${a}/group`, c => c.setDisplayGroup(...key, null), { groupId: null }], [`${a}/place`, c => c.confirmInitialPlace(...key, 'vm'), { place: 'vm' }],
-  [`${a}/route`, c => c.setRoute(...key, route, { onDuplicate: 'use-existing' }), { route, onDuplicate: 'use-existing' }, true],
+  [`${a}/place`, c => c.confirmInitialPlace(...key, 'vm'), { place: 'vm' }],
+  [`${a}/route`, c => c.setRoute(...key, route, { login: { method: 'oauth' } }), { route, login: { method: 'oauth' } }, true],
   [`${a}/removal`, c => c.previewRemove(...key)], [`${a}/remove`, c => c.removeAccount(...key), {}],
   [`${a}/purge`, c => c.purge(...key), { confirm: 'purge' }], [`${a}/test`, c => c.testAccount(...key), {}],
   [`${a}/actions/api-tag`, c => c.runAction(...key, 'api-tag', { tag: null }), { tag: null }],
@@ -47,7 +45,6 @@ const requests: [string, (c: ManageClient) => Promise<unknown>, unknown?, boolea
   ['logins/l/answer', c => c.submitLoginAnswer('l', 'p', 'a'), { promptId: 'p', value: 'a' }, true],
   ['logins/l/install', c => c.confirmInstallVm('l'), {}, true], ['logins/l/retry', c => c.retryLogin('l'), {}, true],
   ['logins/l/cancel', c => c.cancelLogin('l'), {}, true], ['logins/l/route', c => c.updateLoginRoute('l', route), { route }, true],
-  ['logins/l/duplicate', c => c.resolveDuplicate('l', 'discard'), { decision: 'discard' }, true],
 ];
 it.each(requests)('%s 请求及结构化错误', async (path, call, body, identified) => {
   const c = createManageClient();
@@ -113,7 +110,7 @@ it('登录接回、其他界面拒绝及广播', async () => {
   const receive = vi.fn();
   const off = c.subscribeLoginEvents(receive);
   const event = { flowId: 'l', kind: 'api', family: 'claude', route, mode: 'add', status: 'waiting', accountId: null,
-    stopping: false, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: 1 } as const;
+    stopping: false, hasWaitingPrompt: false, updatedAt: 1 } as const;
   vi.mocked(socket.on).mock.calls[0]![0]({ t: 'accounts.login', event });
   expect(receive).toHaveBeenCalledWith(event); off();
 });

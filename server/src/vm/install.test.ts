@@ -173,7 +173,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
 
   it('deployHost 计算部署目录、逐文件传输并校验哈希，最后清理临时目录', async () => {
     const dir = await tempDir('cosyee-deploy-');
-    const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];
+    const files = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'];
     const contents = files.map((file, i) => `content-${i}-${file}`);
     await Promise.all(files.map((file, i) => writeFile(join(dir.path, file), contents[i])));
     try {
@@ -189,7 +189,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
       const expected = '/opt/engine/host-' + sha(contents.map(sha).join(':'));
       expect(root).toBe(expected);
       const uploads = vm.calls.filter(call => call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'));
-      expect(uploads).toHaveLength(4);
+      expect(uploads).toHaveLength(files.length);
       expect(uploads.map(call => call.argv[4])).toEqual(files.map(file => `/opt/engine/host.abcd1234/${file}`));
       expect(uploads.map(call => Buffer.from(call.input as Uint8Array).toString())).toEqual(contents);
       expect(uploads.map(call => call.argv[5])).toEqual(contents.map(sha));
@@ -203,7 +203,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
 
   it('deployHost 失败时清理临时目录并抛出 ENGINE_UNAVAILABLE', async () => {
     const dir = await tempDir('cosyee-deploy-');
-    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'])
+    for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'])
       await writeFile(join(dir.path, file), file);
     try {
       const vm = fakeVm(argv => {
@@ -228,7 +228,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
       await expect(deployHost(fakeVm(() => ({ code: 0 })), dir.path))
         .rejects.toMatchObject({ code: 'ENOENT' });
       const complete = await tempDir('cosyee-deploy-');
-      for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'])
+      for (const file of ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'])
         await writeFile(join(complete.path, file), file);
       try {
         const vm = fakeVm(argv => {
@@ -243,7 +243,7 @@ describe('虚拟机 CLI 与宿主部署', () => {
 
   it('deployHost 可按需部署 browser-guest.mjs 并区分内容哈希', async () => {
     const dir = await tempDir('cosyee-deploy-browser-');
-    const baseFiles = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py'];
+    const baseFiles = ['host.mjs', 'sandbox.py', 'guard.py', 'wrapper.py', 'account_store.py', 'account-auth.json'];
     const files = [...baseFiles, 'browser-guest.mjs'];
     const contents = files.map((file, i) => `browser-content-${i}-${file}`);
     await Promise.all(files.map((file, i) => writeFile(join(dir.path, file), contents[i])));
@@ -258,9 +258,9 @@ describe('虚拟机 CLI 与宿主部署', () => {
       const root = await deployHost(vm, dir.path, { browser: true });
       const expected = '/opt/engine/host-' + sha(contents.map(sha).join(':'));
       expect(root).toBe(expected);
-      expect(root).not.toBe('/opt/engine/host-' + sha(contents.slice(0, 4).map(sha).join(':')));
+      expect(root).not.toBe('/opt/engine/host-' + sha(contents.slice(0, baseFiles.length).map(sha).join(':')));
       const uploads = vm.calls.filter(call => call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'));
-      expect(uploads).toHaveLength(5);
+      expect(uploads).toHaveLength(files.length);
       expect(uploads.map(call => call.argv[4])).toEqual(files.map(file => `/opt/engine/host.abcd1234/${file}`));
       expect(uploads.map(call => Buffer.from(call.input as Uint8Array).toString())).toEqual(contents);
 
@@ -271,9 +271,9 @@ describe('虚拟机 CLI 与宿主部署', () => {
         return { code: 0 };
       });
       const plain = await deployHost(plainVm, dir.path);
-      expect(plain).toBe('/opt/engine/host-' + sha(contents.slice(0, 4).map(sha).join(':')));
+      expect(plain).toBe('/opt/engine/host-' + sha(contents.slice(0, baseFiles.length).map(sha).join(':')));
       expect(plainVm.calls.filter(call =>
-        call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'))).toHaveLength(4);
+        call.argv[0] === 'bash' && call.argv[2].startsWith('cat >'))).toHaveLength(baseFiles.length);
     } finally { await dir.remove(); }
   });
 });

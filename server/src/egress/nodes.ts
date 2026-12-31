@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
+import { regionOf } from './region.js';
 import { isIP } from 'node:net';
 import path from 'node:path';
 import type { TopologyNode, TopologySubscription } from '@cosyee/shared';
@@ -14,10 +15,14 @@ export interface NodeEntry {
   source: TopologyNode['source'];
   subscriptionId?: string;
   proxy: ProxySpec;
+  stale?: boolean;
+  /** 迁移冲突时保留订阅解析器生成的原始标识，刷新仍能匹配。 */
+  feedId?: string;
 }
 export interface Subscription extends TopologySubscription {
   url?: string;
   legacyId?: string;
+  feedId?: string;
 }
 
 const protocols = new Set(['socks5', 'http', 'ss', 'ssr', 'vmess', 'vless', 'trojan', 'hysteria', 'hysteria2', 'tuic', 'snell', 'anytls']);
@@ -172,7 +177,7 @@ export function publicNode(n: NodeEntry): TopologyNode {
   const address = (isIP(server) === 6 ? '[' + server + ']' : server) + ':' + port;
   return {
     id: n.id, name: display(n.name, type, n.proxy), source: n.source, protocol: type,
-    address, subscriptionId: n.subscriptionId, state: 'unknown',
+    address, subscriptionId: n.subscriptionId, state: 'unknown', region: regionOf(n.name),
   };
 }
 
@@ -254,7 +259,7 @@ export async function downloadSubscription(fetcher: typeof fetch, url: string) {
     }
     const parts: Uint8Array[] = [];
     let size = 0;
-    for await (const chunk of r.body) {
+    for await (const chunk of r.body as unknown as AsyncIterable<Uint8Array>) {
       size += chunk.length;
       if (size > maxBody) throw new Error();
       parts.push(chunk);

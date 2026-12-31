@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { claudeIdentityHash, localHash, oauthIdentity, readClaudeJsonAsync } from '../account.js';
+import { claudeIdentityHash } from '../account.js';
 import { baseClaudeHome, codexDefaultAccountHome } from '../paths.js';
 import { API_FILE } from './api-config.js';
 import { CODEBUDDY_LOGGED_OUT_MARKERS, credFileIn } from './codebuddy-env.js';
@@ -12,22 +12,13 @@ function stampOf(s: fs.BigIntStats) {
   if (s.isFile() && s.size > 0n) return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
 }
 
-export async function isolatedBinding(dir: string, expected?: string | null) {
-  try {
-    const file = path.join(dir, '.credentials.json');
-    const credential = stampOf(await fs.promises.stat(file, { bigint: true }));
-    const identity = localHash(oauthIdentity((await readClaudeJsonAsync(dir))?.oauthAccount));
-    if (identity && credential && (!expected || expected === identity)) return `vm:${credential}/${identity}`;
-  } catch { /* 缺证不能沿用旧样本 */ }
-}
-
 function stamp(file: string): string | undefined {
   try {
     return stampOf(fs.statSync(file, { bigint: true }));
   } catch { /* 缺证不能沿用旧样本 */ }
 }
 
-type Origin = Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'> & Partial<Pick<AccountRecord, 'place' | 'directoryPlace'>>;
+type Origin = Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api'> & Partial<Pick<AccountRecord, 'place' | 'directoryPlace' | 'guest'>>;
 const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undefined>> = {
   claude({ id, dir, api }) {
     if (api) return api.kind === 'kiro' && dir ? stamp(path.join(dir, API_FILE)) : undefined;
@@ -57,6 +48,7 @@ const bindings: Partial<Record<Origin['family'], (row: Origin) => string | undef
 };
 
 export function quotaBinding(row: Origin) {
+  if (row.guest) return `guest:${row.guest.vmId}:${row.guest.engine}:${row.id}:${row.guest.generation}`;
   if (row.place === 'vm' || row.directoryPlace || outsideHost(row.dir)) return;
   return bindings[row.family]?.(row);
 }

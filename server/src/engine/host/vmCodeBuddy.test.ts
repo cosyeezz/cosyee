@@ -4,6 +4,7 @@ import os from 'node:os';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { bindDriver } from '../../../../engine-host/host.js';
 import { isolatedAccountsRoot } from '../../accounts/isolated.js';
+import { GuestStore, type GuestRequest } from '../../accounts/guestStore.js';
 import { CodeBuddyAccounts } from '../../accounts/codebuddy.js';
 import { credFileIn } from '../../accounts/codebuddy-env.js';
 import { StateStore } from '../../workspaces.js';
@@ -27,7 +28,12 @@ it.each([[false, false], [true, false], [true, true]])('CodeBuddy 主会话在�
   const dir = path.join(isolatedAccountsRoot('codebuddy'), 'guest001');
   const ref = (vm: boolean) => ({ machine: 'local', type: 'codebuddy', accountId: vm ? 'guest001' : 'local001' });
   for (const vm of [true, false]) {
-    const home = vm ? dir : host.home;
+    if (vm) {
+      const repository = new GuestStore(store.accountDb, 'legacy', (async () => ({ ok: true, result: { generation: 1, state: 'committed', txId: 'test' } })) as GuestRequest);
+      await (await repository.begin(ref(true).accountId, 'codebuddy')).commit({ label: 'VM', identityHash: 'b'.repeat(64) });
+      continue;
+    }
+    const home = host.home;
     const file = credFileIn(home);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ account: { uid: 'test' }, auth: { accessToken: 'fake' } }));
@@ -55,9 +61,10 @@ it.each([[false, false], [true, false], [true, true]])('CodeBuddy 主会话在�
         } }, network: { async ensure() { return { netns: 'test' }; } },
         host: { async open(o) {
           expect(o.skillPort).toBeUndefined();
-          expect(o.site.isolatedRoot).toBe(dir);
+          expect(o.site.isolatedRoot).toBeUndefined();
+          expect(o.site.guestAccount).toEqual({ engine: 'codebuddy', accountId: 'guest001' });
           if (!guest.requests.length) expect(o.startVm).toBe(false);
-          expect(o.site.mounts.map(m => m.host)).toEqual([path.dirname(credFileIn(dir)), path.join(dir, '.codebuddy')]);
+          expect(o.site.mounts).toEqual([{ host: path.join(dir, '.codebuddy/projects'), guest: '/home/self/.codebuddy/projects', mode: 'rw', create: true }]);
           const { a, b } = memoryLink();
           const driver = await guest.adapter.createDriver({ ...guest.ctx, platform: 'linux', cli: { command: 'guest-cli', version: '2.191.3' } });
           const dispose = await bindDriver(b, driver);

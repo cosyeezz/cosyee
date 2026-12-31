@@ -86,6 +86,7 @@ afterEach(async () => {
     try { await store.idle(); } finally { store.closeAccounts(); }
   }
   vi.unstubAllEnvs();
+  if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-dsh-')) throw new Error('测试目录越界');
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
 
@@ -673,7 +674,7 @@ describe('DshAccounts', () => {
     expect(plat.calls.length).toBe(before);
   });
 
-  it('API Key：校验、写凭据和元信息、余额、判重、不泄露 key；区分无效 key 和网络失败', async () => {
+  it('API Key：校验、写凭据和元信息、余额、同密钥多账号、不泄露 key；区分无效 key 和网络失败', async () => {
     const { acc, login, store, plat } = await setup();
     const failure = async (apiKey: string, baseUrl?: string) =>
       (await login.wait(login.start({ method: 'apiKey', apiKey, baseUrl }), 'failed')).error;
@@ -710,11 +711,13 @@ describe('DshAccounts', () => {
     expect(acc.activeLoggedIn()).toBe(true);
     expect(acc.kindOf(id)).toBe('api');
 
-    expect(await failure(API_KEY)).toMatch(/已经添加过/);
+    const other = await login.add({ method: 'apiKey', apiKey: API_KEY });
+    expect(other).not.toBe(id);
+    expect(acc.list().list.map(row => row.id)).toEqual([id, other]);
     // 重新登录（换 key）保留账号
     plat.keys.set('sk-new-key', 'ok');
     expect(await login.add({ method: 'apiKey', apiKey: 'sk-new-key', accountId: id })).toBe(id);
-    expect(store.state.dshAccounts.list).toHaveLength(1);
+    expect(store.state.dshAccounts.list).toHaveLength(2);
     expect(fs.readFileSync(path.join(a.dir, DSH_CRED_FILE), 'utf8')).toContain('sk-new-key');
   });
 
@@ -1041,7 +1044,7 @@ describe('DshAccounts', () => {
     expectRemoved(store, acctId, platformDir, platformCredential);
     expect(plat.calls.some(c => c.url.endsWith('/users/logout'))).toBe(false);
 
-    // 同身份重复（旧版本留下的）：隐藏并可清理
+    // 旧版本留下的同密钥账号也必须独立显示。
     const src = store.state.dshAccounts.list[0]!;
     const dupDir = path.join(tmp, 'accs', 'dup0001');
     fs.mkdirSync(dupDir, { recursive: true });
@@ -1049,11 +1052,11 @@ describe('DshAccounts', () => {
     const original = fs.readFileSync(path.join(src.dir, DSH_CRED_FILE));
     store.accountDb.write([{ op: 'add', family: 'dsh', account: { ...src, id: 'dup0001', dir: dupDir, createdAt: Date.now() + 1000 } }]);
     await store.accountDb.directoriesReady();
-    expect(acc.list()).toMatchObject({ duplicates: 1 });
-    expect(acc.list().list.map((x) => x.id)).toEqual([a1]);
-    expect(await acc.dedupe()).toEqual({ removed: 1, skipped: 0 });
-    expect(store.state.dshAccounts.list.map((x) => x.id)).toEqual([a1]);
-    expectRemoved(store, 'dup0001', dupDir, original);
+    expect(acc.list().duplicates ?? 0).toBe(0);
+    expect(acc.list().list.map((x) => x.id)).toEqual([a1, 'dup0001']);
+    expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 0 });
+    expect(store.state.dshAccounts.list.map((x) => x.id)).toEqual([a1, 'dup0001']);
+    expect(fs.readFileSync(path.join(dupDir, DSH_CRED_FILE)).equals(original)).toBe(true);
     expect(store.accountDb.get({ family: 'dsh', id: a1 })?.removedAt).toBeNull();
     expect(fs.readFileSync(path.join(src.dir, DSH_CRED_FILE)).equals(original)).toBe(true);
     expect(plat.calls.some(c => c.url.endsWith('/users/logout'))).toBe(false);

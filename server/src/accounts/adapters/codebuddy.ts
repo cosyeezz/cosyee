@@ -8,7 +8,6 @@ import {
   type AccountTestResult,
   type CliModel,
 } from '@cosyee/shared';
-import { codeBuddySite } from '../../engine/adapters/codebuddy/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { codebuddyAccountsRoot } from '../../paths.js';
@@ -42,8 +41,8 @@ export function createCodebuddyAdapter(deps: CodebuddyAdapterDeps): AccountAdapt
   return {
     kind,
     vmLogin: () => ({
-      command: kind, browser: 'vm', port: null, stageRelogin: true,
-      site: t => codeBuddySite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+      command: kind, browser: 'vm', port: null,
+      site: () => { throw new Error('虚拟机登录需要客体账号仓库'); },
       args: () => ['--acp'],
     }),
     family,

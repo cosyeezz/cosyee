@@ -54,7 +54,7 @@ export function sharedRoot(env:Roots,range:Range,create=false) {
   return dir;
 }
 /** Only this pair of roots participates in discovery. No scan result can be supplied as a load root. */
-export function loadShared(env:Roots, only?: ReadonlySet<string>):SharedSkill[] {
+export function loadShared(env:Roots, only?: ReadonlySet<string>, projectOnly=false):SharedSkill[] {
   const items:SharedSkill[]=[];
   // The trusted ledger lives outside both editable skill roots. Never accept approvals inside a package.
   const known=new Map<string,Map<string,string>>();
@@ -68,6 +68,7 @@ export function loadShared(env:Roots, only?: ReadonlySet<string>):SharedSkill[] 
     }
   }
   for(const range of ['project','global'] as const){
+    if(projectOnly && range==='global')continue;
     try{
       const root=sharedRoot(env,range);
       if(!root)continue;
@@ -88,8 +89,8 @@ export function loadShared(env:Roots, only?: ReadonlySet<string>):SharedSkill[] 
   return items;
 }
 /** A legacy name-only route must not resolve an ambiguous or shadowed entry. */
-export function localShared(project:string|null) {
-  const entries=loadShared({home:path.resolve(os.homedir()),project:project&&path.resolve(project)});
+export function localShared(project:string|null, projectOnly=false) {
+  const entries=loadShared({home:path.resolve(os.homedir()),project:project&&path.resolve(project)},undefined,projectOnly);
   const names=new Map<string,number>();
   for(const skill of entries){
     const key=caseKey(skill.name);

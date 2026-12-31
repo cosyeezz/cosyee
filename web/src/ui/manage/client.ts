@@ -1,7 +1,7 @@
 // 账号管理页的唯一数据访问接口；真实实现与预览页共用。
 import type {
-  AccountActionName, AccountDisplayGroup, AccountDisplayGroupRequest, AccountDedupeResult,
-  AccountFamily, AccountPlace, AccountRow, ApiAuthType, ApiModelListing, ApiModelMap, CliModel, ModelMapOptions,
+  AccountActionName, AccountDedupeResult,
+  AccountFamily, AccountPlace, AccountRow, ApiAuthType, ApiModelListing, CliModel, ModelMapOptions,
   RemovedAccount, VmCliStatus, VmEngineId, VmPolicy, VmPolicyView,
   AccountActionPayloadMap,
   AccountCapabilities,
@@ -80,6 +80,7 @@ export function extractLoginInProgress(error: unknown): LoginInProgressInfo | nu
 }
 
 export interface ManageClient {
+  listLocations?(): Promise<{ id: string; name: string }[]>;
   /** 账号列表 */
   listAccounts(kind?: AccountKind): Promise<ManagedAccountView[]>;
   /** 能力声明列表 */
@@ -93,13 +94,9 @@ export interface ManageClient {
   confirmInitialPlace(kind: AccountKind, id: string, place: AccountPlace): Promise<void>;
   purge(kind: AccountKind, id: string): Promise<void>;
   dedupe(family: AccountFamily): Promise<AccountDedupeResult>;
-  groups(): Promise<AccountDisplayGroup[]>;
-  changeGroup(change: Exclude<AccountDisplayGroupRequest, { op: 'set' }>): Promise<void>;
   models(kind: AccountKind, id: string, refresh: boolean): Promise<CliModel[]>;
   accountModels: typeof import('../../core/api').api.accountModels;
   modelMap(kind: AccountKind, id: string): Promise<ModelMapOptions>;
-  groupModelMap(tag: string): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>;
-  saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
   previewApiModels(input: { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }): Promise<ApiModelListing>;
 
   /** 登录流程 */
@@ -111,18 +108,16 @@ export interface ManageClient {
   confirmInstallVm(flowId: string): Promise<LoginFlowView>;
   retryLogin(flowId: string): Promise<LoginFlowView>;
   updateLoginRoute(flowId: string, route: Route): Promise<LoginFlowView>;
-  resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string): Promise<LoginFlowView | Pick<LoginFlowView, 'status'>>;
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
   onReconnect(listener: () => void): () => void;
 
-  /** 换位置与账号维护 */
+  /** 账号维护 */
   setRoute(kind: AccountKind, accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;
   previewRemove(kind: AccountKind, accountId: string): Promise<AccountRemovalCheck>;
   removeAccount(kind: AccountKind, accountId: string, force?: boolean): Promise<void>;
   setDisabled(kind: AccountKind, accountId: string, disabled: boolean): Promise<void>;
   setLabel(kind: AccountKind, accountId: string, label: string): Promise<void>;
-  setDisplayGroup(kind: AccountKind, accountId: string, group: string | null): Promise<void>;
   setActive(kind: AccountKind, accountId: string | null): Promise<void>;
   setDelegateDefault(group: DelegateAccountGroup, accountId: string | null): Promise<void>;
   testAccount(kind: AccountKind, accountId: string, signal?: AbortSignal): Promise<AccountTestResult>;

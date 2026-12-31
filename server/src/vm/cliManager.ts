@@ -24,10 +24,14 @@ export class CliManager {
     if (!lease) return failure ? { ...unknown, reason: `${unknown.reason}；${failure.view.reason}` } : unknown;
     try {
       const spec = await this.specOf(type);
-      const { state } = await checkCli(this.vm, spec);
-      if (state === 'current') return { state, version: spec.version };
+      const { state, version } = await checkCli(this.vm, spec);
+      const latest = spec.version;
+      if (state === 'current') return { state, version, latest };
       const last = failure?.target && failure.target !== cliRoot(spec) ? undefined : failure?.view;
-      return this.jobs.get(type)?.view ?? last ?? { state };
+      const active = this.jobs.get(type);
+      if (active) return active.view;
+      if (state === 'old') return { state: last ? 'fallback' : 'old', version, latest, reason: last?.reason };
+      return last ? { state: 'failed', reason: last.reason, latest } : { state, latest };
     } catch { return { state: 'unknown', reason: '检查命令行失败' }; }
     finally { lease.release(); }
   }
@@ -49,7 +53,7 @@ export class CliManager {
       const job = this.jobs.get(type);
       if (!update && (job || !cooling)) throw fault('vm_not_running', '虚拟机命令行待更新，打开会话时会自动更新');
       if (job || !cooling) onWait?.();
-      const result = job ? await job.done : cooling ? last.view : await this.run(type, { spec, net });
+      const result = job ? await job.done : cooling ? last.view : await this.run(type, { spec, net, version: found.version });
       if (this.closed) throw fault('CANCELLED', '应用正在退出');
       // driver.init 核对的是两端的安装描述版本；回退只换挂载目录，实际状态由 status 展示。
       if (result.state !== 'current') return { root: found.root, command, version: spec.version };
@@ -62,7 +66,7 @@ export class CliManager {
     return this.run(type);
   }
 
-  private run(type: string, update?: { spec: GuestInstall; net: string }): Promise<VmCliStatus> {
+  private run(type: string, update?: { spec: GuestInstall; net: string; version: string }): Promise<VmCliStatus> {
     const existing = this.jobs.get(type);
     if (existing) return existing.done;
     if (this.closed) throw fault('CANCELLED', '应用正在退出');
@@ -72,7 +76,8 @@ export class CliManager {
     const execute = async (): Promise<VmCliStatus> => {
       let reason = '虚拟机策略不可读，请检查后重试';
       let target = '';
-      let previous = !!update;
+      let previous = update?.version;
+      let latest = update?.spec.version;
       let lease;
       try {
         if (!this.uses.refreshPolicy || !this.uses.policy) throw fault('ENGINE_UNAVAILABLE', reason);
@@ -88,17 +93,21 @@ export class CliManager {
         reason = '无法检查命令行版本';
         const spec = update?.spec ?? await this.specOf(type);
         target = cliRoot(spec);
-        if (!update) previous = (await checkCli(this.vm, spec, signal)).state === 'old';
+        latest = spec.version;
+        if (!update) {
+          const found = await checkCli(this.vm, spec, signal);
+          if (found.state === 'old') previous = found.version;
+        }
         view.reason = '正在下载、校验和安装';
         reason = '下载、校验或安装失败，请检查网络和磁盘空间后重试';
         await installCli(this.vm, spec, update?.net ?? null, signal);
         this.failures.delete(type);
-        return { state: 'current', version: spec.version };
+        return { state: 'current', version: spec.version, latest };
       } catch (e) {
         if (signal.aborted) reason = '安装已取消';
         else if (isInstallRequiredError(e)) reason = '请先启用虚拟机';
         else if (e instanceof CliInstallError) reason = e.message;
-        const result: VmCliStatus = { state: previous ? 'fallback' : 'failed', reason };
+        const result: VmCliStatus = previous ? { state: 'fallback', version: previous, latest, reason } : { state: 'failed', latest, reason };
         this.failures.set(type, { target: update ? cliRoot(update.spec) : target, retryAt: Date.now() + 600000, view: result });
         return result;
       } finally { lease?.release(); }

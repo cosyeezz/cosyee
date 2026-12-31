@@ -1740,10 +1740,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     });
     const response = await fetch(`http://127.0.0.1:${port}/api/manage/groups`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ op: 'create', family: 'codex', name: '测试组' }) });
-    expect(response.status).toBe(200);
-    const result = await response.json();
-    await vi.waitFor(() => expect(frames).toContainEqual({ t: 'accounts.delta', delta: result.delta }));
-    expect(result.delta.families).toBeUndefined();
+    expect(response.status).toBe(400);
     expect(JSON.stringify([frames, families])).not.toMatch(/synthetic-only|userCode|loginId|keyHint/);
     const dir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'test');
     put(dir, 'cosyee-api.json', { apiKey: fake });
@@ -1868,6 +1865,21 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     expect(engineAccount('codex', 'default')).toBeNull();
     db.write([{ op: 'hideLocal', family: 'codex', identity: null }]);
     expect(generation).toBeTypeOf('function');
+    const guestId = 'vmtestmodels';
+    const guestRow = { ...db.get(key)!, id: guestId, dir: null, place: 'vm' as const, vmId: 'legacy',
+      guest: { engine: 'claude' as const, vmId: 'legacy', accountId: guestId, generation: 1 } };
+    const getAccount = db.get.bind(db);
+    const guestRead = vi.spyOn(db, 'get').mockImplementation(k => k.id === guestId ? guestRow : getAccount(k));
+    const guestModels = vi.spyOn(managerCtor.mock.calls[0][0].delegateBackends!.claude!, 'models').mockResolvedValueOnce(models);
+    expect(generation?.(guestId)).toBe(guestRow.generation);
+    expect(kiroTarget(guestId)).toBeUndefined();
+    const guestResponse = await fetch(`http://127.0.0.1:${port}/api/models?account=${guestId}`);
+    expect(guestResponse.status).toBe(200);
+    expect(await guestResponse.json()).toEqual({ models: [], at: 1 });
+    expect(guestModels).toHaveBeenCalledWith(expect.objectContaining({ accountId: guestId }));
+    guestRow.guest.accountId = 'other';
+    expect(generation?.(guestId)).toBeUndefined();
+    guestModels.mockRestore(); guestRead.mockRestore();
     const original = captureClaudeGeneration(key.id, generation);
     expect(original?.()).toBe(true);
     expect(generation?.('absent')).toBeUndefined();

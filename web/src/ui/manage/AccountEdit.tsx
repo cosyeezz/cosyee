@@ -1,66 +1,68 @@
 import { useEffect, useRef, useState } from 'react';
+import { DELEGATE_MAX_RUNS_LIMIT } from '@cosyee/shared';
+import { Button } from '../kit';
 import { useDismiss } from '../sidebar/useDismiss';
 
-export function AccountEdit({ initial, tags, save, close }: {
+export function AccountEdit({ initial, field = '名称', save, close }: {
   initial: string;
-  tags?: string[];
+  field?: '名称' | '备注' | '并发上限';
   save(value: string): Promise<void>;
   close(): void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [value, setValue] = useState(initial);
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const field = tags ? '类型' : '备注名';
-  useDismiss(true, box, close);
-  useEffect(() => {
-    input.current?.focus();
-    input.current?.select();
-  }, []);
+  const lock = useRef(false);
+  const inline = field === '名称';
   const finish = () => {
-    const el = box.current;
-    if (!el?.isConnected) return;
-    if (el.contains(document.activeElement)) {
-      const more = el.closest('[data-row]')?.querySelector<HTMLButtonElement>('.cz-am-more:not(:disabled)');
-      if (more && more.tabIndex >= 0 && !more.closest('[inert]')) more.focus({ preventScroll: true });
-    }
+    lock.current = true;
+    const row = box.current?.closest('[data-row]');
+    const restore = inline && document.activeElement === input.current;
     close();
-  };
-  const submit = async () => {
-    if (busy) return;
-    if (tags && value.trim() && !/^[a-z0-9_-]{1,16}$/i.test(value.trim())) {
-      setError('类型限 1–16 位字母、数字、下划线或短横线');
-      input.current?.focus();
-      return;
-    }
-    setBusy(true);
-    setError('');
-    const submitted = value;
-    try {
-      await save(submitted.trim());
-      // 允许保存期间继续输入；旧回执不能收起新草稿或重开的编辑器。
-      if (input.current?.value === submitted) finish();
-    } catch {
-      if (input.current?.value === submitted) {
-        setError(`${field}保存失败`);
-        if (box.current?.contains(document.activeElement)) input.current.focus();
+    if (restore) requestAnimationFrame(() => {
+      if (row?.isConnected && !row.closest('[inert]') && document.activeElement === document.body) {
+        row.querySelector<HTMLButtonElement>('.cz-am-name:not(:disabled)')?.focus();
       }
-    } finally { setBusy(false); }
+    });
   };
-  return <div className="cz-acct-card__edit" ref={box} onKeyDown={e => {
-    if (e.key !== 'Escape' && e.key !== 'Enter') return;
+  useDismiss(inline, box, finish, { escOnly: true, modal: true });
+  useEffect(() => { input.current?.focus(); input.current?.select(); }, []);
+  useEffect(() => {
+    if (!inline) return;
+    // 已提交后外点可立即重开；未提交仍由 blur 保存，失败时保留草稿。
+    const outside = (e: PointerEvent) => {
+      if (lock.current && !box.current?.contains(e.target as Node)) close();
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [inline, close]);
+  const submit = async () => {
+    if (lock.current) return;
+    const text = value.trim();
+    if (text === initial) return finish();
+    if (field === '并发上限' && text && (!/^\d+$/.test(text) || +text < 1 || +text > DELEGATE_MAX_RUNS_LIMIT)) return setError(`请输入 1 至 ${DELEGATE_MAX_RUNS_LIMIT} 的整数，或留空`);
+    lock.current = true;
+    try {
+      await save(text);
+      if (input.current?.value === value) finish(); else lock.current = false;
+    } catch {
+      lock.current = false;
+      if (input.current?.value === value) setError(`${field}保存失败`);
+    }
+  };
+  return <div className={inline ? 'mc-rename' : 'mc-editor'} ref={box} onKeyDown={e => {
+    if (e.key === 'Escape' && !inline) return;
     e.stopPropagation();
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === 'Escape') { e.preventDefault(); finish(); }
-    else if (e.target === input.current) { e.preventDefault(); void submit(); }
+    if (e.key === 'Enter') { e.preventDefault(); void submit(); }
   }}>
-    <input ref={input} aria-label={`修改${field}`} className="cz-acct-card__input" value={value}
-      maxLength={tags ? undefined : 40} list={tags ? 'cz-mg-tags' : undefined}
-      onChange={e => { setValue(e.target.value); setError(''); }} />
-    {tags && <datalist id="cz-mg-tags">{tags.map(tag => <option key={tag} value={tag} />)}</datalist>}
-    <button type="button" className="cz-acct-mgr__btn" aria-label={`保存${field}`} aria-disabled={busy} onClick={submit}>{busy ? '保存中' : '保存'}</button>
-    <button type="button" className="cz-acct-mgr__btn" aria-label="取消修改" onClick={finish}>取消</button>
+    {!inline && <strong>{field}</strong>}
+    <input ref={input} aria-label={inline ? '修改名称' : field} value={value} maxLength={40}
+      inputMode={field === '并发上限' ? 'numeric' : 'text'} placeholder={field === '并发上限' ? '留空使用默认值' : undefined}
+      onBlur={inline ? submit : undefined} onChange={e => { setValue(e.target.value); setError(''); }} />
+    {!inline && <Button size="sm" onClick={submit}>保存</Button>}
     {error && <span role="alert">{error}</span>}
   </div>;
 }

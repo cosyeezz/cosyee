@@ -1,5 +1,7 @@
 """Trusted WSL entry, called in a private mount namespace. stdin starts with one control line."""
+from contextlib import ExitStack
 import ctypes
+import runpy
 import json
 import os
 from pathlib import Path
@@ -216,6 +218,11 @@ def remove_rules(net, table):
 
 
 def launch(spec):
+    with ExitStack() as resources:
+        launch_locked(spec, resources)
+
+
+def launch_locked(spec, resources):
     net = os.open(spec["netns"], os.O_RDONLY)
     table = None
     try:
@@ -258,6 +265,19 @@ def launch(spec):
             f = scratch / os.path.basename(name)
             f.write_text(value)
             args.extend(["--ro-bind", f, "/" + name])
+        if "guestAccount" in spec:
+            target_home = spec["accountHome"]
+            if (not re.fullmatch(r"/home/[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*", target_home)
+                    or any(p in (".", "..") for p in target_home.split("/"))):
+                raise ValueError()
+            # -I excludes the script directory. Load only the deployed sibling.
+            store = runpy.run_path(str(base / "account_store.py"))
+            # setpriv cannot traverse the root-only store. Expose just the leaf
+            # inside this private mount namespace, in use until exit.
+            local = scratch / "guest-account"
+            local.mkdir(mode=0o700)
+            resources.enter_context(store["bind"](spec["guestAccount"], local, uid, start["type"]))
+            args.extend(["--bind", local, target_home])
         for item in spec["mounts"]:
             args.extend(["--ro-bind" if item["mode"] == "ro" else "--bind",
                          source(item, scratch, uid, gid), item["guest"]])

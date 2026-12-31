@@ -211,7 +211,7 @@ export function subscribeAccounts(
     revision = snapshot.revision;
     overrides = Object.keys(state.accountMaxRuns ?? {}).length;
     positions.clear();
-    for (const row of snapshot.accounts) positions.set(keyOf(row), row.position);
+    for (const row of snapshot.accounts) if (!row.guest) positions.set(keyOf(row), row.position);
   }
   index(initial);
 
@@ -230,12 +230,13 @@ export function subscribeAccounts(
           return order < position || (order === position && item.id < id);
         });
         const old = positions.get(key);
-        const item = row && stored(family, row);
+        // Guest references never enter legacy directory lists, including on migration.
+        const item = row && !row.guest && stored(family, row);
         if (old !== undefined) {
           const i = locate(old);
           check(list[i]?.id === id);
           if (!row) removed = true;
-          if (!row || old !== row.position) list.splice(i, 1);
+          if (!item || old !== row.position) list.splice(i, 1);
           else if (item && !isDeepStrictEqual(list[i], item)) list[i] = item;
         }
         if (row && item) {

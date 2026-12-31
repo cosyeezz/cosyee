@@ -1,8 +1,4 @@
-// 管理账号面板里的一行账号（两行布局）：名字 + 套餐 + 标签 / 额度条或说明 / 大号剩余 / 眼睛（在额度面板显示）/ 「⋯」菜单。
-// 行默认展开详情（各窗口额度、到期、主机、备注…），展开时不再显示汇总条和大号剩余，点行收起后才回到汇总；
-// 异常（登录失效 / 需要登录）时第二行只给一个主按钮；已停用整行变淡。
-// 行的数据由 AccountsPage 按服务商整理成 RowModel，这里只负责展示和交互。
-import { useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Icon, type IconName } from '../icons/Icon';
 import { Badge } from '../kit/Badge';
 import { Button } from '../kit/Button';
@@ -40,6 +36,7 @@ interface RowAct {
   checked?: boolean;
   /** 子菜单项列表（渲染为 Radix DropdownMenu Sub） */
   sub?: RowAct[];
+  editor?: (close: () => void) => ReactNode;
 }
 export type RowMenuItem = RowAct | 'sep';
 
@@ -86,40 +83,12 @@ export interface RowModel {
   remove: { confirmText: string; note: string; onConfirm: () => void };
   /** 正在改名 / 改类型：替换名字那一块 */
   editing?: ReactNode;
-  /** 类型标签（API 分组用） */
-  tag?: string | null;
-  /** 名字旁的网络标签（统一配置页用） */
-  route?: ReactNode;
-  routeProblem?: boolean;
-  /** 行下方的附加内容，不随详情收起（统一配置页的线路图） */
-  below?: ReactNode;
+
+  onRename?: () => void;
+  onRefresh?: () => Promise<void>;
 }
 
 const NO_QUOTA_TITLE = '这个账号没有额度数据，不能在额度面板显示';
-
-function Big({ s }: { s: RowSummary }) {
-  if (s.kind === 'pct') {
-    return <span className="cz-am-pct" data-tone={s.tone} title={`剩余 ${s.left}%`}>{s.left}<small>%</small></span>;
-  }
-  if (s.kind === 'money') return <span className="cz-am-pct is-money" data-tone={s.low ? 'danger' : 'ok'}>{s.text}</span>;
-  if (s.kind === 'loading') return <span className="cz-am-pct is-loading" aria-hidden="true"><span className="cz-am-skel" /></span>;
-  return <span className="cz-am-pct is-fail" title={s.kind === 'fail' ? '额度读取失败' : '没有额度数据'}>—</span>;
-}
-
-function Meter({ s }: { s: RowSummary }) {
-  if (s.kind === 'pct') {
-    return (
-      <span className="cz-am-bar" data-tone={s.tone} role="progressbar" aria-label="剩余额度" aria-valuenow={s.left} aria-valuemin={0} aria-valuemax={100}>
-        <span className="cz-am-bar__fill" style={{ '--cz-am-w': `${s.left}%` } as CSSProperties} />
-      </span>
-    );
-  }
-
-  if (s.kind === 'loading') return <span className="cz-am-bar is-loading" data-testid="quota-skeleton" />;
-  return null;
-}
-
-/** 移除确认的占用状态（由统一管理页预检后传入） */
 export interface RemoveUsageState {
   loading: boolean;
   /** 格式化后的占用说明条；空数组表示无占用 */
@@ -153,7 +122,7 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
     <Dialog
       title={model.remove.confirmText}
       size="md"
-      dismiss="form"
+      dismiss="outside"
       alert
       onClose={onCancel}
       footer={({ close, leave }) => (
@@ -203,6 +172,14 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
     else setSubmenu(null);
     setOpen(next);
   };
+  const backToMenu = () => {
+    const trigger = contentRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded="true"]');
+    setSubmenu(null);
+    trigger?.focus();
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) trigger?.focus();
+    });
+  };
   // 去掉首尾 / 连续的分隔线
   const list = open ? items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1)) : [];
   return (
@@ -225,6 +202,11 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
         </IconButton>
       </DropdownMenuTrigger>
       <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}
+        onPointerDownOutside={e => {
+          if (!submenu) return;
+          e.preventDefault();
+          backToMenu();
+        }}
         onCloseAutoFocus={e => {
           // Radix 卸载时会延迟归焦触发器，不要覆盖编辑框或用户随后选择的焦点。
           if (!focusToEditor.current) return;
@@ -239,7 +221,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
         <div className="cz-am-menu__title">{title}</div>
         {list.map((it, i) => it === 'sep' ? (
           <DropdownMenuSeparator key={`sep${i}`} />
-        ) : it.sub ? (
+        ) : it.sub || it.editor ? (
           <DropdownMenuSub key={it.key} open={submenu === it.key}
             onOpenChange={next => setSubmenu(prev => next ? it.key : prev === it.key ? null : prev)}>
             <DropdownMenuSubTrigger disabled={it.disabled} title={it.title}>
@@ -252,10 +234,10 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
               // Radix 子菜单默认会关闭整个根菜单；这里仅退回上一级，并阻止同一次 Esc 传到管理面板。
               e.stopImmediatePropagation();
               e.preventDefault();
-              contentRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded="true"]')?.focus();
-              setSubmenu(null);
+              backToMenu();
             }}>
-              {it.sub.map((sub) => sub.checked !== undefined ? (
+              {it.editor?.(() => changeOpen(false))}
+              {it.sub?.map((sub) => sub.checked !== undefined ? (
                 <DropdownMenuCheckboxItem
                   key={sub.key}
                   checked={sub.checked}
@@ -313,10 +295,8 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   );
 }
 
-export function AccountRow({ model: m, open, onToggle, removing, removeUsage, onCancelRemove }: {
+export function AccountRow({ model: m, removing, removeUsage, onCancelRemove }: {
   model: RowModel;
-  open: boolean;
-  onToggle: () => void;
   removing: boolean;
   removeUsage?: RemovalCheck | null;
   onCancelRemove: () => void;
@@ -328,96 +308,42 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
     const timer = window.setTimeout(() => setCopyResult(''), 1800);
     return () => window.clearTimeout(timer);
   }, [copyResult]);
-  const onHeadClick = (e: MouseEvent<HTMLDivElement>) => {
-    // 菜单 / 确认气泡是 portal 出去的，React 事件仍会冒泡到这里：只处理行自己范围内、不在按钮和输入框上的点击
-    if (!e.currentTarget.contains(e.target as Node)) return;
-    if ((e.target as HTMLElement).closest('button, input, a')) return;
-    onToggle();
-  };
-  const onHeadKey = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return;
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      onToggle();
-    }
-  };
+  const [refreshing, setRefreshing] = useState(false);
   const planText = planChip(m.plan);
-  // 展开且详情里有各窗口额度时，汇总（细条 + 大号剩余 + 倒计时）和详情重复，只留详情
-  const lined = open && !m.editing && !!m.detail && (m.summary.kind === 'pct' || m.summary.kind === 'loading' || m.summary.kind === 'fail');
-  return (
-    <div
-      className={`cz-am-row${open ? ' is-open' : ''}${m.disabled ? ' is-disabled' : ''}${m.active ? ' is-active' : ''}${m.problem ? ' is-off' : ''}`}
-      role="listitem"
-      data-row={m.key}
-      data-quota={m.hasQuota ? undefined : 'none'}
-    >
-      <div className="cz-am-row__head" tabIndex={0} aria-expanded={open} onClick={onHeadClick} onKeyDown={onHeadKey}>
-        {m.editing ?? (
-          <div className="cz-am-row__main">
-            <div className="cz-am-row__top">
-              <span className="cz-am-name" title={m.title}>{m.title}</span>
-              {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
-              {m.active && <Badge variant="accent">当前</Badge>}
-              {m.tag && <Badge title="类型：用于账号分组和共享模型映射">{m.tag}</Badge>}
-              {m.badges.filter((b) => !m.disabled || b.tone === 'danger').map((b) => (
-                <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
-              ))}
-              {m.disabled && <Badge data-off="">已停用</Badge>}
-              <span className="cz-am-reset">{m.summary.kind === 'pct' && !lined ? m.summary.reset ?? '' : ''}</span>
-            </div>
-            {m.problem ? (
-              <div className="cz-am-problem">
-                <span><i />{m.problem.text}</span>
-                {m.problem.action && (
-                  <Button size="sm" className="cz-am-fix" onClick={m.problem.action.onClick}>{m.problem.action.label}</Button>
-                )}
-              </div>
-            ) : lined && !m.sub && !m.flag ? null : (
-              <div className="cz-am-row__line2">
-                {m.summary.kind === 'money' ? <Big s={m.summary} /> : !lined && <Meter s={m.summary} />}
-                {(m.sub || m.note || m.flag) && (
-                  <span className="cz-am-sub" title={m.sub ?? m.note}>
-                    {m.sub || (m.summary.kind === 'pct' || m.summary.kind === 'money' ? '' : m.note) || ''}
-                    {m.flag && <span className={`cz-am-flag is-${m.flag.tone}`} role="status">{m.flag.text}</span>}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-        {!m.editing && !m.problem && !lined && m.hasQuota && m.summary.kind !== 'money' && <Big s={m.summary} />}
-        <span className="cz-am-actions">
-          <IconButton
-            className={`cz-am-eye${eyeOn ? ' is-on' : ''}`}
-            aria-pressed={eyeOn}
-            aria-label="在额度面板显示"
-            disabled={!m.hasQuota}
-            title={!m.hasQuota ? NO_QUOTA_TITLE : eyeOn ? '在额度面板显示中，点击隐藏' : '点击在额度面板显示'}
-            onClick={(e) => {
-              e.stopPropagation();
-              m.onToggleQuota?.(!m.shown);
-            }}
-          >
-            <Icon name={eyeOn ? 'eye' : 'eye-off'} size={16} />
-          </IconButton>
-          <RowMenu title={m.title} items={m.menu} />
-        </span>
+  return <div className="cz-am-row" role="listitem" data-row={m.key} data-quota={m.hasQuota ? undefined : 'none'}>
+    <div className="cz-am-row__head" tabIndex={-1}>
+      <div className="mc-name-slot">
+        {m.editing ?? <button type="button" className="cz-am-name" title={m.title} disabled={!m.onRename}
+          onDoubleClick={m.onRename} onPointerUp={e => { if (e.pointerType === 'touch') m.onRename?.(); }}
+          onKeyDown={e => {
+            if (e.key === 'Enter' || e.key === 'F2') { e.preventDefault(); m.onRename?.(); }
+          }}>{m.title}</button>}
+        <IconButton aria-label={copyResult || '复制账号全名'} title={copyResult || '复制账号全名'} className="mc-copy"
+          onClick={async () => setCopyResult(await copyText(m.title) ? '已复制' : '请手动复制')}>
+          <Icon name={copyResult === '已复制' ? 'check' : 'copy'} size={13} />
+        </IconButton>
       </div>
-      {m.routeProblem && m.route}
-      {removing && <RemoveConfirm model={m} usage={removeUsage} onCancel={onCancelRemove} />}
-      {open && !m.editing && (
-        <div className="cz-am-detail">
-          <div className="cz-am-identity">
-            <span>{m.title}</span>
-            <Button size="sm" variant="ghost" aria-label="复制账号全名" onClick={async () => {
-              setCopyResult(await copyText(m.title) ? '已复制' : '请手动复制');
-            }}><Icon name="copy" size={14} /><span aria-live="polite">{copyResult || '复制'}</span></Button>
-          </div>
-          {m.detail}
-          {!m.routeProblem && m.route}
-        </div>
-      )}
-      {m.below}
+      {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
+      {m.disabled && <Badge>已停用</Badge>}
+      <span className="cz-am-actions">
+        <IconButton aria-label="刷新账号" title="刷新账号" disabled={refreshing} onClick={async () => {
+          setRefreshing(true);
+          try { await m.onRefresh?.(); } finally { setRefreshing(false); }
+        }}><Icon name="refresh" size={15} /></IconButton>
+        <RowMenu title={m.title} items={[{
+          key: 'quota', label: '在额度面板显示', icon: eyeOn ? 'eye' : 'eye-off', checked: eyeOn,
+          disabled: !m.hasQuota, title: m.hasQuota ? undefined : NO_QUOTA_TITLE,
+          onSelect: () => m.onToggleQuota?.(!m.shown),
+        }, ...m.menu]} />
+      </span>
     </div>
-  );
+    {m.sub && <div className="cz-am-sub">{m.sub}</div>}
+    {m.badges.map(b => <Badge key={b.text} variant="danger" title={b.title}>{b.text}</Badge>)}
+    {m.problem ? <div className="cz-am-problem"><span>{m.problem.text}</span>
+      {m.problem.action && <Button size="sm" onClick={m.problem.action.onClick}>{m.problem.action.label}</Button>}
+    </div> : m.flag && <span className="cz-am-flag" role="status">{m.flag.text}</span>}
+    {m.detail ?? (m.summary.kind === 'money' ? <strong>{m.summary.text}</strong> : m.summary.kind === 'pct'
+      ? <span className="mc-left">剩余 {m.summary.left}%</span> : m.summary.kind === 'loading' ? <span role="status">正在读取额度…</span> : null)}
+    {removing && <RemoveConfirm model={m} usage={removeUsage} onCancel={onCancelRemove} />}
+  </div>;
 }

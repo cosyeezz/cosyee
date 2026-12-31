@@ -9,6 +9,7 @@ import { isolatedAccountsRoot } from '../accounts/isolated.js';
 import { AccountSites } from '../engine/adapters/claude/accounts.js';
 import { EngineFault, fault } from '../engine/contract.js';
 import { createEngineRunnerFactory, runAccountTest } from '../engine/host/oneshotRunner.js';
+import { vmStartAllowed } from '../vm/startScope.js';
 import { syntheticVm } from '../vm/testkit.js';
 import { createKit } from '../engine/host/oneshotTestKit.js';
 import { runAuxiliaryText } from './auxiliaryText.js';
@@ -37,6 +38,31 @@ describe.each(['claude', 'agy', 'kirocli'] as const)('%s 一次性虚拟机链�
     } finally { runner.dispose(); }
   });
 });
+
+it.each([[false, false, 'host'], [true, false, 'guest'], [false, true, 'guest']] as const)(
+  '客体首选：已运行=%s，主动=%s，选择 %s；查询与会话共用许可', async (running, startVm, expected) => {
+    const kit = createKit([{ type: 'claude', accounts: [{ id: 'guest' }, { id: 'host' }] }]);
+    onTestFinished(() => kit.dispose());
+    const engine = await kit.registry.get('claude');
+    const models = vi.fn(engine.models.bind(engine));
+    const open: typeof engine.open = opts => {
+      expect(vmStartAllowed()).toBe(startVm);
+      return engine.open(opts);
+    };
+    vi.spyOn(kit.registry, 'get').mockResolvedValue(new Proxy(engine, {
+      get: (target, key) => key === 'models' ? models : key === 'open' ? open : Reflect.get(target, key),
+    }));
+    const factory = createEngineTextFactory({ registry: () => kit.registry, cwd: tmpdir(), candidates: () => ['guest', 'host'],
+      backgroundAvailable: (_backend, id) => running || id === 'host', cliInstalled: () => true,
+      executionGeneration: () => 1, accountKind: () => 'subscription' });
+    const runner = factory.create({ backend: 'claude', group: 'claude', model: 'small', effort: 'low' }, startVm ? { startVm } : undefined);
+    try {
+      expect(runner.accountId).toBe(expected);
+      await runner.ready;
+      expect(models).toHaveBeenCalledWith(expect.objectContaining({ startVm, account: expect.objectContaining({ accountId: expected }) }));
+      expect(kit.starts).toHaveLength(1);
+    } finally { runner.dispose(); }
+  });
 
 // 独立列出旧四入口的对外字段和错误文案，不从被测工厂推导期望值。
 const cases = [

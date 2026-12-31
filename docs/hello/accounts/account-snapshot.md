@@ -23,6 +23,7 @@ paths:
 ---
 
 ## 概要
+- [客体账号](guest-credentials.md)没有宿主目录。SQL 的 guest_generation 与采集代次分别维护；快照不下发挂载引用。已绑定 VM 的旧 Claude / API / CodeBuddy 行在重登前按 invalid 投影。
 
 - Kiro 重登在同一条 `api` 变更中提交配置和 `identityHash`，两者同时变化也只增加一代；两者都未变时显式 `invalidate`。同批 `observe` 写入原代次加一，旧代结果不再有效。仅 Kiro 配置接受这个可选字段，`null` 清空，省略保留原值。
 - 账号以 `(family,id)` 定位。`claude / agy / codex / codebuddy / dsh / pi` 六族可重名，`default` 也要带族。订阅、普通 API、Kiro、CodeBuddy 主代理都在 Claude 族。`accounts.sqlite` 管登记、顺序、目录、指针、停用、隐藏、并发、看板、分组、映射、代次与观测。`StateStore` 按提交更新内存兼容字段，不再把这些字段写回 `state.json`。后者保留 `migrationId`、`accounts.sessions` 和其它业务状态。[离线回退](../../account-sqlite-rollback.md)要先停写、排空并干净关闭，再用同次封存的最新精简状态和已核验的库副本调用 `db.prepareRollback(current)`。首次备份即使与当前导出同为 v1、迁移 ID 相同，也不能代替当前库，否则可能带回已彻底清理的账号。
@@ -42,7 +43,7 @@ paths:
 
 ### 展示和委派
 - `sources/index.ts` 按存储族选择来源。各来源负责观测解析、公开行白名单、委派候选和清除依赖；索引仍负责去重、排序和增量更新。账号库给 Claude、Agy、Codex 预留 `default`。快照和管理列表共用 `present`：预留槽位不是账号，只有支持本机身份的 Claude、Codex 在确认登录后才展示；手动登记的账号不会因登录失效被过滤。隐式本机配置仅适用于 Claude 引擎。
-- 来源的 `perPlace` 让 Codex、Pi、CodeBuddy、DeepSeek 按位置去重；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
+- `identity` 对六种 API 登录按账号编号分桶，同密钥不会隐藏或计为重复。CodeBuddy 主代理映射仍看来源编号。`perPlace` 只控制历史授权记录的展示去重，不是新登录的查重范围。Codex、Pi、CodeBuddy、DeepSeek 按位置展示历史重复授权；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
 
 目录受阻或隔离时，Claude 列表按登记元数据保留 API、Kiro 和 CodeBuddy 来源标记，不读私有配置，也不把这些行当订阅去重。
 

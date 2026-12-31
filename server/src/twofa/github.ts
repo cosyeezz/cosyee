@@ -100,9 +100,13 @@ export function ghCandidates(opts: ResolveGhOptions = {}): string[] {
   return list;
 }
 
+export function ghEnvToken(): string {
+  return process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim() || '';
+}
+
 /** 通过 GH_TOKEN / GITHUB_TOKEN 或 `gh auth token` 获取 GitHub Token */
 export async function defaultGetGhToken(): Promise<string> {
-  const envToken = (process.env.GH_TOKEN || process.env.GITHUB_TOKEN || '').trim();
+  const envToken = ghEnvToken();
   if (envToken) return envToken;
 
   const candidates = ghCandidates();
@@ -111,7 +115,7 @@ export async function defaultGetGhToken(): Promise<string> {
 
   for (const bin of candidates) {
     try {
-      const { stdout } = await execFileAsync(bin, ['auth', 'token'], {
+      const { stdout } = await execFileAsync(bin, ['auth', 'token', '--hostname', 'github.com'], {
         timeout: GH_TIMEOUT_MS,
         windowsHide: true,
       });
@@ -156,6 +160,7 @@ export interface GitHubClientOptions {
 /** GitHub API 客户端：内存缓存 token，遇到 401 自动重新获取一次 */
 export class GitHubClient {
   private cachedToken: string | null = null;
+  private generation = 0;
 
   constructor(private readonly opts: GitHubClientOptions = {}) {}
 
@@ -166,13 +171,16 @@ export class GitHubClient {
   private async token(forceRefresh = false): Promise<string> {
     if (!forceRefresh && this.cachedToken) return this.cachedToken;
     const getter = this.opts.getToken ?? defaultGetGhToken;
+    const generation = this.generation;
     const tok = (await getter()).trim();
+    if (generation !== this.generation) throw new GitHubAuthError('GitHub 账号已变化，请重试');
     if (!tok) throw new GitHubAuthError(`gh 未登录，${ghLoginHint()}`, 'gh_logged_out');
     this.cachedToken = tok;
     return tok;
   }
 
   clearTokenCache(): void {
+    this.generation++;
     this.cachedToken = null;
   }
 
@@ -208,7 +216,7 @@ export class GitHubClient {
     return { res, token: tok };
   }
 
-  async getUser(): Promise<{ login: string; avatarUrl?: string }> {
+  async getUser(): Promise<{ login: string; avatarUrl?: string; name?: string; scopes?: string[] }> {
     const { res, token } = await this.request(`${GITHUB_API}/user`, { method: 'GET' });
     if (!res.ok) {
       const detail = await readGitHubDetail(res);
@@ -217,12 +225,14 @@ export class GitHubClient {
       }
       throw new Error(sanitizeGitHubError(githubStatusMessage(res.status, 'user', detail), token));
     }
-    const j = (await res.json()) as { login?: unknown; avatar_url?: unknown };
-    if (!j || typeof j.login !== 'string' || !j.login.trim()) {
-      throw new Error('无法获取 GitHub 用户名');
-    }
-    const avatarUrl = typeof j.avatar_url === 'string' && j.avatar_url.trim() ? j.avatar_url.trim() : undefined;
-    return avatarUrl ? { login: j.login.trim(), avatarUrl } : { login: j.login.trim() };
+    const j = (await res.json()) as { login?: unknown; avatar_url?: unknown; name?: unknown };
+    const safe = (s: unknown) => typeof s === 'string' && !s.includes(token) && !/(?:gh[pousr]_|github_pat_)/i.test(s) ? s.trim() : '';
+    const login = safe(j?.login);
+    if (!/^[a-z\d][a-z\d-]{0,38}$/i.test(login)) throw new Error('无法获取 GitHub 用户名');
+    const avatarUrl = safe(j.avatar_url);
+    const name = safe(j.name);
+    const scopes = (res.headers?.get('x-oauth-scopes') ?? '').split(',').map(safe).filter(s => /^[a-z_:]+$/.test(s));
+    return { login, ...(avatarUrl && { avatarUrl }), ...(name && { name }), ...(scopes.length && { scopes }) };
   }
 
   /** 列出仓库目录内容（仓库为空或路径不存在时返回 null） */

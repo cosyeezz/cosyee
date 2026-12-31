@@ -75,10 +75,10 @@ describe('重登代次保护', () => {
     const file = path.join(dir, family === 'pi' ? 'auth.json' : DSH_CRED_FILE);
     const account = { id, label: '', dir, createdAt: now };
     if (family === 'pi') {
-      db.write([{ op: 'add', family, account: { ...account, provider: 'anthropic', authType: 'apiKey' } }]);
+      db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { ...account, provider: 'anthropic', authType: 'apiKey' } }]);
       fs.writeFileSync(file, JSON.stringify({ anthropic: { type: 'api_key', key: 'first' } }));
     } else {
-      db.write([{ op: 'add', family, account }]);
+      db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account }]);
       fs.writeFileSync(file, renderAccountCredentials('first', 'mock-device', 'https://mock.invalid'));
     }
     const original = fs.readFileSync(file);
@@ -731,13 +731,13 @@ describe.each(['codebuddy', 'dsh', 'pi'] as const)('%s 同库跨经理占用', (
     fs.mkdirSync(dir, { recursive: true });
     const account = { id, dir, label: '', createdAt: now };
     if (family === 'pi') {
-      db.write([{ op: 'add', family, account: { ...account, provider: 'anthropic', authType: 'apiKey' } }]);
+      db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { ...account, provider: 'anthropic', authType: 'apiKey' } }]);
       fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ anthropic: { type: 'api_key', key: 'mock' } }));
     } else if (family === 'dsh') {
-      db.write([{ op: 'add', family, account }]);
+      db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account }]);
       fs.writeFileSync(path.join(dir, DSH_CRED_FILE), renderApiKeyCredentials('mock'));
     } else {
-      db.write([{ op: 'add', family, account }]);
+      db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account }]);
       fs.mkdirSync(path.dirname(credFileIn(dir)), { recursive: true });
       fs.writeFileSync(credFileIn(dir), JSON.stringify({ auth: { accessToken: 'mock' } }));
     }
@@ -1000,7 +1000,7 @@ describe('Pi 私有地址和被动观测', () => {
     const dir = path.join(tmp, 'pi', key.id);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'auth.json'), '{}');
-    store.accountDb.write([{ op: 'add', family: key.family, account: {
+    store.accountDb.write([{ op: 'add', family: key.family, place: 'host', directoryPlace: 'host', account: {
       id: key.id, dir, createdAt: now, label: '', provider: 'anthropic', authType: 'oauth',
     } }]);
     const spawnHelper = vi.fn();

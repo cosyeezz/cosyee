@@ -48,8 +48,7 @@ export function createManagementSources(sources: ManagerSources): ManagementSour
   return {
     dedupe: family => managers[family].dedupe(),
     previewApiModels: (input, signal) => accounts.modelList(input, signal),
-    modelMapOptions: (query, signal) => 'tag' in query ? accounts.apiGroupModelMap(query.tag, signal) : accounts.modelMapOptions(query.id, signal),
-    saveGroupModelMap: (tag, models) => accounts.saveApiGroupModelMap(tag, models),
+    modelMapOptions: (query, signal) => accounts.modelMapOptions(query.id, signal),
     localImports: kind => imports[kind]?.() ?? [],
   };
 }
@@ -57,6 +56,9 @@ export function createManagementSources(sources: ManagerSources): ManagementSour
 /** 只连接现有管理器和查询入口，不在适配器里重做登录、额度采集或模型探测。 */
 export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdaptersDeps {
   const { accounts, kiro, agy, codex, pi, codebuddy, dsh, cliModels, engineModels } = sources;
+  function requireProxy(id: string) {
+    if (accounts.isVmKiroAccount(id)) throw fault('UNSUPPORTED', '虚拟机 Kiro 账号只使用虚拟机内的 CLI，不支持本机代理和模型映射');
+  }
   const main = {
     remove: (id: string) => accounts.remove(id),
     setActive: (id: string | null) => accounts.setDefaultAccount(id ?? 'default'),
@@ -102,14 +104,20 @@ export function createManagerAdapterDeps(sources: ManagerSources): DefaultAdapte
     },
     kiro: {
       ...main,
+      models: async (id, opts) => {
+        if (!accounts.isVmKiroAccount(id)) return main.models(id, opts);
+        if (!accounts.guestAccount(id)?.source) throw fault('AUTH_REQUIRED', '请在管理界面重新登录 Kiro 账号');
+        return (await engineModels('kirocli', id, opts?.fresh, opts?.signal))
+          .map(({ id: value, name: displayName, ...meta }) => ({ value, displayName, ...meta }));
+      },
       beginLogin: ctx => kiro.beginAccountLogin(ctx),
       inspectDir: (dir, place) => kiro.inspectAccountDir(dir, place),
       isDirProtected: id => accounts.isDirProtected(id),
       reloginProblem: id => kiro.reloginProblem(id),
-      updateModelMap: (id, { models }) => accounts.saveModelMap(id, models),
-      serviceStatus: () => kiro.serviceStatus(),
-      serviceStart: () => kiro.startService(),
-      serviceStop: () => kiro.stopService(false),
+      updateModelMap: (id, { models }) => { requireProxy(id); return accounts.saveModelMap(id, models); },
+      serviceStatus: id => { requireProxy(id); return kiro.serviceStatus(); },
+      serviceStart: id => { requireProxy(id); return kiro.startService(); },
+      serviceStop: id => { requireProxy(id); return kiro.stopService(false); },
     },
     agy: {
       ...delegate('agy', () => agy.clearActive()),

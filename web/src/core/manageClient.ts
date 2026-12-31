@@ -140,7 +140,6 @@ export function createManageClient(): ManageClient {
     retryLogin: id => request(`${login(id)}/retry`, {}),
     cancelLogin: id => request(`${login(id)}/cancel`, {}),
     updateLoginRoute: (id, route) => request(`${login(id)}/route`, { route }),
-    resolveDuplicate: (id, decision) => request(`${login(id)}/duplicate`, { decision }),
     subscribeLoginEvents: listener => socket.on(message => {
       if (message.t === 'accounts.login') listener(message.event);
     }),
@@ -155,20 +154,15 @@ export function createManageClient(): ManageClient {
     setLabel: (kind, id, label) => request(`${account(kind, id)}/label`, { label }),
     setShown: (kind, id, shown) => request(`${account(kind, id)}/shown`, { shown }),
     setMaxRuns: (kind, id, maxRuns) => request(`${account(kind, id)}/max-runs`, { maxRuns }),
-    setDisplayGroup: (kind, id, groupId) => request(`${account(kind, id)}/group`, { groupId }),
     confirmInitialPlace: (kind, id, place) => request(`${account(kind, id)}/place`, { place }),
     setActive: (kind, accountId) => request('active', { kind, accountId }),
     setDelegateDefault: (group, accountId) => request('delegate-default', { group, accountId }),
     dedupe: family => request('dedupe', { family }),
-    groups: () => request('groups'),
-    changeGroup: input => request('groups', input),
     testAccount: (kind, id, signal) => request(`${account(kind, id)}/test`, {}, signal),
     runAction: (kind, id, action, payload) => request(`${account(kind, id)}/actions/${action}`, payload ?? {}),
     models: (kind, id, refresh) => request(`${account(kind, id)}/models?refresh=${refresh ? 1 : 0}`),
     accountModels: api.accountModels,
     modelMap: (kind, id) => request(`model-map?kind=${kind}&id=${encode(id)}`),
-    groupModelMap: tag => request(`model-map?tag=${encode(tag)}`),
-    saveGroupModelMap: (tag, models) => request('model-map', { tag, models }),
     async previewApiModels(input) {
       if (!input.id && !input.apiKey && input.baseUrl === undefined) throw new Error('缺少 Base URL');
       return request<Awaited<ReturnType<ManageClient['previewApiModels']>>>('api-models', input);

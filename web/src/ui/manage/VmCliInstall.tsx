@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { ENGINE_LABELS, MAIN_ENGINE_IDS, supportsVm, type VmCliStatus, type VmEngineId } from '@cosyee/shared';
+import { BrandIcon } from '../icons/BrandIcon';
 import { Button } from '../kit';
 import type { ManageClient } from './client';
 
 function describe(status: VmCliStatus) {
   switch (status.state) {
     case 'missing': return '未安装';
-    case 'old': return '已安装旧版，使用时自动更新';
-    case 'current': return `已安装 ${status.version}`;
+    case 'old':
+    case 'current':
+    case 'fallback': return [status.version, status.latest && status.latest !== status.version && `可更新到 ${status.latest}`,
+      status.state === 'fallback' && `已回退 · ${status.reason}`].filter(Boolean).join(' · ');
     case 'installing': return `安装中 · ${status.reason}`;
     case 'failed': return `安装失败 · ${status.reason}`;
-    case 'fallback': return `更新失败，仍用旧版 · ${status.reason}`;
     case 'unknown': return status.reason;
   }
 }
@@ -43,23 +45,23 @@ function Row({ client, type, locked }: { client: Pick<ManageClient, 'vmCli'>; ty
     finally { setBusy(false); }
   }
   return <div className="cz-am-install">
-    <strong>{ENGINE_LABELS[type]}</strong>
+    <BrandIcon kind={type === 'kirocli' ? 'kiro' : type} size={16} /><strong>{ENGINE_LABELS[type]}</strong>
     <span role="status" className={status?.state === 'failed' || status?.state === 'fallback' ? 'cz-am-install__err' : undefined}>
       {status ? describe(status) : '正在检查…'}
     </span>
-    {status && status.state !== 'current' && !locked && (
+    {status && (status.state !== 'current' || (status.latest && status.version !== status.latest)) && !locked && (
       <Button size="sm" loading={busy} disabled={busy} onClick={() => void change()}>
-        {installing ? '取消' : status.state === 'old' ? '更新' : status.state === 'failed' || status.state === 'fallback' ? '重试' : '安装'}
+        {installing ? '取消' : status.state === 'old' || status.state === 'current' ? '更新' : status.state === 'failed' || status.state === 'fallback' ? '重试' : '安装'}
       </Button>
     )}
   </div>;
 }
 
-export function VmCliInstall({ client, locked }: { client: Pick<ManageClient, 'vmCli'>; locked: boolean }) {
+export function VmCliInstall({ client, locked, running }: { client: Pick<ManageClient, 'vmCli'>; locked: boolean; running: boolean }) {
   return <>
-    <h4 className="cz-mg-sub">虚拟机命令行</h4>
-    {MAIN_ENGINE_IDS.map(type => supportsVm(type)
+    <h4 className="cz-mg-sub">命令行</h4>
+    {!running ? <p>启动虚拟机后可查看版本和安装。</p> : MAIN_ENGINE_IDS.map(type => supportsVm(type)
       ? <Row key={type} client={client} type={type} locked={locked} />
-      : <div key={type} className="cz-am-install"><strong>{ENGINE_LABELS[type]}</strong>暂不支持虚拟机，仅可在本机使用</div>)}
+      : <div key={type} className="cz-am-install"><BrandIcon kind={type} size={16} /><strong>{ENGINE_LABELS[type]}</strong>暂不支持虚拟机，仅可在本机使用</div>)}
   </>;
 }

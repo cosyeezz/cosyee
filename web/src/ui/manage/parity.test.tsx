@@ -50,13 +50,14 @@ const fill = async (el: HTMLInputElement, value: string) => { await act(async ()
 }); };
 const field = (selector: string) => document.querySelector<HTMLInputElement>(selector)!;
 const row = (id: string) => document.querySelector<HTMLElement>(`[data-row="${id}"]`)!;
-const tab = (name: string) => all('[aria-label="账号类型"] [role="tab"]').find(el => el.textContent?.startsWith(name))!;
+const tab = (name: string) => all('nav[aria-label="账号类型"] button').find(el => el.textContent?.startsWith(name))!;
 const menu = async (el: Element, name?: string) => {
   await key(el, 'Enter');
   if (name) await click(all('[role="menuitem"]').find(item => item.textContent?.startsWith(name))!);
 };
 const action = (id: string, name?: string) => menu(row(id).querySelector('.cz-am-more')!, name);
-const add = () => menu(button('新增账号'), '本机');
+import { continueLogin } from '../sidebar/managerTestUtils';
+const add = async () => { await click('新增账号'); await continueLogin(); };
 const tick = async (ms = 1000) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 
 it('行菜单未退出不能穿过 portal 切类；Esc 退菜单，切类后再按只关一次', async () => {
@@ -74,7 +75,7 @@ it('行菜单未退出不能穿过 portal 切类；Esc 退菜单，切类后再�
   await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
 });
 
-it.each([4, 99, 100])('%i 个 Codex 切类、展开和展示增量不取数；单行刷新保留其他行焦点和草稿', async count => {
+it.each([4, 99, 100])('%i 个 Codex 切类和展示增量不取数；单行刷新保留其他行焦点和草稿', async count => {
   const base = (await client.listAccounts()).find(a => a.kind === 'codex')!;
   const list = Array.from({ length: count }, (_, i) => ({ ...base, label: `测试${i}`, id: `id${i}` }));
   const read = vi.spyOn(client, 'listAccounts').mockResolvedValue(list);
@@ -85,25 +86,20 @@ it.each([4, 99, 100])('%i 个 Codex 切类、展开和展示增量不取数；�
   await mount('codex');
   expect(all('[data-row] .cz-am-more')).toHaveLength(count);
   const head = () => row('id0').querySelector<HTMLElement>('.cz-am-row__head')!;
-  expect(head().getAttribute('aria-expanded')).toBe('false');
-  await click(head());
+  expect(head().hasAttribute('aria-expanded')).toBe(false);
   await click(tab('Kiro'));
+  expect(row('id0')).toBeNull();
   await click(tab('Codex'));
-  expect(head().getAttribute('aria-expanded')).toBe('true');
-  await click(head());
-  expect(head().getAttribute('aria-expanded')).toBe('false');
+  expect(head().querySelector('.cz-am-name')?.textContent).toBe('测试0');
   expect(read).toHaveBeenCalledTimes(1);
   expect(refresh).not.toHaveBeenCalled();
-  await action('id0', '账号设置');
-  await click('刷新账号');
+  await click(row('id0').querySelector<HTMLElement>('[aria-label="刷新账号"]')!);
   expect(refresh.mock.calls).toEqual([['codex', 'id0']]);
   expect(text()).toContain('账号已刷新');
-  await click('取消');
   const first = row('id0');
   const next = row('id1');
-  await click(next.querySelector<HTMLElement>('.cz-am-row__head')!);
-  await action('id1', '改名');
-  const input = field('[aria-label="修改备注名"]');
+  await key(next.querySelector('.cz-am-name')!, 'F2');
+  const input = field('[aria-label="修改名称"]');
   await vi.waitFor(() => expect(document.activeElement === input).toBe(true));
   await fill(input, '草稿');
   input.setSelectionRange(1, 1);
@@ -118,20 +114,19 @@ it.each([4, 99, 100])('%i 个 Codex 切类、展开和展示增量不取数；�
   expect(document.activeElement === input).toBe(true);
   expect([input.value, input.selectionStart, input.selectionEnd]).toEqual(['草稿', 1, 1]);
   await key(input, 'Escape');
-  expect(document.activeElement === next.querySelector('.cz-am-more')).toBe(true);
-  expect(next.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+  await vi.waitFor(() => expect(document.activeElement === next.querySelector('.cz-am-name')).toBe(true));
+  expect(next.querySelector('input')).toBeNull();
 }, 15000);
 
 it('分组和移除记录按族隔离，独立确认时拒绝时间戳已变的记录', async () => {
   let removedAt = 1;
-  client.groups = async () => [{ family: 'claude', groupId: 'g', name: '本组' }, { family: 'codex', groupId: 'g', name: '外组' }];
   client.removed = () => [{ family: 'claude', kind: 'kiro', id: 'gone', label: '旧号', removedAt },
     { family: 'codex', kind: 'codex', id: 'gone', label: '外族旧号', removedAt }];
   const purge = vi.spyOn(client, 'purge');
   await mount('kiro');
   expect(row('gone')).toBeNull();
-  await click('分组与清理');
-  expect(text()).toContain('本组');
+  await menu(button('账号维护'), '清理账号');
+  expect(text()).not.toContain('本组');
   expect(text()).not.toContain('外组');
   expect(text()).not.toContain('外族旧号');
   await click('彻底清理 · 旧号');
@@ -192,7 +187,7 @@ it('Kiro 安装轮询瞬时失败继续，任务失败可重装，成功后停�
 });
 
 const flow = (kind: AccountKind, change: Partial<LoginFlowView> = {}): LoginFlowView => ({
-  kind, family: DEFAULT_CAPABILITIES[kind].family, flowId: 'progress', route: { place: 'host' },
+  kind, authClass: kind === 'api' ? 'api' : 'oauth', family: DEFAULT_CAPABILITIES[kind].family, flowId: 'progress', route: { place: 'host' },
   mode: 'add', targetAccountId: null, accountId: null, status: 'waiting', stopping: false, createdAt: 1, updatedAt: 1,
   waiting: { authCode: 'none', input: 'none', openIn: null, progress: '等待确认' }, ...change,
 });

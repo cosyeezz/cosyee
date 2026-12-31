@@ -10,7 +10,7 @@ import { testOutput } from '../accountProbeOutput.js';
 import { ACCOUNT_ID_RE, HttpError } from '../workspaces.js';
 import { AccountRefusal } from './refusal.js';
 import { getLoginInProgressInfo, type AccountFacade } from './facade.js';
-import { fields, parseGroup } from './manageMutations.js';
+import { fields } from './manageMutations.js';
 import { normalizeApiTag, normalizeModelMap } from './api-config.js';
 
 type Body = Record<string, unknown>;
@@ -36,7 +36,11 @@ function kindOf(v: unknown) { return isAccountKind(v) ? v : bad(); }
 function account(v: unknown) { return typeof v === 'string' && ACCOUNT_ID_RE.test(v) ? v : bad(); }
 function place(v: unknown) { return v === 'host' || v === 'vm' ? v : bad(); }
 function route(v: unknown): Route {
+  if (!v || typeof v !== 'object' || !('place' in v) || !['host', 'vm'].includes(String(v.place)))
+    throw new AccountRefusal('请明确选择登录位置');
   const r = object(v);
+  if (r.place === 'vm' && (!r.vmId || (r.via !== 'direct' && (r.via !== 'node' || !r.nodeId))))
+    throw new AccountRefusal('请明确选择虚拟机和线路或直连');
   if (place(r.place) === 'host') { fields(r, 'place'); return { place: 'host' }; }
   const vmId = text(r.vmId);
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(vmId)) bad();
@@ -153,6 +157,7 @@ function fail(res: ServerResponse, e: unknown) {
   if (login) return json(res, 409, { error: '登录进行中', ...login, message: '登录进行中' });
   if (e instanceof AccountRefusal) return json(res, e.status, { error: e.message });
   const code = e instanceof EngineFault ? e.error.code : '';
+  if (code === 'ACCOUNT_ROUTE_FIXED') return json(res, 409, { code, error: '账号位置和线路已固定' });
   const status = e instanceof HttpError ? e.status : code === 'ACCOUNT_NOT_FOUND' ? 404 : code === 'CONFLICT' ? 409
     : code === 'UNSUPPORTED' ? 400 : code === 'ENGINE_UNAVAILABLE' ? 503 : 500;
   const error = new Map([[400, '账号请求参数不合法'], [404, '账号或资源不存在'], [409, '账号占用或状态冲突'], [413, '请求体过大'], [503, '账号服务暂不可用']]).get(status);
@@ -216,7 +221,8 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           if (get) send(f.listLogins().map(({ error: _e, warning: _w, ...s }) => ({ ...s, mine: mine(s.flowId, hash) })));
           else {
             const { kind: raw, route: r, accountId, ...opts } = b;
-            const kind = kindOf(raw), target = route(r);
+            const kind = kindOf(raw);
+            const target = route(r === undefined && accountId !== undefined ? f.get(account(accountId), kind)?.route : r);
             const input = loginOptions(f, kind, target, opts, accountId === undefined ? 'add' : 'relogin');
             const view = f.startLogin({ ...input, kind, route: target, accountId: accountId === undefined ? undefined : account(accountId) });
             remember(view, hash); send(view);
@@ -245,9 +251,6 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
             case 'install': fields(b); send(await f.confirmInstallVm(key)); break;
             case 'retry': fields(b); send(await f.retryLogin(key)); break;
             case 'route': fields(b, 'route'); send(await f.updateLoginRoute(key, route(b.route))); break;
-            case 'duplicate': fields(b, 'decision');
-              if (b.decision !== 'use-new' && b.decision !== 'discard') bad();
-              send(await f.resolveDuplicate(key, b.decision)); break;
             default: bad();
           }
         }
@@ -265,18 +268,18 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           case 'disabled': fields(b, 'disabled'); await write(() => f.setDisabled(id, bool(b.disabled), kind)); break;
           case 'shown': fields(b, 'shown'); await write(() => f.setShown(id, bool(b.shown), kind)); break;
           case 'max-runs': fields(b, 'maxRuns'); await write(() => f.setMaxRuns(id, b.maxRuns as number | null, kind)); break;
-          case 'group': fields(b, 'groupId'); await write(() => f.setDisplayGroup(id, b.groupId === null ? null : text(b.groupId), kind)); break;
           case 'place': fields(b, 'place'); await write(() => f.confirmInitialPlace(id, place(b.place), kind)); break;
           case 'route': {
-            allow(b, 'route', 'onDuplicate', 'login');
+            allow(b, 'route', 'login');
             const target = route(b.route);
-            if (b.onDuplicate !== undefined && b.onDuplicate !== 'use-existing') bad();
             const current = f.get(id, kind);
             if (!current) throw new HttpError(404, '账号不存在');
-            const hash = current.place === target.place && (target.place === 'host' ||
-              (current.route?.place === 'vm' && current.route.vmId === target.vmId)) ? null : client(req);
+            if (current.place === 'host' || (current.route?.place === 'vm' && current.route.vmId)) {
+              json(res, 409, { code: 'ACCOUNT_ROUTE_FIXED', error: '账号位置和线路已固定' }); break;
+            }
+            const hash = target.place === 'host' && !b.login ? null : client(req);
             const login = b.login === undefined ? undefined : loginOptions(f, kind, target, object(b.login), 'relocate');
-            const result = await f.setRoute(id, target, kind, { login, onDuplicate: b.onDuplicate });
+            const result = await f.setRoute(id, target, kind, { login });
             if (result.status === 'login-started') { if (!hash) bad(); remember(result.flow, hash); }
             send(result); break;
           }
@@ -304,10 +307,8 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           case 'capabilities': send(Object.values(f.capabilities())); break;
           case 'accounts': allow(q, 'kind'); send(f.list(q.kind === undefined ? undefined : kindOf(q.kind))); break;
           case 'imports': fields(q, 'kind'); send(f.localImports(kindOf(q.kind))); break;
-          case 'groups': send(f.displayGroups().map(({ family, id: groupId, name }) => ({ family, groupId, name }))); break;
           case 'model-map':
-            if ('tag' in q) { fields(q, 'tag'); send(await f.modelMapOptions({ tag: tag(q.tag) }, signal)); }
-            else { fields(q, 'kind', 'id'); send(await f.modelMapOptions({ kind: kindOf(q.kind), id: account(q.id) }, signal)); }
+            fields(q, 'kind', 'id'); send(await f.modelMapOptions({ kind: kindOf(q.kind), id: account(q.id) }, signal));
             break;
           default: bad();
         } else switch (root) {
@@ -321,13 +322,6 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
             fields(b, 'family'); const { family } = b;
             if (!isAccountFamily(family)) bad(); await write(() => f.dedupe(family)); break;
           }
-          case 'groups': {
-            const g = parseGroup(b);
-            if (g.op === 'set') bad();
-            await write(() => g.op === 'create' ? f.createDisplayGroup(g.family, g.name) : g.op === 'rename'
-              ? f.renameDisplayGroup(g.family, g.groupId, g.name) : f.deleteDisplayGroup(g.family, g.groupId)); break;
-          }
-          case 'model-map': fields(b, 'tag', 'models'); await write(() => f.saveGroupModelMap(tag(b.tag), modelMap(b.models))); break;
           case 'api-models':
             allow(b, 'id', 'baseUrl', 'apiKey', 'authType', 'place');
             if ('id' in b) account(b.id);

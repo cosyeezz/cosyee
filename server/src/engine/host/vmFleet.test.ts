@@ -178,7 +178,12 @@ it('删除最后一台后空表重开不复活旧机，同名新机不继承旧�
   await expect(fleet.action(confirm)).rejects.toThrow('账号占用');
   expect(fleet.removeAccount).not.toHaveBeenCalled();
   delete fleet.preflightRemove;
-  await fleet.action(confirm);
+  const clear = vi.fn().mockImplementationOnce(() => { throw new Error('账号库忙'); });
+  fleet.forgetGuestVm = clear;
+  await expect(fleet.action(confirm)).rejects.toThrow('账号库忙');
+  expect((await fleet.list()).map(v => v.id)).toContain('legacy');
+  await fleet.action({ ...confirm, expected: { accounts: [], uses: [] } });
+  expect(clear.mock.calls).toEqual([['legacy'], ['legacy']]);
   expect(fleet.removeAccount).toHaveBeenCalledWith(first, 'legacy');
   expect(unregisterVm).toHaveBeenCalledWith(expect.objectContaining({ name: distro }));
   expect(await fleet.list()).toEqual([]);

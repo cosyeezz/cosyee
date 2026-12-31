@@ -229,13 +229,6 @@ export function isAccountDeltaChain(raw: unknown, revision: number, since?: numb
 /** POST /api/accounts/refresh：仅刷新目标。 */
 export type AccountRefreshRequest = AccountKey;
 
-/** POST /api/accounts/display-group。创建由服务端分配 groupId；删除时同帧清空所属行的展示组。 */
-export type AccountDisplayGroupRequest =
-  | { op: 'create'; family: AccountFamily; name: string }
-  | ({ op: 'rename' } & AccountDisplayGroup)
-  | { op: 'delete'; family: AccountFamily; groupId: string }
-  | ({ op: 'set'; groupId: string | null } & AccountKey);
-
 /** POST /api/accounts/purge：独立二次确认。服务端必须复核仍为已软移除的目标，拒绝 force。 */
 export interface AccountPurgeRequest extends AccountKey {
   confirm: 'purge';
@@ -252,6 +245,7 @@ export interface AccountMutationResult {
   /** 仅 refresh 未能更新时返回 false（暂停、退避、采样失败或取消）。先应用有效增量再提示，
    * 保留失败观察的 checkedAt 和上次成功的 fetchedAt。旧响应可省略此字段。 */
   refreshed?: false;
+  refreshError?: 'vm_not_running';
 }
 
 /** 保留 ServerMsg 的 t 路由键。HTTP 和 WS 同一提交的 delta 按 revision 去重。 */

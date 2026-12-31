@@ -1,6 +1,5 @@
 // 账号管理页纯逻辑：全部基于 @cosyee/shared 常量与 AccountCapabilities，不按引擎名硬编码分支。
 import {
-  ACCOUNT_KIND_CONTINUITY,
   ACCOUNT_KINDS,
   type AccountCapabilities,
   type AccountKind,
@@ -73,13 +72,6 @@ export function sameRoute(a: Route, b: Route): boolean {
 export const needsRelogin = (from: Route, to: Route) => from.place !== to.place
   || (from.place === 'vm' && to.place === 'vm' && from.vmId !== to.vmId);
 
-/** 换位置确认框的旧会话接续说明，严格读取 ACCOUNT_KIND_CONTINUITY */
-export function relocateContinuityText(kind: AccountKind): string {
-  return ACCOUNT_KIND_CONTINUITY[kind] === 'native'
-    ? '要在目标处重新登录一次；旧会话会直接接着聊；完成前旧登录保留。'
-    : '要在目标处重新登录一次；旧会话会用整理好的说明接着聊、细节会少；完成前旧登录保留。';
-}
-
 /** 根据能力判断某个位置下可用的登录方式 */
 export function methodsForPlace(
   capabilities: AccountCapabilities | undefined,
@@ -126,7 +118,6 @@ export const FLOW_STATUS_TEXT: Readonly<Record<LoginFlowStatus, string>> = {
   preparing: '正在准备登录环境',
   'node-down': '节点连不上',
   waiting: '等待完成登录',
-  duplicate: '发现重复账号，等待确认',
   done: '已完成',
   failed: '登录失败',
 };

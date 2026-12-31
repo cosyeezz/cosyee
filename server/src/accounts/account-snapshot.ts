@@ -7,7 +7,7 @@ import {
   type DelegateAccountGroup, type RemovedAccount, type SubagentAccountOption,
 } from '../../../shared/src/protocol.js';
 import type { AccountChange, AccountCommit, AccountRecord, AccountSnapshot as StoredSnapshot, DisplayGroup } from './database.js';
-import { kindOfRecord } from './record-kind.js';
+import { kindOfRecord, recordAuthClass } from './record-kind.js';
 import type { TopologyAccount } from '../egress/topology.js';
 import { directory } from './account-migration.js';
 import { mergeObservation, observationView, type AccountObservation } from './account-observation.js';
@@ -39,6 +39,7 @@ export function groupOf(a: AccountRecord): DelegateAccountGroup {
 }
 const perPlace = ACCOUNT_FAMILIES.filter(family => accountSource(family).perPlace);
 function identity(a: AccountRecord) {
+  if (!a.api?.codebuddyAccountId && recordAuthClass(kindOfRecord(a), a) === 'api') return keyOf(a);
   const ref = credentialAlias(a);
   const place = accountSource(a.family).perPlace ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
   return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
@@ -115,18 +116,23 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   const removedAt = a.removedAt === null ? null : natural(a.removedAt);
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
+  let observation = a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined;
+  if ((a.family === 'claude' || a.family === 'pi' || a.family === 'dsh' || a.family === 'codebuddy') && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api' || a.api.kind === 'kiro')) {
+    observation ??= mergeObservation(a.family, undefined, { at: 0, login: { status: 'invalid' } });
+    observation.login.status = 'invalid';
+  }
   return {
-    ...keyOnly(a), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
+    ...keyOnly(a), ...(a.family === 'dsh' && a.guest && { guest: a.guest }), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
     identityHash: typeof a.identityHash === 'string' ? a.identityHash : undefined,
     hiddenIdentity: typeof a.hiddenIdentity === 'string' ? a.hiddenIdentity : undefined,
     disabled: a.disabled === true, shown: a.shown === true,
     maxRuns: maxRuns && maxRuns <= DELEGATE_MAX_RUNS_LIMIT ? maxRuns : undefined,
     displayGroup: validId(a.displayGroup) ? a.displayGroup : undefined,
-    provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth') ?? 'custom',
+    provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth'),
     source: choice(a.source, 'browser', 'importLocal'),
     api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
-    observation: a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined,
+    observation,
   };
 }
 
@@ -547,7 +553,9 @@ export class AccountSnapshotIndex {
     const o = observationView(record.family, record.observation, now);
     if (!o.quota.value || !('wallets' in o.quota.value)) return o;
     const dir = this.#privateDirs.get(record);
-    const visible = this.options.walletVisible ? dir && this.options.walletVisible(record, dir) : o.authMode === 'apiKey';
+    const visible = record.family === 'dsh' && record.place === 'vm'
+      ? !!record.guest && o.authMode === 'apiKey' && o.login.status === 'loggedIn' && !record.api?.origin
+      : this.options.walletVisible ? dir && this.options.walletVisible(record, dir) : o.authMode === 'apiKey';
     return visible ? o : { ...o, quota: unavailableQuota };
   }
 
@@ -595,6 +603,8 @@ export class AccountSnapshotIndex {
   activeClaudeDir(): string | null {
     const key = this.active.get('claude');
     const row = key && this.records.get(key);
+    // 空串显式关闭个人目录扫描；null 仍沿用本机默认目录。
+    if (row && row.place === 'vm') return '';
     return row && !row.disabled ? this.#privateDirs.get(row) ?? null : null;
   }
 
@@ -653,9 +663,9 @@ export class AccountSnapshotIndex {
     const extra: SubagentAccountOption[] = [];
     for (const entries of this.subagentOrder.values()) {
       for (const { option, kirocli } of entries) {
-        out.push({ ...option, label: subagentLabel(option.label) });
-        if (!kirocliInstalled || !kirocli) continue;
-        if (this.kiroStates.get('claude:' + option.id)?.eligible) extra.push({ ...kirocli, label: subagentLabel(kirocli.label) });
+        const state = kirocli && this.kiroStates.get('claude:' + option.id);
+        if (!state?.fields.vm) out.push({ ...option, label: subagentLabel(option.label) });
+        if (kirocli && state?.eligible && (kirocliInstalled || state.fields.vm)) extra.push({ ...kirocli, label: subagentLabel(kirocli.label) });
       }
     }
     return extra.length ? out.concat(extra) : out;

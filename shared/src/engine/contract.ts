@@ -40,6 +40,8 @@ export type EngineErrorCode =
   | 'UNSUPPORTED'
   /** 指定的账号 ID 在该引擎下不存在（从未有过或已删除）；不换号 */
   | 'ACCOUNT_NOT_FOUND'
+  | 'ACCOUNT_ROUTE_FIXED'
+  | 'ACCOUNT_ALREADY_AUTHORIZED'
   /** 账号存在但停用、未登录、目录丢失或被闸门占用；指定账号不可用时报错，不换号 */
   | 'ACCOUNT_UNAVAILABLE'
   | 'SESSION_NOT_FOUND'

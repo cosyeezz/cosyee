@@ -1,3 +1,4 @@
+import { withVmStart } from '../../vm/startScope.js';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -356,8 +357,8 @@ describe('RouteResolver 接入放置层与降级行为', () => {
     expect(fake.ensureCount).toBe(startsBeforeConfigure);
     await session.close();
 
-    // 2. 定时任务/委派 open 前校准强度（fitEffort）：即使虚拟机停着也能按需拉起并校准到一致结果
-    const effortFromStopped = await fitEffort(registry, eng, 'vm-a', 'm-1', 'medium', undefined);
+    // 2. 用户发起的辅助任务有开机许可：校准强度时按需拉起虚拟机，得到一致结果
+    const effortFromStopped = await withVmStart(true, () => fitEffort(registry, eng, 'vm-a', 'm-1', 'medium', undefined));
     expect(effortFromStopped).toBe('low'); // nearest(['low', 'high'], 'medium')
     expect(fake.ensureCount).toBe(startsBeforeConfigure + 1);
 

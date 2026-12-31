@@ -1,8 +1,5 @@
 /* 统一配置页：外框和账号行沿用 AccountRows.css，这里只放新增的部分。 */
 .cz-mg.cz-am { outline: none; }
-.cz-mg > .cz-acct-mgr__head { justify-content: flex-start; gap: var(--sp-3); flex-wrap: wrap; }
-.cz-mg > .cz-acct-mgr__head > .cz-acct-mgr__x { margin-left: auto; flex: none; }
-.cz-mg-tabs { flex: none; }
 
 /* 账号行包装与线路标签条 */
 .cz-mg-row-wrap { display: flex; flex: none; flex-direction: column; min-width: 0; max-width: 100%; }
@@ -16,8 +13,6 @@
 .cz-mg .cz-am-row__top .ui-badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .cz-mg .cz-am-main { overflow-y: auto; }
 .cz-mg .cz-am-list { flex: none; overflow: visible; }
-.cz-mg-advanced { display: flex; flex: 1; flex-direction: column; min-height: 0; min-width: 0; }
-.cz-mg-advanced > button { align-self: flex-start; margin: var(--sp-2); }
 /* 380px 窄屏与长连续错误文字保护：不改禁动文件 AccountManagerRow，在本块外层约束换行与边界 */
 .cz-mg .cz-am-row { min-width: 0; max-width: 100%; overflow: hidden; }
 .cz-mg .cz-am-row__head { min-width: 0; gap: var(--sp-2); }
@@ -114,6 +109,7 @@
 /* 代理节点 / 虚拟机：整页一栏 */
 .cz-mg-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); min-width: 0; padding: 0; border: 0; overflow-wrap: anywhere; }
 .cz-mg-tools > * { min-width: 0; max-width: 100%; }
+.cz-mg-tools > [role="status"] + .ui-btn { margin-left: auto; }
 .cz-mg-catalog { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); overflow-wrap: anywhere; }
 .cz-mg-catalog-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
 .cz-mg-catalog-row > div { flex: 1 1 60%; min-width: 0; color: var(--text-2); }
@@ -150,6 +146,9 @@
 .cz-mg-login__route { margin: 0; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-mg-login__view { height: min(260px, 38dvh); overflow: hidden; border: 1px solid var(--border-strong); border-radius: var(--r-md); background: var(--bg); }
 .cz-mg-form { display: flex; flex-direction: column; gap: var(--sp-3); }
+.cz-mg-form__aside { align-self: flex-start; }
+.cz-mg-field-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); margin-top: var(--sp-2); }
+.cz-mg-field-actions:empty { display: none; }
 .cz-mg-steps { display: flex; flex-direction: column; gap: var(--sp-3); }
 .cz-mg-step { display: flex; flex-direction: column; gap: var(--sp-2); }
 .cz-mg-step__head { font-size: var(--fs-xs); font-weight: 500; color: var(--text-2); }
@@ -175,12 +174,6 @@
 
 .cz-mg-progress { display: flex; align-items: center; gap: var(--sp-3); color: var(--text-3); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 .cz-mg-progress > .ui-progress { flex: 1; min-width: 0; }
-.cz-mg-dup { display: flex; flex-direction: column; gap: var(--sp-2); }
-.cz-mg-dup__hint {
-  margin: 0; padding: var(--sp-2) var(--sp-3); border-radius: var(--r-sm);
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-  color: var(--text); font-size: var(--fs-xs); font-weight: 500;
-}
 .cz-mg-done { display: flex; flex-direction: column; align-items: center; gap: var(--sp-1); padding: var(--sp-4) 0; text-align: center; color: var(--text-3); font-size: var(--fs-xs); }
 .cz-mg-done > svg { color: var(--ok); }
 .cz-mg-done > b { max-width: 100%; color: var(--text); font-size: var(--fs-md); font-weight: 600; overflow-wrap: anywhere; }
@@ -204,7 +197,6 @@
 }
 
 @media (max-width: 440px) {
-  .cz-mg > .cz-acct-mgr__head { gap: var(--sp-2); }
   .cz-mg-map { font-size: var(--fs-2xs); }
   .cz-mg-login__view { height: min(200px, 32dvh); }
 }

@@ -1,7 +1,6 @@
 import type { PiAccounts } from '../../accounts/pi.js';
 import { ensurePiAgentDir, ensurePiCompactionSettings } from '../../accounts/pi-env.js';
 import { ensurePiCustomCapabilities, PiModelManagementError, plainPiAccountDir } from '../../accounts/pi-status.js';
-import { vmAccountRoot } from '../../accounts/isolated.js';
 import { piAccountsRoot } from '../../paths.js';
 import { resolvePiInfo } from '../../delegate/pi.js';
 import { createPiAdapter, type PiCompactionModel } from '../adapters/pi/index.js';
@@ -49,37 +48,40 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
   const piAdapter = createPiAdapter({
     machine, install, locate: async () => locate(),
     async prepare(id, opts) {
-      const dir = current(id)?.dir;
-      if (!dir) return;
+      const account = current(id);
+      if (account?.guest) {
+        if (opts?.refresh) await source()?.prepareGuestModels(id);
+        return;
+      }
+      const dir = account?.dir;
+      if (!dir || guest(id)) return;
       const ticket = ++seq;
       latestTicket.set(id, ticket);
       const refresh = opts?.refresh === true;
-      const vm = guest(id);
-      const root = vm ? vmAccountRoot('pi') : piAccountsRoot();
+      const root = piAccountsRoot();
       try {
-        if (vm || refresh) plainPiAccountDir(dir, root, true);
+        if (refresh) plainPiAccountDir(dir, root, true);
         ensurePiAgentDir(dir);
         const cached = cachedCompactionModels.get(id);
         if (cached && cached.dir === dir) ensurePiCompactionSettings(dir, cached.models);
-        if (vm) await source()!.prepareGuestModels(id, dir, refresh);
-        else if (!blocked?.(id)) await ensurePiCustomCapabilities(dir, refresh, root);
+        if (!blocked?.(id)) await ensurePiCustomCapabilities(dir, refresh, root);
       } catch (e) {
         rethrowPiFault(e);
       }
       return { ticket };
     },
     checkDir(id) {
-      const dir = current(id)?.dir;
-      if (!dir) return;
-      try { plainPiAccountDir(dir, guest(id) ? vmAccountRoot('pi') : piAccountsRoot(), true); }
+      const account = current(id);
+      if (!account?.dir || account.guest || guest(id)) return;
+      try { plainPiAccountDir(account.dir, piAccountsRoot(), true); }
       catch (e) { rethrowPiFault(e); }
     },
     noteModels(id, { ticket, refresh, models }) {
-      const dir = current(id)?.dir;
-      if (!dir || !models.length) return;
-      const vm = guest(id);
-      if (vm || refresh) {
-        try { plainPiAccountDir(dir, vm ? vmAccountRoot('pi') : piAccountsRoot(), true); }
+      const account = current(id);
+      const dir = account?.dir;
+      if (!dir || account?.guest || guest(id) || !models.length) return;
+      if (refresh) {
+        try { plainPiAccountDir(dir, piAccountsRoot(), true); }
         catch (e) { rethrowPiFault(e); }
       }
       const latest = latestTicket.get(id) ?? 0;
@@ -102,7 +104,7 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
       return snapshot.list.flatMap(entry => {
         const ref = eligible(accounts, snapshot, entry);
         if (!ref) return [];
-        return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider,
+        return [{ id: ref.id, label: entry.label, home: ref.dir, provider: ref.provider, guest: ref.guest,
           state: entry.disabled ? 'disabled' as const : 'ready' as const, isDefault: entry.delegateDefault === true }];
       });
     },

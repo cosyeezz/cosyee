@@ -89,10 +89,10 @@ describe('AccountMenu Kiro 集成', () => {
   const inspectEngines = async () => {
     const section = managerSection('Kiro')!;
     await flush();
-    expect(requests()).toEqual(['GET /api/vault/status', 'GET /api/accounts/snapshot']);
+    expect(requests()).toEqual(['GET /api/vault/status', 'GET /api/accounts/snapshot', 'GET /api/engine/instances']);
     click(btnIn(section, '查看 kiro.rs / Kiro CLI 状态')!);
     await flush();
-    expect(requests().slice(2)).toEqual([scopeKiro]);
+    expect(requests().slice(3)).toEqual([scopeKiro]);
     expect(section.querySelectorAll('.cz-kiro-eng')).toHaveLength(2);
     expect(section.textContent).toContain('Kiro CLI 1.2.3');
   };
@@ -191,12 +191,12 @@ describe('AccountMenu Kiro 集成', () => {
     await flush();
     expect(section.querySelector('.cz-kiro-eng')).toBeNull();
     expect(btnIn(section, '安装')).toBeUndefined();
-    expect(requests().slice(2)).toEqual([scopeKiro]);
+    expect(requests().slice(3)).toEqual([scopeKiro]);
     routes[scopeKiro] = () => compsOf(kiroComp());
     click(btnIn(section, '读取失败，重试')!);
     await flush();
     expect(section.querySelectorAll('.cz-kiro-eng')).toHaveLength(2);
-    expect(requests().slice(2)).toEqual([scopeKiro, scopeKiro]);
+    expect(requests().slice(3)).toEqual([scopeKiro, scopeKiro]);
   });
 
   it('管理面板：kiro.rs 没装时只显示「安装」，点了走组件安装接口', async () => {
@@ -228,7 +228,7 @@ describe('AccountMenu Kiro 集成', () => {
       await flush();
       expect(eng.textContent).toContain('运行中');
       await act(async () => { vi.advanceTimersByTime(3000); });
-      expect(requests().slice(2)).toEqual([scopeKiro, install, scopeKiro]);
+      expect(requests().slice(3)).toEqual([scopeKiro, install, scopeKiro]);
     } finally {
       vi.useRealTimers();
     }

@@ -61,7 +61,12 @@ const CHATGPT_RPC_TIMEOUT_MS = 30_000;
 const CLIENT_INFO = { name: 'cosyee', title: 'Cosyee', version: '1' };
 const LOGIN_METHODS: readonly CodexLoginMethod[] = ['chatgpt', 'deviceAuth', 'apiKey'];
 
+import { guestSessionRoot } from './guestSessions.js';
+import type { GuestAccount } from '../vm/accountProtocol.js';
+
 interface CodexAccountRef {
+  guest?: GuestAccount;
+  api?: boolean;
   id: string;
   generation?: number;
   /** CODEX_HOME 目录；null = 沿用宿主环境（委派账号都带独立目录，含默认账号） */
@@ -88,6 +93,7 @@ export interface CodexAccountsDeps {
   isVmAccount?: (accountId: string) => boolean;
   vmRunning?: (id: string) => boolean;
   vmLogin?: Omit<VmLogin, 'profile'>;
+  guestStatus?(id: string, signal: AbortSignal): Promise<Record<string, unknown>>;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
   /** 某账号正在执行的委派任务数 */
@@ -333,6 +339,16 @@ export class CodexAccounts implements CodexAccountSource {
     return !hidden || changedLocalIdentity(hidden, readAuthJsonMeta(dir));
   }
 
+  private guestRow(id: string) {
+    if (!ACCOUNT_ID_RE.test(id)) return;
+    const row = this.deps.store.accountDb.get({ family: 'codex', id });
+    return row?.guest?.engine === 'codex' && row.removedAt === null ? row : undefined;
+  }
+
+  private guestRows() {
+    return this.deps.store.accountDb.listFamily('codex').filter(r => r.guest);
+  }
+
   private firstUsableAccount(excludeId?: string, host = this.installed()): string | null {
     if (
       host && excludeId !== DEFAULT_ID &&
@@ -345,12 +361,12 @@ export class CodexAccounts implements CodexAccountSource {
     for (const a of this.s.list) {
       if (a.id === excludeId) continue;
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id });
-      if (!(place === 'vm' || (host && place === 'host')) || this.deps.store.isAccountDisabled('codex', a.id)) continue;
+      if (!host || place !== 'host' || this.deps.store.isAccountDisabled('codex', a.id)) continue;
       if (!fs.existsSync(a.dir) || !hasCodexAuthFile(a.dir)) continue;
       if (this.cached(a.id)?.loggedIn === false) continue;
       return a.id;
     }
-    return null;
+    return this.guestRows().find(r => r.id !== excludeId && !r.disabled && r.observation?.login.status === 'loggedIn')?.id ?? null;
   }
 
   /** 某账号正在执行的委派任务数 */
@@ -361,14 +377,14 @@ export class CodexAccounts implements CodexAccountSource {
   /** 没有可选账号时返回 null，不回退到未登记或已隐藏的本机目录。 */
   activeId(): string | null {
     const id = this.s.active;
-    if (id && this.find(id) && this.isVmAccount(id) && !this.deps.store.isAccountDisabled('codex', id)) return id;
+    if (id && (this.find(id) || this.guestRow(id)) && this.isVmAccount(id) && !this.deps.store.isAccountDisabled('codex', id)) return id;
     // 纯本机安装沿用原有选择，不为查活跃 ID 额外解析 CLI。
-    return this.selectActive(!this.s.list.some(a => this.isVmAccount(a.id)) || this.installed());
+    return this.selectActive((!this.guestRows().length && !this.s.list.some(a => this.isVmAccount(a.id))) || this.installed());
   }
 
   private selectActive(host: boolean): string | null {
     const id = this.s.active;
-    if (id && this.find(id) && !this.deps.store.isAccountDisabled('codex', id)) {
+    if (id && (this.find(id) || this.guestRow(id)) && !this.deps.store.isAccountDisabled('codex', id)) {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
       if (place === 'vm' || (host && place === 'host') || this.deps.store.accountDb.get({ family: 'codex', id })?.directoryPlace) return id;
     }
@@ -392,14 +408,17 @@ export class CodexAccounts implements CodexAccountSource {
   /** CodexAccountSource.accountFor(id) */
   accountFor(id: string): CodexAccountRef | null {
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? this.defaultRef() : null;
+    const row = this.guestRow(id);
+    if (row?.guest) return { id, dir: guestSessionRoot(row.guest), label: row.label, guest: row.guest, api: !!row.api, generation: row.generation };
     const a = this.find(id);
-    if (!a || !this.deps.store.accountDb.placeOf({ family: 'codex', id })) return null;
+    if (!a || this.deps.store.accountDb.placeOf({ family: 'codex', id }) !== 'host') return null;
     return { id: a.id, dir: a.dir, label: a.label };
   }
 
   private dirForMeta(id: string): string | null {
     if (id === DEFAULT_ID) return this.defaultHomeFn();
-    return this.deps.store.accountDb.readable({ family: 'codex', id })?.dir ?? null;
+    const row = this.deps.store.accountDb.readable({ family: 'codex', id });
+    return row?.place === 'host' ? row.dir : null;
   }
 
   private cacheValid(c: ProbeCache): boolean {
@@ -413,6 +432,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (!row || !value || !('groups' in value) || !('fetchedAt' in value) || row.observation?.login.status !== 'loggedIn') return null;
     const cached = this.cache.get(id);
     const identity = row.identityHash ?? (cached?.generation === row.generation ? cached.identityHash : null);
+    if (row.guest) return !row.api && identity ? value : null;
     if (!identity || meta?.authMode !== 'chatgpt' || computeCodexIdentityHash(meta) !== identity) return null;
     return value;
   }
@@ -448,6 +468,7 @@ export class CodexAccounts implements CodexAccountSource {
   loggedIn(id: string): boolean | 'unknown' | null {
     const acc = this.accountFor(id);
     if (!acc) return null;
+    if (acc.guest) return this.guestRow(id)?.observation?.login.status === 'loggedIn';
     const hit = this.cached(id);
     if (hit && this.cacheValid(hit)) return hit.loggedIn;
     // 账号目录都是独立的、凭据强制落文件：没有 auth.json 就是没登录
@@ -474,7 +495,7 @@ export class CodexAccounts implements CodexAccountSource {
   init(): void {
     // 换号后的解除隐藏与本地登录观测一起提交，不能先清掉隐藏标记。
     const current = this.s.active && this.find(this.s.active);
-    let active = current && fs.existsSync(current.dir) ? current.id : null;
+    let active = this.s.active && this.guestRow(this.s.active) ? this.s.active : current && fs.existsSync(current.dir) ? current.id : null;
     if (!active && !this.isDefaultVisible()) active = this.firstUsableAccount();
     if (active !== this.s.active) this.deps.store.accountDb.write([{ op: 'active', family: 'codex', id: active }]);
     const activeLoginDirs = new Set(this.deps.activeStagingDirs?.());
@@ -488,14 +509,14 @@ export class CodexAccounts implements CodexAccountSource {
     });
     this.cleanupOrphanDirs();
     // 恢复 Codex 订阅账号的重置探测开关
-    const allIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
+    const allIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id), ...this.guestRows().map(a => a.id)];
     for (const id of allIds) {
       const row = this.available(id);
       if (!row || row.hiddenIdentity) continue;
-      const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
+      const dir = row.guest ? guestSessionRoot(row.guest) : id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
       if (!dir || !lstat(dir)?.isDirectory()) continue;
       const enabled = readResetProbeEnabled(dir);
-      if (enabled && this.taskAuth(dir)?.authMode === 'chatgpt' && (this.isVmAccount(id) || this.installed()) && this.captureAccount(id)()) {
+      if (enabled && (row.guest ? !row.api : this.taskAuth(dir)?.authMode === 'chatgpt') && (this.isVmAccount(id) || this.installed()) && this.captureAccount(id)()) {
         this.setResetProbe(id, true);
       } else if (enabled || row.observation?.resetProbe) {
         const change = this.probeChange(id, row.generation, row.observation,
@@ -535,6 +556,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   /** 账号计费类型（账本用）：apiKey 账号返回 'api'，其余返回 'subscription' */
   accountKind(accountId: string): LedgerAccountKind {
+    if (this.guestRow(accountId)?.api) return 'api';
     const authMode = this.cached(accountId)?.authMode ?? this.readLocalMeta(accountId)?.authMode ?? null;
     return authMode === 'apiKey' ? 'api' : 'subscription';
   }
@@ -546,7 +568,7 @@ export class CodexAccounts implements CodexAccountSource {
   private available(id: string, generation?: number, manual = false) {
     if (this.disposed || this.isLoggingIn(id) || !ACCOUNT_ID_RE.test(id)) return;
     const row = this.deps.store.accountDb.readable({ family: 'codex', id });
-    if (!row || row.removedAt !== null || (!manual && row.disabled) || row.hiddenIdentity) return;
+    if (!row || row.removedAt !== null || (!manual && row.disabled) || row.hiddenIdentity || (row.place === 'vm' && !row.guest)) return;
     if (generation === undefined || row.generation === generation) return row;
   }
 
@@ -568,6 +590,7 @@ export class CodexAccounts implements CodexAccountSource {
     try {
       const row = this.available(id, undefined, manual);
       if (!row || row.observation?.login.status === 'loggedOut') return;
+      if (row.guest) return { generation: row.generation, dir: null, registered: row.identityHash, local: row.identityHash ?? null };
       const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
       if (!dir) return;
       const meta = this.taskAuth(dir);
@@ -620,6 +643,13 @@ export class CodexAccounts implements CodexAccountSource {
     };
     const original = current();
     if (!original) return;
+    if (original.place === 'vm' && !original.guest) return;
+    if (original.guest) {
+      const status = await this.deps.guestStatus?.(id, signal).catch(() => null);
+      if (!current() || this.vmStopped(id) || status?.loggedIn !== true || (original.api ? status.authMode !== 'apiKey' : status.identityHash !== original.identityHash)) return;
+      db.write([{ op: 'observe', key, generation, value: { at, login: { status: 'loggedIn' }, authMode: original.api ? 'apiKey' : 'chatgpt' } }]);
+      return;
+    }
     const dir = original.dir ?? (id === DEFAULT_ID ? this.defaultHomeFn() : null);
     if (!dir) return;
 
@@ -713,6 +743,11 @@ export class CodexAccounts implements CodexAccountSource {
     if ((!this.deps.readAccount && !this.deps.readRateLimits) || (!this.isVmAccount(id) && this.deps.hostBlocked?.(id))) return;
     const row = this.available(id, generation);
     if (!row) return;
+    if (row.guest) {
+      if (row.api || !row.identityHash) return;
+      const meta: CodexAuthMeta = { authMode: 'chatgpt', accountId: null, email: null, apiKeyHash: null, planType: null };
+      return { ref: { id, dir: null, label: row.label, guest: row.guest }, meta, generation: row.generation };
+    }
     const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
     if (!dir) return;
     const meta = readAuthJsonMeta(dir);
@@ -744,10 +779,10 @@ export class CodexAccounts implements CodexAccountSource {
     const hit = this.cache.get(accountId);
     const prev = hit?.generation === row.generation ? hit : undefined;
     const dir = accountId === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
-    if (!dir) return;
-    const meta = this.taskAuth(dir);
+    if (!dir && !row.guest) return;
+    const meta = row.guest ? { authMode: 'chatgpt' as const, email: row.observation?.email, accountId: null, planType: null } : this.taskAuth(dir!);
     if (meta === undefined || meta?.authMode === 'apiKey' || prev?.authMode === 'apiKey' || prev?.loggedIn === false) return;
-    const identityHash = meta && computeCodexIdentityHash(meta);
+    const identityHash = row.guest ? row.identityHash ?? null : meta && computeCodexIdentityHash(meta);
     if ((row.identityHash && row.identityHash !== identityHash) || (prev && prev.identityHash !== identityHash)) return;
     // 兼容旧版无本机凭据的首次事件；不允许用未知身份续写已有观测。
     if (!meta && (prev || row.observation)) return;
@@ -825,7 +860,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (!needQuota && (!needAccount || (!force && 'observation' in row && this.probeFloor(row.observation) > this.now()))) return Promise.resolve(false);
     if (this.quotaRunner && needQuota && !signal) {
       return this.quotaRunner(acc.id, row.generation, force, lifetime =>
-        this.available(acc.id, row.generation) ? this.triggerProbe(acc, force, quota, lifetime) : Promise.resolve(false));
+        this.available(acc.id, row.generation) ? this.triggerProbe(acc, force, quota, lifetime, target) : Promise.resolve(false));
     }
     const info = vm ? null : this.resolveFn();
     if ((!info && !vm) || !this.available(acc.id, row.generation)) return Promise.resolve(false);
@@ -851,10 +886,14 @@ export class CodexAccounts implements CodexAccountSource {
     generation: number, signal?: AbortSignal, meta = this.readLocalMeta(acc.id),
   ): Promise<boolean> {
     const cwd = os.homedir();
-    const identityHash = meta?.authMode && computeCodexIdentityHash(meta);
-    if (!identityHash || !/^[0-9a-f]{64}$/.test(identityHash)) return false;
     const initial = this.available(acc.id, generation);
-    if (!initial || signal?.aborted) return false;
+    if (!initial || signal?.aborted || !meta?.authMode) return false;
+    const identityHash = initial.guest ? initial.identityHash : computeCodexIdentityHash(meta);
+    if (!identityHash || !/^[0-9a-f]{64}$/.test(identityHash)) return false;
+    if (initial.guest) {
+      const status = await this.deps.guestStatus?.(acc.id, signal ?? new AbortController().signal);
+      if (status?.identityHash !== identityHash || this.vmStopped(acc.id) || signal?.aborted) return false;
+    }
     // 旧进程可能仍绑定上一身份。先按原址重验并隔离旧观测，下一代再采集。
     if (acc.id !== DEFAULT_ID && initial.identityHash !== identityHash && (initial.identityHash || initial.observation)) {
       await this.observeLocalLogin(acc.id, generation, signal ?? new AbortController().signal);
@@ -929,7 +968,7 @@ export class CodexAccounts implements CodexAccountSource {
 
     if (!current() || this.vmStopped(acc.id)) return false;
     const latest = acc.dir ? this.taskAuth(acc.dir) : null;
-    if (!latest?.authMode || computeCodexIdentityHash(latest) !== identityHash) return false;
+    if (!initial.guest && (!latest?.authMode || computeCodexIdentityHash(latest) !== identityHash)) return false;
     const db = this.deps.store.accountDb;
     const revision = db.revision;
     const row = current();
@@ -990,10 +1029,10 @@ export class CodexAccounts implements CodexAccountSource {
       entry: CodexAccountEntry;
     } => {
       const row = stored && this.deps.store.accountDb.get({ family: 'codex', id });
-      if (row?.directoryPlace) return {
+      if (row?.directoryPlace || row?.place === 'vm') return {
         idx: 0, createdAt: row.createdAt, hash: row.identityHash ?? null, vm: row.place === 'vm',
         entry: { id, label, plan: row.observation?.plan ?? null, planType: row.observation?.plan ?? null,
-          loggedIn: row.observation?.login.status === 'loggedIn', active: id === active, isDefault,
+          loggedIn: row.place !== 'vm' && row.observation?.login.status === 'loggedIn', active: id === active, isDefault,
           running: this.deps.running?.(id) ?? 0, email: null, authMode: null },
       };
       const c = this.cached(id);
@@ -1015,7 +1054,7 @@ export class CodexAccounts implements CodexAccountSource {
       return {
         idx: 0,
         createdAt: stored?.createdAt ?? 0,
-        hash: this.identityHashOf(id, stored), vm,
+        hash: authMode === 'apiKey' ? null : this.identityHashOf(id, stored), vm,
         entry: {
           id,
           label: isDefault ? '' : label,
@@ -1034,6 +1073,11 @@ export class CodexAccounts implements CodexAccountSource {
     const rows = [
       ...(host && this.isDefaultVisible() ? [buildEntry(DEFAULT_ID, true, '')] : []),
       ...this.s.list.filter(a => host || this.isVmAccount(a.id)).map((a) => buildEntry(a.id, false, a.label, a)),
+      ...this.guestRows().map(row => ({ idx: 0, createdAt: row.createdAt, vm: true, hash: row.api ? null : row.identityHash ?? null,
+        entry: { id: row.id, label: row.label, plan: row.observation?.plan ?? null, planType: row.observation?.plan ?? null,
+          loggedIn: row.observation?.login.status === 'loggedIn', active: row.id === active, isDefault: false,
+          disabled: row.disabled, running: this.runningCount(row.id), email: row.observation?.email ?? null,
+          authMode: row.api ? 'apiKey' as const : 'chatgpt' as const } as CodexAccountEntry })),
     ].map((r, idx) => ({ ...r, idx }));
 
     const ordered = [...rows].sort(
@@ -1065,7 +1109,7 @@ export class CodexAccounts implements CodexAccountSource {
   /** 返回账号列表（不阻塞）；按需在后台触发探测 */
   list(opts: { refresh?: boolean; probe?: boolean } = {}): CodexAccountList {
     const host = this.installed();
-    if (!host && !this.s.list.some(a => this.isVmAccount(a.id))) return { installed: false, list: [] };
+    if (!host && !this.s.list.some(a => this.isVmAccount(a.id)) && !this.guestRows().length) return { installed: false, list: [] };
     const refresh = Boolean(opts.refresh);
     // 后台触发探测（单飞，不阻塞返回）
     if (opts.probe !== false) {
@@ -1073,8 +1117,13 @@ export class CodexAccounts implements CodexAccountSource {
         const def = this.defaultRef();
         void this.triggerProbe(def, refresh);
       }
+      for (const row of this.guestRows()) {
+        if (row.api || this.vmStopped(row.id)) continue;
+        const target = this.snapshotTarget(row.id, row.generation);
+        if (target) void this.triggerProbe(target.ref, refresh, true, undefined, target);
+      }
       for (const a of this.s.list) {
-        if (this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id }) && (host || this.isVmAccount(a.id)) && (hasCodexAuthFile(a.dir) || refresh)) {
+        if (host && this.deps.store.accountDb.placeOf({ family: 'codex', id: a.id }) === 'host' && (hasCodexAuthFile(a.dir) || refresh)) {
           void this.triggerProbe({ id: a.id, dir: a.dir, label: a.label }, refresh);
         }
       }
@@ -1141,11 +1190,11 @@ export class CodexAccounts implements CodexAccountSource {
         return;
       }
       const a = this.find(id);
-      if (!a) throw new HttpError(404, '账号不存在');
+      if (!a && !this.guestRow(id)) throw new HttpError(404, '账号不存在');
       const problem = this.deps.store.accountDb.directoryProblem({ family: 'codex', id });
       if (problem) throw new HttpError(problem.code, problem.error);
-      if (!fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
-      if (!hasCodexAuthFile(a.dir)) throw new HttpError(400, '该账号还没有登录');
+      if (a && !fs.existsSync(a.dir)) throw new HttpError(410, '账号的数据目录不存在了，请移除后重新添加');
+      if (a ? !hasCodexAuthFile(a.dir) : this.loggedIn(id) !== true) throw new HttpError(400, '该账号还没有登录');
       if (this.s.active === id) return;
       this.deps.store.accountDb.write([{ op: 'active', family: 'codex', id }]);
       this.notify();
@@ -1155,7 +1204,7 @@ export class CodexAccounts implements CodexAccountSource {
   setLabel(id: string, label: unknown): void {
     if (id === DEFAULT_ID) throw new HttpError(400, '默认账号不能修改备注名');
     const a = this.find(id);
-    if (!a) throw new HttpError(404, '账号不存在');
+    if (!a && !this.guestRow(id)) throw new HttpError(404, '账号不存在');
     this.deps.store.accountDb.write([{ op: 'patch', key: { family: 'codex', id }, patch: { label: cleanLabel(label) } }]);
     this.notify();
   }
@@ -1167,7 +1216,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   private removeOne(id: string): void {
     const local = id === DEFAULT_ID;
-    if (local ? !this.isDefaultVisible() : !this.find(id)) throw new HttpError(404, '账号不存在');
+    if (local ? !this.isDefaultVisible() : !this.find(id) && !this.guestRow(id)) throw new HttpError(404, '账号不存在');
     if (this.isLoggingIn(id)) throw new HttpError(409, '该账号正在登录');
     if (this.inUse(id) || this.deps.stopAccount?.(id) === false) {
       throw new HttpError(409, '该账号还有任务正在执行，请等它们结束后再移除');
@@ -1247,6 +1296,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   reloginProblem(id: string): string | null {
     const row = this.deps.store.accountDb.get({ family: 'codex', id });
+    if (row?.guest && row.removedAt === null) return row.disabled ? '账号已停用' : null;
     if (!row || row.removedAt !== null || (id !== DEFAULT_ID && (!row.dir || !lstat(row.dir)?.isDirectory()))) {
       return '找不到这个账号的登录目录';
     }
@@ -1642,7 +1692,7 @@ export class CodexAccounts implements CodexAccountSource {
         ?? this.deps.store.accountDb.get({ family: 'codex', id: job.target })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: meta.email, label: job.label,
       sameIdentity: id => {
-        if (!hash || (id === DEFAULT_ID && !this.isDefaultVisible())) return false;
+        if (meta.authMode === 'apiKey' || !hash || (id === DEFAULT_ID && !this.isDefaultVisible())) return false;
         const row = this.deps.store.accountDb.get({ family: 'codex', id });
         if (row?.identityHash) return row.identityHash === hash;
         if (id === DEFAULT_ID) return this.identityHashOf(id) === hash;
@@ -1755,15 +1805,20 @@ export class CodexAccounts implements CodexAccountSource {
     const key = { family: 'codex', id } as const;
     const db = this.deps.store.accountDb;
     const row = this.available(id, undefined, manual);
+    const legacy = !row && ACCOUNT_ID_RE.test(id) ? db.get(key) : undefined;
+    if (legacy?.place === 'vm' && !legacy.guest) return Promise.reject(new HttpError(409, '请重新登录虚拟机账号'));
     if (!row) return Promise.reject(new HttpError(404, '账号不存在'));
     const vm = this.isVmAccount(id);
     const blocked = vm ? undefined : this.deps.hostBlocked?.(id);
     if (blocked) return Promise.reject(new HttpError(409, blocked));
     const acc = id === DEFAULT_ID ? this.defaultRef() : { id, dir: row.dir, label: row.label };
-    if (!acc.dir) return Promise.reject(new HttpError(404, '账号不存在'));
+    if (row.guest) {
+      if (this.vmStopped(id)) return Promise.reject(new HttpError(409, '虚拟机未运行'));
+      startVm = false;
+    } else if (!acc.dir) return Promise.reject(new HttpError(404, '账号不存在'));
     const info = vm ? null : this.resolveFn();
     if (!info && !vm) return Promise.reject(new HttpError(503, '没有安装 Codex CLI'));
-    if (!hasCodexAuthFile(acc.dir)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
+    if (!row.guest && !hasCodexAuthFile(acc.dir!)) return Promise.reject(new HttpError(400, '该账号还没有登录'));
 
     if (caller?.aborted) return Promise.reject(caller.reason);
     const existing = this.testing.get(id);
@@ -1774,7 +1829,7 @@ export class CodexAccounts implements CodexAccountSource {
     const valid = this.captureTask(id, manual);
     const current = () => !signal?.aborted && valid();
     if (!current()) return Promise.reject(new HttpError(409, '该账号暂不可用'));
-    const isSub = this.taskAuth(acc.dir)?.authMode === 'chatgpt';
+    const isSub = row.guest ? !row.api : this.taskAuth(acc.dir!)?.authMode === 'chatgpt';
     const generation = row.generation;
     const diagnostic = manual && row.disabled;
     const use = diagnostic ? acquireAccountDiagnosticUse(db, key) : acquireAccountUse(db, key);
@@ -1813,7 +1868,7 @@ export class CodexAccounts implements CodexAccountSource {
     signal?: AbortSignal,
   ): Promise<AccountTestResult & { quota?: CodexQuota | null }> {
     const startMs = this.now();
-    const binding = quotaBinding({ family: 'codex', id: acc.id, dir: acc.dir });
+    const binding = quotaBinding(this.guestRow(acc.id) ?? { family: 'codex', id: acc.id, dir: acc.dir });
     if (!current()) throw new HttpError(409, '测试已失效');
     if (!this.deps.runTest) {
       return {
@@ -1827,7 +1882,7 @@ export class CodexAccounts implements CodexAccountSource {
     const timer = setTimeout(() => ac.abort(), this.testTimeoutMs);
     timer.unref?.();
     try {
-      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, ...(startVm && this.isVmAccount(acc.id) && { startVm: true }), signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
+      const res = await this.deps.runTest({ execPath, account: acc, isSubscription: isSub, ...(this.guestRow(acc.id) ? { startVm: false } : startVm && this.isVmAccount(acc.id) && { startVm: true }), signal: signal ? AbortSignal.any([signal, ac.signal]) : ac.signal });
       if (!current() || ac.signal.aborted) throw new HttpError(409, '测试已失效');
       let freshQuota: CodexQuota | null = res.quota ?? null;
       if (res.quota) {
@@ -1897,13 +1952,13 @@ export class CodexAccounts implements CodexAccountSource {
       if (!this.disposed && !this.deps.store.accountDb.get({ family: 'codex', id })) throw new HttpError(404, '账号不存在');
       throw new HttpError(409, '该账号暂不可用');
     }
-    const dir = id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
+    const dir = row.guest ? guestSessionRoot(row.guest) : id === DEFAULT_ID ? this.defaultHomeFn() : row.dir;
     assertAccountAvailable(this.deps.store.accountDb, { family: 'codex', id });
     if (!dir || !lstat(dir)?.isDirectory()) throw new HttpError(404, '账号不存在');
-    if (this.taskAuth(dir)?.authMode === 'apiKey') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
+    if (row.guest ? row.api : this.taskAuth(dir)?.authMode === 'apiKey') throw new HttpError(400, '只有 Codex 订阅账号支持重置探测');
     const blocked = start && !this.isVmAccount(id) ? this.deps.hostBlocked?.(id) : undefined;
     if (blocked) throw new HttpError(409, blocked);
-    if (start && !hasCodexAuthFile(dir)) throw new HttpError(400, '该账号还没有登录');
+    if (start && !row.guest && !hasCodexAuthFile(dir)) throw new HttpError(400, '该账号还没有登录');
     const owner = this.probeOwners.get(id);
     if (owner && (owner.generation !== row.generation || !owner.current())) {
       this.resetProbe.remove(id);

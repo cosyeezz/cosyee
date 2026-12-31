@@ -12,7 +12,6 @@ import { dshSite } from '../../engine/adapters/dsh/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { dshAccountsRoot } from '../../paths.js';
-import { DSH_LOGIN_SCRIPT } from '../dsh-vm-login.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -46,7 +45,7 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
       return {
         command: 'node', browser: 'none', port: null, stageRelogin: true,
         site: t => dshSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
-        args: () => ['-e', DSH_LOGIN_SCRIPT],
+        args: () => { throw fault('UNSUPPORTED', '请通过虚拟机账号仓库登录'); },
       };
     },
     family,

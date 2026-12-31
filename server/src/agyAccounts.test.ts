@@ -48,6 +48,7 @@ afterEach(async () => {
   }
   expect(path.dirname(tmp)).toBe(path.resolve(os.tmpdir()));
   expect(path.basename(tmp)).toMatch(/^cosyee-agy-acc-/);
+  if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-agy-acc-')) throw new Error('测试目录越界');
   fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 });
 
@@ -477,7 +478,7 @@ describe('AgyAccounts 登录、判重与重新登录', () => {
     // 1) 重新登录成另一个已添加的账号 -> 失败且不破坏原目录
     const failDup = await completeLogin(h, { accountId: id, email: 'b@example.com', tokenContent: 'bad-token' });
     expect(failDup.login.status).toBe('failed');
-    expect(failDup.login.error).toBe('登录的不是同一个账号');
+    expect(failDup.login.code).toBe('ACCOUNT_ALREADY_AUTHORIZED');
     expect(fs.readFileSync(path.join(accDir, 'antigravity-oauth-token'), 'utf8')).toBe(tokenJson('a@example.com', 'old-token'));
     expect(fs.readFileSync(convFile, 'utf8')).toBe('{"keep":true}');
     await until(() => !fs.existsSync(failDup.dir!));

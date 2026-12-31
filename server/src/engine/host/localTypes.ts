@@ -73,7 +73,7 @@ export interface LocalDualOptions {
   ownsHubRegistry?(registry: HubChannelRegistry): boolean;
   /** 同步查宿主维护的负责人归属索引；未能确认普通身份时拒绝。 */
   isHubProtected?(sessionId: string): boolean;
-  accounts: Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;
+  accounts: Partial<Pick<Accounts, 'guestAccount'>> & Pick<Accounts, 'listAsync' | 'dirFor' | 'activeId' | 'subagentClaudeId' | 'sessionAccountState' | 'resolveApi'>;
   watchClaudeAccounts?(cb: () => void): () => void;
   codexAccounts: Pick<CodexAccounts, 'list' | 'accountFor'>;
   watchCodexAccounts?(cb: () => void): () => void;

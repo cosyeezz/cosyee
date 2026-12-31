@@ -36,10 +36,21 @@ function blocked() {
   return fault('EGRESS_BLOCKED', '网络出口不可用，已阻断网络', { retryable: true });
 }
 
+export const expiredReason = '线路已过期，续期后刷新订阅即可恢复';
+export function expired(c: Configuration, id: string) {
+  const sub = c.nodes.find(n => n.id === id)?.subscriptionId;
+  const until = sub ? c.subscriptions.find(s => s.id === sub)?.expiresAt : undefined;
+  return until != null && until <= Date.now();
+}
+
 export function changedSpaces(before: Configuration, after: Configuration) {
   const next = new Map(after.namespaces.map(n => [n.id, n.nodeId]));
-  const oldNodes = new Map(before.nodes.map(n => [n.id, n.proxy]));
-  const newNodes = new Map(after.nodes.map(n => [n.id, n.proxy]));
+  const available = (c: Configuration) => {
+    const stale = new Set(c.subscriptions.filter(s => s.expiresAt != null && s.expiresAt <= Date.now()).map(s => s.id));
+    return new Map(c.nodes.map(n => [n.id, n.subscriptionId && stale.has(n.subscriptionId) ? null : n.proxy]));
+  };
+  const oldNodes = available(before);
+  const newNodes = available(after);
   return new Set(before.namespaces.filter(n => n.nodeId !== next.get(n.id) ||
     n.nodeId && JSON.stringify(oldNodes.get(n.nodeId)) !== JSON.stringify(newNodes.get(n.nodeId))).map(n => n.id));
 }
@@ -58,9 +69,10 @@ export class NamespaceNetworks implements NamespaceNetwork {
     const { namespaceId: id, route } = target;
     if (opening) {
       if (this.closed || route.place !== 'vm' || (route.via !== 'direct' && route.via !== 'node')) throw blocked();
+      if (route.via === 'node' && expired(this.config(), route.nodeId)) throw fault('EGRESS_BLOCKED', expiredReason);
       const proxy = route.via === 'direct' ? 'direct' : this.config().nodes.find(n => n.id === route.nodeId)?.proxy;
       if (!proxy) throw blocked();
-      this.temporary.set(id, { target, proxy, space: { id, name: '登录出口', kind: route.via,
+      this.temporary.set(id, { target, space: { id, name: '登录出口', kind: route.via,
         nodeId: route.via === 'node' ? route.nodeId : null } });
     } else {
       this.temporary.delete(id);
@@ -71,11 +83,35 @@ export class NamespaceNetworks implements NamespaceNetwork {
     }
     this.loginChanged(target);
   });
-  private readonly temporary = new Map<string, { target: ActiveLogin; proxy: Outbound; space: Namespace }>();
+  private readonly temporary = new Map<string, { target: ActiveLogin; space: Namespace }>();
   private readonly retiring = new Set<Promise<void>>();
 
   constructor(private driver: GatewayDriver, private config: () => Configuration,
     private loginChanged: (target: ActiveLogin) => void = () => {}) {}
+
+  private expiry?: NodeJS.Timeout;
+  private scheduleExpiry() {
+    clearTimeout(this.expiry);
+    if (this.closed || !this.spaces.size) return;
+    // 时刻取在扫描之前：扫描途中才过期的线路仍会进入下面的定时器。
+    const now = Date.now();
+    // 重排会取消已到点但还没执行的定时器，所以每次都先停掉已过期的出口。
+    for (const [id, s] of this.spaces) {
+      const node = this.namespace(id)?.nodeId;
+      if (!node || !s.gateway && s.state === 'blocked' || !expired(this.config(), node)) continue;
+      void this.stop(id, s).catch(() => console.error('[network] expired-stop-failed'));
+      this.publish(id, s, 'blocked');
+    }
+    // 状态通知可能同步触发关停或再次重排。
+    clearTimeout(this.expiry);
+    if (this.closed || !this.spaces.size) return;
+    let next = Infinity;
+    for (const { expiresAt } of this.config().subscriptions)
+      if (expiresAt != null && expiresAt > now) next = Math.min(next, expiresAt);
+    if (!Number.isFinite(next)) return;
+    this.expiry = setTimeout(() => this.scheduleExpiry(), Math.min(Math.max(next - Date.now(), 0), 0x7fffffff));
+    this.expiry.unref();
+  }
 
   loginTarget(id: string) { return this.temporary.get(id)?.target; }
 
@@ -86,12 +122,10 @@ export class NamespaceNetworks implements NamespaceNetwork {
   /** 没有出口时返回空值；只有内置直连分组才会得到直连，节点缺失不会。 */
   private proxy(id: string): Outbound | null | undefined | '' {
     const c = this.config();
-    const login = this.temporary.get(id);
-    if (login) return login.proxy;
-    const space = c.namespaces.find(n => n.id === id);
+    const space = this.namespace(id);
     if (space?.kind === 'direct') return 'direct';
     const nodeId = space?.nodeId;
-    return nodeId && c.nodes.find(n => n.id === nodeId)?.proxy;
+    return nodeId && !expired(c, nodeId) ? c.nodes.find(n => n.id === nodeId)?.proxy : undefined;
   }
 
   private requireBrowserTarget(
@@ -160,7 +194,9 @@ export class NamespaceNetworks implements NamespaceNetwork {
   view(id: string): TopologyNamespace {
     const { name, nodeId, kind } = this.namespace(id)!;
     const state = this.state(id);
-    const reason = state === 'blocked' ? '没有可用节点，已断网'
+    const reason = nodeId && this.config().deleted?.includes(nodeId) ? '线路已删除'
+      : nodeId && expired(this.config(), nodeId) ? expiredReason
+      : state === 'blocked' ? '没有可用节点，已断网'
       : state === 'fault' ? kind === 'direct' ? '本机网络不通，已断网' : '网关或节点故障，已断网' : undefined;
     return { id, name, ...(kind && { kind }), nodeId, state, reason, exit: this.spaces.get(id)?.exit };
   }
@@ -213,9 +249,10 @@ export class NamespaceNetworks implements NamespaceNetwork {
         this.publish(id, s, 'applying');
         await this.stop(id, s);
         s.netns ??= await this.driver.create(o);
-        if (this.spaces.get(id) !== s || this.closed || this.paused.has(id)) throw blocked();
+        if (this.spaces.get(id) !== s || this.closed || this.paused.has(id) || !this.proxy(id)) throw blocked();
         const gateway = await this.driver.start(s.netns, proxy);
         s.gateway = gateway;
+        if (!this.proxy(id)) throw blocked();
         s.misses = 0;
         s.exited = false;
         void gateway.exited.then(() => {
@@ -232,12 +269,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
       let exit: TopologyExit;
       try { exit = await gateway.verify(); } catch (error) {
         s.misses = (s.misses ?? 0) + 1;
-        const alive = this.spaces.get(id) === s && gateway === s.gateway && !s.exited && !this.paused.has(id) && !this.closed;
+        const alive = this.spaces.get(id) === s && gateway === s.gateway && !s.exited && !this.paused.has(id) && !this.closed && this.proxy(id);
         if (!running || !alive || s.misses >= VERIFY_MISSES) throw error;
         return { netns: s.netns! };
       }
       s.misses = 0;
-      if (this.spaces.get(id) !== s || gateway !== s.gateway || this.paused.has(id) || this.closed) throw blocked();
+      if (this.spaces.get(id) !== s || gateway !== s.gateway || this.paused.has(id) || this.closed || !this.proxy(id)) throw blocked();
       s.exit = exit;
       this.publish(id, s, 'ok');
       return { netns: s.netns! };
@@ -252,10 +289,16 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   private async connect(id: string, verify: boolean, o?: { startVm?: boolean }) {
     const proxy = this.proxy(id);
+    if (!proxy) {
+      const node = this.namespace(id)?.nodeId;
+      if (node && expired(this.config(), node)) throw fault('EGRESS_BLOCKED', expiredReason);
+    }
     if (!proxy || this.closed || this.paused.has(id)) throw blocked();
     this.faults.delete(id);
     const s: Space = this.spaces.get(id) ?? { state: 'idle' };
+    const first = !this.spaces.size;
     this.spaces.set(id, s);
+    if (first) this.scheduleExpiry();
     if (s.opening) return this.join(id, s, o);
     if (!verify && s.state === 'ok' && s.gateway && s.netns && !s.exited) {
       const gateway = s.gateway;
@@ -354,6 +397,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
     });
   }
 
+  lineChanges(before: Configuration, after: Configuration) {
+    const spaces = [...this.temporary.values()].map(t => t.space);
+    return changedSpaces({ ...before, namespaces: before.namespaces.concat(spaces) },
+      { ...after, namespaces: after.namespaces.concat(spaces) });
+  }
+
   /** 先撤老 TUN，保留 netns 和正在运行的进程，提交后仅重建变过的出口。 */
   async switch(ids: Set<string>, commit: () => Promise<void>) {
     const active = [...ids].filter(id => this.spaces.has(id));
@@ -367,11 +416,12 @@ export class NamespaceNetworks implements NamespaceNetwork {
       }
       await commit();
     } finally {
+      this.scheduleExpiry();
       for (const id of ids) this.paused.delete(id);
       for (const id of active) {
         const s = this.spaces.get(id);
         if (!s) continue;
-        if (!this.config().namespaces.some(n => n.id === id)) {
+        if (!this.namespace(id)) {
           this.spaces.delete(id);
           this.faults.delete(id);
           if (s.netns) await this.driver.remove(s.netns).catch(() => {});
@@ -421,6 +471,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
    * - `idle`：主动停止，回到待用；下次 ensure 必须新建 netns/网关并重新核验。
    */
   reset(mode: 'fault' | 'idle' = 'fault') {
+    clearTimeout(this.expiry);
     this.generation++;
     for (const lease of this.browsers.values()) {
       lease.gateway = undefined;
@@ -448,6 +499,7 @@ export class NamespaceNetworks implements NamespaceNetwork {
 
   async close() {
     this.closed = true;
+    clearTimeout(this.expiry);
     await Promise.allSettled(this.retiring);
     this.generation++;
     const spaces = [...this.spaces.entries()];

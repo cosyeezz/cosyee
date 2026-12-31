@@ -103,6 +103,18 @@ describe('AccountSnapshotIndex', () => {
     expect(index.activeId('pi')).toBe('guest');
   });
 
+  it('六种 API 登录的同密钥账号在同一位置也各占一行', () => {
+    for (const [family, fields] of [
+      ['claude', { api: { kind: 'api' } }],
+      ['claude', { api: { kind: 'kiro', kiroMethod: 'apiKey', kiroEmail: 'same@example.test' } }],
+      ['pi', { authType: 'custom' }], ['pi', { authType: 'apiKey' }], ['codex', {}], ['dsh', {}],
+    ] as const) {
+      const rows = ['first', 'second'].map((id, i) => account(family, id, i + 1, { ...fields, place: 'host', identityHash: 'same' }));
+      if (family === 'codex' || family === 'dsh') for (const row of rows) row.observation!.authMode = 'apiKey';
+      expect(new AccountSnapshotIndex(state(rows)).snapshot().rows.map(row => row.id).sort()).toEqual(['first', 'second']);
+    }
+  });
+
   it('Kiro 同一登录仅大小写不同时合并为一行', () => {
     const rows = ['K@Example.test', 'k@example.test'].map((kiroEmail, i) => account('claude', 'k' + i, i + 1, { api: { kind: 'kiro', kiroEmail } }));
     expect(new AccountSnapshotIndex(state(rows)).snapshot().rows.map(a => a.id)).toEqual(['k0']);

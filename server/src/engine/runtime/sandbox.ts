@@ -9,6 +9,8 @@ import { guestMcpRestriction } from '../resources/external.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
 
 // SandboxHandle 只公开 Link。H 组可注入自己的方法映射，避免把传输层或驱动包引入运行时。
+import { vmStartAllowed } from '../../vm/startScope.js';
+
 export interface SandboxClient {
   driver: EngineDriver;
   fetch?: typeof globalThis.fetch;
@@ -178,7 +180,7 @@ export async function connectSandbox(
       };
       try {
         return await attempt.run(async (forward): Promise<DriverSession> => {
-          const lease = await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: true, signal: attempt.signal });
+          const lease = await vmUse.acquire({ kind: useKind, id: `${useKind}:${id}` }, { start: vmStartAllowed(), signal: attempt.signal });
           if (attempt.signal.aborted || disposed || link.state !== 'open') {
             lease.release();
             throw attempt.signal.aborted ? fault('CANCELLED', '引擎启动已取消')

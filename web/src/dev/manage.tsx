@@ -1,8 +1,10 @@
-// 统一配置页本地预览：?dev=manage&scene=<scene>&theme=<dark|light>&tab=<accounts|nodes|vm>
-import { useEffect, useMemo, useState } from 'react';
+// 统一配置页本地预览：?dev=manage&scene=<scene>&theme=<dark|light>&tab=<user|nodes|vm|models|accounts|usage>
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { installManageMocks } from './manage/githubMock';
 import type { LoginFlowView } from '@cosyee/shared';
 import { ManageDialog } from '../ui/manage/ManageDialog';
 import { kindTitle, placeLabel } from '../ui/manage/logic';
+import { MANAGE_TABS } from '../ui/manage/shell';
 import type { ManageTab } from '../ui/manage/types';
 import { createMockManageClient, type MockManageClient, type MockScene } from './manage/mock';
 
@@ -13,7 +15,6 @@ const SCENES: { id: MockScene; label: string }[] = [
   { id: 'stress', label: '26账号长错误压力' },
   { id: 'list-error', label: '登录列表读取失败' },
   { id: 'relocate-waiting', label: '换位置登录中' },
-  { id: 'relocate-duplicate', label: '换位置重复确认' },
   { id: 'quota-75', label: '额度已用 75%（黄）' },
   { id: 'quota-90', label: '额度已用 90%（红）' },
   { id: 'quota-rejected', label: '额度上游拒绝（红）' },
@@ -27,7 +28,6 @@ const SCENES: { id: MockScene; label: string }[] = [
   { id: 'login-stopping', label: '正在停止登录' },
   { id: 'waiting-code', label: '设备码与授权码' },
   { id: 'waiting-prompt', label: '交互式选择' },
-  { id: 'duplicate', label: '登录遇重复账号' },
   { id: 'done', label: '登录完成' },
   { id: 'done-warning', label: '完成带提醒' },
   { id: 'failed', label: '登录失败' },
@@ -45,8 +45,7 @@ function readScene(): MockScene {
 
 function readTab(): ManageTab {
   const raw = readParam('tab');
-  if (raw === 'nodes' || raw === 'vm') return raw;
-  return 'accounts';
+  return MANAGE_TABS.find((tab) => tab.value === raw)?.value ?? 'accounts';
 }
 
 function FakeLoginSurface({ flow, client }: { flow: LoginFlowView; client: MockManageClient }) {
@@ -62,13 +61,6 @@ function FakeLoginSurface({ flow, client }: { flow: LoginFlowView; client: MockM
           onClick={() => client.simulateAuthorize(flow.flowId)}
         >
           模拟授权成功
-        </button>
-        <button
-          type="button"
-          className="cz-btn cz-btn-secondary cz-btn-sm"
-          onClick={() => client.simulateAuthorize(flow.flowId, { duplicate: true })}
-        >
-          模拟重复账号
         </button>
         <button
           type="button"
@@ -143,7 +135,9 @@ export default function ManageDevPage() {
     setTheme(next);
   };
 
+  const [closed, setClosed] = useState(false);
   const client = useMemo(() => createMockManageClient(scene), [scene, seed]);
+  useLayoutEffect(() => installManageMocks(client, scene), [client, scene]);
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--bg)' }}>
@@ -192,14 +186,14 @@ export default function ManageDevPage() {
         </div>
       )}
 
-      <ManageDialog
+      {!closed && <ManageDialog
         key={`${scene}-${seed}`}
         client={client}
         initialTab={initialTab}
         initialFlowId={client.initialFlowId}
         loginView={(flow) => <FakeLoginSurface flow={flow} client={client} />}
-        onClose={() => {}}
-      />
+        onClose={() => { if (readParam('closable') === '1') setClosed(true); }}
+      />}
     </div>
   );
 }

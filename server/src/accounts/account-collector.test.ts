@@ -3,6 +3,8 @@ import { Scheduler } from '../scheduler/engine.ts';
 import { AccountCollector, type AccountCollectorDeps } from './account-collector.ts';
 import type { AccountKey } from './database.ts';
 
+import { fault } from '../engine/contract.js';
+
 const a: AccountKey = { family: 'claude', id: 'sample-a' };
 const b: AccountKey = { family: 'codex', id: a.id };
 const c: AccountKey = { family: 'claude', id: 'sample-c' };
@@ -42,6 +44,16 @@ describe('AccountCollector', () => {
     collector.stop();
     await scheduler.shutdown({ timeoutMs: 0 });
     vi.useRealTimers();
+  });
+
+  it('仅本轮明确停机时通知每个手动等待者，普通失败不复用原因', async () => {
+    collector.start([a]);
+    refresh.mockRejectedValueOnce(fault('vm_not_running', 'PRIVATE')).mockRejectedValueOnce(new Error('vm_not_running'));
+    const stopped = vi.fn();
+    expect(await Promise.all([collector.refresh(a, stopped), collector.refresh(a, stopped)])).toEqual([false, false]);
+    expect(stopped).toHaveBeenCalledTimes(2);
+    expect(await collector.refresh(a, stopped)).toBe(false);
+    expect(stopped).toHaveBeenCalledTimes(2);
   });
 
   it('订阅等待各自取消，最后一人离开才中止请求，不记失败', async () => {

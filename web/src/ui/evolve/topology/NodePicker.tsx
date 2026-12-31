@@ -9,10 +9,9 @@ import './config-page.css';
 
 /** 有国旗画国旗，其他地区写代码，没测出地区的用地球。 */
 export function NodeFlag({ node }: { node: TopologyNode }) {
-  const region = (node.exit?.country ?? node.region)?.trim();
+  const region = node.exit?.country?.trim() || node.region?.trim();
   const place = placeKey(region);
-  if (place) return <span className="ntc-flag"><Flag place={place} /></span>;
-  if (region && region.length <= 3) return <span className="ntc-flag ntc-flag--code" aria-hidden="true">{region.toUpperCase()}</span>;
+  if (place) return <span className="ntc-flag" title={place.toUpperCase()}><Flag place={place} /></span>;
   return <span className="ntc-flag ntc-flag--globe" aria-hidden="true"><Icon name="globe" size={15} /></span>;
 }
 

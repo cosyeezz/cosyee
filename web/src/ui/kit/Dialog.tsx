@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useLayoutEffect, forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
@@ -7,6 +7,9 @@ import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { Button } from './Button';
 import { IconButton } from './IconButton';
 import { useScrollEdges } from './useScrollEdges';
+
+/** 宿主可指定菜单等临时触发器卸载后的归焦位置。未指定时仍由 morph 处理。 */
+export const DialogFocusScope = createContext<((dialog: HTMLElement, origin: Element | null) => () => void) | null>(null);
 
 export interface DialogGuard {
   text: string;
@@ -80,7 +83,13 @@ export const Dialog = forwardRef<DialogHandle, DialogProps>(function Dialog(
   const latestRef = useRef({ guard, onDiscard, busy, onClose, asking });
   latestRef.current = { guard, onDiscard, busy, onClose, asking };
 
-  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true, enter });
+  const focusScope = useContext(DialogFocusScope);
+  // 首次渲染时记下来源：副作用重跑时焦点已进入本弹窗。
+  const [origin] = useState(() => document.activeElement);
+  useLayoutEffect(() => {
+    if (panelRef.current) return focusScope?.(panelRef.current, origin);
+  }, [focusScope, origin]);
+  const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: !focusScope, enter });
   const edges = useScrollEdges(bodyRef);
   useFocusTrap(panelRef);
 
@@ -181,7 +190,9 @@ export const Dialog = forwardRef<DialogHandle, DialogProps>(function Dialog(
       ref={scrimRef}
       className={scrimCls}
       onMouseDown={(e) => {
-        if (dismiss === 'outside' && e.target === e.currentTarget) close();
+        if (e.target !== e.currentTarget) return;
+        if (focusScope) e.preventDefault();
+        if (dismiss === 'outside') close();
       }}
     >
       <div

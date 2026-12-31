@@ -222,7 +222,7 @@ describe('TopologyModel 预览、确认与密钥', () => {
     expect(model.snapshot().busy).toBeUndefined();
   });
 
-  it('blocked、锁定成员与缺替换节点的删除在本地拦下，不发请求', async () => {
+  it('blocked、锁定成员与占用中的删除在本地拦下，不发请求', async () => {
     const fetchFn = stubFetch(() => {
       throw new Error('不应发起请求');
     });
@@ -238,14 +238,14 @@ describe('TopologyModel 预览、确认与密钥', () => {
     expect(model.snapshot().review).toBeUndefined();
 
     await model.preview({ op: 'node.remove', id: 'n-1' });
-    expect(model.snapshot().review?.invalid).toContain('请选择替换节点，或选“不换，直接断网”');
+    expect(model.snapshot().review?.invalid).toContain('还有账号在使用');
     expect(fetchFn).not.toHaveBeenCalled();
 
-    await model.preview({ op: 'node.remove', id: 'n-1', replaceWith: 'n-1' });
+    await model.preview({ op: 'node.remove', id: 'missing' });
     expect(model.snapshot().review?.invalid).toBe('目标已变更，请关闭后重新选择。');
     expect(fetchFn).not.toHaveBeenCalled();
 
-    await model.preview({ op: 'subscription.remove', id: 'sub-1', replaceWith: 'n-2' });
+    await model.preview({ op: 'subscription.remove', id: 'missing' });
     expect(model.snapshot().review?.invalid).toBe('目标已变更，请关闭后重新选择。');
     expect(fetchFn).not.toHaveBeenCalled();
   });

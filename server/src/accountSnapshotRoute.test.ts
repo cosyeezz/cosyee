@@ -41,7 +41,7 @@ async function serve() {
   const service = {
     snapshot: vi.fn(() => index.snapshot()),
     revision: () => db.revision,
-    refresh: vi.fn(async (key: AccountKey) => !!db.write([{ op: 'patch', key, patch: { label: '已刷新' } }])),
+    refresh: vi.fn(async (key: AccountKey, _onStopped?: () => void) => !!db.write([{ op: 'patch', key, patch: { label: '已刷新' } }])),
     purge: vi.fn(async (raw: unknown) => {
       const key = raw as AccountPurgeRequest;
       db.write([{ op: 'purge', key, generation: db.get(key)!.generation }]);
@@ -333,7 +333,7 @@ describe('账号快照 HTTP', () => {
     expect(service.refresh).not.toHaveBeenCalled();
     const since = db.revision;
     expect(await request(refresh, key)).toMatchObject({ status: 200, json: { revision: since + 1, delta: { baseRevision: since } } });
-    expect(service.refresh).toHaveBeenCalledWith(key);
+    expect(service.refresh).toHaveBeenCalledWith(key, expect.any(Function));
     expect(db.get(other)?.label).toBe('');
     expect(await request(refresh, key)).toEqual({ status: 200, json: { revision: since + 1, delta: null, refreshed: false } });
     service.refresh.mockResolvedValueOnce(true);
@@ -362,6 +362,8 @@ describe('账号快照 HTTP', () => {
       revision: since + 1, refreshed: false, delta: { baseRevision: since, revision: since + 1,
         upserts: [{ ...key, quota: { status: 'failed', checkedAt, fetchedAt } }] },
     } });
+    service.refresh.mockImplementationOnce(async (_key, stopped) => { stopped?.(); return false; });
+    expect((await request(refresh, key)).json).toEqual({ revision: db.revision, delta: null, refreshed: false, refreshError: 'vm_not_running' });
     service.refresh.mockResolvedValueOnce(false);
     service.result.mockImplementationOnce(() => { throw new Error('PRIVATE'); });
     expect(await request(refresh, key)).toEqual({ status: 200, json: { revision: db.revision, delta: null, refreshed: false } });

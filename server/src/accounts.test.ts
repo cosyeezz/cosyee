@@ -76,6 +76,7 @@ afterEach(async () => {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
   }
+  if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-acc-')) throw new Error('测试目录越界');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -857,20 +858,19 @@ describe('Accounts', () => {
     await expect(accounts.saveApi({ baseUrl, apiKey })).resolves.not.toBe(first);
   });
 
-  it('等待停止期间另一连接登记同一 API，提交前重新检查候选', async () => {
+  it('等待停止期间另一连接登记同一 API，两个账号各自保存', async () => {
     const next = { baseUrl: 'https://example.test/alternate', apiKey: 'second' };
+    let otherId = '';
     const a = makeAccounts({ extraDeps: { processes: () => 1, stop: async () => {
-      await other.accounts.saveApi(next);
+      otherId = await other.accounts.saveApi(next);
     } } });
     const id = await a.accounts.saveApi({ baseUrl: 'https://example.test/original', apiKey: 'first' });
     const other = makeAccounts();
-    const key = { family: 'claude' as const, id };
-    const before = a.store.accountDb.get(key)!;
-    const byOrigin = vi.spyOn(a.store.accountDb, 'byApiOrigin');
-    await expect(a.accounts.saveApi({ id, ...next })).rejects.toMatchObject({ status: 409 });
-    expect(byOrigin).toHaveBeenCalledTimes(2);
-    expect(a.store.accountDb.get(key)).toEqual(before);
-    expect(readApiConfig(before.dir)?.apiKey === 'first').toBe(true);
+    await expect(a.accounts.saveApi({ id, ...next })).resolves.toBe(id);
+    expect(otherId).not.toBe(id);
+    for (const saved of [id, otherId]) {
+      expect(readApiConfig(a.store.accountDb.get({ family: 'claude', id: saved })!.dir)).toMatchObject(next);
+    }
   });
 
   it('旧 API 账号省略地址时沿用文件中的完整路径，模型列表及账号列表不回显路径', async () => {
@@ -2303,14 +2303,18 @@ describe('Accounts', () => {
     process.env.ANTHROPIC_API_KEY = 'outer-key';
     process.env.ANTHROPIC_BASE_URL = 'https://outer.test';
     try {
-      const { accounts, events } = makeAccounts();
+      const { accounts, events, store } = makeAccounts();
       await expect(accounts.saveApi({ baseUrl: 'ftp://x', apiKey: 'k' })).rejects.toThrow(/Base URL/);
       await expect(accounts.saveApi({ baseUrl: '' })).rejects.toThrow(/API Key/);
       const id = await accounts.saveApi({ label: '代理', baseUrl: ' https://proxy.test/api/ ', apiKey: 'sk-secret-123456', authType: 'authToken' });
-      await expect(accounts.saveApi({ baseUrl: 'https://proxy.test/api', apiKey: 'sk-secret-123456' })).rejects.toThrow(/已经添加过/);
+      const other = await accounts.saveApi({ baseUrl: 'https://proxy.test/api', apiKey: 'sk-secret-123456' });
+      expect(other).not.toBe(id);
+      store.accountDb.seedPlaces([id, other].map(id => ({ key: { family: 'claude', id }, place: 'host' })));
+      expect(accounts.dirFor(other)).not.toBe(accounts.dirFor(id));
 
       const list = accounts.list();
       expect(JSON.stringify(list)).not.toContain('sk-secret');
+      expect(list.list.map(a => a.id)).toEqual(expect.arrayContaining([id, other]));
       const e = list.list.find((a) => a.id === id)!;
       expect(e).toMatchObject({ name: '代理', plan: 'API', loggedIn: true, api: { baseUrl: 'https://proxy.test', authType: 'authToken', keyHint: '3456' } });
       expect(accounts.displayName(id)).toBe('代理');
@@ -2340,7 +2344,7 @@ describe('Accounts', () => {
       expect(claudeEnv().ANTHROPIC_API_KEY).toBe('outer-key');
       await expect(accounts.saveApi({ id: DEFAULT_ID, apiKey: 'x' })).rejects.toThrow(/默认账号/);
       await accounts.remove(id);
-      expect(accounts.list().list).toHaveLength(1);
+      expect(accounts.list().list.map(a => a.id)).toEqual([DEFAULT_ID, other]);
     } finally {
       if (saved.key === undefined) delete process.env.ANTHROPIC_API_KEY;
       else process.env.ANTHROPIC_API_KEY = saved.key;
@@ -2398,7 +2402,7 @@ describe('Accounts', () => {
     proc().exit(0);
 
     const st = await a.h.wait(relogin, 'failed');
-    expect(st.error).toBe('登录的不是同一个账号');
+    expect(st).toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED', details: { accountId: DEFAULT_ID } });
     // 原凭据与 oauthAccount 均已恢复，customKeep 保留
     expect(readJson(path.join(work.dir, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(workJsonPath).oauthAccount.accountUuid).toBe('u-work');
@@ -2412,7 +2416,7 @@ describe('Accounts', () => {
     writeJson(path.join(base, '.claude.json'), { oauthAccount: { accountUuid: 'u-work', displayName: 'Work', emailAddress: 'Work@x.test' } });
     proc().exit(0);
 
-    expect((await a.h.wait(defRelogin, 'failed')).error).toBe('登录的不是同一个账号');
+    expect(await a.h.wait(defRelogin, 'failed')).toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED', details: { accountId: work.id } });
     expect(readJson(path.join(base, '.credentials.json')).claudeAiOauth.accessToken).toBe('a');
     expect(readJson(path.join(base, '.claude.json')).oauthAccount.accountUuid).toBe('u-default');
     expect(accounts.list().list).toHaveLength(2);
@@ -2456,11 +2460,11 @@ describe('Accounts', () => {
     expect(fs.existsSync(dirOld)).toBe(true);
   });
 
-  it('API 账号：修改为与其它 API 账号相同的 Base URL + Key 时拒绝（409）', async () => {
+  it('API 账号：修改为与其它 API 账号相同的 Base URL + Key 时保留各自 ID', async () => {
     const { accounts } = makeAccounts();
     const id1 = await accounts.saveApi({ label: 'A', baseUrl: 'https://a.test', apiKey: 'sk-aaa' });
     const id2 = await accounts.saveApi({ label: 'B', baseUrl: 'https://b.test', apiKey: 'sk-bbb' });
-    await expect(accounts.saveApi({ id: id2, baseUrl: 'https://a.test', apiKey: 'sk-aaa' })).rejects.toThrow(/已经添加过/);
+    await expect(accounts.saveApi({ id: id2, baseUrl: 'https://a.test', apiKey: 'sk-aaa' })).resolves.toBe(id2);
     // 改自己的备注名不受影响
     await expect(accounts.saveApi({ id: id1, label: 'A2', baseUrl: 'https://a.test', apiKey: '' })).resolves.toBe(id1);
   });
@@ -2762,21 +2766,25 @@ describe('Accounts', () => {
     expect(accounts.apiTagOf(tagged)).toBeNull();
   });
 
-  it('类型组映射：账号单独配置 > 组映射 > 账号自身默认映射；env 与列表下发同一份，改组映射 / 改类型会停空闲进程、有执行中会话则拒绝', async () => {
+  it('类型组映射：账号单独配置 > 组映射 > 账号自身默认映射；已有映射在 env 与列表下发同一份', async () => {
     loginFiles(base, 'u-default', 'Main');
     const a = makeAccounts({ extraDeps: { codebuddyBaseUrl: () => 'http://127.0.0.1:1/codebuddy', codebuddyInfo: () => ({ name: 'CB', loggedIn: true }) } });
-    const { accounts, store, events } = a;
+    const { accounts, store } = a;
     const own = { alias: { opus: { id: 'own-opus' } } };
     const grp = { alias: { opus: { id: 'group-opus' }, sonnet: { id: 'group-sonnet' } } };
     const dirOf = (id: string) => store.state.accounts.list.find((x) => x.id === id)!.dir;
     const plainFollow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'wb' });
     const plainOwn = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'wb', models: own });
     const plainOther = await accounts.saveApi({ baseUrl: 'https://c.test', apiKey: 'sk-cccccccccc', tag: 'other' });
-    const cbId = await accounts.addCodeBuddyMain(seedBuddy(store), '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
+    const source = seedBuddy(store);
+    store.accountDb.write([{ op: 'patch', key: { family: 'codebuddy', id: source }, patch: { place: 'host' } }]);
+    const cbId = await accounts.addCodeBuddyMain(source, '', 'cbk_test', DEFAULT_CODEBUDDY_MODEL_MAP);
     accounts.registerModelMapSource({
       id: 'codebuddy', label: 'CodeBuddy 网关', autoUpdates: false, match: (c) => !!c.codebuddy, list: async () => ['m1'],
       restore: (id) => accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP),
     });
+    for (const id of [plainFollow, plainOwn, plainOther, cbId])
+      store.accountDb.write([{ op: 'patch', key: { family: 'claude', id }, patch: { place: 'host' } }]);
     const modelsOf = (id: string) => accounts.list().list.find((x) => x.id === id)!.api!.models;
     const envOf = (id: string) => claudeEnv(dirOf(id));
 
@@ -2786,9 +2794,7 @@ describe('Accounts', () => {
     expect(modelsOf(cbId)).toEqual(DEFAULT_CODEBUDDY_MODEL_MAP);
     expect(accounts.resolveApi(plainOwn, dirOf(plainOwn))!.modelsCustom).toBe(true);
 
-    events.length = 0;
-    await accounts.saveApiGroupModelMap('wb', grp);
-    expect(events).toContain('refresh');
+    store.accountDb.write([{ op: 'groupModels', tag: 'wb', models: grp }]);
     expect(accounts.list().list.find((x) => x.id === plainFollow)!.api!.models).toEqual(grp);
     expect(modelsOf(plainOwn)).toEqual(own);
     expect(modelsOf(plainOther)).toBeUndefined();
@@ -2820,27 +2826,21 @@ describe('Accounts', () => {
     expect(modelsOf(plainFollow)).toEqual(grp);
 
     // 清除组映射
-    await accounts.saveApiGroupModelMap('wb', null);
+    store.accountDb.write([{ op: 'groupModels', tag: 'wb', models: null }]);
     expect(accounts.list().apiGroups).toBeUndefined();
     expect(modelsOf(plainFollow)).toBeUndefined();
     expect(envOf(plainFollow).ANTHROPIC_DEFAULT_OPUS_MODEL).toBeUndefined();
-    await expect(accounts.saveApiGroupModelMap('wb', {})).rejects.toMatchObject({ status: 400 });
-    await expect(accounts.saveApiGroupModelMap('Bad Tag', grp)).rejects.toMatchObject({ status: 400 });
   });
 
-  it('类型组映射：组内跟随的账号有执行中会话时拒绝修改；单独配置的账号不受影响', async () => {
+  it('类型组映射：跟随映射的账号有执行中会话时拒绝更换标签', async () => {
     loginFiles(base, 'u-default', 'Main');
     const runningMap: Record<string, number> = {};
-    const { accounts } = makeAccounts({ running: runningMap });
+    const { accounts, store } = makeAccounts({ running: runningMap });
     const follow = await accounts.saveApi({ baseUrl: 'https://a.test', apiKey: 'sk-aaaaaaaaaa', tag: 'g1' });
-    const own = await accounts.saveApi({ baseUrl: 'https://b.test', apiKey: 'sk-bbbbbbbbbb', tag: 'g1', models: { alias: { opus: { id: 'own' } } } });
     const grp = { alias: { opus: { id: 'x' } } };
-    await accounts.saveApiGroupModelMap('g1', grp);
+    store.accountDb.write([{ op: 'groupModels', tag: 'g1', models: grp }]);
     expect(accounts.list().list.find((x) => x.id === follow)!.api!.models).toEqual(grp);
-    runningMap[own] = 1; // 单独配置的账号不受组映射影响，运行中也不拦
-    await accounts.saveApiGroupModelMap('g1', { alias: { opus: { id: 'y' } } });
     runningMap[follow] = 2;
-    await expect(accounts.saveApiGroupModelMap('g1', null)).rejects.toMatchObject({ status: 409 });
     expect(() => accounts.setApiTag(follow, 'g2')).toThrow(/正在执行/);
   });
 

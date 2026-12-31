@@ -1,6 +1,6 @@
 import {
   DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, topologyMemberKey,
-  type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange,
+  type EngineVmStatus, type ServerMsg, type TopologyApply, type TopologyChange as SharedChange,
   type TopologyConflict, type TopologyImpact, type TopologyNode, type TopologyRequest, type TopologyView,
 } from '@cosyee/shared';
 import { socket } from '../../../core/api';
@@ -67,6 +67,7 @@ export function plainText(text: string) {
 }
 
 // 重放时重新解析对象和名称。撤销申请、锁定账号、目标消失时，绝不把旧凭据用于新操作。
+type TopologyChange = SharedChange;
 function describe(view: TopologyView, change: TopologyChange): Review {
   const node = (id: string | null | undefined) => view.nodes.find(n => n.id === id);
   const ns = (id: string) => view.namespaces.find(n => n.id === id);
@@ -120,19 +121,11 @@ function describe(view: TopologyView, change: TopologyChange): Review {
     case 'node.remove':
     case 'subscription.remove': {
       const target = change.op === 'node.remove' ? node(change.id) : sub(change.id);
-      const replacementNode = change.replaceWith ? node(change.replaceWith) : undefined;
-      if (!target || (change.replaceWith && (!replacementNode ||
-          (change.op === 'node.remove' && change.replaceWith === change.id) ||
-          (change.op === 'subscription.remove' && replacementNode.subscriptionId === change.id)))) return missing;
+      if (!target) return missing;
       const owners = view.namespaces.filter(n => n.nodeId &&
         (change.op === 'node.remove' ? n.nodeId === change.id : node(n.nodeId)?.subscriptionId === change.id));
-      if (owners.length && change.replaceWith === undefined) {
-        const label = change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ';
-        return { ...review(label + target.name, true), invalid: '还有分组在使用，请选择替换节点，或选“不换，直接断网”。' };
-      }
-      const replacement = change.replaceWith === undefined ? '' : change.replaceWith === null
-        ? '，在用的分组会断网' : '，改用 ' + node(change.replaceWith)!.name;
-      return review((change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ') + target.name + replacement, true);
+      const title = (change.op === 'node.remove' ? '删除节点 ' : '删除订阅及其节点 ') + target.name;
+      return { ...review(title, true), invalid: owners.length && !change.force ? '还有账号在使用这条线路' : undefined };
     }
     case 'subscription.add': return review('添加订阅 ' + (change.name ?? ''));
     case 'subscription.refresh': return sub(change.id) ? review('更新订阅 ' + sub(change.id)!.name) : missing;
@@ -166,11 +159,6 @@ export function requiresReview(changes: TopologyChange[], impact: Omit<TopologyI
 }
 
 const vmMoving = (view?: TopologyView) => view?.vm.state === 'installing' || view?.vm.state === 'starting';
-
-export function vmStopWarning(sessions?: number) {
-  if (sessions === 0) return '';
-  return sessions === undefined ? '关闭后，正在使用虚拟机的会话可能会断开。' : `关闭后，${sessions} 个正在用的会话会断开。`;
-}
 
 export class TopologyModel {
   private readonly routes: Record<keyof typeof TOPOLOGY_ROUTES, string>;
@@ -288,6 +276,9 @@ export class TopologyModel {
     const { view, busy } = this.state;
     if (!view || busy || !changes.length) return this.state.review;
     const review = describeChanges(view, changes);
+    if (this.vmId && changes.some(change => change.op !== 'assign' || change.member.kind !== 'browser')) {
+      review.invalid = '虚拟机内只能修改浏览器身份的线路';
+    }
     if (review.invalid) {
       this.pending = this.approval = undefined;
       this.update({ review });

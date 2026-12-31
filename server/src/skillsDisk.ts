@@ -28,7 +28,7 @@ export function builtinSkills(pluginDir: string) {
 }
 
 export function listDiskSkills(_configDir: string, cwd: string | null): DiskSkill[] {
-  return localShared(cwd).map(({ name, range, dir }) => ({
+  return localShared(cwd, _configDir === '').map(({ name, range, dir }) => ({
     name, source: range === 'global' ? 'userSettings' : 'projectSettings', dir, removable: true,
   }));
 }
@@ -150,6 +150,7 @@ function scanAgentsDir(root: string, prefix: string, out: Map<string, string>): 
 export function listDiskAgentDescriptions(configDir: string, cwd: string | null): Map<string, string> {
   const out = new Map<string, string>();
   if (cwd) scanAgentsDir(path.join(cwd, '.claude', 'agents'), '', out);
+  if (!configDir) return out;
   scanAgentsDir(path.join(configDir, 'agents'), '', out);
   let json: { plugins?: Record<string, { installPath?: unknown }[]> } = {};
   try {

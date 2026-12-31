@@ -251,7 +251,7 @@ export class ClaudeHistory implements NativeHistory {
 
   async migrate(m: { native: NativeSessionRef; from: string; to: string; cwd: string }) {
     check(m.native);
-    const { home } = await this.sites.resolve(m.to);
+    const home = await this.sites.historyHome(m.to);
     const source = await this.locate(m.native.id, m.cwd);
     if (!source) throw missing();
     // 订阅和 API 账号经 projects 链接访问同一份记录。切换只验证可达性，不改源文件。

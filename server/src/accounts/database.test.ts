@@ -1505,8 +1505,14 @@ describe('AccountDatabase keyed transactions', () => {
     expect(sql.prepare("SELECT place FROM accounts WHERE family='claude' AND id='oldins'").get()?.place).toBeNull();
     sql.prepare("DELETE FROM accounts WHERE family='claude' AND id='oldins'").run();
 
-    // 模拟旧版尚未加列的 v1 库（删除 place 列）
-    sql.exec('ALTER TABLE accounts DROP COLUMN place; ALTER TABLE accounts DROP COLUMN vm_id');
+    // 模拟旧版 v1：还原目录约束后才能删除位置列，同时验证 guest_generation 迁移。
+    const schema = String(sql.prepare("SELECT sql FROM sqlite_schema WHERE name='accounts'").get()?.sql);
+    const fields = sql.prepare('PRAGMA table_info(accounts)').all().map(c => c.name).filter(n => n !== 'guest_generation').join(',');
+    const oldSchema = schema.replace('CREATE TABLE accounts', 'CREATE TABLE old_accounts').replace('guest_generation INTEGER,', '')
+      .replace(/PRIMARY KEY\(family,id\), CHECK\([\s\S]+$/, "PRIMARY KEY(family,id), CHECK(id='default' OR dir IS NOT NULL)) STRICT");
+    sql.exec(`PRAGMA foreign_keys=OFF; ${oldSchema}; INSERT INTO old_accounts(${fields}) SELECT ${fields} FROM accounts;
+      DROP TABLE accounts; ALTER TABLE old_accounts RENAME TO accounts; DROP TABLE guest_intents;
+      ALTER TABLE accounts DROP COLUMN place; ALTER TABLE accounts DROP COLUMN vm_id; PRAGMA foreign_keys=ON`);
     const hasPlace = () => (sql.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).some(c => c.name === 'place');
     expect(hasPlace()).toBe(false);
     // 无 expectedMigrationId 时拒绝升级写库

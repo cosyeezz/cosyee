@@ -304,7 +304,8 @@ async function scanAgentsDirAsync(
 function scanDiskAgents(configDir: string, cwd: string): Map<string, DelegateAgent> {
   const out = new Map<string, DelegateAgent>();
   if (cwd) scanAgentsDir(path.join(cwd, '.claude', 'agents'), '', 'projectSettings', out);
-  if (configDir) scanAgentsDir(path.join(configDir, 'agents'), '', 'userSettings', out);
+  if (!configDir) return out;
+  scanAgentsDir(path.join(configDir, 'agents'), '', 'userSettings', out);
   let json: { plugins?: Record<string, { installPath?: unknown }[]> } = {};
   try {
     json = JSON.parse(fs.readFileSync(path.join(configDir, 'plugins', 'installed_plugins.json'), 'utf8'));

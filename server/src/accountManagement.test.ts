@@ -10,6 +10,7 @@ import { readAccountUsage } from './accountUsage.js';
 import { acquireAccountUse } from './accounts/account-purge.js';
 import { AccountDatabase } from './accounts/database.js';
 import { cleanupStagingDirs, commitStagedAccount, hasStagingMarker } from './accounts/loginStaging.js';
+import { createGuestDriver } from './accounts/guestTestDriver.js';
 import { LoginTargets } from './accounts/loginTargets.js';
 import { createRouteResolver } from './accounts/route.js';
 import type { AdapterLoginContext, AdapterLoginHandle } from './accounts/types.js';
@@ -18,7 +19,7 @@ import { accountNetwork } from './egress/accountNetwork.js';
 import type { TopologyService } from './egress/topology.js';
 import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
 
-const vm = { place: 'vm', via: 'direct' } as const;
+const vm = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
 const owner = 'x'.repeat(32);
 const other = 'y'.repeat(32);
 const key = { family: 'claude', id: 'sample01' } as const;
@@ -35,8 +36,9 @@ function setup(online = true) {
   const change = vi.fn();
   const network = { loginTargets: new LoginTargets(change), checkRoute: vi.fn(() => ({ ok: true })),
     readNetworkBinding: vi.fn(() => expected), setNetworkBinding: vi.fn(), clearNetworkBinding: vi.fn() };
-  const topology = online ? network as unknown as TopologyService : undefined;
   const cancel = vi.fn(), cleanup = vi.fn(), release = vi.fn();
+  const lifecycle = { acquire: async () => ({ release }), start: async () => {}, status: () => ({ state: 'running' as const, kind: 'wsl2' as const }) };
+  const topology = online ? { ...network, forVm: () => ({ ...network, lifecycle }) } as unknown as TopologyService : undefined;
   const openLogin = vi.fn(async () => ({ profile: 'login', name: 'login', targetId: 'tab' }));
   const runningCount = vi.fn(() => 0);
   const accountUsage = vi.fn(() => ({ running: 0, isDefault: false, delegateDefault: [] }));
@@ -60,11 +62,12 @@ function setup(online = true) {
   const onDelegateDefaultChanged = vi.fn();
   const codebuddy = { ...manager, localImportStatus: () => ({ available: true, added: false, nickname: null }) };
   const kiro = { ...manager, importAvailability: () => ({ kiroIde: true, kiroCli: false }) };
-  const { facade, manageRoutes } = assembleAccountManagement({ topology,
+  const driver = createGuestDriver(db, vm.vmId);
+  const { facade, manageRoutes } = assembleAccountManagement({ topology, guest: driver.guest,
     sources: { accounts: { beginClaudeLogin, runningCount, testAccount, runResetProbe, ...manager },
       pi: manager, agy: manager, kiro, codex: manager, dsh: manager, codebuddy,
       accountDb: db, accountSnapshots: { accountUsage, revision: () => db.revision, result: () => ({ revision: db.revision, delta: null }) } } as never,
-    vmLifecycle: { acquire: async () => ({ release }), start: async () => {}, status: () => ({ state: 'running', kind: 'wsl2' }) },
+    vmLifecycle: lifecycle,
     routeResolver: createRouteResolver({ placeOf: r => db.placeOf({ family: key.family, id: r.accountId }) }),
     boundSessionCount: () => 0, onDelegateDefaultChanged, broadcast: msg => messages.push(msg), openLogin,
   });
@@ -85,7 +88,7 @@ function setup(online = true) {
   const seed = () => db.write([{ op: 'add', family: key.family, place: 'host', account: {
     id: key.id, dir: path.join(tmp, 'accounts', key.id), label: '', createdAt: Date.now(),
   } }]);
-  return { facade, db, call, seed, network, topology, change, release, cancel, cleanup, messages, expected, accountUsage,
+  return { driver, facade, db, call, seed, network, topology, change, release, cancel, cleanup, messages, expected, accountUsage,
     runningCount, testAccount, runResetProbe, beginClaudeLogin, finish, openLogin, onDelegateDefaultChanged, get ctx() { return ctx; } };
 }
 
@@ -103,11 +106,9 @@ it('无拓扑仍能通过管理路由在本机登录、写库、列出；虚拟�
   expect((await h.call('accounts')).value).toContainEqual(expect.objectContaining({ id }));
   const before = h.db.snapshot();
   const attempt = await h.call('logins', { ...input, route: vm });
-  await vi.waitFor(() => expect(h.facade.getLogin(attempt.value.flowId)?.status).toBe('node-down'));
-  await h.facade.cancelLogin(attempt.value.flowId);
-  const move = await h.facade.setRoute(id, vm, 'claude');
-  if (move.status !== 'login-started') throw new Error('应先校验登录出口');
-  await vi.waitFor(() => expect(h.facade.getLogin(move.flow.flowId)?.status).toBe('node-down'));
+  expect(attempt.status).not.toBe(200);
+  expect(attempt.value.flowId).toBeUndefined();
+  await expect(h.facade.setRoute(id, vm, 'claude')).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
   expect(h.beginClaudeLogin).toHaveBeenCalledOnce();
   expect(h.db.snapshot()).toEqual(before);
   const net = accountNetwork(undefined);
@@ -127,12 +128,12 @@ it('同一门面和路由共享发起者及目标，五项网络依赖同源，�
   expect((await h.call('accounts', undefined, owner, 'agent')).status).toBe(403);
   const { value: { flowId } } = await h.call('logins', { kind: 'claude', route: vm, method: 'oauth' });
   await vi.waitFor(() => expect(h.facade.getLogin(flowId)?.status).toBe('waiting'));
-  expect(h.network.loginTargets.lookup({ ...ref, accountId: h.ctx.accountId })?.flowId).toBe(flowId);
+  expect(h.network.loginTargets.lookup({ ...ref, accountId: h.driver.logins[0]!.accountId })?.flowId).toBe(flowId);
   expect((await h.call(`logins/${flowId}/open`, undefined, other)).status).toBe(403);
   expect((await h.call(`logins/${flowId}/open`)).status).toBe(200);
   expect(h.openLogin).toHaveBeenCalledOnce();
   expect((await h.call('logins')).value).toContainEqual(expect.objectContaining({ flowId, mine: true }));
-  h.finish();
+  h.driver.logins[0]!.finish();
   await vi.waitFor(() => expect(h.facade.getLogin(flowId)?.status).toBe('done'));
   expect(h.network.checkRoute).toHaveBeenCalledOnce();
   expect(h.network.setNetworkBinding.mock.calls[0]?.[2].expected).toBe(h.expected);
@@ -234,15 +235,20 @@ it.each(['快照', '运行池', '租约', '读取失败', '无效计数'])('%s�
 
 it('启动清理保护活跃暂存；关停时取消、关闭登录目标、清理句柄并归还虚拟机', async () => {
   const h = setup();
+  h.facade.startLogin({ kind: 'claude', method: 'oauth', route: { place: 'host' } });
   h.facade.startLogin({ kind: 'claude', method: 'oauth', route: vm });
-  await vi.waitFor(() => expect(h.ctx).toBeDefined());
+  await vi.waitFor(() => { expect(h.ctx).toBeDefined(); expect(h.driver.logins).toHaveLength(1); });
   const { dir, accountId } = h.ctx;
   const target = h.network.loginTargets.lookup({ ...ref, accountId });
+  const guest = h.network.loginTargets.lookup({ ...ref, accountId: h.driver.logins[0]!.accountId });
   cleanupStagingDirs({ roots: [path.dirname(dir)], db: h.db, family: 'claude', activeDirs: h.facade.activeStagingDirs() });
   expect(hasStagingMarker(dir)).toBe(true);
   await h.facade.dispose();
   expect(target?.lifetime.aborted).toBe(true);
   expect(h.cancel).toHaveBeenCalledOnce(); expect(h.cleanup).toHaveBeenCalledOnce();
+  expect(guest?.lifetime.aborted).toBe(true);
+  expect(h.driver.staged.size).toBe(0);
+  expect(h.driver.logins[0]?.stopped).toBe(true);
   expect(h.release).toHaveBeenCalledOnce(); expect(h.change.mock.calls.map(c => c[1])).toEqual([true, false]);
 });
 

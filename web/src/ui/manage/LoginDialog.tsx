@@ -21,14 +21,13 @@ import { LoginLinkActions } from '../sidebar/LoginLinkActions';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
-import { RouteMenu, useRoutes } from './RouteMenu';
+import { useRoutes } from './RouteMenu';
 import {
   isFlowActive,
   kindTitle,
   nextChoiceIndex,
   methodsForPlace,
   parseProgressRatio,
-  placeLabel,
   KINDS,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
@@ -298,9 +297,8 @@ const isLocalImport = (id?: string) => ['kiroIde', 'kiroCli', 'importLocal'].inc
 
 /** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
 function DraftLoginDialog({
-  client, draft, switchKind,
+  client, draft,
   capabilities,
-  env,
   busy,
   error,
   onStart,
@@ -308,9 +306,7 @@ function DraftLoginDialog({
 }: {
   client?: ManageClient;
   draft: LoginDraft;
-  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
-  env: ManageEnvironment;
   busy: boolean;
   error: string | null;
   onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
@@ -353,7 +349,7 @@ function DraftLoginDialog({
     ?? (draft.route.place === 'host' && !local && isLocalImport(currentMethod?.id)
       ? importError || '尚未确认本机可导入的账号' : undefined);
   const fields = useMemo(
-    () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
+    () => (currentMethod?.fields ?? []).filter((f) => f.name !== 'tag' && !(draft.accountId && f.name === 'label')
       && (!f.places || f.places.includes(draft.route.place))).map((f): AccountLoginFieldSpec => {
         if (!reloginProviders || f.name !== 'provider' || (currentMethod?.id !== 'oauth' && currentMethod?.id !== 'apiKey')) return f;
         const oauth = currentMethod.id === 'oauth';
@@ -452,22 +448,22 @@ function DraftLoginDialog({
         onChange={(next) => setValues((prev) => ({ ...prev, [spec.name]: next }))}
       />}
       {editingApi && spec.name === 'baseUrl' && (
-        <>
-          {values.baseUrl !== '' && <Button type="button" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
-          {values.baseUrl !== undefined && <Button type="button" disabled={busy} onClick={() => setValues(prev => {
+        <div className="cz-mg-field-actions">
+          {values.baseUrl !== '' && <Button type="button" size="sm" disabled={busy} onClick={() => setValues(prev => ({ ...prev, baseUrl: '' }))}>改用官方地址</Button>}
+          {values.baseUrl !== undefined && <Button type="button" size="sm" disabled={busy} onClick={() => setValues(prev => {
             const next = { ...prev };
             delete next.baseUrl;
             return next;
           })}>沿用原地址</Button>}
           {needsNewKey && <DialogError>更改接口地址后，请重新填写密钥</DialogError>}
-        </>
+        </div>
       )}
       {spec.hint && <small>{spec.hint}</small>}
     </div>
   );
 
   const title = draft.accountTitle
-    ? `重新登录 ${draft.accountTitle}`
+    ? `${editingApi ? '修改' : '重新登录'} ${draft.accountTitle}`
     : `添加 ${kindTitle(draft.kind)} 账号`;
 
   return (
@@ -493,11 +489,7 @@ function DraftLoginDialog({
         </>
       )}
     >
-      {switchKind && <label className="ui-field">
-        <span>账号类型</span>
-        <Select aria-label="账号类型" value={draft.kind} disabled={busy} onValueChange={switchKind}
-          options={KINDS.map(k => ({ value: k.kind, label: k.title }))} />
-      </label>}
+
       <p className="cz-mg-login__route">{routes.info(draft.route).label}</p>
       {!currentMethod ? (
         <DialogError>
@@ -548,9 +540,17 @@ function DraftLoginDialog({
             setImportError('');
             setImportAttempt(n => n + 1);
           }}>重新检查本机导入</Button>}
+          {importError && <p className="cz-mg-note" role="status">{importError}</p>}
+          {visibleFields.filter((f) => !f.advanced).map(renderField)}
+          {visibleFields.some((f) => f.advanced) && (
+            <details key={currentMethod.id}>
+              <summary>更多选项</summary>
+              {visibleFields.filter((f) => f.advanced).map(renderField)}
+            </details>
+          )}
           {canPreview && draft.route.place === 'vm' && <p className="cz-mg-note">虚拟机账号不支持预览模型</p>}
           {client && canPreview && draft.route.place === 'host' && (
-            <Button type="button" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
+            <Button type="button" size="sm" className="cz-mg-form__aside" disabled={busy || fetching || needsNewKey || (!editingApi && !values.apiKey?.trim())} onClick={async () => {
               setFetching(true);
               try {
                 const { accountId, apiKey, baseUrl, extra } = buildStartInput(draft, currentMethod, visibleFields, values);
@@ -567,15 +567,7 @@ function DraftLoginDialog({
               finally { setFetching(false); }
             }}>预览模型</Button>
           )}
-          {importError && <p className="cz-mg-note" role="status">{importError}</p>}
           {preview?.values === values && <p className="cz-mg-note" role="status">{preview.text}</p>}
-          {visibleFields.filter((f) => !f.advanced).map(renderField)}
-          {visibleFields.some((f) => f.advanced) && (
-            <details key={currentMethod.id}>
-              <summary>更多选项</summary>
-              {visibleFields.filter((f) => f.advanced).map(renderField)}
-            </details>
-          )}
           {error && <DialogError>{error}</DialogError>}
         </form>
       )}
@@ -593,7 +585,6 @@ export interface LoginDialogProps {
   loading?: boolean;
   /** 尚未开始的表单草稿 */
   draft?: LoginDraft | null;
-  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   /** 原账号标题（重登或换位置时用于标题显示） */
@@ -613,8 +604,6 @@ export interface LoginDialogProps {
   onSubmitAnswer: (flowId: string, promptId: string, value: string, sensitive?: boolean) => Promise<void>;
   onOpenVm?: () => void;
   onRetry: (flowId: string) => Promise<void>;
-  onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
-  onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
   onHide: () => void;
   /** 主动取消/放弃流程 */
@@ -655,8 +644,6 @@ export function LoginDialog(props: LoginDialogProps) {
     onSubmitAnswer,
     onOpenVm,
     onRetry,
-    onUpdateRoute,
-    onResolveDuplicate,
     onHide,
     onCancel,
   } = props;
@@ -667,7 +654,7 @@ export function LoginDialog(props: LoginDialogProps) {
         <Dialog
           title="读取登录进度失败"
           size="lg"
-          dismiss="form"
+          dismiss="outside"
           onClose={onHide}
           className="cz-mg-login"
           footer={(d: DialogHandle) => (
@@ -709,9 +696,7 @@ export function LoginDialog(props: LoginDialogProps) {
       <DraftLoginDialog
         client={props.client}
         draft={draft}
-        switchKind={props.switchKind}
         capabilities={capabilities}
-        env={env}
         busy={busy}
         error={error}
         onStart={onStart}
@@ -750,7 +735,7 @@ export function LoginDialog(props: LoginDialogProps) {
       body = (
         <p className="cz-adlg__text">
           请先为所选虚拟机安装运行环境。
-          {flow.route.place === 'vm' && flow.route.vmId && routes.views.get(flow.route.vmId)?.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
+          {flow.route.place === 'vm' && flow.route.vmId && env.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
         </p>
       );
       foot = () => (
@@ -834,23 +819,12 @@ export function LoginDialog(props: LoginDialogProps) {
       body = (
         <>
           <DialogError>{flow.error ?? '节点连不上'}</DialogError>
-          <p className="cz-adlg__note">你可以重试当前节点、换一个节点，或改用直连（出口与本机相同，绝不会自动切换）。</p>
+
         </>
       );
       foot = () => (
         <>
-          <RouteMenu
-            capabilities={capabilities}
-            label="换节点"
-            current={flow.route}
-            nodesOnly
-            onPick={(r) => void onUpdateRoute(flow.flowId, r)}
-          >
-            <Button disabled={busy}>
-              换节点
-              <Icon name="chevron-down" size={12} />
-            </Button>
-          </RouteMenu>
+
           <Button
             variant="primary"
             data-autofocus
@@ -901,44 +875,6 @@ export function LoginDialog(props: LoginDialogProps) {
             取消登录
           </Button>
           <Button onClick={d.close}>在后台继续</Button>
-        </>
-      );
-      break;
-    }
-
-    case 'duplicate': {
-      const dup = flow.duplicate;
-      body = (
-        <div className="cz-mg-dup" role="status">
-          <p className="cz-adlg__text">
-            {dup?.message ?? '另一处已经有同一个账号了。'}
-          </p>
-          {dup?.emailHint && (
-            <p className="cz-mg-dup__hint">
-              已存在账号：{dup.emailHint}（{placeLabel(dup.existingPlace)}）
-            </p>
-          )}
-          <p className="cz-adlg__note">
-            选「改用这一处」会把分组、标签和停用状态一并转过来，原来的登录文件保留不动。
-          </p>
-        </div>
-      );
-      foot = () => (
-        <>
-          <Button
-            disabled={busy}
-            onClick={() => void onResolveDuplicate(flow.flowId, 'discard')}
-          >
-            放弃这次登录
-          </Button>
-          <Button
-            variant="primary"
-            data-autofocus
-            loading={busy}
-            onClick={() => void onResolveDuplicate(flow.flowId, 'use-new')}
-          >
-            改用这一处
-          </Button>
         </>
       );
       break;

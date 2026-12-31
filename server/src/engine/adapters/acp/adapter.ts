@@ -1,3 +1,5 @@
+import { guestRuntimeSite, guestSessionRoot } from '../../../accounts/guestSessions.js';
+import type { GuestAccount } from '../../../vm/accountProtocol.js';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
@@ -12,6 +14,8 @@ export interface Account {
   id: string;
   label: string;
   home: string;
+  guest?: GuestAccount;
+  api?: boolean;
   state: EngineAccountInfo['state'];
   isDefault?: boolean;
   group?: string;
@@ -54,7 +58,7 @@ export function unsetIdentity() {
 export function adapter(type: Family, o: AdapterOptions,
   makeSite: (account: Account, sandbox: boolean) => AccountSite,
   driver: (ctx: Parameters<EngineAdapter['createDriver']>[0], cli?: Cli) => ReturnType<EngineAdapter['createDriver']>,
-  call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter {
+  call?: (op: string, account: AccountRef) => Promise<unknown>): EngineAdapter & { sessionHome(id: string): Promise<string> } {
   const label = ENGINE_LABELS[type];
   const { optional, history } = ADAPTER_DECLARATIONS[type];
   const ref = (accountId: string) => ({ machine: o.machine, type, accountId });
@@ -69,6 +73,10 @@ export function adapter(type: Family, o: AdapterOptions,
     // 登录命令要在账号自己的沙箱里运行，所以还没登录的虚拟机账号也能取到位置；测试链中允许停用账号
     if (a.state !== 'ready' && !(login && a.vm && a.state === 'auth-required') && !(a.state === 'disabled' && isTesting(type, id))) {
       throw accountReady({ type, accountId: id }, a) ?? fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
+    }
+    if (a.guest) {
+      if (a.guest.accountId !== id) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
+      return { ...a, home: guestSessionRoot(a.guest) };
     }
     if (!path.isAbsolute(a.home)) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
     if (type !== 'kirocli') await access(a.home).catch(() => { throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用'); });
@@ -101,10 +109,13 @@ export function adapter(type: Family, o: AdapterOptions,
       return (list.find(a => a.isDefault) ?? list[0])?.id ?? null;
     },
     watchAccounts: o.watchAccounts,
+    // 历史操作只需要会话根；不得为此创建宿主执行位置。
+    async sessionHome(id) { return (await account(id)).home; },
     async site(id, where) {
       const a = await account(id, where === 'sandbox');
-      const site = makeSite(a, where === 'sandbox');
-      site.unset = unsetIdentity();
+      const site = a.guest ? await guestRuntimeSite(type, id, a.guest, !!a.api, where === 'sandbox') : makeSite(a, where === 'sandbox');
+      if (a.guest && type === 'pi' && a.provider) site.env.COSYEE_PI_PROVIDER = a.provider;
+      site.unset = [...new Set([...unsetIdentity(), ...site.unset ?? []])];
       if (where === 'sandbox' && a.loopback?.length) site.loopback = a.loopback;
       return site;
     },

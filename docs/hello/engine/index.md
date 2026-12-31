@@ -3,12 +3,12 @@
 - 绑定→binding.md
 - ACP→agy.md
 - RPC→pi.md
-- 审批→codex.md
+- 审批、Codex 客体登录、宿主 sessions 挂载→codex.md
 - 模型→frontend.md
 - 沙箱→engine-v2.md
 - 管道→private-pipe.md
-- 虚拟机管理、WSL2/DNS、强删复核→topology.md
-- 挂载→vm-delegates.md
+- 虚拟机管理、全局线路、订阅到期断网、固定绑定、WSL2/DNS、强删复核与整机续删→topology.md
+- 挂载、CodeBuddy 会话与后台探测→vm-delegates.md
 - Agent/MCP租约→capabilities.md
 - 技能→skills.md
 - 用量→usage-service.md

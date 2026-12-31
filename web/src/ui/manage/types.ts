@@ -9,7 +9,10 @@ import type {
 } from '@cosyee/shared';
 import type { RowSummary } from '../sidebar/AccountManagerRow';
 
-export type ManageTab = 'accounts' | 'nodes' | 'vm';
+export type ManageTab = 'user' | 'nodes' | 'vm' | 'models' | 'accounts' | 'usage';
+
+/** 从别的页签跳到某台虚拟机；member 是要在拓扑里高亮的账号 */
+export interface VmTarget { vmId: string; view: 'overview' | 'topology'; member?: { engine: string; id: string } }
 
 /** 单条额度窗口输入（统一用 @cosyee/shared 的 quotaSeverity 计算严重度） */
 export interface AccountQuotaItem {

@@ -83,7 +83,6 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
         accountId: f.accountId,
         status: f.status,
         hasWaitingPrompt: Boolean(f.waiting?.prompt),
-        hasDuplicate: Boolean(f.duplicate),
         error: f.error ?? null,
         warning: f.warning ?? null,
         createdAt: f.createdAt,
@@ -131,6 +130,7 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
           const id = `f-${seed}-${nextId++}`;
           const now = Date.now();
           const view: LoginFlowView = {
+            authClass: 'oauth',
             flowId: id, stopping: false,
             kind: input.kind,
             family: 'claude',
@@ -267,7 +267,6 @@ describe('useLoginFlow 随机交错不变量（1200 种子）', () => {
                   accountId: f.accountId,
                   status: f.status,
                   hasWaitingPrompt: Boolean(f.waiting?.prompt),
-                  hasDuplicate: Boolean(f.duplicate),
                   error: f.error ?? null,
                   warning: f.warning ?? null,
                   updatedAt: f.updatedAt,

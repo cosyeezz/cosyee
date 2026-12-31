@@ -66,7 +66,7 @@ export function createClaudeAdapter(o: ClaudeOptions): EngineAdapter & Pick<Acco
     migrate: m => history.migrate(m),
     adopt: id => history.adopt(id),
     async hostCall(op, payload, ctx) {
-      if (!ctx.sessionId || o.accounts.dirFor(ctx.accountId) === undefined) throw fault('INVALID_ARGUMENT', '无效的 Claude 会话');
+      if (!ctx.sessionId || !sites.sessionConfigDir(ctx.accountId)) throw fault('INVALID_ARGUMENT', '无效的 Claude 会话');
       if (op === 'compactContext') {
         const data = payload as { phase: string };
         if (data?.phase !== 'before' && data?.phase !== 'after') throw fault('INVALID_ARGUMENT', '无效的压缩阶段');

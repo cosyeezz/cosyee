@@ -86,17 +86,18 @@ try {
   const tmp = file + '.' + process.pid + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(cur, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
+  if (env.COSYEE_PI_GUEST_LOGIN === '1') fs.writeFileSync(path.join(path.dirname(file), 'pi-provider.json'), JSON.stringify(env.COSYEE_PI_LOGIN_PROVIDER), { mode: 0o600 });
   out({ t: 'done' });
   finish(0);
 } catch (e) {
-  out({ t: 'error', message: ac.signal.aborted ? 'cancelled' : String(e && e.message ? e.message : e).slice(0, 300) });
+  out({ t: 'error', message: ac.signal.aborted ? 'cancelled' : env.COSYEE_PI_GUEST_LOGIN === '1' ? 'login failed' : String(e && e.message ? e.message : e).slice(0, 300) });
   finish(ac.signal.aborted ? 2 : 1);
 }
 `;
 
 /** 客体只从只读的全局安装目录加载依赖，不搜索账号目录或本机安装。 */
-export function piGuestLoginArgs(provider: string, oauth?: { file: string; exportName: string }): string[] {
-  const source = oauth ? `
+export function piGuestLoginArgs(provider: string, oauth: { file: string; exportName: string }): string[] {
+  const source = `
 const root = '/cli/lib/node_modules/@earendil-works/';
 const moduleFile = 'pi-ai/dist/providers/' + ${JSON.stringify(oauth.file)};
 const nested = root + 'pi-coding-agent/node_modules/@earendil-works/' + moduleFile;
@@ -104,21 +105,8 @@ process.env.COSYEE_PI_LOGIN_MODULE = fs.existsSync(nested) ? nested : root + mod
 process.env.COSYEE_PI_LOGIN_EXPORT = ${JSON.stringify(oauth.exportName)};
 process.env.COSYEE_PI_LOGIN_PROVIDER = ${JSON.stringify(provider)};
 process.env.COSYEE_PI_LOGIN_AUTH = path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json');
-${PI_LOGIN_HELPER_SOURCE}` : `
-import fs from 'node:fs';
-import path from 'node:path';
-try {
-  let data = '';
-  process.stdin.setEncoding('utf8');
-  for await (const chunk of process.stdin) data += chunk;
-  const { provider, apiKey } = JSON.parse(data);
-  if (!provider || typeof apiKey !== 'string' || !apiKey) throw new Error();
-  const file = path.join(process.env.PI_CODING_AGENT_DIR, 'auth.json');
-  const tmp = file + '.' + process.pid + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ [provider]: { type: 'api_key', key: apiKey } }, null, 2), { mode: 0o600, flag: 'wx' });
-  fs.renameSync(tmp, file);
-} catch { process.exitCode = 1; }
-`;
+process.env.COSYEE_PI_GUEST_LOGIN = '1';
+${PI_LOGIN_HELPER_SOURCE}`;
   return ['--input-type=module', '-e', source];
 }
 

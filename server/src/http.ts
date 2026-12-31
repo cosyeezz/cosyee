@@ -7,7 +7,7 @@ import type { ProxyService } from './proxy/service.js';
 import { cliRoute } from './vm/cliRoute.js';
 import type { createLocalHubSession } from './hub/localSession.js';
 import { hubRoute } from './hub/routes.js';
-import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, LINES_ROUTES, TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -55,6 +55,7 @@ import type { Previews } from './preview.js';
 import { type AssocProbe, type Spawner, defaultAssocProbe, defaultSpawner, openPath, openTerminal, revealFolder, revealPath } from './reveal.js';
 import { androidRoutes } from './android/routes.js';
 import type { AndroidService } from './android/service.js';
+import { requireLocalTerminal } from './vm/terminal.js';
 import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllowed, requestAuthorized, tailscaleAddrs, tokenOk } from './security.js';
 import type { SessionQueries } from './session/types.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
@@ -208,6 +209,7 @@ export interface HttpDeps {
   tabsExt?: TabsExtLocation & { open?: (dir: string) => void };
   /** 通用加密存储 vault（见 vault/）；不传则 /api/vault 接口 404 */
   vault?: VaultService;
+  github?: import('./gh/account.js').GitHubAccounts;
   vaultSnapshots?: { request(input: unknown): Promise<unknown> };
   vaultAi?: import('./vault/ai.js').VaultAi;
   /** 邮件聚合只读服务（见 mail/）；不传则 /api/mail 接口 404 */
@@ -229,7 +231,7 @@ export interface HttpDeps {
   direct?: Pick<import('./tailnet/directService.js').DirectService, 'request'>;
   /** 内置代理（本地网关，见 proxy/service.ts）；不传则 /api/proxy/* 返回 404 */
   proxy?: ProxyService;
-  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle' | 'fleet'>;
+  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle' | 'fleet' | 'lines'>;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
   /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
@@ -2524,7 +2526,8 @@ export function createHandler(deps: HttpDeps) {
           throw new HttpError(400, `未知委派后端: ${backend}`);
         }
         const agent = (q.get('agent') ?? '').trim() || 'research';
-        const configDir = deps.accounts?.activeDir?.() ?? baseClaudeHome();
+        const active = deps.accounts?.activeId?.();
+        const configDir = active && deps.accounts?.guestAccount?.(active) ? '' : deps.accounts?.activeDir?.() ?? baseClaudeHome();
         const agents = await listAllAgentsAsync({ configDir, cwd: '' });
         try {
           return sendJson(
@@ -2740,9 +2743,36 @@ export function createHandler(deps: HttpDeps) {
       if (!reply) throw new HttpError(404, '未找到');
       return sendJson(res, reply.status, reply.body);
     }
-    if (p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
+    if (p.startsWith('/api/github/')) {
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, 'GitHub 账号仅限界面会话');
+      }
+      const github = deps.github;
+      if (!github) throw new HttpError(503, 'GitHub 账号管理不可用');
+      res.setHeader('Cache-Control', 'no-store');
+      if (p === '/api/github/account' && method === 'GET') return sendJson(res, 200, await github.account());
+      const client = req.headers['x-cosyee-ui-client'];
+      if (method !== 'GET') {
+        if (typeof client !== 'string' || !/^[A-Za-z0-9_-]{22,128}$/.test(client) || (/^[a-fA-F0-9]+$/.test(client) && client.length < 32)) {
+          throw new HttpError(403, '缺少有效的界面客户端标识');
+        }
+        if (Object.keys(await readJson(req, 4096, true)).length) throw new HttpError(400, '请求应为空对象');
+      }
+      if (p === '/api/github/login' && method === 'POST') return sendJson(res, 200, await github.login(client as string));
+      if (p === '/api/github/logout' && method === 'POST') return sendJson(res, 200, await github.logout());
+      const match = /^\/api\/github\/login\/([^/]+)$/.exec(p);
+      if (match && (method === 'GET' || method === 'DELETE')) {
+        return sendJson(res, 200, await github.status(match[1], method === 'DELETE', typeof client === 'string' ? client : undefined));
+      }
+      throw new HttpError(405, '不支持的方法');
+    }
+    const lineRoute = Object.values(LINES_ROUTES).some(path => path === p);
+    if (lineRoute || p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '虚拟机与网络仅限界面会话');
+      }
+      if (lineRoute && !deps.topology?.lines && method === 'GET' && p === LINES_ROUTES.view) {
+        return sendJson(res, 200, { version: 0, nodes: [], subscriptions: [], readOnly: true, blocked: '线路库或虚拟机配置不可用，请检查后重启' });
       }
       if (!deps.topology) throw new HttpError(503, '虚拟机与网络不可用');
       const body = method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined;
@@ -2750,6 +2780,11 @@ export function createHandler(deps: HttpDeps) {
       if (p === VM_INSTANCES_ROUTE && !fleet) throw new HttpError(503, '虚拟机管理不可用');
       if (!fleet && q.has('vmId')) throw new HttpError(503, '指定虚拟机不可用');
       try {
+        if (lineRoute) {
+          if (!deps.topology.lines) throw new HttpError(503, '线路库不可用');
+          const reply = await deps.topology.lines.handle(method, p, body);
+          return sendJson(res, reply.status, reply.body);
+        }
         if (p === VM_INSTANCES_ROUTE && fleet) {
           if (method === 'GET') {
             const type = q.get('type'), accountId = q.get('accountId');
@@ -2758,6 +2793,7 @@ export function createHandler(deps: HttpDeps) {
             return sendJson(res, 200, await fleet.list({ machine: 'local', type, accountId }));
           }
           if (method !== 'POST') throw new HttpError(405, '不支持的方法');
+          if (body?.action === 'terminal') requireLocalTerminal(fromLocal(req));
           await fleet.action(body);
           return sendJson(res, 200, { ok: true });
         }
@@ -2766,9 +2802,6 @@ export function createHandler(deps: HttpDeps) {
           if (!body || !['start', 'stop', 'sleep'].includes(body.action) || body.force) throw new HttpError(400, '请通过虚拟机管理确认此操作');
           await fleet.action({ action: body.action, id });
           return sendJson(res, 200, await fleet.forVm(id).vm.status());
-        }
-        if (fleet && Array.isArray(body?.changes) && body.changes.some((change: { member?: { kind?: string } }) => change?.member?.kind === 'account')) {
-          throw new HttpError(403, '请在账号管理中配置运行位置和出口');
         }
         const topology = fleet ? fleet.forVm(id).topology : deps.topology;
         const result = await topology.handle(method, p, body);
@@ -3619,7 +3652,7 @@ export function createHandler(deps: HttpDeps) {
       const raw = await readRaw(req, 4096, '账号请求体超过 4KB');
       const finish = beginAccountMutation(service, dbRevision);
       const refreshed = await refreshAccount(deps, service, raw);
-      return finish(res, refreshed === false ? { refreshed } : {});
+      return finish(res, refreshed === 'vm_not_running' ? { refreshed: false, refreshError: refreshed } : refreshed === false ? { refreshed } : {});
     }
     if (p === '/api/checkin' || p.startsWith('/api/checkin/')) return checkinRoutes(req, res, method, p, q);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {

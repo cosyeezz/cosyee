@@ -61,7 +61,7 @@ export function sanitizeErrorText(message: string, secrets?: Iterable<string>): 
 /** 登录必须原样使用或展示的字段：编号、枚举、登录地址、设备码。其余文字字段一律脱敏，新增字段默认也脱敏 */
 const VERBATIM_FIELDS: ReadonlySet<string> = new Set([
   'flowId', 'kind', 'family', 'route', 'mode', 'status', 'targetAccountId', 'accountId',
-  'url', 'userCode', 'method', 'id', 'existingAccountId', 'existingPlace',
+  'url', 'userCode', 'method', 'id',
 ]);
 
 function cleanFields<T>(value: T, cleanText: (text: string) => string): T {
@@ -75,7 +75,7 @@ function cleanFields<T>(value: T, cleanText: (text: string) => string): T {
 
 function markStopping(view: LoginFlowView | null, update: Pick<LoginFlowView, 'flowId' | 'updatedAt'>) {
   return view?.flowId === update.flowId && view.updatedAt <= update.updatedAt
-    ? { ...view, stopping: true, updatedAt: update.updatedAt, waiting: undefined, duplicate: undefined } : view;
+    ? { ...view, stopping: true, updatedAt: update.updatedAt, waiting: undefined } : view;
 }
 
 export interface StartLoginOptions {
@@ -85,7 +85,16 @@ export interface StartLoginOptions {
   secrets?: readonly string[];
 }
 
+type LoginIssue = Pick<LoginFlowView, 'code' | 'details'>;
+
+function loginIssue(error: unknown): LoginIssue | undefined {
+  if (!error || typeof error !== 'object') return;
+  const body = ('body' in error && error.body || error) as LoginIssue;
+  if (body.code === 'ACCOUNT_ALREADY_AUTHORIZED' || body.code === 'ACCOUNT_ROUTE_FIXED') return body;
+}
+
 export interface UseLoginFlowResult {
+  issue?: LoginIssue;
   cleanText: (text: string) => string;
   /** 全部进行中流程的脱敏摘要 */
   flows: LoginFlowSummary[];
@@ -134,8 +143,6 @@ export interface UseLoginFlowResult {
   retry(flowId: string): Promise<LoginFlowView | null>;
   /** 节点不通时换出口 */
   updateRoute(flowId: string, route: Route): Promise<LoginFlowView | null>;
-  /** 发现重复账号时做出选择 */
-  resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView | null>;
 }
 
 export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
@@ -148,6 +155,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [busy, setBusy] = useState(false);
   const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [issue, setIssue] = useState<LoginIssue>();
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -356,14 +364,14 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [shouldPoll, openFlowId, fetchFlow]);
 
   /**
-   * 流程内操作（提交、回答、装虚拟机、重试、换出口、重复账号选择）的唯一执行入口：
+   * 流程内操作（提交、回答、装虚拟机、重试、换出口）的唯一执行入口：
    * 记住发起时的 (opGen, flowId)，返回时两者都匹配才改窗口；若已关窗再接回同一流程，
    * 旧操作失败不写新窗口，旧操作成功也不直接覆盖新窗口，仅触发新窗口重新读取。
    */
   const runFlowOp = useCallback(async (
     flowId: string,
     call: () => Promise<LoginFlowView>,
-    opts?: { closeOnSuccess?: boolean; secrets?: readonly string[] },
+    opts?: { secrets?: readonly string[] },
   ): Promise<LoginFlowView | null> => {
     if (busyRef.current) return null;
     // 先登记再发请求：等待期间事件或轮询读回的内容也要脱敏
@@ -380,17 +388,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       && notCancelled();
     try {
       const view = cleanView(await call())!;
-      if (opts?.closeOnSuccess) {
-        if (belongsToWindow()) {
-          appliedFlowSeqRef.current.set(flowId, ++nextReqSeqRef.current);
-          windowGenRef.current += 1;
-          openFlowIdRef.current = null;
-          setOpenFlowId(null);
-          setActiveFlow(null);
-          setLoadingFlow(false);
-          setPollError(null);
-        }
-      } else if (belongsToWindow()) {
+      if (belongsToWindow()) {
         if (!adoptFlowView(flowId, seq, view, opGen)) {
           void fetchFlow(flowId, true, opGen);
         }
@@ -402,6 +400,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       return view;
     } catch (e) {
       if (belongsToWindow()) {
+        setIssue(loginIssue(e));
         setError(cleanText(errorMessage(e)));
       }
       return null;
@@ -510,6 +509,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         return existing;
       }
       if (mountedRef.current && windowGenRef.current === gen) {
+        setIssue(loginIssue(e));
         setError(cleanText(errorMessage(e)));
       }
       return null;
@@ -520,6 +520,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [client, adoptFlowView, cleanText, cleanView, fetchFlow, refreshList]);
 
   const hide = useCallback(() => {
+    setIssue(undefined);
     windowGenRef.current += 1;
     openFlowIdRef.current = null;
     setOpenFlowId(null);
@@ -586,10 +587,6 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     runFlowOp(flowId, () => client.updateLoginRoute(flowId, route))
   ), [client, runFlowOp]);
 
-  const resolveDuplicate = useCallback((flowId: string, decision: 'use-new' | 'discard') => (
-    runFlowOp(flowId, () => client.resolveDuplicate(flowId, decision), { closeOnSuccess: decision === 'discard' })
-  ), [client, runFlowOp]);
-
   return {
     cleanText,
     flows,
@@ -600,7 +597,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     loadingFlow,
     busy,
     cancellingIds,
-    error,
+    error, issue,
     cancelError,
     pollError,
     notice,
@@ -620,6 +617,5 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     confirmInstallVm,
     retry,
     updateRoute,
-    resolveDuplicate,
   };
 }
