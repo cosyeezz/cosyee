@@ -25,7 +25,7 @@ import { AccountTools } from './AccountTools';
 import { AccountEdit } from './AccountEdit';
 import { accountFacts, probeText } from './accountFacts';
 import { quotaIssue } from '../sidebar/quotaBoardData';
-import { loginExpiry } from '../usage/format';
+import { loginExpiry, subscriptionEstimate } from '../usage/format';
 import { QuotaLines, tightestWindow, knownWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
 import {
   effectiveRoute,
@@ -181,6 +181,7 @@ export function AccountsPage({
   useDismiss(!!models, listRef, back, { modal: true });
   const routes = useRoutes();
   const [force, setForce] = useState(false);
+  const [creatingMain, setCreatingMain] = useState<string>();
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [removalCheck, setRemovalCheck] = useState<RemovalCheck | null>(null);
   const removalSeqRef = useRef(0);
@@ -231,6 +232,26 @@ export function AccountsPage({
   }
   const kindCap = capabilitiesMap[kind];
   const ui = KIND_UI[kind];
+  useEffect(() => {
+    const nav = listRef.current?.closest('.cz-mc-split')?.querySelector<HTMLElement>('nav[aria-label="账号类型"]');
+    if (!nav) return;
+    const buttons = Array.from(nav.querySelectorAll('button'));
+    const current = buttons.findIndex(b => b.getAttribute('aria-current') === 'true');
+    buttons.forEach((b, i) => { b.tabIndex = i === current ? 0 : -1; });
+    const move = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || document.querySelector('.cz-am-menu[data-state="open"]')) return;
+      const n = buttons.length;
+      const next = e.key === 'Home' ? 0 : e.key === 'End' ? n - 1
+        : ['ArrowLeft', 'ArrowUp'].includes(e.key) ? (current + n - 1) % n
+        : ['ArrowRight', 'ArrowDown'].includes(e.key) ? (current + 1) % n : -1;
+      if (next < 0 || buttons[next]?.disabled) return;
+      e.preventDefault();
+      buttons[next]?.focus();
+      buttons[next]?.click();
+    };
+    nav.addEventListener('keydown', move);
+    return () => nav.removeEventListener('keydown', move);
+  }, [kind]);
   useEffect(() => {
     if (editing && (!list.some(a => a.id === editing))) setEditing(undefined);
     if (removingId && !list.some(a => a.id === removingId)) {
@@ -309,8 +330,6 @@ export function AccountsPage({
     const { quota: showQuota, actions, canRename, canTest } = accountFacts(account, row);
     const hasProbe = actions.some(a => a.name === 'reset-probe');
     const probe = hasProbe && row && 'resetProbe' in row ? row.resetProbe : undefined;
-    const tag = row && 'apiTag' in row ? row.apiTag ?? '' : '';
-    const canTag = actions.some(a => a.name === 'api-tag');
     const locked = flows.some(f => f.family === account.family && isFlowActive(f.status)
       && (!(f.targetAccountId || f.accountId)?.trim() || f.targetAccountId === account.id || f.accountId === account.id));
     const removeReason = !row || !account.id.trim() || row.family !== account.family || row.id !== account.id || typeof row.isDefault !== 'boolean' || !['loggedIn', 'loggedOut', 'invalid'].includes(row.login?.status)
@@ -335,24 +354,26 @@ export function AccountsPage({
     const flag = tight?.rejected
       ? { text: '上游已拒绝请求', tone: 'danger' as const }
       : accountWarning(account);
+    const currentWindows = quotaWindows.filter(w => w.resetsAt == null || w.resetsAt > now);
     const detailNode = showQuota
-      ? (meta?.detail ?? (quotaWindows.length > 0 ? <QuotaLines windows={quotaWindows} /> : null))
+      ? (meta?.detail ?? (currentWindows.length > 0 ? <QuotaLines windows={currentWindows} /> : null))
       : null;
 
     // 动作按声明的位置过滤；需要参数且本段没有参数界面的动作不显示，不再传 undefined as never
     const visibleActions = actions.filter(act => isVoidAccountAction(act.name)
       && !(act.name === 'reset-probe' && account.capabilities.supportsTest));
 
-    const editor = (field: '备注' | '并发上限' | '类型', initial: string): RowMenuItem => ({
-      key: field, label: field, icon: field === '并发上限' ? 'settings' : field === '类型' ? 'bookmark' : 'note',
+    const editor = (field: '备注' | '并发上限', initial: string): RowMenuItem => ({
+      key: field, label: field, icon: field === '并发上限' ? 'settings' : 'note',
       editor: close => <AccountEdit field={field} initial={initial} close={close} save={async value => {
         if (field === '并发上限') await client.setMaxRuns(kind, account.id, value ? +value : null);
-        else if (field === '类型') await client.runAction(kind, account.id, 'api-tag', { tag: value || null });
         else await client.setLabel(kind, account.id, value);
         reload();
       }} />,
     });
     const label = row?.label ?? account.label ?? '';
+    const estimate = kind === 'claude' && row && 'subscribedAt' in row && row.plan && row.login?.status === 'loggedIn'
+      ? subscriptionEstimate(row.subscribedAt) : undefined;
     const menu: RowMenuItem[] = [
       {
         key: 'relogin',
@@ -386,12 +407,11 @@ export function AccountsPage({
         label: account.disabled ? '启用账号' : '停用账号',
         onSelect: () => onToggleDisabled(account),
       },
-      ...(canTag ? [editor('类型', tag)] : []),
       ...(actions.some(a => a.name === 'reset-probe-enabled') ? [{ key: 'auto', icon: 'refresh' as const,
         label: probe?.enabled ? '关闭自动重置探测' : '开启自动重置探测',
         onSelect: () => void runTask('probe', () => client.runAction(kind, account.id, 'reset-probe-enabled', { enabled: !probe?.enabled })) }] : []),
       ...(actions.some(a => a.name === 'create-main') ? [{ key: 'main', label: '创建主账号', icon: 'person' as const,
-        onSelect: () => void runTask('main', () => client.runAction(kind, account.id, 'create-main', label ? { label } : {})) }] : []),
+        onSelect: () => setCreatingMain(rowKey) }] : []),
       ...visibleActions.map((act) => ({
         key: `act-${act.name}`,
         label: act.label, icon: 'terminal' as const,
@@ -432,7 +452,7 @@ export function AccountsPage({
             hasQuota: showQuota,
             shown: meta?.row?.showInQuota ?? account.shown,
             onToggleQuota: shown => onShown(account, shown),
-            sub: [meta?.note, row && 'api' in row && row.api?.origin, row && 'providerName' in row && row.providerName,
+            sub: [meta?.note, estimate?.text, probe?.enabled && probe.state === 'checking' && probeText(probe), row && 'api' in row && row.api?.origin, row && 'providerName' in row && row.providerName,
               !showQuota && row && (('api' in row && row.api) || ('authMode' in row && row.authMode === 'apiKey') || ('authType' in row && row.authType !== 'oauth')) && '按量计费',
               account.maxRuns != null && account.maxRuns !== DEFAULT_DELEGATE_MAX_RUNS && `并发 ${account.maxRuns}`].filter(Boolean).join(' · ') || undefined,
             onRefresh: async () => { await runTask(`refresh-${kind}-${account.id}`, () => client.refresh(kind, account.id), { success: '账号已刷新' }); },
@@ -464,6 +484,16 @@ export function AccountsPage({
             setRemovalCheck(null);
           }}
         />
+        {creatingMain === rowKey && <Dialog title={`为「${title}」创建主账号？`} alert dismiss="form" onClose={() => setCreatingMain(undefined)}
+          footer={({ close }) => <>
+            <Button data-autofocus onClick={close}>取消</Button>
+            <Button variant="primary" onClick={() => {
+              setCreatingMain(undefined);
+              void runTask('main', () => client.runAction(kind, account.id, 'create-main', label ? { label } : {}), { success: '已创建主账号' });
+            }}>确认</Button>
+          </>}>
+          {label ? `将使用备注「${label}」。` : '将使用当前 CodeBuddy 账号。'}
+        </Dialog>}
         {force && removingId === account.id && <Dialog title={`强制删除「${title}」？`} alert dismiss="form"
           onClose={() => { ++removalSeqRef.current; setRemovingId(null); }}
           footer={({ close }) => <>
@@ -503,7 +533,10 @@ export function AccountsPage({
     <ListDetail label="账号类型" showDetail={detail} list={KINDS.map(k =>
       <ListItem key={k.kind} selected={k.kind === kind} disabled={!!removingId} label={k.title} icon={<BrandIcon kind={k.kind} size={16} />}
         meta={accounts.filter(a => a.kind === k.kind && !a.movedTo).length}
-        onClick={() => { onKind(k.kind); setDetail(true); setEditing(undefined); }} />)} detail={
+        onClick={() => {
+          if (document.querySelector('.cz-am-menu[data-state="open"]')) return;
+          onKind(k.kind); setDetail(true); setEditing(undefined);
+        }} />)} detail={
       <section className="cz-mc-body mc-accounts" id="cz-mg-accounts" aria-label={kindTitle(kind)} ref={listRef}>
         <Button size="sm" variant="ghost" className="mc-engines" onClick={() => setDetail(false)}><Icon name="chevron-left" size={14} />{kindTitle(kind)}</Button>
         {statusNotice && (

@@ -5,7 +5,7 @@ import { useDismiss } from '../sidebar/useDismiss';
 
 export function AccountEdit({ initial, field = '名称', save, close }: {
   initial: string;
-  field?: '名称' | '备注' | '并发上限' | '类型';
+  field?: '名称' | '备注' | '并发上限';
   save(value: string): Promise<void>;
   close(): void;
 }) {
@@ -20,15 +20,27 @@ export function AccountEdit({ initial, field = '名称', save, close }: {
     const row = box.current?.closest('[data-row]');
     const restore = inline && document.activeElement === input.current;
     close();
-    if (restore) requestAnimationFrame(() => row?.querySelector<HTMLElement>('.cz-am-name')?.focus());
+    if (restore) requestAnimationFrame(() => {
+      if (row?.isConnected && !row.closest('[inert]') && document.activeElement === document.body) {
+        row.querySelector<HTMLButtonElement>('.cz-am-name:not(:disabled)')?.focus();
+      }
+    });
   };
   useDismiss(inline, box, finish, { escOnly: true, modal: true });
   useEffect(() => { input.current?.focus(); input.current?.select(); }, []);
+  useEffect(() => {
+    if (!inline) return;
+    // 已提交后外点可立即重开；未提交仍由 blur 保存，失败时保留草稿。
+    const outside = (e: PointerEvent) => {
+      if (lock.current && !box.current?.contains(e.target as Node)) close();
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [inline, close]);
   const submit = async () => {
     if (lock.current) return;
     const text = value.trim();
     if (text === initial) return finish();
-    if (field === '类型' && text && !/^[a-z0-9_-]{1,16}$/i.test(text)) return setError('限 1–16 位字母、数字、下划线或短横线');
     if (field === '并发上限' && text && (!/^\d+$/.test(text) || +text < 1 || +text > DELEGATE_MAX_RUNS_LIMIT)) return setError(`请输入 1 至 ${DELEGATE_MAX_RUNS_LIMIT} 的整数，或留空`);
     lock.current = true;
     try {

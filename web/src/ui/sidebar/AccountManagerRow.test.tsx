@@ -47,7 +47,7 @@ const dlg = () => document.querySelector<HTMLElement>('[role="alertdialog"]');
 const btn = (text: string) =>
   [...(dlg()?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent?.trim() === text);
 
-import { managerRows, menuItem, openRowMenu, rowAct } from './managerTestUtils';
+import { managerRows, menuItem, openRowMenu } from './managerTestUtils';
 
 const actions = { onClose: vi.fn(), onRenameCodex: vi.fn(async (_key: { id: string }, _value: string) => true) };
 function RowHost() {
@@ -56,11 +56,10 @@ function RowHost() {
   useDismiss(true, panel, actions.onClose);
   return <div ref={panel} role="dialog" className="cz-am">
     <button role="tab" aria-controls="cz-am-panel-codex" onClick={e => e.currentTarget.focus()}>Codex</button>
-    <section className="cz-am-main" aria-label="Codex">
-      {['id0', 'id1'].map(id => <AccountRow key={id} open={false} removing={false} onToggle={vi.fn()} onCancelRemove={vi.fn()}
-        model={{ ...makeModel(vi.fn()), key: id, menu: [
-          { key: 'groups', label: '展示分组', sub: [{ key: 'g', label: '测试分组' }] },
-          { key: 'rename', label: '改名', opensInlineEditor: true, onSelect: () => setEditing(id) },
+    <section className="mc-accounts" aria-label="Codex">
+      {['id0', 'id1'].map(id => <AccountRow key={id} removing={false} onCancelRemove={vi.fn()}
+        model={{ ...makeModel(vi.fn()), key: id, title: id, onRename: () => setEditing(id), menu: [
+          { key: 'note', label: '备注', icon: 'note', editor: close => <AccountEdit field="备注" initial={id} close={close} save={async () => {}} /> },
         ], editing: editing === id ? <AccountEdit initial={id} close={() => setEditing(undefined)} save={async v => {
           if (!await actions.onRenameCodex({ id }, v)) throw new Error('保存失败');
         }} /> : null }} />)}
@@ -110,7 +109,7 @@ it('键盘打开行菜单和子菜单，Esc 逐层返回焦点，不关闭管理
   expect(more.getAttribute('aria-haspopup')).toBe('menu');
   await key('Enter');
   expect(more.getAttribute('aria-expanded')).toBe('true');
-  const sub = menuItem('展示分组')!;
+  const sub = menuItem('备注')!;
   act(() => sub.focus());
   await key('ArrowRight');
   expect(sub.getAttribute('aria-expanded')).toBe('true');
@@ -130,11 +129,9 @@ it('键盘打开行菜单和子菜单，Esc 逐层返回焦点，不关闭管理
   expect(document.body.style.pointerEvents).not.toBe('none');
   expect(actions.onClose).not.toHaveBeenCalled();
 
-  await key('Enter');
-  const rename = menuItem('改名')!;
-  const count = document.querySelectorAll('[role="menuitem"], [role="menuitemcheckbox"]').length;
-  for (let i = 0; i < count && document.activeElement !== rename; i++) await key('ArrowDown');
-  expect(document.activeElement).toBe(rename);
+  const name = row.querySelector<HTMLButtonElement>('.cz-am-name')!;
+  expect(name.textContent).toBe('id0');
+  act(() => name.focus());
   await key('Enter');
   const input = row.querySelector('input')!;
   expect(document.activeElement).toBe(input);
@@ -144,7 +141,8 @@ it('键盘打开行菜单和子菜单，Esc 逐层返回焦点，不关闭管理
   expect(panel?.isConnected).toBe(true);
   expect(actions.onClose).not.toHaveBeenCalled();
   expect(actions.onRenameCodex).not.toHaveBeenCalled();
-  expect(document.activeElement).toBe(more);
+  await vi.waitFor(() => expect(document.activeElement).toBe(row.querySelector('.cz-am-name')));
+  act(() => more.focus());
   await key(' ');
   expect(more.getAttribute('aria-expanded')).toBe('true');
   await key('Escape');
@@ -167,17 +165,24 @@ const editKey = (target: Element, key: string, init: KeyboardEventInit = {}) => 
   return event;
 };
 const openRename = async (row: HTMLElement) => {
-  await rowAct(row, '改名');
+  const name = row.querySelector<HTMLButtonElement>('.cz-am-name')!;
+  expect(name.textContent).toBe(row.dataset.row);
+  act(() => name.focus());
+  editKey(name, 'F2');
   await afterMenuClose();
   const input = row.querySelector('input')!;
   expect(document.activeElement).toBe(input);
   return input;
 };
+const change = (input: HTMLInputElement) => act(() => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '新名称');
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+});
+const frame = () => act(async () => { await new Promise(requestAnimationFrame); });
 
 it('行内编辑：组合输入 Escape 不传到面板也不阻止输入法，普通 Escape 只取消并还焦', async () => {
   draw();
   const row = managerRows('Codex')[1];
-  const more = row.querySelector('.cz-am-more');
   const input = await openRename(row);
   for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
     expect(editKey(input, 'Escape', ime).defaultPrevented).toBe(false);
@@ -187,7 +192,8 @@ it('行内编辑：组合输入 Escape 不传到面板也不阻止输入法，�
   expect(editKey(input, 'Escape').defaultPrevented).toBe(true);
   await afterMenuClose();
   expect(row.querySelector('input')).toBeNull();
-  expect(document.activeElement).toBe(more);
+  await frame();
+  expect(document.activeElement).toBe(row.querySelector('.cz-am-name'));
   expect(actions.onClose).not.toHaveBeenCalled();
   expect(actions.onRenameCodex).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
@@ -212,48 +218,43 @@ it.each([{ isComposing: true }, { keyCode: 229 }])('行内编辑：输入法 Ent
   await afterMenuClose();
   expect(actions.onRenameCodex.mock.calls).toEqual([[expect.objectContaining({ id: 'id1' }), '输入法草稿']]);
   expect(row.querySelector('input')).toBeNull();
-  expect(document.activeElement).toBe(row.querySelector('.cz-am-more'));
+  await frame();
+  expect(document.activeElement).toBe(row.querySelector('.cz-am-name'));
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each(['保存备注名', '取消修改'])('行内编辑：Tab 放行，在「%s」上 Escape 仍只退出编辑并还焦', async label => {
+it.each(['Tab', 'Escape'])('行内编辑：%s 只退出编辑，Tab 不抢焦，Escape 还焦', async key => {
   draw();
   const row = managerRows('Codex')[1];
-  const more = row.querySelector('.cz-am-more');
   const input = await openRename(row);
-  // jsdom 不做原生 Tab 导航：检查放行和实际按钮上的事件路径，不手工补焦。
-  expect(editKey(input, 'Tab').defaultPrevented).toBe(false);
-  if (label === '取消修改') expect(editKey(row.querySelector('[aria-label="保存备注名"]')!, 'Tab').defaultPrevented).toBe(false);
-  const button = row.querySelector(`[aria-label="${label}"]`)!;
-  expect(editKey(button, 'Escape').defaultPrevented).toBe(true);
-  await afterMenuClose();
-  expect(document.activeElement).toBe(more);
+  expect(editKey(input, key).defaultPrevented).toBe(key === 'Escape');
+  const next = row.querySelector<HTMLButtonElement>('.cz-am-more')!;
+  if (key === 'Tab') act(() => next.focus());
+  await frame();
+  expect(document.activeElement).toBe(key === 'Tab' ? next : row.querySelector('.cz-am-name'));
   expect(row.querySelector('input')).toBeNull();
   expect(actions.onRenameCodex).not.toHaveBeenCalled();
   expect(actions.onClose).not.toHaveBeenCalled();
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it('行内编辑：点击取消还焦，外点退出不还焦，触发器不可用时不尝试归焦', async () => {
+it('行内编辑：外点退出不还焦，触发器不可用时不尝试归焦', async () => {
   draw();
   const [other, row] = managerRows('Codex');
-  const more = row.querySelector<HTMLButtonElement>('.cz-am-more')!;
   await openRename(row);
-  click(row.querySelector('[aria-label="取消修改"]')!);
-  await afterMenuClose();
-  expect(document.activeElement).toBe(more);
+  const outside = other.querySelector<HTMLButtonElement>('.cz-am-name')!;
+  act(() => outside.focus());
+  await frame();
   expect(row.querySelector('input')).toBeNull();
-  await openRename(row);
-  const focus = vi.spyOn(more, 'focus');
-  act(() => { other.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
-  expect(row.querySelector('input')).toBeNull();
-  expect(focus).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(outside);
   for (const attr of ['inert', 'disabled']) {
     const input = await openRename(row);
-    const target = attr === 'disabled' ? more : row;
-    target.setAttribute(attr, '');
-    focus.mockClear();
     editKey(input, 'Escape');
+    const name = row.querySelector<HTMLButtonElement>('.cz-am-name')!;
+    const target = attr === 'disabled' ? name : row;
+    target.setAttribute(attr, '');
+    const focus = vi.spyOn(name, 'focus');
+    await frame();
     target.removeAttribute(attr);
     expect(focus).not.toHaveBeenCalled();
     expect(row.querySelector('input')).toBeNull();
@@ -266,8 +267,8 @@ it('行内编辑：点击取消还焦，外点退出不还焦，触发器不可�
 it.each([true, false])('行内编辑：busy 可继续编辑，保存结果 %s 只恢复本行焦点', async ok => {
   draw();
   const row = managerRows('Codex')[1];
-  const more = row.querySelector('.cz-am-more');
   const input = await openRename(row);
+  change(input);
   let complete!: (ok: boolean) => void;
   actions.onRenameCodex.mockImplementationOnce(() => new Promise(resolve => {
     complete = resolve;
@@ -275,15 +276,15 @@ it.each([true, false])('行内编辑：busy 可继续编辑，保存结果 %s �
   editKey(input, 'Enter');
   expect(input.disabled).toBe(false);
   expect(document.activeElement).toBe(input);
-  expect(row.querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
   editKey(input, 'Enter');
+  expect(actions.onRenameCodex).toHaveBeenCalledTimes(1);
   await act(async () => complete(ok));
-  await afterMenuClose();
-  expect(document.activeElement).toBe(ok ? more : input);
+  await frame();
+  expect(document.activeElement).toBe(ok ? row.querySelector('.cz-am-name') : input);
   expect(row.querySelector('input')).toBe(ok ? null : input);
   if (!ok) {
     expect(input.disabled).toBe(false);
-    expect(input.value).toBe('id1');
+    expect(input.value).toBe('新名称');
     expect(row.querySelector('[role="alert"]')?.textContent).toContain('保存失败');
   }
   expect(actions.onRenameCodex).toHaveBeenCalledTimes(1);
@@ -298,10 +299,11 @@ it.each([true, false])('行内编辑：提交前或等待时主动转焦，保�
     let complete!: (ok: boolean) => void;
     actions.onRenameCodex.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
     const input = await openRename(row);
+    change(input);
     if (before) click(origin);
-    click(row.querySelector('[aria-label="保存备注名"]')!);
+    editKey(input, 'Enter');
     expect(input.disabled).toBe(false);
-    expect(row.querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
+    expect(actions.onRenameCodex).toHaveBeenCalledTimes(before ? 2 : 1);
     if (!before) click(origin);
     expect(document.activeElement).toBe(origin);
     await act(async () => complete(ok));
@@ -310,7 +312,7 @@ it.each([true, false])('行内编辑：提交前或等待时主动转焦，保�
     expect(row.querySelector('input')).toBe(ok ? null : input);
     if (!ok) {
       expect(input.disabled).toBe(false);
-      click(row.querySelector('[aria-label="取消修改"]')!);
+      editKey(input, 'Escape');
       expect(document.activeElement).toBe(origin);
     }
   }
@@ -324,11 +326,11 @@ it.each([0, 1])('行内编辑：外点后重开第 %i 行，旧保存成功不�
   let complete!: (ok: boolean) => void;
   actions.onRenameCodex.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
   const input = await openRename(rows[0]);
+  change(input);
   editKey(input, 'Enter');
   expect(input.disabled).toBe(false);
-  expect(rows[0].querySelector('[aria-label="保存备注名"]')?.getAttribute('aria-disabled')).toBe('true');
   expect(actions.onRenameCodex).toHaveBeenCalledTimes(1);
-  act(() => { rows[1].dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+  editKey(input, 'Escape');
   expect(input.isConnected).toBe(false);
   const current = await openRename(rows[target]);
   act(() => {
@@ -358,8 +360,6 @@ it('无运行中任务时按钮为「移除账号」，默认焦点在「取消�
     root.render(
       <AccountRow
         model={makeModel(onConfirm)}
-        open={false}
-        onToggle={() => {}}
         removing
         removeUsage={usage}
         onCancelRemove={onCancel}
@@ -402,8 +402,6 @@ it('有运行中任务时禁止移除，不自动停止；Esc 只关卡不关外
             <button type="button" onClick={() => setRemoving(true)}>打开移除</button>
             <AccountRow
               model={makeModel(onConfirm)}
-              open={false}
-              onToggle={() => {}}
               removing={removing}
               removeUsage={usage}
               onCancelRemove={() => setRemoving(false)}
@@ -435,7 +433,7 @@ it('有运行中任务时禁止移除，不自动停止；Esc 只关卡不关外
 
   // 重新挂载、检查中、检查失败、登录进行中都不能绕过保护。
   for (const check of [usage, { ...usage, loading: true, hasRunning: false }, null, { ...usage, hasRunning: false, blocked: '登录中' }]) {
-    act(() => root.render(<AccountRow model={makeModel(onConfirm)} open={false} onToggle={() => {}} removing removeUsage={check} onCancelRemove={() => {}} />));
+    act(() => root.render(<AccountRow model={makeModel(onConfirm)} removing removeUsage={check} onCancelRemove={() => {}} />));
     expect(btn('移除账号')!.disabled).toBe(true);
     act(() => btn('移除账号')!.click());
     expect(onConfirm).not.toHaveBeenCalled();

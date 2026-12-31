@@ -178,7 +178,7 @@ describe('AccountMenu & AccountManager · Codex 分组', () => {
     const sec = managerSection('Codex')!;
     expect(sec).toBeTruthy();
     expect(sec.querySelector('[data-row="acc-codex-1"]')).not.toBeNull();
-    expect(document.querySelector('.cz-mg-tabs')?.textContent).toContain('代理节点');
-    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot']);
+    expect(document.querySelector('.cz-mc-nav [role="tablist"]')?.textContent).toContain('代理节点');
+    expect(calls.map(c => c.url)).toEqual(['/api/vault/status', '/api/accounts/snapshot', '/api/engine/instances']);
   });
 });

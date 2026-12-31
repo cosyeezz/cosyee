@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { accountTarget, openManage } from '../manage/open';
+import { continueLogin } from './managerTestUtils';
 import { MenuWithHost } from './ManageHost.testUtils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, StrictMode } from 'react';
@@ -99,7 +100,7 @@ const agyRowOf = (name: string) => agyRows().find((r) => rowName(r) === name);
 const barOf = (r: Element) => r.querySelector('[role="progressbar"]');
 const pctOf = (r: Element) => r.querySelector('.cz-qb-pct')?.textContent;
 /** 管理账号面板 */
-const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理账号、代理节点和虚拟机"]');
+const manager = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="管理"]');
 const btnIn = (el: Element | null | undefined, text: string) =>
   [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => b.textContent === text);
 /** 打开行尾「⋯」菜单（Radix 的触发器认 pointerdown，不认 click） */
@@ -425,9 +426,8 @@ describe('统一管理入口', () => {
       ]) }),
     };
     const el = () => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />;
-    const shown = () => manager()?.querySelector('section.cz-am-main')?.getAttribute('aria-label');
-    // 定位聚焦并展开目标行，不再依赖线路图（旧 VM 账号可能没有可展示的线路）。
-    const located = () => [...document.querySelectorAll<HTMLElement>('[data-row]:has(.cz-am-row__head[aria-expanded="true"])')].map(r => r.dataset.row);
+    const shown = () => manager()?.querySelector('section.mc-accounts')?.getAttribute('aria-label');
+    const located = () => [...document.querySelectorAll<HTMLElement>('[data-row]:has(.cz-am-row__head:focus)')].map(r => r.dataset.row);
     mount(el());
     expect(manager()).toBeNull();
     for (const [i, [type, accountId, title]] of ([['claude', 'acc-api-1', 'API'], ['kirocli', 'acc-kiro-1', 'Kiro'], ['claude', 'default', 'Claude 订阅']] as const).entries()) {
@@ -629,14 +629,10 @@ describe('深链 ?add=kiro', () => {
   const kiroRequests = () => calls.filter(c => /^\/api\/(kiro|components)/.test(c.url));
   const loginDialog = '[role="dialog"].cz-mg-login';
 
-  const addMenu = '[role="menu"][aria-label="新增账号"]';
+  const addMenu = '.cz-mg-login [aria-label="位置"]';
   const chooseHost = async () => {
-    expect(document.querySelector(loginDialog)).toBeNull();
-    const items = [...document.querySelectorAll(`${addMenu} [role="menuitem"]`)];
-    const direct = items.filter(item => item.textContent === '本机直连');
-    expect(direct).toHaveLength(1);
-    click(direct[0]);
-    await flush();
+    expect(document.querySelectorAll(addMenu)).toHaveLength(1);
+    await continueLogin();
     expect(document.querySelector(addMenu)).toBeNull();
   };
 

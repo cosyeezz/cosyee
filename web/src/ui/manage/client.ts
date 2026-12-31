@@ -1,7 +1,7 @@
 // 账号管理页的唯一数据访问接口；真实实现与预览页共用。
 import type {
   AccountActionName, AccountDisplayGroup, AccountDisplayGroupRequest, AccountDedupeResult,
-  AccountFamily, AccountPlace, AccountRow, ApiAuthType, ApiModelListing, ApiModelMap, CliModel, ModelMapOptions,
+  AccountFamily, AccountPlace, AccountRow, ApiAuthType, ApiModelListing, CliModel, ModelMapOptions,
   RemovedAccount, VmCliStatus, VmEngineId, VmPolicy, VmPolicyView,
   AccountActionPayloadMap,
   AccountCapabilities,
@@ -99,8 +99,6 @@ export interface ManageClient {
   models(kind: AccountKind, id: string, refresh: boolean): Promise<CliModel[]>;
   accountModels: typeof import('../../core/api').api.accountModels;
   modelMap(kind: AccountKind, id: string): Promise<ModelMapOptions>;
-  groupModelMap(tag: string): Promise<{ tag: string; models: ApiModelMap | null; members: number; options: string[] }>;
-  saveGroupModelMap(tag: string, models: ApiModelMap | null): Promise<void>;
   previewApiModels(input: { id?: string; baseUrl?: string; apiKey?: string; authType?: ApiAuthType; place?: AccountPlace }): Promise<ApiModelListing>;
 
   /** 登录流程 */

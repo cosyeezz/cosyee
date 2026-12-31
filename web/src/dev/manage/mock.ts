@@ -154,7 +154,6 @@ export const DEFAULT_CAPABILITIES: Record<AccountKind, AccountCapabilities> = {
             { value: 'authToken', label: 'Bearer（多数兼容服务）' },
           ] },
           { name: 'label', label: '备注名', type: 'text', required: false },
-          { name: 'tag', label: '分组标签', type: 'text', required: false },
           { name: 'models', label: '模型映射', type: 'json', required: false },
         ],
       },
@@ -1066,8 +1065,6 @@ export function createMockManageClient(
       return data;
     },
     async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: ['demo/fast', 'demo/pro', 'local/pro'] }; },
-    async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
-    async saveGroupModelMap() {},
     async previewApiModels() { return { url: '', models: ['demo-model'] }; },
     async vmCli(type, method) {
       if (method === 'POST') cliReady.set(type, Date.now() + 2000);
@@ -1177,7 +1174,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'node-down',
-          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请重试、更换节点或改用直连。`,
+          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请稍后重试。`,
           createdAt: now,
           updatedAt: now,
         };
@@ -1303,7 +1300,7 @@ export function createMockManageClient(
       if (cur.route.place === 'vm' && cur.route.via === 'node' && nodeDownSet.has(cur.route.nodeId)) {
         return updateFlow(flowId, {
           status: 'node-down',
-          error: '该代理节点依然无法连通，请更换节点或改用直连。',
+          error: '该代理节点依然无法连通，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1324,7 +1321,7 @@ export function createMockManageClient(
         return updateFlow(flowId, {
           route: { ...route },
           status: 'node-down',
-          error: '新选的代理节点暂时连不上，请换一个节点或改用直连。',
+          error: '新选的代理节点暂时连不上，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1528,7 +1525,7 @@ export function createMockManageClient(
       } else if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         status = 'node-down';
         waiting = undefined;
-        error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
+        error = '所选代理节点暂时连不上，请稍后重试。';
       }
       const relocateFlow: LoginFlowView = {
         authClass: 'oauth',

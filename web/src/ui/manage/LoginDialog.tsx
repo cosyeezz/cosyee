@@ -350,7 +350,7 @@ function DraftLoginDialog({
     ?? (draft.route.place === 'host' && !local && isLocalImport(currentMethod?.id)
       ? importError || '尚未确认本机可导入的账号' : undefined);
   const fields = useMemo(
-    () => (currentMethod?.fields ?? []).filter((f) => !(draft.accountId && f.name === 'label')
+    () => (currentMethod?.fields ?? []).filter((f) => f.name !== 'tag' && !(draft.accountId && f.name === 'label')
       && (!f.places || f.places.includes(draft.route.place))).map((f): AccountLoginFieldSpec => {
         if (!reloginProviders || f.name !== 'provider' || (currentMethod?.id !== 'oauth' && currentMethod?.id !== 'apiKey')) return f;
         const oauth = currentMethod.id === 'oauth';

@@ -366,13 +366,15 @@ describe('NetworkTopology 主视图', () => {
   it('未匹配国旗的出口使用地球兜底且不编造城市，仍显示名称与协议', async () => {
     const base = makeView();
     const view = makeView({
+      nodes: base.nodes.map(n => n.id === 'n-de' ? { ...n, exit: { ...BASE_EXIT, country: 'ZZ' } } : n),
       namespaces: base.namespaces.map(ns => ns.id === 'ns-2' ? { ...ns, nodeId: 'n-de' } : ns),
     });
     await mount(true, view);
     const node = q('#node-n-de');
     expect(node.querySelector('.flag')).toBeNull();
     expect(node.querySelector('.city')).toBeNull();
-    expect(node.querySelector('.country')?.textContent).toBe('DE');
+    expect(node.querySelector('.country')?.textContent).toBe('ZZ');
+    expect(node.querySelector('.place svg ellipse')).not.toBeNull();
     expect(node.querySelector('.subline')?.textContent).toBe('德国节点 · vmess');
   });
 

@@ -22,7 +22,6 @@ interface Props {
 export function AccountTools({ client, kind, family, account, close, reload }: Props) {
   const id = account?.id ?? '';
   const row = account && client.getAccountDisplayMeta?.(kind, id)?.row;
-  const tag = row && 'apiTag' in row ? row.apiTag : null;
   const label = account?.label ?? '';
   const locked = useRef(false);
   const [error, setError] = useState('');
@@ -31,7 +30,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
   const [catalog, setCatalog] = useState<AccountFamily | 'kirocli'>();
   const [pi, setPi] = useState(false);
   const [review, setReview] = useState<{ title: string; apply: () => Promise<unknown> }>();
-  const [map, setMap] = useState<{ tag?: string; value: ApiModelMap; options?: string[]; members?: number }>();
+  const [map, setMap] = useState<ApiModelMap>();
   const [ownMap, setOwnMap] = useState<ApiModelMap | null>();
   const facts = account && accountFacts(account, row);
   const supports = (name: AccountActionName) => facts?.actions.some(a => a.name === name);
@@ -48,10 +47,6 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
   const source = row?.family === 'claude' ? row : undefined;
   const follows = source?.modelMap?.followsGroup || source?.api?.followsGroup;
   const current = ownMap !== undefined ? ownMap : follows ? null : source?.api?.models ?? source?.kiro?.models;
-  const loadGroup = (tag: string) => run(async () => {
-    const result = await client.groupModelMap(tag);
-    setMap({ tag, value: result.models ?? {}, members: result.members, options: result.options });
-  }, false);
   if (pi) return <PiModelsDialog id={id} title={label || id} onClose={() => setPi(false)} load={async body => {
     if (body.action === 'save') {
       await client.runAction(kind, id, 'manage-models', body.range === 'specified' ? { mode: 'list', models: body.models ?? [] } : { mode: 'auto' });
@@ -64,9 +59,9 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
     return { range: data.range, models: data.models };
   }} />;
   if (map && account) return <MappingEditor client={client} account={account} initial={map}
-    restore={map.tag ? '清除映射' : tag ? '跟随分组' : source?.modelMap?.autoUpdates ? '恢复自动' : '恢复默认'}
+    restore={source?.modelMap?.autoUpdates ? '恢复自动' : '恢复默认'}
     close={() => setMap(undefined)} saved={models => {
-      if (!map.tag) setOwnMap(models);
+      setOwnMap(models);
       setMap(undefined); setMessage('模型映射已更新'); setError(''); reload();
     }} />;
   if (account) return <>
@@ -77,10 +72,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
           {kind === 'kiro' && <Button size="sm" onClick={() => setCatalog(catalog === 'kirocli' ? family : 'kirocli')}>
             {catalog === 'kirocli' ? '查看 Kiro 模型' : '查看 Kiro CLI 模型'}</Button>}
           {supports('manage-models') && supports('models-view') && <Button size="sm" onClick={() => setPi(true)}>管理模型</Button>}
-          {supports('model-map') && <>
-            <Button size="sm" onClick={() => setMap({ value: current ?? {} })}>账号模型映射</Button>
-            {tag && <Button size="sm" disabled={busy} onClick={() => loadGroup(tag)}>组模型映射 · {tag}</Button>}
-          </>}
+          {supports('model-map') && <Button size="sm" onClick={() => setMap(current ?? {})}>账号模型映射</Button>}
         </div>
         {error && <DialogError>{error}</DialogError>}
         {message && <span role="status">{message}</span>}
@@ -119,27 +111,25 @@ const discardGuard = { text: '放弃未保存的修改？', discard: '放弃修�
 function MappingEditor({ client, account, initial, restore, close, saved }: {
   client: ManageClient;
   account: ManagedAccountView;
-  initial: { tag?: string; value: ApiModelMap; members?: number; options?: string[] };
+  initial: ApiModelMap;
   restore: string;
   close(): void;
   saved(models: ApiModelMap | null): void;
 }) {
   const { kind, id, place } = account;
-  const { tag } = initial;
-  const manual = !tag && kind === 'api' && place === 'vm';
-  const [value, setValue] = useState(initial.value);
-  const [options, setOptions] = useState(initial.options ?? []);
+  const manual = kind === 'api' && place === 'vm';
+  const [value, setValue] = useState(initial);
+  const [options, setOptions] = useState<string[]>([]);
   const [fetching, setFetching] = useState(false);
   const [hint, setHint] = useState<string | null>(manual ? '虚拟机账号请手动填写模型。' : null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [review, setReview] = useState<ApiModelMap | null>();
   const locked = useRef(false);
   const [pendingExtra, setPendingExtra] = useState(false);
-  const dirty = pendingExtra || JSON.stringify(value) !== JSON.stringify(initial.value);
+  const dirty = pendingExtra || JSON.stringify(value) !== JSON.stringify(initial);
   // 候选只是辅助，加载期间也允许编辑；结果不得覆盖已输入的映射。
   useEffect(() => {
-    if (manual || initial.options) return;
+    if (manual) return;
     let active = true;
     setFetching(true);
     void client.modelMap(kind, id).then(result => {
@@ -147,11 +137,11 @@ function MappingEditor({ client, account, initial, restore, close, saved }: {
     }, () => { if (active) setHint('无法获取模型列表，可手动填写。'); })
       .finally(() => { if (active) setFetching(false); });
     return () => { active = false; };
-  }, [client, id, kind, manual, initial.options]);
+  }, [client, id, kind, manual]);
   const fetchOptions = async () => {
     setFetching(true);
     try {
-      const next = tag ? (await client.groupModelMap(tag)).options : kind === 'api'
+      const next = kind === 'api'
         ? (await client.previewApiModels({ id })).models : (await client.modelMap(kind, id)).models;
       setOptions(next); setHint(`已获取 ${next.length} 个模型`);
     } catch { setHint('无法获取模型列表，可手动填写。'); }
@@ -160,32 +150,25 @@ function MappingEditor({ client, account, initial, restore, close, saved }: {
   const save = async (models: ApiModelMap | null) => {
     if (locked.current) return;
     locked.current = true;
-    setBusy(true); setError(''); setReview(undefined);
+    setBusy(true); setError('');
     try {
-      if (tag) await client.saveGroupModelMap(tag, models);
-      else await client.runAction(kind, id, 'model-map', { models });
+      await client.runAction(kind, id, 'model-map', { models });
       saved(models);
     } catch (e) { setError(e instanceof Error ? e.message : '保存失败，请重试'); }
     finally { locked.current = false; setBusy(false); }
   };
-  const submit = (models: ApiModelMap | null) => tag ? setReview(models) : void save(models);
-  return <Dialog title={tag ? `共享映射 · ${tag}` : '账号模型映射'} size="xl" dismiss="form" onClose={close}
-    className="acct-tools" scrimClassName="acct-tools-layer" busy={busy || review !== undefined} guard={dirty ? discardGuard : null}
+  return <Dialog title="账号模型映射" size="xl" dismiss="form" onClose={close}
+    className="acct-tools" scrimClassName="acct-tools-layer" busy={busy} guard={dirty ? discardGuard : null}
     footer={d => <>
       {error && <DialogError>{error}</DialogError>}
-      <Button disabled={busy} onClick={() => submit(null)}>{restore}</Button>
+      <Button disabled={busy} onClick={() => save(null)}>{restore}</Button>
       <Button disabled={busy} onClick={d.close}>取消</Button>
-      <Button variant="primary" disabled={busy || !dirty || pendingExtra} onClick={() => submit(value)}>保存映射</Button>
+      <Button variant="primary" disabled={busy || !dirty || pendingExtra} onClick={() => save(value)}>保存映射</Button>
     </>}>
-    <fieldset className="acct-tools__form" disabled={busy || review !== undefined}>
+    <fieldset className="acct-tools__form" disabled={busy}>
       <ModelMapTable value={value} onChange={setValue} options={options} fetching={fetching} hint={hint}
         manualOnly={manual} onFetch={fetchOptions} onPendingExtra={setPendingExtra} />
       {pendingExtra && <span role="status">请先添加模型，或清空待添加的模型名。</span>}
     </fieldset>
-    {review !== undefined && <Dialog title={`修改「${tag}」的共享映射？涉及 ${initial.members} 个账号。`} alert dismiss="form"
-      className="acct-tools" onClose={() => setReview(undefined)} footer={<>
-        <Button data-autofocus onClick={() => setReview(undefined)}>取消</Button>
-        <Button variant="danger" onClick={() => save(review)}>确认</Button>
-      </>}><span>{review === null ? '清除映射' : '保存映射'}</span></Dialog>}
   </Dialog>;
 }

@@ -1,6 +1,7 @@
 // 管理账号面板（居中对话框 + 左侧服务商导航 + 每个账号一行 + ⋯ 菜单）的测试辅助：jsdom 里点导航、找行、开 ⋯ 菜单。
 import { act } from 'react';
 import { expect } from 'vitest';
+import { pickSelect } from '../kit/selectTestUtils';
 
 const click = (el: Element) => act(() => { el.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
 const flush = async () => {
@@ -13,13 +14,22 @@ export const managerDialog = () => document.querySelector<HTMLElement>('[role="d
 export function managerSection(title: string): HTMLElement | null {
   const mgr = managerDialog();
   if (!mgr) return null;
-  const find = () => mgr.querySelector<HTMLElement>(`section.cz-am-main[aria-label="${title}"]`);
+  const find = () => mgr.querySelector<HTMLElement>(`section.mc-accounts[aria-label="${title}"]`);
   if (!find()) {
-    const tab = [...mgr.querySelectorAll<HTMLButtonElement>('nav.cz-am-nav [role="tab"]')]
-      .find((t) => t.querySelector('.cz-am-nav__name')?.textContent === title);
+    const tab = [...mgr.querySelectorAll<HTMLButtonElement>('nav[aria-label="账号类型"] button')]
+      .find((t) => t.querySelector(':scope > span')?.textContent === title);
     if (tab) click(tab);
   }
   return find();
+}
+
+export async function continueLogin(place = 'host', line = 'direct') {
+  await pickSelect(document.querySelector('[role="combobox"][aria-label="位置"]')!, place);
+  await pickSelect(document.querySelector('[role="combobox"][aria-label="线路"]')!, line);
+  const next = [...document.querySelectorAll<HTMLButtonElement>('.cz-mg-login button')].find(el => el.textContent === '继续')!;
+  expect(next.disabled).toBe(false);
+  await act(async () => { next.click(); });
+  await flush();
 }
 
 /** 服务商面板里的账号行 */
