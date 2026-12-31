@@ -20,7 +20,11 @@ export function AccountEdit({ initial, field = '名称', save, close }: {
     const row = box.current?.closest('[data-row]');
     const restore = inline && document.activeElement === input.current;
     close();
-    if (restore) requestAnimationFrame(() => row?.querySelector<HTMLElement>('.cz-am-name')?.focus());
+    if (restore) requestAnimationFrame(() => {
+      if (row?.isConnected && !row.closest('[inert]') && document.activeElement === document.body) {
+        row.querySelector<HTMLButtonElement>('.cz-am-name:not(:disabled)')?.focus();
+      }
+    });
   };
   useDismiss(inline, box, finish, { escOnly: true, modal: true });
   useEffect(() => { input.current?.focus(); input.current?.select(); }, []);
