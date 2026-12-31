@@ -2,6 +2,7 @@
 const { chromium } = require(process.argv[2]);
 const fs = require('node:fs');
 const root = process.argv[3], dir = process.argv[4], smoke = process.argv[5] === 'smoke';
+fs.mkdirSync(dir, { recursive: true });
 const matrix = [], errors = [];
 const cases = [
   // 页签、入口、路径、退出后保留的层、应恢复的焦点
