@@ -9,8 +9,8 @@ beforeEach(() => { f = crashFixture(); });
 afterEach(async c => { if (c.task.result?.state === 'fail') console.log(JSON.stringify(f.dump(), null, 1).slice(0, 12_000)); await f.dispose(); });
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const REQ: HandoffPref = { organize: { account: 'a', model: 'sonnet', effort: 'low' }, target: { account: 'b', model: 'sonnet', effort: 'low' } };
-const NOTE: DelegateNotification = { conversationId: M(7), toolUseId: M(8), resultId: M(9), status: 'error', description: '验证', result: '未完成' };
+const REQ: HandoffPref = { target: { account: 'b', model: 'sonnet', effort: 'low' } };
+const NOTE: DelegateNotification = { conversationId: 'dlg_' + '7'.repeat(24), taskId: 'task_' + '8'.repeat(32), toolUseId: M(8), resultId: 'res_' + '9'.repeat(32), status: 'error', description: '验证', result: '未完成' };
 const LETTER = '交接说明：继续剩余工作';
 const wrap = (text: string) => text.startsWith(HANDOFF_INSTRUCTION);
 /** 命令行收到的消息，整理指令和交接说明用短名代替 */
@@ -230,7 +230,7 @@ it('待投通知的空工具编号不能写成无法恢复的交接记录', () =
 it('补确认只转移原结果编号，不误认同一委派的后续结果', async () => {
   const { h, child, mailbox } = delivered();
   const jobs = h.manager['jobsFor'](SID);
-  const other = { ...NOTE, resultId: M(6) };
+  const other = { ...NOTE, resultId: 'res_' + '6'.repeat(32) };
   jobs['notifications'].enqueue(other, true);
   expect(jobs.hasPendingNotification(other)).toBe(true);
   const ack = vi.spyOn(jobs, 'ackNotification');
@@ -603,7 +603,7 @@ it.each(['origin', 'sentTail', 'delivered', 'ackTail', 'done', 'edited', 'writeF
   const h = await hello();
   h.state.setSkillOptSession(SID, { target: 'skill:cosyee:hello', stage: 'struct' });
   await h.state.idle();
-  await start(h, { organize: { ...REQ.organize, account: 'aaaa' }, target: { ...REQ.target, account: 'bbbb' } });
+  await start(h, { target: { ...REQ.target, account: 'bbbb' } });
   await wrapping(h);
   const active = h.manager.handoffs.active.get(SID)!;
   const store = h.dual.local.handoffs;

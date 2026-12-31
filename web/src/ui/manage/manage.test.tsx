@@ -31,6 +31,25 @@ import { MANAGE_OPEN_EVENT, openManage } from './open';
 import { openNetworkPanel } from '../network/open';
 import { BROWSER_OPEN_EVENT } from '../browser/links';
 import type { ManageTab } from './types';
+import * as vmApi from './vmApi';
+import * as vmServiceApi from './vmServices';
+
+beforeEach(() => {
+  const vmClient = createMockManageClient('default');
+  vi.spyOn(vmServiceApi, 'vmServices').mockReturnValue(vmClient);
+  vi.spyOn(vmApi, 'listVms').mockResolvedValue([{
+    id: 'a', name: '测试机 A', distro: 'test-a', accounts: [], uses: [], directories: [], manuallyStopped: false,
+    status: { kind: 'wsl2', state: 'running' },
+  }]);
+  vi.spyOn(vmApi, 'vmTopology').mockImplementation(async () => ({
+    ...await createMockManageClient('default').getEnvironment(), machine: 'test', version: 1,
+    namespaces: [], members: [], importable: { nodes: 0, subscriptions: 0 },
+  }));
+});
+
+function withMachine<T extends { route: ManagedAccountView['route'] }>(item: T): T {
+  return item.route?.place === 'vm' ? { ...item, route: { vmId: 'a', ...item.route } } : item;
+}
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -73,6 +92,11 @@ const renderNode = async (node: ReactNode) => {
 
 const bodyText = () => document.body.textContent ?? '';
 const queryAll = (sel: string) => [...document.querySelectorAll<HTMLElement>(sel)];
+
+const expandAccount = async (id = 'default') => {
+  const head = document.querySelector<HTMLElement>(`[data-row="${id}"] .cz-am-row__head`)!;
+  if (head.getAttribute('aria-expanded') === 'false') await act(async () => head.click());
+};
 
 const findButton = (label: string): HTMLButtonElement => {
   const matches = queryAll('button').filter(
@@ -135,6 +159,9 @@ async function mountDialog(
   props?: { initialTab?: ManageTab; initialKind?: AccountKind; initialFlowId?: string | null },
 ): Promise<MockManageClient> {
   const client = createMockManageClient(scene, options);
+  const { listAccounts, getLogin } = client;
+  client.listAccounts = async kind => (await listAccounts(kind)).map(withMachine);
+  client.getLogin = async id => { const f = await getLogin(id); return f && withMachine(f); };
   const key = ++mountSeq;
   await renderNode(
     <ManageDialog
@@ -230,8 +257,10 @@ describe('统一管理入口', () => {
 
 describe('全部 10 种登录流程状态', () => {
   it('need-vm：展示管理员确认说明，点安装后进入 installing', async () => {
+    const view = await vmApi.vmTopology('a');
+    vi.mocked(vmApi.vmTopology).mockResolvedValue({ ...view, vm: { kind: 'wsl2', state: 'missing', needs: 'wsl' } });
     const client = await mountDialog('need-vm');
-    expect(bodyText()).toContain('Linux 虚拟机');
+    expect(bodyText()).toContain('为所选虚拟机安装运行环境');
     expect(bodyText()).toContain('管理员确认');
     await clickButton('安装并继续登录');
     expect(client.getSnapshot().flows[0]?.status).toBe('installing');
@@ -277,16 +306,19 @@ describe('全部 10 种登录流程状态', () => {
     expect(rAfterRetry?.place === 'vm' && rAfterRetry.via === 'node').toBe(true);
     // 2. 换可用节点 -> 进入 waiting
     await openMenu('换节点');
+    await pickMenuItem('测试机 A');
     await pickMenuItem('日本东京');
     expect(client.getSnapshot().flows[0]?.status).toBe('waiting');
-    expect(client.getSnapshot().flows[0]?.route).toEqual({ place: 'vm', via: 'node', nodeId: 'node-jp' });
+    expect(client.getSnapshot().flows[0]?.route).toEqual({ place: 'vm', vmId: 'a', via: 'node', nodeId: 'node-jp' });
   });
 
   it('node-down：明确点「改用直连」才会切换直连', async () => {
     const client = await mountDialog('node-down');
-    await clickButton('改用直连');
+    await openMenu('换节点');
+    await pickMenuItem('测试机 A');
+    await pickMenuItem('直连');
     expect(client.getSnapshot().flows[0]?.status).toBe('waiting');
-    expect(client.getSnapshot().flows[0]?.route).toEqual({ place: 'vm', via: 'direct' });
+    expect(client.getSnapshot().flows[0]?.route).toEqual({ place: 'vm', vmId: 'a', via: 'direct' });
   });
 
   it('waiting（设备码/授权码、交互式选择）：支持提交授权码和提交选择', async () => {
@@ -391,7 +423,7 @@ describe('登录流程生命周期与防错', () => {
 
     await openMenu('新增账号');
     await pickMenuItem('本机');
-    const inputs = queryAll('input');
+    const inputs = queryAll('.cz-mg-login input');
     await setInputValue(inputs[0] as HTMLInputElement, '测试接口');
     await setInputValue(inputs[1] as HTMLInputElement, 'https://api.example.test');
     await setInputValue(inputs[2] as HTMLInputElement, 'sk-demo-1234');
@@ -435,7 +467,8 @@ describe('换位置、能力约束与缺省边界', () => {
     expect(client.getSnapshot().accounts.find((a) => a.id === 'default')?.isDefault).toBe(false);
 
     // 展开工作副号的线路栏
-    const routeBtn = queryAll('button').find((b) => b.textContent?.includes('虚拟机 · 日本东京'))!;
+    await expandAccount('acc-claude-vm');
+    const routeBtn = queryAll('button').find((b) => b.textContent?.includes('测试机 A · 日本东京'))!;
     await act(async () => {
       routeBtn.click();
     });
@@ -458,7 +491,7 @@ describe('换位置、能力约束与缺省边界', () => {
     expect(document.querySelector('[data-row="acc-claude-vm"]')).toBeNull();
   });
 
-  it('supportsRelogin=false 明确显示不可重登原因；canMoveLocalDefault=false 显示不可挪原因', async () => {
+  it('supportsRelogin=false 明确显示不可重登原因；旧默认标记不再限制选机', async () => {
     await mountDialog('default', {
       capabilitiesOverride: {
         dsh: { supportsRelogin: false },
@@ -473,13 +506,14 @@ describe('换位置、能力约束与缺省边界', () => {
         claude: { canMoveLocalDefault: false },
       },
     }, { initialKind: 'claude' });
-    const mainRouteBtn = queryAll('button').find((b) => b.textContent?.trim() === '本机')!;
+    await expandAccount();
+    const mainRouteBtn = queryAll('button').find((b) => b.textContent?.trim() === '本机直连')!;
     await act(async () => {
       mainRouteBtn.click();
     });
     await flush(5);
     await openMenu('改连接方式');
-    expect(bodyText()).toContain('本机默认账号暂不支持迁移到虚拟机');
+    expect(bodyText()).toContain('测试机 A');
   });
 
   it('能力为空或只有一处位置时仍能正常渲染并显示原因', async () => {
@@ -513,7 +547,7 @@ describe('全部 8 种账号类型都能在假数据下走完添加流程', () =
       const submitLabel = firstMethod.needsApiKey ? '验证并添加' : '开始登录';
       // 如果进入了 DraftLoginDialog（多方式或含字段），自动填表并提交
       if (queryAll('button').some((b) => b.textContent?.trim() === submitLabel)) {
-        const textInputs = queryAll('input');
+        const textInputs = queryAll('.cz-mg-login input');
         let textIdx = 0;
         for (const f of firstMethod.fields) {
           if (f.type === 'select') continue; // select 已默认选第一项
@@ -692,7 +726,7 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
 
     await openMenu('新增账号');
     await pickMenuItem('本机');
-    const inputs = queryAll('input');
+    const inputs = queryAll('.cz-mg-login input');
     await setInputValue(inputs[0] as HTMLInputElement, '延迟接口');
     await setInputValue(inputs[1] as HTMLInputElement, 'https://api.example.test');
     await setInputValue(inputs[2] as HTMLInputElement, 'sk-demo-slow');
@@ -767,12 +801,71 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
     expect(bodyText()).toContain(`https://auth.example.test/login/${flowB.flowId}`);
   });
 
+  it('默认折叠、展示分组按族解析，搜索与异常筛选可叠加和清除', async () => {
+    const client = createMockManageClient('default');
+    const groupId = '12345678-1234-1234-1234-123456789abc';
+    const accounts = await client.listAccounts();
+    client.listAccounts = async () => accounts.map(a => a.id === 'default' ? { ...a, displayGroup: groupId } : a);
+    client.groups = vi.fn(async () => [
+      { family: 'claude' as const, groupId, name: '生产组' },
+      { family: 'codex' as const, groupId, name: '其他族' },
+    ]);
+    await mountWithClient(client);
+    expect(queryAll('.cz-am-detail')).toHaveLength(0);
+    expect(bodyText()).not.toContain(groupId);
+    expect(bodyText()).toContain('生产组');
+    expect(document.querySelector('[aria-label="全部类型"]')).toBeTruthy();
+    const groups = document.querySelector('[aria-label="展示分组"]')!;
+    await act(async () => { groups.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    const option = queryAll('[role="option"]').find(el => el.textContent === '生产组')!;
+    await act(async () => { option.click(); });
+    expect(queryAll('[data-row]').map(r => r.dataset.row)).toEqual(['default']);
+    await clickButton('清除筛选');
+    const field = document.querySelector<HTMLInputElement>('[aria-label="搜索账号"]')!;
+    await setInputValue(field, '生产');
+    expect(queryAll('[data-row]').map(r => r.dataset.row)).toEqual(['default']);
+    await clickButton('异常');
+    expect(queryAll('[data-row]')).toHaveLength(0);
+    await clickButton('清除筛选');
+    expect(queryAll('[data-row]').length).toBeGreaterThan(1);
+    expect(client.groups).toHaveBeenCalledTimes(1);
+  });
+
+  it('定位无 vmId 的账号不依赖线路图，展开后可复制全名', async () => {
+    await mountWithClient(createMockManageClient('default'), { initialAccount: 'acc-claude-vm' });
+    const row = document.querySelector('[data-row="acc-claude-vm"]')!;
+    expect(row.querySelector('.cz-am-row__head')?.getAttribute('aria-expanded')).toBe('true');
+    expect(row.querySelector('.cz-mg-route')).toBeNull();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: { writeText } } }));
+    await clickButton('复制账号全名');
+    expect(writeText).toHaveBeenCalledWith(row.querySelector('.cz-am-name')!.textContent);
+    expect(row.textContent).toContain('已复制');
+  });
+
+  it('多币种余额不伪装为百分比进度', async () => {
+    const client = createMockManageClient('default');
+    client.getAccountDisplayMeta = () => ({ row: { family: 'dsh', authMode: 'account' } as AccountRow, title: '余额账户', summary: { kind: 'money', text: '¥0.00 · $15.00', low: false } });
+    await mountWithClient(client, { initialKind: 'dsh' });
+    expect(document.querySelector('.cz-am-pct.is-money')?.textContent).toBe('¥0.00 · $15.00');
+    expect(document.querySelector('.cz-am-bar')).toBeNull();
+  });
+
+  it('未选位置只显示一个选择入口和一条提示，仍可打开位置菜单', async () => {
+    await mountWithClient(createMockManageClient('default'));
+    const row = document.querySelector('[data-row="acc-claude-vm"]')!.closest('.cz-mg-row-wrap')!;
+    expect(row.querySelector('.cz-mg-net')).toBeNull();
+    expect(row.querySelectorAll('.cz-mg-row-bar button')).toHaveLength(1);
+    expect(row.textContent?.match(/请先选择运行位置和出口/g)).toHaveLength(1);
+    await openMenu('选择位置和出口');
+    expect(queryAll('[role="menuitem"]').map(item => item.textContent)).toContain('本机直连');
+  });
+
   it('5. 节点不通优先于重新登录：同时节点超时且未登录时只给「重试」和「换节点」，纯失效才给「重新登录」', async () => {
     await mountDialog('default');
     const nodeDownRow = document.querySelector<HTMLElement>('[data-row="acc-claude-err"]')!.closest('.cz-mg-row-wrap')!;
-    expect(nodeDownRow.textContent).toContain('连接超时');
-    expect(nodeDownRow.textContent).toContain('重试');
-    expect(nodeDownRow.textContent).toContain('换节点');
+    expect(nodeDownRow.textContent?.match(/指定线路不可用/g)).toHaveLength(1);
+    expect(nodeDownRow.textContent).toContain('选择位置和出口');
     expect(nodeDownRow.textContent).not.toContain('重新登录');
 
     const expiredRow = document.querySelector<HTMLElement>('[data-row="acc-claude-relogin"]')!.closest('.cz-mg-row-wrap')!;
@@ -783,16 +876,19 @@ describe('返工 1：并发竞态、节点优先与额度色阶', () => {
 
   it('6. 额度颜色严格按 shared 规则：已用 75% 黄、90% 红、上游拒绝红，并标明「剩余」', async () => {
     await mountDialog('quota-75');
+    await expandAccount();
     const row75 = document.querySelector<HTMLElement>('[data-row="default"]')!;
     expect(row75.textContent).toContain('剩余25%');
     expect(row75.querySelector('.cz-acctq__line.is-warning')).toBeTruthy();
 
     await mountDialog('quota-90');
+    await expandAccount();
     const row90 = document.querySelector<HTMLElement>('[data-row="default"]')!;
     expect(row90.textContent).toContain('剩余10%');
     expect(row90.querySelector('.cz-acctq__line.is-critical')).toBeTruthy();
 
     await mountDialog('quota-rejected');
+    await expandAccount();
     const rowRej = document.querySelector<HTMLElement>('[data-row="default"]')!;
     expect(rowRej.textContent).toContain('剩余80%');
     expect(rowRej.textContent).toContain('上游已拒绝请求');
@@ -834,7 +930,7 @@ describe('统一管理的旧行为', () => {
   };
 
   it.each([true, false])('快照预览改名同步标题、备注和再次编辑的行值，有邮箱：%s', async hasEmail => {
-    const row = { family: 'codex', id: 'one', label: '旧备注', email: hasEmail ? '登录身份' : null, login: { status: 'loggedIn' } };
+    const row = { family: 'codex', unifiedQuota: { family: 'codex', windows: [] }, id: 'one', label: '旧备注', email: hasEmail ? '登录身份' : null, login: { status: 'loggedIn' } };
     const client = createMockManageClient('default', { snapshot: { rows: [row] } as never });
     await client.setLabel('codex', row.id, '新备注');
     expect(client.getAccountDisplayMeta!('codex', row.id)).toMatchObject({
@@ -896,15 +992,18 @@ describe('统一管理的旧行为', () => {
   });
 
   it.each([['1', 1], ['13', 13], ['64', 64], ['', null]])('并发只写一次：%s；拒绝负数、零、小数、指数及越界值', async (text, value) => {
-    const client = await mountDialog();
+    const client = createMockManageClient();
+    const list = client.listAccounts;
+    client.listAccounts = async kind => (await list(kind)).map(a => ({ ...a, maxRuns: 4 }));
+    await mountWithClient(client);
     const save = vi.spyOn(client, 'setMaxRuns');
     await menu('账号设置');
     for (const invalid of ['0', '-1', '1.5', '1e1', '65']) {
       await setInputValue(input('并发上限'), invalid);
-      expect(findButton('保存并发上限').disabled).toBe(true);
+      expect(findButton('保存修改').disabled).toBe(true);
     }
     await setInputValue(input('并发上限'), text);
-    await clickButton('保存并发上限');
+    await clickButton('保存修改');
     expect(save.mock.calls).toEqual([['claude', 'default', value]]);
   });
 
@@ -924,7 +1023,71 @@ describe('统一管理的旧行为', () => {
     return { client, id, patch, update: () => update() };
   };
 
-  it.each([0, 1])('移除展示绑定、回落账号和委派组，执行数 %i 决定是否允许确认', async running => {
+  it('没有账号时留白，只显示操作区，不显示空态或异常点', async () => {
+    await mountWithClient(createMockManageClient('empty'), { initialKind: 'agy' });
+    const panel = document.querySelector('#cz-mg-accounts')!;
+    expect(panel.textContent).toContain('新增账号');
+    expect(panel.children).toHaveLength(1);
+    expect(tab('Antigravity').querySelector('.cz-am-nav__count')?.textContent).toBe('0');
+    expect(tab('Antigravity').querySelector('.cz-am-nav__dot')).toBeNull();
+  });
+
+  it('确认移除最后账号立即撤行，旧列表回包不会复活账号或异常点', async () => {
+    const { client, id, update } = removable();
+    const account = { ...client.getSnapshot().accounts.find(a => a.id === id)!, isDefault: true };
+    const slot = { ...account, id: 'default', label: 'default', loggedIn: false, reloginProblem: '本机默认账号请在命令行重新登录' };
+    const older = deferred<ManagedAccountView[]>();
+    vi.spyOn(client, 'listAccounts').mockResolvedValueOnce([account, slot]).mockReturnValueOnce(older.promise).mockResolvedValue([slot]);
+    await mountWithClient(client);
+    const nav = () => document.querySelector('.cz-am-nav__item.is-on')!;
+    expect(nav().querySelector('.cz-am-nav__count')?.textContent).toBe('1');
+    // 没有 vmId 的工作副号需要选择位置。
+    expect(nav().querySelector('.cz-am-nav__dot')).toBeTruthy();
+    await menu('移除', id);
+    await act(async () => update());
+    await clickButton('移除账号');
+    expect(document.querySelector('[data-row]')).toBeNull();
+    await act(async () => older.resolve([account, slot]));
+    expect(document.querySelector('[data-row]')).toBeNull();
+    await act(async () => update());
+    expect(document.querySelector('[data-row], .cz-mg-notice, .cz-am-nav__dot')).toBeNull();
+    expect(nav().querySelector('.cz-am-nav__count')?.textContent).toBe('0');
+    expect(bodyText()).not.toMatch(/已移除账号|还没有|本机默认账号/);
+  });
+
+  it('移除失败保留行和原因，重试成功清掉旧提示，失效手动账号和已登录本机账号仍显示', async () => {
+    const { client, id } = removable();
+    vi.spyOn(client, 'removeAccount').mockRejectedValueOnce(new Error('有任务正在执行'));
+    await mountWithClient(client);
+    await menu('移除', id);
+    await clickButton('移除账号');
+    expect(bodyText()).toContain('有任务正在执行');
+    await menu('移除', id);
+    await clickButton('移除账号');
+    expect(document.querySelector(`[data-row="${id}"], .cz-mg-notice`)).toBeNull();
+    expect(document.querySelector('[data-row="default"]')).not.toBeNull();
+    expect(document.querySelector('[data-row="acc-claude-relogin"]')?.textContent).toContain('需要重新登录');
+  });
+
+  it('最后账号有任务和旧委派引用时仍可在明确确认后强删', async () => {
+    const { client, id } = removable();
+    const account = client.getSnapshot().accounts.find(a => a.id === id)!;
+    vi.spyOn(client, 'listAccounts').mockResolvedValueOnce([account]).mockResolvedValue([]);
+    vi.spyOn(client, 'previewRemove').mockResolvedValue({ canRemove: false, reasons: ['正在使用'], usage: {
+      running: 2, boundSessions: 1, isDefault: true, nextDefault: null, delegateDefault: ['kirocli'],
+    } });
+    const remove = vi.spyOn(client, 'removeAccount').mockResolvedValue();
+    await mountWithClient(client);
+    await menu('强制删除', id);
+    expect(remove).not.toHaveBeenCalled();
+    expect(bodyText()).toContain('2 个会话');
+    expect(bodyText()).toContain('Kiro CLI');
+    await clickButton('确认强制删除');
+    expect(remove.mock.calls).toEqual([['claude', id, true]]);
+    expect(document.querySelector('[data-row]')).toBeNull();
+  });
+
+  it.each([0, 1])('移除展示绑定和委派组，不承诺自动回落，执行数 %i 决定是否允许确认', async running => {
     const { client, id } = removable();
     await mountWithClient(client);
     vi.spyOn(client, 'previewRemove').mockResolvedValue({ canRemove: !running, reasons: [], usage: {
@@ -935,7 +1098,7 @@ describe('统一管理的旧行为', () => {
     const dialog = document.querySelector('[role="alertdialog"]')!;
     expect(dialog.textContent).toContain('7');
     expect(dialog.textContent).toContain('Kiro CLI');
-    expect(dialog.textContent).toContain(`改用「${client.getAccountDisplayMeta?.('claude', 'default')?.title}」`);
+    expect(dialog.textContent).toContain('需要重新选择账号');
     expect(findButton('移除账号').disabled).toBe(!!running);
     expect(remove).not.toHaveBeenCalled();
     await clickButton('移除账号');
@@ -1048,7 +1211,7 @@ describe('统一管理的旧行为', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
-  it('本机默认、登录状态未知和读取登录列表期间均不能移除', async () => {
+  it('旧默认标记不限制移除，登录状态未知和读取登录列表期间不能普通移除', async () => {
     const { client, id, patch } = removable();
     const ready = deferred<Awaited<ReturnType<ManageClient['listLogins']>>>();
     client.listLogins = () => ready.promise;
@@ -1060,7 +1223,7 @@ describe('统一管理的旧行为', () => {
     await patch({ isDefault: true });
     await rowMenu(id);
     expect(item('改名')).toBeUndefined();
-    expect(item('移除')?.getAttribute('aria-disabled')).toBe('true');
+    expect(item('移除')?.getAttribute('aria-disabled')).not.toBe('true');
     await key(item('移除')!, 'Escape');
     await patch({ isDefault: false, login: { status: 'unknown' } as AccountRow['login'] });
     await rowMenu(id);
@@ -1254,6 +1417,9 @@ describe('统一管理的旧行为', () => {
     expect(bodyText()).toContain('登录 1 天后失效');
     expect(bodyText()).toContain('订阅约');
     expect(bodyText()).toContain('上次有效值');
+    const sample = document.querySelector('[data-row="default"] .cz-am-detail__meta time')!;
+    expect(sample.previousElementSibling?.textContent).toBe('上次有效值');
+    expect(sample.textContent).toBeTruthy();
     expect(bodyText()).toContain('检测周窗口 2/3');
     await menu('续期');
     if (!start.mock.calls.length) await clickButton('开始登录');
@@ -1386,7 +1552,7 @@ describe('统一管理的旧行为', () => {
     expect(save.mock.calls).toEqual([['api', id, '新名']]);
     await menu('账号设置', id);
     await setInputValue(input('备注'), '另一个名字');
-    await clickButton('保存备注');
+    await clickButton('保存修改');
     expect(save.mock.calls[1]).toEqual(['api', id, '另一个名字']);
     await act(async () => tab('Claude').click());
     await rowMenu('default');
@@ -1553,14 +1719,15 @@ describe('统一管理的旧行为', () => {
 });
 
 describe('管理操作接线', () => {
-  it('登录完成后将返回的账号设为默认', async () => {
+  it('登录完成后不设置默认账号', async () => {
     const client = await mountDialog('done');
     const set = vi.spyOn(client, 'setActive');
-    await clickButton('设为默认账号');
-    await vi.waitFor(() => expect(set).toHaveBeenCalledWith('claude', 'acc-claude-vm'));
+    expect(bodyText()).not.toContain('设为默认账号');
+    await clickButton('完成');
+    expect(set).not.toHaveBeenCalled();
   });
 
-  it('额度眼睛与委派默认独立写入，委派徽标随刷新更新', async () => {
+  it('额度眼睛正常写入，不提供默认账号或委派默认入口', async () => {
     const client = await mountDialog();
     const shown = vi.spyOn(client, 'setShown');
     const delegate = vi.spyOn(client, 'setDelegateDefault');
@@ -1568,9 +1735,9 @@ describe('管理操作接线', () => {
     await act(async () => row().querySelector<HTMLElement>('.cz-am-eye')!.click());
     expect(shown).toHaveBeenCalledWith('claude', 'acc-claude-vm', false);
     await openMenu('「demo-work@example.test」更多操作');
-    await pickMenuItem('设为委派默认');
-    expect(delegate).toHaveBeenCalledWith('claude', 'acc-claude-vm');
-    expect(row().textContent).toContain('委派默认');
+    expect(bodyText()).not.toMatch(/设为默认|设为委派默认/);
+    expect(delegate).not.toHaveBeenCalled();
+    expect(row().textContent).not.toContain('委派默认');
   });
 
   it('分组改名、重复清理和跨页签彻底清理使用正确的族和种类', async () => {
@@ -1694,9 +1861,32 @@ describe('接口账号编辑', () => {
     expect(bodyText()).not.toContain('late-model');
     expect(findButton('预览模型').disabled).toBe(false);
   });
+  it('新增不预选位置，选第二台后只提供该机线路并把 vmId 传给登录', async () => {
+    const [a] = await vmApi.listVms();
+    vi.mocked(vmApi.listVms).mockResolvedValue([a!, { ...a!, id: 'b', name: '测试机 B' }]);
+    const view = await vmApi.vmTopology('a');
+    vi.mocked(vmApi.vmTopology).mockImplementation(async id => id === 'a' ? view : {
+      ...view, nodes: [{ ...view.nodes[0]!, id: 'b-only', name: '线路 B', state: 'ok' }],
+    });
+    const client = await mountDialog();
+    const start = vi.spyOn(client, 'startLogin');
+    await openMenu('新增账号');
+    expect(document.querySelector('.cz-mg-login')).toBeNull();
+    expect(bodyText()).toContain('本机直连');
+    await pickMenuItem('测试机 B');
+    expect(start).not.toHaveBeenCalled();
+    expect(queryAll('[role="menuitem"]').some(m => m.textContent?.includes('日本东京'))).toBe(false);
+    await pickMenuItem('线路 B');
+    expect(bodyText()).toContain('测试机 B · 线路 B');
+    await clickButton('开始登录');
+    expect(start.mock.calls[0]?.[0].route).toEqual({ place: 'vm', vmId: 'b', via: 'node', nodeId: 'b-only' });
+  });
+
   it('虚拟机账号不提供模型预览', async () => {
     await mountWithClient(createMockManageClient('default'), { initialKind: 'api' });
     await openMenu('新增账号');
+    expect(bodyText()).not.toContain('虚拟机账号不支持预览模型');
+    await pickMenuItem('测试机 A');
     await pickMenuItem('直连');
     expect(bodyText()).toContain('虚拟机账号不支持预览模型');
     expect([...document.querySelectorAll('button')].some(b => b.textContent?.includes('预览模型'))).toBe(false);
@@ -1782,7 +1972,7 @@ describe('登录归属与输入契约', () => {
   it.each([['critical', 'danger'], ['warning', 'warn']] as const)('42%% %s 折叠数字与条颜色一致', async (reported, tone) => {
     const base = createMockManageClient('default');
     await mountWithClient({ ...base, getAccountDisplayMeta: () => ({ quotaWindows: [{ key: '5h', label: '5h', usedPercent: 42, reported, rejected: reported === 'critical', resetsAt: null }] }) });
-    await act(async () => document.querySelector<HTMLElement>('[data-row="default"] .cz-am-row__head')!.click());
+    expect(document.querySelector('[data-row="default"] .cz-am-detail')).toBeNull();
     for (const el of ['.cz-am-pct', '.cz-am-bar']) expect(document.querySelector(`[data-row="default"] ${el}`)?.getAttribute('data-tone')).toBe(tone);
   });
 });
@@ -1936,19 +2126,21 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       },
       listAccounts: async () => {
         if (listShouldFail) throw new Error('刷新快照超时');
-        return base.listAccounts();
+        return (await base.listAccounts()).map(withMachine);
       },
     };
 
     await mountWithClient(client);
     // 展开 acc-claude-vm（当前在虚拟机 · 日本东京），同位置换到「直连（虚拟机）」
     const workWrap = document.querySelector<HTMLElement>('[data-row="acc-claude-vm"]')!.closest('.cz-mg-row-wrap')!;
+    await expandAccount('acc-claude-vm');
     const netBtn = workWrap.querySelector<HTMLButtonElement>('.cz-mg-net')!;
     await act(async () => {
       netBtn.click();
     });
     await flush(6);
     await openMenu('改连接方式');
+    await pickMenuItem('测试机 A');
     await pickMenuItem('直连');
 
     // 无确认框时失败显示到账号页提示条
@@ -1957,6 +2149,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     // 第二次：setRoute 成功，但随后 listAccounts 失败 -> 不得报成「换位置失败」
     setRouteShouldFail = false;
     await openMenu('改连接方式');
+    await pickMenuItem('测试机 A');
     await pickMenuItem('直连');
 
     expect(bodyText()).not.toContain('换位置失败');
@@ -1978,10 +2171,8 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
       refreshSubscription: async () => {
         throw new Error('订阅地址连接失败');
       },
-      vmAction: async () => {
-        throw new Error('虚拟机启动被拒绝');
-      },
     };
+    const stop = vi.spyOn(vmApi, 'vmAction').mockRejectedValue(new Error('虚拟机停止被拒绝'));
 
     await mountWithClient(client);
     // 首次读取中：显示读取中，绝不显示「还没有 Claude 订阅 账号」
@@ -2016,7 +2207,7 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     await flush(8);
     expect(bodyText()).toContain('订阅地址连接失败');
 
-    // 切到虚拟机页点关闭虚拟机 -> 确认 -> 失败有提示且无未处理异常
+    // 切到虚拟机页点停止 -> 确认 -> 失败有提示且无未处理异常
     const vmTab = Array.from(document.querySelectorAll<HTMLElement>('[role="radio"], button'))
       .find((el) => el.textContent?.trim() === '虚拟机')!;
     await act(async () => {
@@ -2024,16 +2215,17 @@ describe('返工 2：失败恢复、并发保护与字段边界', () => {
     });
     await flush(6);
     await act(async () => {
-      findButton('关闭虚拟机')!.click();
+      findButton('停止')!.click();
     });
     await flush(4);
     const confirmStop = Array.from(document.querySelectorAll<HTMLButtonElement>('.ui-dialog button'))
-      .find((b) => b.textContent?.trim() === '关闭虚拟机')!;
+      .find((b) => b.textContent?.trim() === '停止')!;
     await act(async () => {
       confirmStop.click();
     });
     await flush(8);
-    expect(bodyText()).toContain('虚拟机启动被拒绝');
+    expect(stop).toHaveBeenCalledWith('a', 'stop', { force: false, expected: { accounts: [], uses: [] } });
+    expect(bodyText()).toContain('虚拟机停止被拒绝');
   });
 
   it('6a. 旧添加草稿的 start 晚到不得清掉用户新打开的添加草稿与已填内容', async () => {
@@ -2797,7 +2989,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     // supportsTest=false：节点出错账号不显示「重试」按钮，仍保留「换节点」
     const errRow = document.querySelector('[data-row="acc-claude-err"]')!;
     expect(errRow.textContent).not.toContain('重试');
-    expect(errRow.closest('.cz-mg-row-wrap')?.textContent).toContain('换节点');
+    expect(errRow.closest('.cz-mg-row-wrap')?.textContent).toContain('选择位置和出口');
 
     // 本机账号菜单：不显示 places=['vm'] 的动作，也不显示需要参数的 model-map，但显示无参全位置动作
     const hostMore = document.querySelector<HTMLElement>('[data-row="default"] button[title="更多操作"]')!;
@@ -2844,13 +3036,14 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     // 1) 成功：确认换位置后进入 waiting（原账号仍在本机），授权完成后才变为虚拟机
     const cOk = await mountDialog('default');
     const openDefaultRoute = async () => {
-      const btn = queryAll('[data-row="default"] ~ .cz-mg-row-bar button.cz-mg-net')[0]
-        ?? queryAll('button.cz-mg-net')[0]!;
+      await expandAccount();
+      const btn = queryAll('[data-row="default"] button.cz-mg-net')[0]!;
       await act(async () => { btn.click(); });
       await flush(5);
     };
     await openDefaultRoute();
     await openMenu('改连接方式');
+    await pickMenuItem('测试机 A');
     await pickMenuItem('日本东京');
     await clickButton('继续换位置');
     // 刚启动换位置登录时，原账号必须仍在本机

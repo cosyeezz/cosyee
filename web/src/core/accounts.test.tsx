@@ -466,10 +466,13 @@ it('仅显式续接时按流程 ID 取各族登录进度，结果不进入快照
   expect(urls()).toEqual([snapshotUrl, ...families.map(f => `/api/manage/logins/flow-${f}`)]);
 });
 
-it('普通移除拒绝 force，保留冲突计数但不回显响应和网络原错', async () => {
-  // @ts-expect-error 管理协议不支持强制移除
-  await expect(client.removeAccount('claude', 'a', true)).rejects.toThrow('不支持强制移除');
-  expect(fetcher).not.toHaveBeenCalled();
+it('仅显式确认才发送 force', async () => {
+  fetcher.mockResolvedValueOnce(Response.json({}));
+  await client.removeAccount('claude', 'a', true);
+  expect(bodies()[0]).toEqual({ force: true });
+});
+
+it('普通移除保留冲突计数但不回显响应和网络原错', async () => {
   fetcher.mockResolvedValueOnce(Response.json({ error: 'mock-private', running: 2, code: 'mock-private', flowId: 'mock' }, { status: 409 }));
   const error = await client.removeAccount('claude', 'a').catch(e => e);
   expect(error.status).toBe(409);

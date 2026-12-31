@@ -2,6 +2,7 @@ import { storageFor } from '../adapters/declarations.js';
 import { randomUUID } from 'node:crypto';
 import { cancelRequest } from '../../observability/host.js';
 import { isDeepStrictEqual } from 'node:util';
+import { agentToolInScope, effectivePolicy, toolAllowed, toolCategory } from '../resources/tools.js';
 import { setupIssueOf } from '@cosyee/shared';
 import type {
   AccountRef, ConfigureSession, EgressInfo, EngineContextUsage, EngineEvent, EngineEventMap, EngineMessage, EngineQueueItem, EngineReply,
@@ -11,10 +12,13 @@ import {
   EngineFault, fault, isNotSent, type DriverEvent, type DriverMessage, type DriverSession, type EngineSession, type PathMap, type PlacementTarget,
   type ResolvedResources, type SessionParent,
 } from '../contract.js';
+import { resolvedTools } from '../contract.js';
+import { OutputCursor } from './outputCursor.js';
 import { hubAttempt, restrictHub, type HubRunner } from './hubAttempt.js';
 import { mainCalls, retireCalls, type BoundStart } from '../shared/mainCalls.js';
 import { bindPiReminder } from '../shared/piReminder.js';
 import type { SessionSpec } from '../spec.js';
+import { AGENT_HOST_TOOL_NAMES, bindAgentTools } from '../shared/agentToolNames.js';
 import { formatCardReply } from '../shared/questionReply.js';
 import { accountKey, asFault, resolveResources, supported, userFrame } from './common.js';
 import { CompactionWatchdog } from './compactionWatchdog.js';
@@ -22,6 +26,7 @@ import type { EnginePort } from './deliveryLane.js';
 import { configure, invoke, settleRewind } from './operations.js';
 import { SessionEvents } from './events.js';
 import { StartAttempt } from './startAttempt.js';
+import { ReceiptTraces, historyReceipt, validTraceId, policyAssembly, type PolicyAssembly, type ReceiptAttempt } from '../../promptEngineering/receiptTrace.js';
 import { bindingDigest, retryReceipt, type DeliveryChoice, type DeliveryClaim, type DeliveryOrigin } from './deliveryReceipts.js';
 import type { LocalEngine } from './engine.js';
 import type { RecordData } from './store.js';
@@ -56,6 +61,7 @@ function rejectedBeforeReceipt(error: unknown) {
 }
 
 interface Delivery {
+  trace?: ReceiptAttempt;
   turnId: string; item: EngineQueueItem; queued: boolean; accepted: boolean; batch?: EngineQueueItem[];
   claim?: DeliveryClaim;
   interrupted?: string;
@@ -80,6 +86,31 @@ export class Session implements EngineSession {
   readonly stream: SessionEvents;
   live?: DriverSession;
   activeResources?: ResolvedResources;
+  private agentVersion?: string;
+  get agentRegistrationVersion() { return this.agentVersion; }
+  bindAgentResources(resources: ResolvedResources, fresh = false, version = randomUUID()): ResolvedResources {
+    if (fresh) this.agentVersion = version;
+    if (!this.agentVersion || !resources.cosyeeTools.some(t => AGENT_HOST_TOOL_NAMES.some(name => name === t.name))) return resources;
+    const expected = bindAgentTools(this.spec.account.type, resources.cosyeeTools, this.agentVersion);
+    const agentBinding = resources.agentBinding;
+    if (!agentBinding || agentBinding.version !== expected.version || agentBinding.entries.length !== expected.entries.length ||
+        expected.entries.some(({ logical, actual, available }, index) => {
+          const entry = agentBinding.entries[index];
+          return !entry || entry.logical !== logical || entry.actual !== actual || entry.available !== available;
+        })) throw fault('CONFLICT', '委派工具登记与本次绑定不一致');
+    const cosyeeTools = resources.cosyeeTools.filter(t => !agentBinding.entries.some(e => !e.available && e.logical === t.name));
+    return { ...resources, cosyeeTools, agentBinding };
+  }
+  acceptsAgentCall(call: import('../contract.js').CosyeeToolCall) {
+    if (!AGENT_HOST_TOOL_NAMES.some(name => name === call.name)) return true;
+    const binding = this.activeResources?.agentBinding;
+    const proof = call.agentRegistration;
+    return !!binding && !!proof && !call.subagent && !!call.turnId && this.current.turn?.turnId === call.turnId &&
+      this.interruptedTurn !== call.turnId && !this.staleRecovery &&
+      binding.version === this.agentVersion && proof.version === binding.version &&
+      binding.entries.some(e => e.available && e.logical === call.name && e.actual === proof.actual) &&
+      !!this.live && !this.invalid && !this.stopping && !this.pendingStops && this.registry.isCurrent(this);
+  }
   tools = new Set<string>();
   paths?: PathMap;
   private target?: PlacementTarget;
@@ -89,6 +120,36 @@ export class Session implements EngineSession {
   private invalid = false;
   private chain = Promise.resolve();
   private generation = 0;
+  private capabilityEpoch?: string;
+
+  acceptsCapability(epoch: unknown, turn: unknown) {
+    return typeof epoch === 'string' && epoch === this.capabilityEpoch && typeof turn === 'string'
+      && this.current.turn?.turnId === turn && this.interruptedTurn !== turn && !!this.live
+      && !this.invalid && !this.stopping && !this.pendingStops && !this.staleRecovery && this.registry.isCurrent(this);
+  }
+  async authorizeCapability(payload: unknown) {
+    if (!payload || typeof payload !== 'object') return false;
+    const {epoch, turnId, source, name, alias} = payload as Record<string, unknown>;
+    if (!this.acceptsCapability(epoch,turnId) || typeof source !== 'string' || typeof name !== 'string' ||
+        typeof alias !== 'string' || !name || !alias || !agentToolInScope(this.spec,name)) return false;
+    const active = this.activeResources;
+    const initial = active?.mcp.filter(s => s.name === source);
+    if (!active || initial?.length !== 1 || this.tools.has(alias)) return false;
+    const id = `mcp__${source.replace(/[^a-zA-Z0-9_-]/g,'_')}__${name}`;
+    const category = toolCategory(id);
+    const request = {...this.engine.request(this.record),paths:this.paths};
+    if (request.policy?.readOnly || this.spec.policy.readOnly) return false;
+    const resolver = this.registry.resources;
+    const resources = resolver.invocationPolicy ? await resolver.invocationPolicy(request)
+      : resolver.liveInventoryOnly ? null : (await resolveResources(resolver,request)).resources;
+    if (!resources || !this.acceptsCapability(epoch,turnId) || active !== this.activeResources ||
+        !isDeepStrictEqual(resources.mcp.filter(s => s.name === source), initial)) return false;
+    return [active,resources].every(r => {
+      const policy = effectivePolicy(r.tools,!this.spec.policy.interactive);
+      return !r.cosyeeTools.some(t => t.name === alias) && toolAllowed(policy,id,category,false,name) &&
+        toolAllowed({...policy,only:undefined},`mcp__cosyee__${alias}`,category,false,alias);
+    });
+  }
   private hubRunner?: HubRunner;
   private hub?: ReturnType<typeof hubAttempt>;
 
@@ -113,7 +174,32 @@ export class Session implements EngineSession {
   private readonly temporaryIds = new Set<string>();
   private readonly knownTurns = new Set<string>();
   private steerOwner?: { live: DriverSession; turnId: string; token: string };
+  private readonly traces = new ReceiptTraces();
+  private output?: OutputCursor;
+
+  private isolateCompaction() {
+    if (!this.persistent) return;
+    this.writeBound(saved => {
+      if (isDeepStrictEqual(saved.native, this.record.native)) this.store.receipts.lifecycle.isolate(this.sessionId);
+    });
+  }
+
+  private outputSegment(ids: readonly string[] = []) {
+    if (!this.persistent) return;
+    this.output = new OutputCursor(ids, batch => {
+      try {
+        this.writeBound(saved => {
+          if (isDeepStrictEqual(saved.native, this.record.native)) this.store.receipts.lifecycle.observe(this.sessionId, batch);
+        });
+      } catch {
+        // 回执失败不能吞掉输出或逐 token 重试；保留持久未决项。
+        this.registry.options.log?.('warn', '模型输出回执保存失败');
+      }
+    });
+  }
+  private activeAssembly?: PolicyAssembly;
   private readonly steering = new Map<string, {
+    trace?: ReceiptAttempt;
     turnId: string; item: EngineQueueItem; claim?: DeliveryClaim; consumed: boolean; outsideQueue: boolean;
   }>();
   // 落库失败的已消费插话，待后续回合收尾、启动或关闭时补存。
@@ -551,7 +637,8 @@ export class Session implements EngineSession {
     return committed;
   }
 
-  private holdDelivery({ claim }: Delivery) {
+  private holdDelivery({ claim, trace }: Delivery) {
+    trace?.observe('unconfirmed');
     if (claim) this.refreshQueue(undefined, claim.attempt);
   }
 
@@ -678,7 +765,8 @@ export class Session implements EngineSession {
 
   // 原条目是回执和撤回的身份。正文只在调用驱动时生成，不能回写原条目。
   consumeCompact?: (id: string, messageId: string) => void;
-  renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; committed: () => void } | undefined;
+  // driverPrefix 只随本次驱动投递发送，不写入宿主用户正文和广播帧。
+  renderInput?: (item: EngineQueueItem) => { body: EngineQueueItem; driverPrefix?: string; committed: () => void } | undefined;
   private readonly rendered = new WeakMap<EngineQueueItem, { body: EngineQueueItem; committed: () => void }>();
 
   private saveDelivery(record: RecordData, turnId: string, item: EngineQueueItem, mode: 'start' | 'later' | 'next',
@@ -758,6 +846,9 @@ export class Session implements EngineSession {
       if (turn.startedBy !== 'message' || turn.messageIds?.length !== ids.length
           || turn.messageIds.some((id, i) => id !== ids[i])) return;
     }
+    const matched = delivery && turn.startedBy === 'message' && turn.messageIds?.length === 1 + (delivery.batch?.length ?? 0)
+        && turn.messageIds.every((id, i) => id === (i ? delivery.batch?.[i - 1] : delivery.item)?.messageId);
+    if (matched) delivery.trace?.observe('turn.start');
     const requests = this.current.requests;
     let next: RecordData | undefined;
     let replacements: EngineEventMap['request'][] | undefined;
@@ -816,6 +907,7 @@ export class Session implements EngineSession {
         this.record.requests = next.requests;
         for (const close of closed) this.stream.publish('request.closed', close, ts);
       }
+      this.outputSegment(matched ? turn.messageIds : undefined);
       this.publishStart(turn, ts, delivery);
       if (delivery && !delivery.hubCancelled && this.interruptedTurn !== data.turnId) this.hub?.start(data);
       if (delivery && replacements?.length) {
@@ -903,7 +995,8 @@ export class Session implements EngineSession {
     if (!this.steering.size) return;
     // 结束或失联都不是未读证明。只解除本代占用，原件仍由未决凭证保护。
     let refresh = false;
-    for (const { claim } of this.steering.values()) {
+    for (const { claim, trace } of this.steering.values()) {
+      trace?.observe('unconfirmed');
       if (!claim) continue;
       this.finishClaim(claim);
       refresh = true;
@@ -913,6 +1006,7 @@ export class Session implements EngineSession {
   }
 
   private end(data: EngineEventMap['turn.end'], ts = Date.now(), exitHostClosing?: boolean) {
+    this.output = undefined;
     this.hub?.end();
     this.saveUnsavedSteers();
     const turn = this.current.turn;
@@ -1052,6 +1146,7 @@ export class Session implements EngineSession {
       }
     } else if (this.pending) {
       // 没收到 turn.start，prompt 也没有确认接收。失联本身不能充当交付回执。
+      this.pending.trace?.observe('unconfirmed');
       const { item, queued, batch } = this.pending;
       this.pending = undefined;
       if (!queued && !batch) this.queue([item, ...this.current.queue]);
@@ -1141,6 +1236,7 @@ export class Session implements EngineSession {
   }
 
   private releaseDriver() {
+    this.output = undefined;
     this.retireHub();
     this.hub = undefined;
     this.launchParent = undefined;
@@ -1157,6 +1253,9 @@ export class Session implements EngineSession {
     }
     this.live = undefined;
     this.activeResources = undefined;
+    this.agentVersion = undefined;
+    this.activeAssembly = undefined;
+    this.capabilityEpoch = undefined;
     this.tools.clear();
     const leave = this.leave!;
     this.leave = undefined;
@@ -1202,10 +1301,17 @@ export class Session implements EngineSession {
     const ts = 'ts' in event ? event.ts ?? Date.now() : Date.now();
     const id = this.sessionId;
     switch (event.kind) {
-      case 'native':
-        this.writeBound(row => { this.store.save({ ...row, native: event.data }); });
+      case 'native': {
+        const old = this.record.native;
+        const changed = old && (old.id !== event.data.id || old.kind !== event.data.kind);
+        this.writeBound(row => {
+          this.store.save({ ...row, native: event.data });
+          if (changed && this.persistent) this.store.receipts.lifecycle.isolate(id);
+        });
+        if (changed && this.output) this.outputSegment();
         this.record.native = event.data;
         return;
+      }
       case 'exit': return this.exit(event.data);
       case 'turn.start': return this.startTurn(event.data, ts);
       case 'turn.end': return this.end(event.data, ts);
@@ -1219,6 +1325,7 @@ export class Session implements EngineSession {
       case 'compaction':
         if (event.data.phase === 'running') {
           if (!this.compaction.running(event.data.trigger, event.data.progressBytes, event.operationId)) return;
+          this.output = undefined;
           if (this.compactBase === undefined || this.current.compaction?.phase === 'failed') {
             this.compactBase = this.current.context?.usedTokens ?? null;
           }
@@ -1231,6 +1338,8 @@ export class Session implements EngineSession {
           let { data } = event;
           // 有的引擎没有新用量时会把压缩前的数值当成压缩后的上报。
           if (phase === 'done' && base != null && data.afterTokens === base) data = { ...data, afterTokens: null };
+          if (this.current.turn) this.outputSegment();
+          if (phase === 'done') this.isolateCompaction();
           if (this.compaction.terminal(data.trigger, event.operationId)) this.stream.publish('compaction', data, ts);
           // 超时后才到的完成不再对外报告，但用量确实变了。
           if (phase === 'done') this.settleCompaction(base, data.afterTokens);
@@ -1248,10 +1357,13 @@ export class Session implements EngineSession {
         if (!this.current.turn && (event.data.usedTokens !== null || windowChanged)) this.saveContext();
         return;
       }
+      case 'input.entered': return this.output?.enter(event.data.messageIds);
+      case 'assistant.started': return this.output?.start(event.data.assistantId);
       case 'steer.consumed': {
         const pending = this.steering.get(event.data.messageId);
         if (pending && this.current.turn?.turnId === pending.turnId && (pending.outsideQueue || this.current.queue.some(q => q.messageId === pending.item.messageId))) {
           const { item, turnId, claim } = pending;
+          pending.trace?.observe('steer.consumed');
           pending.consumed = true;
           this.steering.delete(item.messageId);
           let unsaved = false;
@@ -1282,6 +1394,7 @@ export class Session implements EngineSession {
       }
       case 'message':
         if ((event.data as { type?: string })?.type === 'cosyee_user') return;
+        this.output?.message(event.data);
         if (this.persistent && this.engine.adapter.history === 'runtime' && this.current.turn) {
           this.store.frame(this.record, this.current.turn.turnId, event.data, ts);
         }
@@ -1390,6 +1503,17 @@ export class Session implements EngineSession {
 
   start(): Promise<DriverSession> {
     return this.startFor('normal');
+  }
+
+  /** 压缩记录、信箱及事件订阅仍归本会话；只有底层驱动换代。 */
+  reloadAfterCompact(valid: () => boolean) {
+    return this.serial(async () => {
+      if (!valid() || this.busy || this.blockedDelivery() || this.current.requests.some(r => !r.stale) ||
+          this.current.background.some(t => t.state === 'running')) throw fault('CONFLICT', '压缩后暂不能重建会话');
+      await this.stop();
+      if (!valid()) throw fault('CANCELLED', '压缩续接已失效');
+      await this.start();
+    });
   }
 
   async reload(): Promise<DriverSession> {
@@ -1536,6 +1660,7 @@ export class Session implements EngineSession {
       };
       this.stream.publish('status', { status: 'starting' });
       let startedResources: ResolvedResources | undefined;
+      let assembly: PolicyAssembly | undefined;
       const live = await attempt.run(async (emit) => {
         await this.engine.account(r.account);
         check();
@@ -1544,7 +1669,7 @@ export class Session implements EngineSession {
         this.target = placement.check(r.account);
         this.paths = paths;
         this.launchStale = false;
-        const request = { ...this.engine.request(r), paths };
+        const request = { ...this.engine.request(r), paths, agentVersion: randomUUID() };
         if (this.hubRunner) {
           restrictHub(request.spec);
           hub = hubAttempt(this.hubRunner, this, generation, attempt.signal, () => {
@@ -1556,14 +1681,16 @@ export class Session implements EngineSession {
           this.hub = hub;
         }
         check();
-        const { resources, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
+        const { resources: snapshot, systemPrompt, mounts } = await resolveResources(this.registry.resources, request);
         check();
+        const resources = this.bindAgentResources(snapshot, true, request.agentVersion);
         await placement.mount(r.account, mounts, r.cwd);
         check();
         const cwd = paths?.toGuest(r.cwd) ?? r.cwd;
         r.paths = paths ? [{ guest: cwd, host: r.cwd }, ...mounts.map(({ host, guest }) => ({ host, guest }))] : undefined;
-        this.tools = new Set(resources.cosyeeTools.map((t) => t.name));
+        this.tools = new Set(resolvedTools(resources).map((t) => t.name));
         startedResources = resources;
+        assembly = policyAssembly(request);
         placement.check(r.account, this.target);
         check();
         startup.startingRecovery = purpose === 'recovery';
@@ -1579,7 +1706,9 @@ export class Session implements EngineSession {
             && this.owns(r.account) && this.current.turn?.turnId === turn && this.record.kind === 'chat'
             && !this.record.parent && this.persistent);
         }
+        this.capabilityEpoch = resources.mcp.length ? randomUUID() : undefined;
         const launch: BoundStart = {
+          ...(this.capabilityEpoch && {capabilityEpoch:this.capabilityEpoch}),
           sessionId: this.sessionId, account, cwd, model: r.model || undefined, effort: r.effort,
           parent: effectiveParent, resources, systemPrompt, native: r.native,
           spec: startSpec,
@@ -1609,6 +1738,9 @@ export class Session implements EngineSession {
           if (guard) {
             check();
             this.verifyRecovery(guard, () => {
+              if (session.native && r.native && (r.native.id !== session.native.id || r.native.kind !== session.native.kind)) {
+                this.store.receipts.lifecycle.isolate(this.sessionId);
+              }
               if (session.native) r.native = session.native;
               if (this.store.save(r) !== true) throw fault('INTERNAL', '恢复会话保存失败');
             });
@@ -1619,7 +1751,15 @@ export class Session implements EngineSession {
               && isDeepStrictEqual(r.account, target);
             const next = session.native ? { ...r, native: session.native } : r;
             const part = change ? 'switch' : session.native ? 'nativeStart' : 'start';
-            if (this.persistent && (!current || this.store.save(next, expected, part) !== true)) {
+            const save = () => this.store.save(next, expected, part) === true;
+            const changedNative = !change && expected.native && next.native
+              && (expected.native.id !== next.native.id || expected.native.kind !== next.native.kind);
+            const saveStart = () => changedNative ? this.store.transaction(() => {
+              if (!save()) return false;
+              this.store.receipts.lifecycle.isolate(this.sessionId);
+              return true;
+            }) : save();
+            if (this.persistent && (!current || !saveStart())) {
               try {
                 this.writeBound(() => {}, false, expected, r, !current);
               } catch (error) {
@@ -1641,6 +1781,7 @@ export class Session implements EngineSession {
             throw fault('SESSION_CLOSED', '管家启动授权未提交');
           }
           this.activeResources = startedResources;
+          this.activeAssembly = assembly;
           this.restart = this.launchStale;
         },
         onCleanupError,
@@ -1698,6 +1839,7 @@ export class Session implements EngineSession {
     if (rendered) {
       this.rendered.set(item, rendered);
       item = rendered.body;
+      if (rendered.driverPrefix) item = { ...item, content: [{ type: 'text', text: rendered.driverPrefix }, ...item.content] };
     } else this.rendered.delete(item);
     const paths = this.paths;
     return { messageId: item.messageId, source: item.source ?? 'user',
@@ -1769,13 +1911,19 @@ export class Session implements EngineSession {
       let message: ReturnType<Session['message']>;
       try { this.checkDelivery(); message = this.message(target); }
       catch (error) { return deferredDelivery(error); }
-      const pending = { turnId, item: target, claim, consumed: false, outsideQueue: !queued };
       this.registry.mailbox.beginAttempt(claim.attempt);
+      const trace = this.traces.begin('steer', this.generation, [message.messageId], this.activeAssembly);
+      const pending = { turnId, item: target, claim, consumed: false, outsideQueue: !queued, trace };
       this.steering.set(item.messageId, pending);
-      try { await prepared.live.steer!(message); }
-      catch (error) {
+      this.output?.offer(item.messageId);
+      try {
+        await prepared.live.steer!(message);
+        trace.observe('unconfirmed'); // steer 返回不等于消费；等待 steer.consumed。
+      } catch (error) {
+        trace.observe(isNotSent(error) ? 'rejected' : 'unconfirmed');
         if (!pending.consumed && isNotSent(error) && this.steering.get(item.messageId) === pending) {
           this.steering.delete(item.messageId);
+          this.output?.withdraw(item.messageId);
           this.finishClaim(claim);
           return deferredDelivery(error);
         }
@@ -1826,8 +1974,10 @@ export class Session implements EngineSession {
       try {
         const messages = [this.message(item)];
         if (batch) for (const q of batch) messages.push(this.message(q));
+        delivery.trace = this.traces.begin('prompt', this.generation, messages.map(m => m.messageId), this.activeAssembly);
         await live.prompt({ turnId, messages });
         received = true;
+        if (this.pending === delivery) delivery.trace.observe('prompt.resolve');
       } finally {
         if (received && this.pending === delivery) {
           // Receipt may precede turn.start. Keep the target, but release the serial lane.
@@ -1843,17 +1993,21 @@ export class Session implements EngineSession {
       if (this.pending === delivery) delivery.accepted = true;
       else if (unconfirmed()) throw fault('TRANSPORT_LOST', '消息尚未确认交付');
     } catch (e) {
+      delivery.trace?.observe('unconfirmed');
       this.checkWritable();
       if (this.pending === delivery) {
         const { claim } = delivery;
-        if (!claim) this.pending = undefined;
-        else if (!delivery.reported && !delivery.accepted && this.live === live && rejectedBeforeReceipt(e)) {
+        if (!claim) {
+          this.pending = undefined;
+          if (this.live === live && rejectedBeforeReceipt(e)) delivery.trace?.observe('rejected');
+        } else if (!delivery.reported && !delivery.accepted && this.live === live && rejectedBeforeReceipt(e)) {
           const released = this.store.transaction(() => {
             if (!this.store.receipts.release(claim)) return false;
             if (!queued && batch === undefined) this.store.reject(this.sessionId, item.messageId);
             return true;
           });
           if (released) {
+            delivery.trace?.observe('rejected');
             this.finishClaim(claim);
             this.pending = undefined;
           }
@@ -2118,10 +2272,16 @@ export class Session implements EngineSession {
         this.attemptedSteers.add(id);
         this.registry.mailbox.beginAttempt(claim.attempt);
       }
-      const pending = { turnId, item, claim, consumed: false, outsideQueue: steerOnly };
+      const pending = { turnId, item, claim, consumed: false, outsideQueue: steerOnly, trace: undefined as ReceiptAttempt | undefined };
       this.steering.set(id, pending);
-      try { this.checkDelivery(); await live.steer(message); }
-      catch (e) {
+      try {
+        this.checkDelivery();
+        pending.trace = this.traces.begin('steer', this.generation, [message.messageId], this.activeAssembly);
+        this.output?.offer(id);
+        await live.steer(message);
+        pending.trace.observe('unconfirmed');
+      } catch (e) {
+        pending.trace?.observe(isNotSent(e) ? 'rejected' : 'unconfirmed');
         // steer 拒绝不证明未读，除非驱动标明还没发出；同步消费则优先于迟到的拒绝。
         if (claim) {
           const drop = steerOnly || asFault(e).code !== 'CONFLICT';
@@ -2154,6 +2314,7 @@ export class Session implements EngineSession {
     });
     this.finishClaim(claim);
     this.steering.delete(id);
+    if (!held) this.output?.withdraw(id);
     if (drop) this.attemptedSteers.delete(id);
     this.refreshQueue();
     return true;
@@ -2163,7 +2324,9 @@ export class Session implements EngineSession {
     const pending = this.steering.get(id);
     if (!pending) return true;
     if (!await this.live?.retract?.(id) || this.steering.get(id) !== pending) return false;
+    pending.trace?.observe('unconfirmed');
     this.steering.delete(id);
+    this.output?.withdraw(id);
     const { claim, item, turnId } = pending;
     if (!claim) return true;
     let released = false;
@@ -2201,7 +2364,7 @@ export class Session implements EngineSession {
           || !await this.retract(id)) return false;
       // 等待撤回期间同号暂扣可能已被替换，不能撤去新对象。
       if (queue !== this.current.queue && !this.current.queue.includes(item)) return false;
-      if (this.persistent) return (await this.registry.mailbox.cancel(this.sessionId, id)).ok;
+      if (this.persistent) return (await this.registry.mailbox.cancel(this.sessionId, id, 'stop')).ok;
       this.queue(this.current.queue.filter(q => q !== item));
       return true;
     });
@@ -2392,6 +2555,17 @@ export class Session implements EngineSession {
     });
   }
 
+  /** 仅供已获授权的当前会话句柄点查；不打开会话、不查询原生历史。 */
+  receiptTrace(messageId: string) {
+    if (!validTraceId(messageId) || this.invalid || !this.registry.isCurrent(this)) return undefined;
+    const current = this.traces.read(messageId);
+    if (current || !this.persistent) return current;
+    const turn = this.store.turnOfMessage(this.sessionId, messageId);
+    if (turn?.messageIds.includes(messageId)) return historyReceipt('prompt');
+    if (turn?.consumedSteerIds?.includes(messageId)) return historyReceipt('steer');
+    return undefined;
+  }
+
   async history(q: HistoryQuery = {}) {
     this.check();
     if (!this.persistent) return { version: '', entries: [] };
@@ -2417,7 +2591,21 @@ export class Session implements EngineSession {
     return { ...page, entries: page.entries.map((entry) => {
       const id = nativeUserId(entry);
       const meta = id === undefined ? undefined : metas.get(id);
-      return meta === undefined ? entry : { ...(entry as Record<string, unknown>), meta };
+      if (meta === undefined) return entry;
+      const row = { ...(entry as Record<string, unknown>), meta } as Record<string, unknown>;
+      // 仅还原宿主标记的压缩插话，不按文案匹配，也不改驱动的历史缓存。
+      if (meta?.compactDisplayOriginal !== true || typeof meta.displayText !== 'string') return row;
+      const text = meta.displayText;
+      const attachment = row.attachment as Record<string, unknown> | undefined;
+      if (attachment?.type === 'queued_command') return { ...row, attachment: { ...attachment, prompt: text } };
+      const message = row.message as Record<string, unknown> | undefined;
+      if (row.type !== 'user' || !message) return row;
+      const content = message.content;
+      if (typeof content === 'string') return { ...row, message: { ...message, content: text } };
+      if (!Array.isArray(content) || !content.some(block => block?.type === 'text')) return row;
+      const first = content.findIndex(block => block?.type === 'text');
+      return { ...row, message: { ...message, content: content.flatMap((block, i) =>
+        i === first ? [{ type: 'text', text }] : block?.type === 'text' ? [] : [block]) } };
     }) };
   }
 
@@ -2452,7 +2640,9 @@ export class Session implements EngineSession {
   /** 引擎自己的历史里，since 之后是否已压缩完成 */
   async compactedAfter(since: number): Promise<boolean> {
     const { native, cwd, account } = this.record;
+    const generation = this.generation;
     const done = !!native && await this.engine.adapter.compactedAfter?.({ native, accountId: account.accountId, cwd, since }) === true;
+    if (done && generation === this.generation && native === this.record.native && !this.current.turn) this.isolateCompaction();
     const { context } = this.current;
     // 完成事件丢在上次退出里，保存的仍是压缩前的用量。
     if (done && context && context.usedTokens !== null && context.asOf < since) {

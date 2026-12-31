@@ -2,11 +2,12 @@
 import { canonicalCosyeeToolName, isHostBlockedTool, isLockedTool, tunedDenyList,
   type DelegateTuning, type DelegateTuningPolicy,
   type ToolCategory, type ToolPolicy } from '@cosyee/shared';
+import { AGENT_HOST_TOOL_NAMES, agentRegistration } from '../shared/agentToolNames.js';
 import type { SessionSpec } from '../spec.js';
 
 const categories = new Map<string, ToolCategory>();
 for (const [category, names] of Object.entries({
-  ask: ['AskUserQuestion', 'ask_question', 'ask_user', 'user-questions', 'request_user_input', 'confirm_intent', 'vault_request_secret'],
+  ask: ['AskUserQuestion', 'ask_question', 'ask_user', 'user-questions', 'request_user_input', 'vault_request_secret'],
   read: ['Read', 'Glob', 'Grep', 'read', 'grep', 'ls', 'find', 'read_file', 'view_file', 'view_image',
     'list_directory', 'list_resources', 'read_resource', 'grep_search', 'find_by_name', 'fs_read', 'tool-fs-search'],
   edit: ['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'write', 'edit', 'write_file', 'edit_file', 'write_to_file',
@@ -15,7 +16,7 @@ for (const [category, names] of Object.entries({
     'run_command', 'execute_bash', 'tool-bash', 'tool-pwsh'],
   web: ['WebSearch', 'WebFetch', 'search_web', 'web_search', 'web_fetch', 'tool-web'],
   agent: ['Agent', 'Task', 'invoke_subagent', 'define_subagent', 'manage_subagents', 'swarm', 'send_message',
-    'spawn_agent', 'delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents'],
+    'spawn_agent'],
   task: ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'TaskStop', 'TaskOutput', 'manage_task',
     'schedule', 'update_steps', 'tool-jobs'],
 })) {
@@ -27,10 +28,21 @@ export function retiredTool(id: string) {
   return /^(?:mcp__cosyee__)?(?:enter_?plan_?mode|exit_?plan_?mode|plan-mode|submit_plan|update_plan)$/i.test(canonicalCosyeeToolName(id));
 }
 
+const agentIds = new Set(AGENT_HOST_TOOL_NAMES.map(canonicalCosyeeToolName));
+
+/** 即使旧资源快照包含主会话工具，也不允许子会话注册或回调。 */
+export function agentToolInScope(spec: SessionSpec, name: string): boolean {
+  const id = canonicalCosyeeToolName(name);
+  if (!agentIds.has(id)) return true;
+  return spec.policy.hostTools && spec.origin.source !== 'peer' &&
+    !!agentRegistration(spec.account.type, id.replace(/^mcp__cosyee__/, ''));
+}
+
 export function toolCategory(id: string): ToolCategory {
   const canonical = canonicalCosyeeToolName(id);
   // Kiro 的原生提问；外部 MCP 的同名工具不是它，仍归其他。
   if (canonical === 'ask_user_question') return 'ask';
+  if (agentIds.has(canonical)) return 'agent';
   const name = canonical.replace(/^mcp__[^]+?__/, '');
   return categories.get(name) ?? 'other';
 }
@@ -48,11 +60,10 @@ export function toolDenial(
   if (policy.only && !policy.only.some(matches)) return 'outside-only';
   if (retiredTool(canonical)) return 'disabled';
   if (policy.unattended && category === 'ask') return 'unattended';
-  if (locked) return;
-  if (policy.disableCategories?.includes(category)) return 'disabled-category';
+  const agent = agentIds.has(canonical);
+  if (locked && !agent) return;
+  if (policy.disableCategories?.includes(agent ? 'agent' : category)) return 'disabled-category';
   if (policy.disable?.some(matches) || (bare && policy.disable?.includes(bare))) return 'disabled';
-  if (canonical.startsWith('mcp__cosyee__delegate_') &&
-      policy.disable?.some(n => canonicalCosyeeToolName(n) === 'mcp__cosyee__delegate')) return 'delegate-disabled';
 }
 
 export function toolAllowed(...input: Parameters<typeof toolDenial>) {

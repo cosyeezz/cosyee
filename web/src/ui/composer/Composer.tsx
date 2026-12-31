@@ -80,6 +80,8 @@ export interface ComposerProps {
   onSend: (text: string, attachments: Attachment[], mode?: QueueMode, replyTo?: ReplySource[], adoptedId?: string) => void;
   /** 发送前拦截（在清空输入框之前调用）：返回 false 时中止发送并保留输入内容 */
   beforeSend?: () => boolean | Promise<boolean>;
+  /** 只在用户提交有效内容时准备执行环境；等待期间目标改变则取消本次发送。 */
+  prepareTask?: () => Promise<boolean>;
   onInterrupt: () => void;
   running: boolean;
   /** 通话模式：点电话按钮开始 / 挂断；不传则不显示按钮 */
@@ -408,7 +410,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const send = useCallback(async (mode: QueueMode = 'next') => {
     if (ownerRef.current.inactive || sessionKey !== prevSessionRef.current || sessionKey !== (latest.current.sessionKey ?? null)) return;
     const attempt = ++sendAttempt.current;
-    let ready = latest.current.beforeSend?.() ?? true;
+    const prepare = latest.current.prepareTask;
+    let prepared = false;
+    const check = () => {
+      const ready = latest.current.beforeSend?.() ?? true;
+      if (ready !== true || !prepare || prepared) return ready;
+      const ed = editorRef.current;
+      if (!ed || writes.count(keyOf(ownerRef.current)) || (isEditorEmpty(ed) && !availableQuotes.current.length)) return true;
+      prepared = true;
+      return prepare();
+    };
+    let ready = check();
     if (typeof ready !== 'boolean') {
       const { sessionKey: key, reviewTarget, intentReview } = latest.current;
       const editor = editorRef.current;
@@ -418,13 +430,13 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
         const pending: Promise<boolean> = ready;
         if (!await pending || attempt !== sendAttempt.current || !editor || editorRef.current !== editor) return;
         const current = latest.current;
-        if (current.sessionKey !== key || current.disabled || current.lock || ownerRef.current.inactive) return;
+        if (current.prepareTask !== prepare || current.sessionKey !== key || current.disabled || current.lock || ownerRef.current.inactive) return;
         if (editor.innerHTML !== content || quotes !== JSON.stringify(availableQuotes.current)
           || current.reviewTarget !== reviewTarget || current.intentReview !== intentReview) {
           showHint('输入已修改，请重新发送');
           return;
         }
-        ready = current.beforeSend?.() ?? true;
+        ready = check();
         if (ready === pending) break;
       }
     }
@@ -438,7 +450,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     } else if (m.replyTo.length > 0) onSend(m.text, m.attachments, latest.current.running ? mode : undefined, m.replyTo);
     else if (latest.current.running) onSend(m.text, m.attachments, mode);
     else onSend(m.text, m.attachments);
-  }, [take, showHint, sessionKey]);
+  }, [take, showHint, sessionKey, writes]);
 
   // ───────────── 选中回复：聚焦编辑区 / 追加文字 ─────────────
 

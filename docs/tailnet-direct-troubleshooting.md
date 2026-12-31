@@ -2,6 +2,8 @@
 
 本文按工具包 tailnet 子技能（`server/src/toolkit/assets/tailnet/SKILL.md`）的判定思路整理排查方法。每一步附上 2026-12-02 至 12-03 实际遇到的情况，作为参考例子。脚本都在 `~/.cosyee/claude-plugin/skills/toolkit/scripts/tailnet/`，用 `python3 -I` 运行。
 
+产品方案（待实现）：[一键优化直连：程序优先，AI 兜底，经验归用户](tailnet-direct-optimization.md)。
+
 ## 一、打通要满足什么
 
 打洞走的是 tailscaled 自己的 UDP（内置版固定 41641）。一个包从本机到对端要经过四段：

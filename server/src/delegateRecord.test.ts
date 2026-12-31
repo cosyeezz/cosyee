@@ -15,7 +15,7 @@ afterEach(async () => {
   await DelegateRecorder.closeAll();
   fs.rmSync(dir, { recursive: true, force: true });
 });
-const dbFiles = ['delegates-v2.sqlite', 'delegates-v2.sqlite-shm', 'delegates-v2.sqlite-wal'];
+const dbFiles = ['delegates-v3.sqlite', 'delegates-v3.sqlite-shm', 'delegates-v3.sqlite-wal'];
 
 const SID = '11111111-1111-4111-8111-111111111111';
 const chunk = (text: string) => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
@@ -209,6 +209,7 @@ describe('DelegateRecorder', () => {
       jobs: [
         {
           conversationId: `dlg_${'c'.repeat(24)}`,
+          taskId: `task_${'c'.repeat(32)}`,
           toolUseId: 'toolu_1',
           description: '写代码',
           agent: 'general-purpose',
@@ -224,6 +225,7 @@ describe('DelegateRecorder', () => {
           toolUseId: 'toolu_1',
           status: 'done' as const,
           description: '写代码',
+          taskId: `task_${'d'.repeat(32)}`,
           resultId: `res_${'d'.repeat(32)}`,
           result: 'ok',
         },
@@ -269,20 +271,20 @@ describe('DelegateRecorder', () => {
     expect(fs.existsSync(freshId)).toBe(true);
   });
 
-  it('saveJobs / readJobs 往返保留 toolCalls、wasForeground 与 pendingNotifications.error', async () => {
+  it('saveJobs / readJobs 往返保留 toolCalls、taskId 与 pendingNotifications.error', async () => {
     const rec = new DelegateRecorder(dir);
     await rec.saveJobs(SID, {
       jobs: [
         {
           conversationId: `dlg_${'a'.repeat(24)}`,
-          toolUseId: 'toolu_fg_1',
-          description: '前台任务',
+          toolUseId: 'toolu_bg_1',
+          taskId: `task_${'a'.repeat(32)}`,
+          description: '后台任务',
           agent: 'general-purpose',
           background: true,
           state: 'running',
           startedAt: 100,
           toolCalls: 7,
-          wasForeground: true,
         },
       ],
       pendingNotifications: [
@@ -291,6 +293,7 @@ describe('DelegateRecorder', () => {
           toolUseId: 'toolu_err_1',
           status: 'error',
           description: '出错任务',
+          taskId: `task_${'b'.repeat(32)}`,
           resultId: `res_${'b'.repeat(32)}`,
           result: '上游断开\n\n已有输出：\n部分结果',
           error: '上游断开',
@@ -298,7 +301,7 @@ describe('DelegateRecorder', () => {
       ],
     });
     const loaded = rec.readJobs(SID);
-    expect(loaded?.jobs[0]).toMatchObject({ toolCalls: 7, wasForeground: true });
+    expect(loaded?.jobs[0]).toMatchObject({ toolCalls: 7, taskId: `task_${'a'.repeat(32)}` });
     expect(loaded?.pendingNotifications[0]).toMatchObject({ error: '上游断开' });
   });
 
@@ -372,9 +375,11 @@ describe('DelegateRecorder', () => {
     const backend = {
       id: 'codex',
       label: 'Codex',
+      available: () => true,
       run: async (_opts: BackendRunOptions) => ({
         sessionId: 'b_sess',
-        text: 'done',
+        response: 'done',
+        toolCalls: 0,
         stopReason: 'end_turn',
       }),
       models: async () => ({ models: [], at: 0 }),
@@ -392,12 +397,13 @@ describe('DelegateRecorder', () => {
       },
     });
     await jobs.callTool(
-      'delegate',
-      { description: 'once', prompt: 'hi', agent: 'Explore', run_in_background: false },
+      'AgentStart',
+      { description: 'once', prompt: 'hi', type: 'Explore' },
       { cwd: dir, backend, agents: { cwd: dir, configDir: dir, disabled: [] } },
       'toolu_jobs_dedup',
       new AbortController().signal,
     );
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
     await jobs.flushPersist();
     const callsAfterRun = upsertCalls;
     // 再次触发 flushPersist（无任何状态变化）不应再调用 upsertIndex

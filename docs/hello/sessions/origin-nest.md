@@ -15,7 +15,7 @@ paths:
 
 ## 概要
 
-账号「交给新会话」和本机 `session_send` 新建会话都会记录原会话，侧栏把已加载的原会话收在接续会话下。
+账号「交给新会话」和本机 `AgentStart(mode: independent)` 新建会话都会记录原会话，侧栏把已加载的原会话收在接续会话下。
 
 - **数据**：`SessionSummary.origin = { sessionId, kind: 'handoff' | 'send' }`。来源分别存放在 `StateStore` 的 `handoffOrigins`、`sendOrigins`，以新会话 id 为键，读取按此顺序取首个有效值。普通跨机新建、发给已有会话和旧会话不补记 send 来源。
 - **软链接归并**：`nestAcross(lists)` 跨置顶区和工作空间分组计算，每条接续行都可显示同一个原会话，原位置隐藏。每条链由近到远按 id 去重，成环的会话单独平铺。来源不在已加载列表里时停下。搜索平铺。

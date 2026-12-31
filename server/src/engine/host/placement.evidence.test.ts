@@ -35,15 +35,16 @@ afterEach(async () => {
   if (root.startsWith(join(tmpdir(), 'cosyee-dual-placement-'))) rmSync(root, { recursive: true, force: true });
 });
 
-const types = ['claude', 'codex', 'agy', 'pi', 'kirocli'] as const;
+const types = ['claude', 'codex', 'agy', 'pi', 'kirocli', 'codebuddy', 'dsh'] as const;
 
 function add(type: typeof types[number], place: 'host' | 'vm' | null): AccountRef {
   const id = type + (place ?? 'unset');
   const dir = join(place === 'vm' ? isolatedAccountsRoot(type) : root, id);
   mkdirSync(dir, { recursive: true });
   db.write([{ op: 'add', family: type === 'kirocli' ? 'claude' : type, account: { id, dir, label: id, createdAt: 1,
+      ...(type === 'codebuddy' && { source: 'browser' as const }),
       ...(type === 'pi' && { provider: 'openai', authType: 'apiKey' as const }) },
-    ...(type === 'kirocli' ? { api: { kind: 'kiro' as const } } : {}), ...(place && { place }) }]);
+    ...(type === 'kirocli' ? { api: { kind: 'kiro' as const } } : {}), ...(place && { place }), ...(place === 'vm' && { vmId: 'legacy' }) }]);
   return { machine: 'local', type, accountId: id };
 }
 const info = (ref: AccountRef) => ({ ref, label: ref.accountId, groupLabel: ref.type, state: 'ready' as const, isDefault: false });
@@ -58,7 +59,7 @@ function assemble(routing: LocalDualOptions['routing'], mixed = false) {
   const inert = async () => { throw Error('未注入假驱动'); };
   const runtime = createLocalDualRuntime({ routing, createAppTools, database: join(root, 'engine.sqlite'),
     accounts: {}, codexAccounts: {}, installed: () => ({ available: true }),
-    ...(mixed && { agy: { accounts: {}, watch }, kirocli: { listKiroAccounts: () => [], watch },
+    ...(mixed && { agy: { accounts: {}, watch }, codebuddy: { accounts: {}, watch }, dsh: { accounts: {}, watch }, kirocli: { listKiroAccounts: () => [], watch },
       piAdapter: { type: 'pi', label: 'Pi', icon: 'pi', history: 'native', capabilities: [],
         site: inert, createDriver: inert, guestInstall: inert } }),
   } as unknown as LocalDualOptions);
@@ -66,7 +67,7 @@ function assemble(routing: LocalDualOptions['routing'], mixed = false) {
   return runtime.registry;
 }
 
-it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本机驱动继续工作', async () => {
+it('同一装配内七种引擎各自混跑，留空拒绝，停虚拟机后本机驱动继续工作', async () => {
   const pairs = types.map(type => ({ type, host: add(type, 'host'), vm: add(type, 'vm'), unset: add(type, null) }));
   await db.directoriesReady();
   let running = false;
@@ -82,12 +83,12 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
   const production = createRouteResolver(sources);
   for (const { type, vm } of pairs) {
     if (!MAIN_ENGINES[type].vm) expect(() => production.routeOf(vm)).toThrow(/暂不支持/);
-    else expect(production.routeOf(vm)).toEqual({ place: 'vm', via: 'direct' });
+    else expect(production.routeOf(vm)).toEqual({ place: 'vm', vmId: 'legacy', via: 'direct' });
   }
   // 登记表里还没开放虚拟机的类型只在假驱动装配中放行，验证底层分流。
   const route = { ...production, routeOf: (ref: AccountRef) =>
     !MAIN_ENGINES[ref.type as keyof typeof MAIN_ENGINES].vm && sources.placeOf(ref) === 'vm'
-      ? { place: 'vm', via: 'direct' } as const : production.routeOf(ref) };
+      ? { place: 'vm', vmId: 'legacy', via: 'direct' } as const : production.routeOf(ref) };
   const open = vi.fn(async () => {
     const lease = await lifecycle.acquire({ kind: 'session', id: 'open' }, { start: true });
     lease.release();
@@ -95,7 +96,11 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
   });
   const connect = vi.fn(async (_link, _services, ref: AccountRef) => ({ driver: driver('vm:' + ref.type) }));
   const registry = assemble({ machine: 'local', gate: new RuntimeGate(), bindings, route,
-    sandbox: { host: { open }, connect, vmUse: lifecycle } } as unknown as LocalDualOptions['routing'], true);
+    forVm: (id: string) => {
+      expect(id).toBe('legacy');
+      return { sandbox: { host: { open }, connect, vmUse: lifecycle,
+        guestInstall: async (type: string) => ({ kind: 'npm', package: type, bin: type, version: '1.0.0' }) } };
+    } } as unknown as LocalDualOptions['routing'], true);
   const locals = await Promise.all(pairs.map(async ({ type, host, vm, unset }) => {
     const { adapter } = await registry.get(type);
     const local = driver('host:' + type);
@@ -107,10 +112,12 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
     expect(site.mock.calls).toHaveLength(2);
     expect(a.account.home).toBe('host/' + host.accountId);
     expect(b.account.home).toBe('sandbox/' + vm.accountId);
-    expect(a.driver).toBe(local);
+    // 注册表包装 dispose 并绑定方法；核实实际调用的驱动和后续缓存身份。
+    expect(await a.driver.models(a.account)).toEqual([{ id: 'host:' + type, label: 'host:' + type }]);
+    expect(local.models).toHaveBeenCalledWith(a.account);
     expect(await b.driver.models(b.account)).toEqual([{ id: 'vm:' + type, label: 'vm:' + type }]);
     expect(create).toHaveBeenCalledOnce();
-    return local;
+    return { wrapped: a.driver, local };
   }));
   expect(open).toHaveBeenCalledTimes(types.length);
   expect(connect.mock.calls.map(call => call[2].accountId).sort()).toEqual(pairs.map(p => p.vm.accountId).sort());
@@ -119,8 +126,9 @@ it('同一装配内五种引擎各自混跑，留空拒绝，停虚拟机后本�
   for (const [i, { type, host, vm }] of pairs.entries()) {
     await expect(registry.placement.driver(vm, { startVm: false })).rejects.toMatchObject({ code: 'vm_not_running' });
     const current = await registry.placement.driver(host);
-    expect(current.driver).toBe(locals[i]);
+    expect(current.driver).toBe(locals[i]!.wrapped);
     expect(await current.driver.models(current.account)).toEqual([{ id: 'host:' + type, label: 'host:' + type }]);
+    expect(locals[i]!.local.models).toHaveBeenCalledTimes(2);
   }
   expect(running).toBe(false);
 });

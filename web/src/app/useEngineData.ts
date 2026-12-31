@@ -3,6 +3,7 @@ import { quotaAdviceUntil, isMainEngineId, isSafeEffortValue, normalizeEffortId,
 import { displayWindows, type QuotaWindow } from '../ui/sidebar/AccountQuota';
 import type { AvailQuota } from '../ui/header/accountAvail';
 import { claudeUsable } from '../ui/sidebar/accountParts';
+import { onAccountModelsChanged } from '../core/accountModels';
 import { usePiModelVersions } from '../core/piModelVersions';
 import { accountLists } from '../core/accountView';
 import { api, type EngineId, type EngineInfo } from '../core/api';
@@ -34,10 +35,11 @@ export function engineModels(
   const dynamic = usesDynamicCatalog(id);
   return info.models.map((m): ModelListItem => {
     const efforts = catalogLevels(id, m.efforts);
+    const displayName = m.displayName === undefined ? m.name : m.displayName || m.id;
     if (follows) {
       return {
         value: m.id,
-        displayName: m.name,
+        displayName,
         ...(efforts ? { efforts } : {}),
         ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
         ...(m.isDefault ? { isDefault: true } : {}),
@@ -45,7 +47,7 @@ export function engineModels(
     }
     if (dynamic) {
       const description = m.description || m.note;
-      const out: ModelListItem = { value: m.id, displayName: m.name };
+      const out: ModelListItem = { value: m.id, displayName };
       if (description) out.description = description;
       if (efforts !== undefined) out.efforts = efforts;
       if (isSafeEffortValue(m.defaultEffort)) out.defaultEffort = normalizeEffortId(m.defaultEffort);
@@ -67,7 +69,7 @@ export function engineModels(
     }
     return {
       value: m.id,
-      displayName: m.name,
+      displayName,
       efforts,
     };
   });
@@ -203,8 +205,8 @@ export function useEngineData(engine: EngineId, account: string | null, modelKey
   }, [account, target, modelKey, identity]);
   const cached = lists.get(target);
   const info = cached?.modelKey === modelKey && identityRef.current === identity ? cached.info : undefined;
-  const refresh = useCallback(async (force = true) => {
-    if (!account || usesAccountCatalog(engine) || (!force && info)) return;
+  const refresh = useCallback(async (force = true, reread = false) => {
+    if (!account || usesAccountCatalog(engine) || (!force && !reread && info)) return;
     const prev = pending.current;
     if (prev?.target === target && prev.modelKey === modelKey && (!force || prev.force)) return prev.request;
     setStatus('loading');
@@ -231,6 +233,21 @@ export function useEngineData(engine: EngineId, account: string | null, modelKey
     pending.current = { target, modelKey, force, request };
     return request;
   }, [account, engine, target, modelKey, info]);
+  useLayoutEffect(() => onAccountModelsChanged((backend, id) => {
+    const key = `${backend}:${id}`;
+    if (usesAccountCatalog(backend)) return;
+    if (key === target) {
+      pending.current = undefined;
+      void refresh(false, true);
+      return;
+    }
+    setLists(prev => {
+      if (!prev.has(key)) return prev;
+      const next = new Map(prev);
+      next.delete(key);
+      return next;
+    });
+  }), [target, refresh]);
   const models = useMemo(() => info ? engineModels(info, engine) : undefined, [info, engine]);
   return { models, caps: info?.caps, refresh, loading: status === 'loading', error: status === 'failed' };
 }

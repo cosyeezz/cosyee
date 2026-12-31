@@ -31,6 +31,8 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 const key = { family: 'claude', id: 'sub1' } as const;
+const vmPlacement = { place: 'vm', vmId: 'unit-vm' } as const;
+const hostPlacement = { place: 'host' } as const;
 const sample = (at: number): UsageInfo => ({ at, limits: [
   { kind: 'weekly', percent: 12, severity: 'normal', resetsAt: null, shares: [{ model: 'M', percent: 5 }] },
   { kind: 'scoped', model: 'M', percent: 5, severity: 'normal', resetsAt: null },
@@ -56,7 +58,7 @@ async function subscription(mode: string) {
   const identity = (id: string) => fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: id } }));
   const credential = (n: string) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-only-' + n } }));
   identity('first'); credential('1');
-  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  db.write([{ op: 'add', family: key.family, ...(isolated ? vmPlacement : hostPlacement), account: { id: key.id, dir, label: '', createdAt: 1 } }]);
   let change = false, pushed = false, broadcasts = 0;
   const usage = vi.fn(async (): Promise<UsageInfo | null> => { if (change && mode === '采集中换') replace(); return sample(Date.now()); });
   const replace = () => {
@@ -215,7 +217,7 @@ function fixture(vm = false) {
   fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'unit' } }));
   fs.writeFileSync(path.join(dir, '.credentials.json'), 'synthetic');
   const at = Date.now() - 200_000;
-  db.write([{ op: 'add', directoryPlace: vm ? 'vm' : 'host', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+  db.write([{ op: 'add', ...(vm ? vmPlacement : hostPlacement), directoryPlace: vm ? 'vm' : 'host', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
   db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quotaBinding: quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at) } } }]);
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
   const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true, currentUsageGeneration: (id: string) => db.get({ ...key, id })?.generation };
@@ -236,7 +238,7 @@ it('Agy VM 未登记身份且无绑定时只显示历史', () => {
   const { db, accounts, service } = fixture();
   const target = { family: 'agy', id: 'quota021' } as const;
   const dir = path.join(isolatedAccountsRoot('agy'), target.id), at = Date.now();
-  db.write([{ op: 'add', directoryPlace: 'vm', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1 } },
+  db.write([{ op: 'add', ...vmPlacement, directoryPlace: 'vm', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1 } },
     { op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' }, quota: { at,
       groups: [{ name: 'test', buckets: [{ window: 'weekly', percent: 42, severity: 'normal', resetsAt: at + 3600000 }] }] } } }]);
   expect(service.peek(target).windows[0].usedPercent).toBe(42);
@@ -252,7 +254,7 @@ it.each(['.logged-out', '.logout-origin.json'])('CodeBuddy 退出标志 %s 即�
   const file = credFileIn(dir);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({ account: { uid: 'unit1', type: 'personal' }, auth: { accessToken: 'unit', refreshExpiresAt: at + 99999999 } }));
-  db.write([{ op: 'add', directoryPlace: 'host', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1, identityHash: readAccountCred(dir).uidHash! } }]);
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: target.family, account: { id: target.id, dir, label: '', createdAt: 1, identityHash: readAccountCred(dir).uidHash! } }]);
   db.write([{ op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
     credits: { credits: 73, total: 100, used: 27, at, groups: [] }, quotaBinding: quotaBinding(db.get(target)!) } }]);
   const pick = () => suggestSessionAccount('other', 'codebuddy', undefined, [{ backend: 'codebuddy', id: target.id }], () => ({}), k => service.peek(k));
@@ -293,7 +295,7 @@ it('公开身份两秒内不复用，稳定后缓存最多 512 项', async () =>
 it('Kiro 主会话与委派轮末共用 Claude 账号键，十次通知只查询、记账一次', async () => {
   const { db, service, balance, usage, record, at } = fixture();
   const target = { ...key, id: 'hostkiro' };
-  db.write([{ op: 'add', directoryPlace: 'host', family: target.family, api: { kind: 'kiro' },
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: target.family, api: { kind: 'kiro' },
     account: { id: target.id, label: '', dir: path.join(os.tmpdir(), 'cosyee-quota-synthetic', target.id), createdAt: 1 } }]);
   db.write([{ op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' } } }]);
   await new Promise(resolve => setImmediate(resolve));
@@ -391,7 +393,7 @@ it.each(['codex', 'agy', 'codebuddy', 'pi', 'dsh', 'claude', 'api', 'kiro', 'kir
     expect(db.get(target)?.directoryPlace).toBe('invalid');
     await check();
     await db.directoryReady(target);
-    db.setPlace(target, 'vm');
+    db.setPlace(target, 'vm', vmPlacement.vmId);
     await db.directoriesReady();
     await check();
     db.setPlace(target, 'host');
@@ -407,7 +409,7 @@ it.each(['pending', 'invalid', 'conflict', 'vm'])('登记类型不依赖目录�
   for (const api of configs) {
     const id = api.kind + '01', dir = path.join(isolatedAccountsRoot(api.kind === 'kiro' ? 'kirocli' : 'claude'), id);
     if (state !== 'invalid') fs.mkdirSync(dir, { recursive: true });
-    db.write([{ op: 'add', family: key.family, place: state === 'conflict' ? 'host' : 'vm', api,
+    db.write([{ op: 'add', family: key.family, ...(state === 'conflict' ? hostPlacement : vmPlacement), api,
       account: { id, dir, label: '', createdAt: 1 } }]);
   }
   if (state !== 'pending') await db.directoriesReady();
@@ -474,7 +476,7 @@ it.each([false, true])('慢目录不挡本机恢复；删除重加隔离旧回�
   const old = path.join(home, slow.id), local = path.join(home, fast.id);
   for (const p of [old, local, old + '-new']) fs.mkdirSync(p, { recursive: true });
   vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate.promise);
-  const add = (id: string, dir: string) => ({ op: 'add' as const, family: key.family, account: { id, dir, label: '', createdAt: 1 } });
+  const add = (id: string, dir: string) => ({ op: 'add' as const, family: key.family, ...hostPlacement, account: { id, dir, label: '', createdAt: 1 } });
   const others = Array.from({ length: 7 }, (_, i) => {
     const id = 'other' + i, dir = path.join(home, id);
     fs.mkdirSync(dir, { recursive: true });
@@ -499,12 +501,12 @@ it.each([false, true])('慢目录不挡本机恢复；删除重加隔离旧回�
   expect(db.placeOf(slow)).toBe('host');
 });
 
-it('核验中重选推断的本机位置，真实归属不能覆盖用户选择', async () => {
+it('核验中重选显式的本机位置，真实归属不能覆盖用户选择', async () => {
   const { dir, db } = await subscription('隔离');
   const target = { ...key, id: 'explicit' };
   const gate = deferred<string>();
   vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => gate.promise);
-  db.write([{ op: 'add', family: key.family, account: { id: target.id,
+  db.write([{ op: 'add', family: key.family, place: 'host', account: { id: target.id,
     dir: path.join(process.env.COSYEE_ACCOUNTS_DIR!, target.id), label: '', createdAt: 1 } }]);
   expect(db.selectedPlace(target)).toBe('host');
   db.setPlace(target, 'host');
@@ -545,7 +547,7 @@ it('八路目录核验释放和续排，超时允许迟到成功', async () => {
   const target = { ...key, id: 'slot0' };
   vi.useFakeTimers();
   try {
-    db.write(homes.map((home, i) => ({ op: 'add', family: key.family,
+    db.write(homes.map((home, i) => ({ op: 'add', family: key.family, place: 'host',
       account: { id: 'slot' + i, dir: home, createdAt: 1, label: '' } })));
     await vi.advanceTimersByTimeAsync(0);
     expect(started).toHaveLength(8);
@@ -574,7 +576,7 @@ it('目录撤销归还名额，旧任务收尾不删除恢复后的检查，迟�
   });
   vi.useFakeTimers();
   try {
-    const adds = homes.map((home, i) => ({ op: 'add' as const, family: key.family,
+    const adds = homes.map((home, i) => ({ op: 'add' as const, family: key.family, ...hostPlacement,
       account: { id: 'slot' + i, dir: home, createdAt: 1, label: '' } }));
     db.write([adds[0]!]);
     const old = db.directoryReady(target);
@@ -606,7 +608,7 @@ it('目录撤销归还名额，旧任务收尾不删除恢复后的检查，迟�
 it('目录缺失的手动补验从触发起节流三十秒', async () => {
   const { dir, db } = fixture();
   const target = { ...key, id: 'missing' };
-  db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: path.join(dir, target.id), createdAt: 1, label: '' } }]);
+  db.write([{ op: 'add', family: key.family, place: 'host', account: { id: target.id, dir: path.join(dir, target.id), createdAt: 1, label: '' } }]);
   await db.directoryReady(target);
   const now = Date.now();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -625,7 +627,7 @@ it('超时后同编号恢复，旧结果不能放行新任务', async () => {
   fs.mkdirSync(home);
   const first = deferred<string>(), second = deferred<string>();
   vi.spyOn(fs.promises, 'realpath').mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise);
-  const add = () => db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: home, createdAt: 1, label: '' } }]);
+  const add = () => db.write([{ op: 'add', family: key.family, place: 'host', account: { id: target.id, dir: home, createdAt: 1, label: '' } }]);
   vi.useFakeTimers();
   try {
     add();
@@ -654,7 +656,7 @@ it('目录写锁跨首次重试，解锁后自动提交', async () => {
   const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
   const lock = new DatabaseSync(file);
   try {
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: key.family, place: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
     lock.exec('BEGIN IMMEDIATE');
     vi.useFakeTimers();
     await db.directoriesReady();
@@ -674,7 +676,7 @@ it('目录写锁跨首次重试，解锁后自动提交', async () => {
   } finally { vi.useRealTimers(); lock.close(); db.close(); }
 });
 
-it.each([false, true])('别名初验失败重启保留推断与显式选择：%s', async explicit => {
+it.each([false, true])('别名初验失败重启保留未选与显式位置，目录不代选：%s', async explicit => {
   const { dir } = await subscription('隔离');
   const file = path.join(dir, 'alias.sqlite');
   const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
@@ -689,13 +691,14 @@ it.each([false, true])('别名初验失败重启保留推断与显式选择：%s
   const again = new AccountDatabase({ file });
   try {
     await again.directoriesReady();
-    expect(again.get(key)?.place).toBe(explicit ? 'host' : 'vm');
-    expect(again.get(key)?.directoryPlace).toBe(explicit ? 'vm' : undefined);
+    expect(again.get(key)?.place).toBe(explicit ? 'host' : undefined);
+    expect(again.get(key)?.directoryPlace).toBe('vm');
+    expect(again.placeOf(key)).toBeNull();
     const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
     const check = new DatabaseSync(file, { readOnly: true });
     try {
       expect(check.prepare('SELECT directory_place FROM accounts WHERE family=? AND id=?').get(key.family, key.id)?.directory_place)
-        .toBe(explicit ? 'vm' : 'inferred:vm');
+        .toBe('vm');
     } finally { check.close(); }
   } finally { again.close(); }
 });
@@ -703,7 +706,7 @@ it.each([false, true])('别名初验失败重启保留推断与显式选择：%s
 it('补建目录后换号触发恢复，连续校验合并', async () => {
   const { dir, db, main } = await subscription('本机');
   const target = { ...key, id: 'missing' }, home = path.join(dir, 'missing');
-  db.write([{ op: 'add', family: key.family, account: { id: target.id, dir: home, label: '', createdAt: 1 } }]);
+  db.write([{ op: 'add', family: key.family, place: 'host', account: { id: target.id, dir: home, label: '', createdAt: 1 } }]);
   await db.directoryReady(target);
   fs.mkdirSync(home);
   expect(main.validateTarget(target.id)).toMatchObject({ error: '正在核验账号目录' });
@@ -720,7 +723,7 @@ it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {
   cleanup.push(async () => { fs.rmSync(root, { recursive: true, force: true }); });
   const file = path.join(root, 'accounts.db'), dir = path.join(root, 'local');
   const first = new AccountDatabase({ file, legacy: { raw: {}, sanitized: sanitize({}), groupsFile: null } });
-  first.write([{ op: 'add', family: key.family, account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  first.write([{ op: 'add', family: key.family, place: 'host', account: { id: key.id, dir, label: '', createdAt: 1 } }]);
   await first.directoriesReady();
   expect(first.get(key)?.directoryPlace).toBe('invalid');
   expect(first.placeOf(key)).toBeNull();
@@ -756,7 +759,7 @@ it('隔离绑定未变但完整采样推进也撤销旧证明', async () => {
 it('隔离目录受阻即使保有采样绑定也不发起凭据核验', async () => {
   const { db, accounts, dir } = await subscription('隔离');
   const target = { ...key, id: 'blocked' }, at = Date.now();
-  db.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'invalid',
+  db.write([{ op: 'add', family: key.family, ...vmPlacement, directoryPlace: 'invalid',
     account: { id: target.id, dir: path.join(dir, target.id), label: '', createdAt: 1 } },
   { op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
     quotaBinding: db.get(key)!.observation!.quotaBinding, quota: { kind: 'claude', info: sample(at) } } }]);
@@ -831,10 +834,11 @@ it('登记时识别指向隔离目录的别名，不给本机绑定', async () =
   const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
   fs.mkdirSync(path.dirname(alias), { recursive: true });
   fs.symlinkSync(dir, alias, 'junction');
-  db.write([{ op: 'add', family: 'claude', account: { id: 'alias', dir: alias, label: '', createdAt: 1 } }]);
+  db.write([{ op: 'add', family: 'claude', ...vmPlacement, account: { id: 'alias', dir: alias, label: '', createdAt: 1 } }]);
   const row = () => db.get({ ...key, id: 'alias' })!;
   await db.directoriesReady();
-  expect(row().place).toBe('vm');
+  expect(row()).toMatchObject(vmPlacement);
+  expect(db.placeOf({ ...key, id: 'alias' })).toBe('vm');
   const stat = vi.spyOn(fs, 'statSync');
   const read = vi.spyOn(fs, 'readFileSync');
   const exists = vi.spyOn(fs, 'existsSync');
@@ -952,7 +956,7 @@ it('双候选聚合慢同伴失证，两个隔离订阅原址凭据改写后本�
   fs.mkdirSync(other);
   fs.writeFileSync(path.join(other, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'second' } }));
   fs.copyFileSync(path.join(dir, '.credentials.json'), path.join(other, '.credentials.json'));
-  db.write([{ op: 'add', family: key.family, account: { id: second.id, dir: other, label: '', createdAt: 1 } }]);
+  db.write([{ op: 'add', family: key.family, ...vmPlacement, account: { id: second.id, dir: other, label: '', createdAt: 1 } }]);
   await db.directoriesReady();
   await vi.waitFor(() => expect(db.get(second)?.generation).toBe(2));
   expect(await accounts.collectQuota(second, 2, true)).toBe(true);
@@ -1241,7 +1245,7 @@ it('首次普通读取没有旧值时等待采集', async () => {
   vi.useFakeTimers();
   const { service, db, usage } = fixture();
   const fresh = { ...key, id: 'fresh' };
-  db.write([{ op: 'add', directoryPlace: 'host', family: fresh.family, account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } },
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: fresh.family, account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } },
     { op: 'observe', key: fresh, generation: 1, value: { at: Date.now() - 1, login: { status: 'loggedIn' } } }]);
   const result = deferred<UsageInfo>();
   usage.mockReturnValue(result.promise);
@@ -1284,8 +1288,8 @@ it('停用、Pi 和虚拟机 Kiro 即使手动刷新也不起采集', async () =
   const pi = { family: 'pi', id: 'mockpi' } as const;
   const kiro = { ...key, id: 'kiro' };
   db.write([{ op: 'patch', key, patch: { disabled: true } },
-    { op: 'add', directoryPlace: 'host', family: pi.family, account: { id: pi.id, provider: 'mock', authType: 'apiKey', label: '', dir: path.join(os.tmpdir(), pi.id), createdAt: 1 } },
-    { op: 'add', directoryPlace: 'host', family: kiro.family, api: { kind: 'kiro' },
+    { op: 'add', place: 'host', directoryPlace: 'host', family: pi.family, account: { id: pi.id, provider: 'mock', authType: 'apiKey', label: '', dir: path.join(os.tmpdir(), pi.id), createdAt: 1 } },
+    { op: 'add', ...vmPlacement, directoryPlace: 'vm', family: kiro.family, api: { kind: 'kiro' },
       account: { id: kiro.id, label: '', dir: path.join(isolatedAccountsRoot('kirocli'), kiro.id), createdAt: 1 } }]);
   const collect = vi.spyOn(accounts, 'collectQuota');
   expect((await service.get(key, { refresh: true })).sampledAt).not.toBeNull();
@@ -1308,7 +1312,7 @@ it('本地观察为未登录时不发额度查询', async () => {
 it('接口账号、停用账号和旧代事件不提交观测', () => {
   const { service, accounts, db } = fixture();
   const api = { ...key, id: 'api1' };
-  db.write([{ op: 'add', directoryPlace: 'host', family: api.family, api: { kind: 'api' },
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: api.family, api: { kind: 'api' },
     account: { id: api.id, label: '', dir: path.join(os.tmpdir(), api.id), createdAt: 1 } }, { op: 'invalidate', key }]);
   const write = vi.spyOn(accounts, 'noteUsage');
   service.noteClaudeEvent(api.id, event, Date.now(), 1);
@@ -1328,7 +1332,7 @@ it('最新拒绝事件不能延长普通读取的完整查询时效', async () =
 it('只收到过限额事件、从没完整查过时算过期，轮末照样查一次', async () => {
   const { service, db, usage } = fixture();
   const fresh = { family: 'claude', id: 'pushed' } as const;
-  db.write([{ op: 'add', directoryPlace: 'host', family: 'claude', account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } }]);
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: 'claude', account: { id: fresh.id, label: '', dir: path.join(os.tmpdir(), fresh.id), createdAt: 1 } }]);
   db.write([{ op: 'observe', key: fresh, generation: 1, value: { at: Date.now() - 10, login: { status: 'loggedIn' },
     partialQuota: true, quota: { kind: 'claude', info: sample(Date.now() - 10) } } }]);
   expect(service.peek(fresh)).toMatchObject({ stale: true, windows: [{ usedPercent: 12 }, {}] });
@@ -1363,7 +1367,7 @@ it('采集返回 false 时即使并发写入新样本也不能清掉退避', asy
 it.each([true, false])('新模型观测不能当成积分采集，已有旧积分：%s', async credits => {
   const { service, db, at, source } = fixture();
   const buddy = { family: 'codebuddy', id: 'buddy' } as const;
-  db.write([{ op: 'add', directoryPlace: 'host', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
   const now = Date.now();
   db.write([{ op: 'observe', key: buddy, generation: 1, value: { at: now,
     login: { status: 'loggedIn' },
@@ -1383,7 +1387,7 @@ it('周期采集不因新模型观测跳过积分', async () => {
   const { accounts, scheduler, db, source } = fixture();
   const buddy = { family: 'codebuddy', id: 'buddy' } as const;
   db.write([{ op: 'patch', key, patch: { disabled: true } }]);
-  db.write([{ op: 'add', directoryPlace: 'host', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: buddy.family, account: { id: buddy.id, label: '', dir: path.join(os.tmpdir(), buddy.id), createdAt: 1 } }]);
   Object.assign(source, { observeLocalLogin: async (_: string, generation: number) => {
     const at = Date.now();
     db.write([{ op: 'observe', key: buddy, generation, value: { at, login: { status: 'loggedIn' }, quota: [{ at, model: 'm', percent: 20, resetAt: null }] } }]);
@@ -1397,7 +1401,7 @@ it('周期采集不因新模型观测跳过积分', async () => {
 it.each([null, 'https://example.invalid'])('DSH Key 仅官方接口采集钱包：%s', async origin => {
   const { db, service, accounts, source, at } = fixture();
   const dsh = { family: 'dsh', id: 'wallet' } as const;
-  db.write([{ op: 'add', directoryPlace: 'host', family: dsh.family, account: { id: dsh.id, label: '', dir: path.join(os.tmpdir(), dsh.id), createdAt: 1 } }]);
+  db.write([{ op: 'add', place: 'host', directoryPlace: 'host', family: dsh.family, account: { id: dsh.id, label: '', dir: path.join(os.tmpdir(), dsh.id), createdAt: 1 } }]);
   const login = (at: number) => db.write([{ op: 'observe', key: dsh, generation: 1,
     value: { at, authMode: 'apiKey', origin, login: { status: 'loggedIn' } } }]);
   login(at);

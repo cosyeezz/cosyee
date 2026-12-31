@@ -417,7 +417,7 @@ describe('EntityPreview - 工具页', () => {
         tokens: 900,
         tools: [
           {
-            name: 'delegate',
+            name: 'AgentStart',
             tokens: 620,
             description:
               '派发任务给委派子智能体处理。\n\ninput_schema: ' +
@@ -436,21 +436,21 @@ describe('EntityPreview - 工具页', () => {
                 },
               }),
           },
-          { name: 'delegate_send', tokens: 120, description: '追加消息' },
+          { name: 'AgentAppend', tokens: 120, description: '追加消息' },
         ],
       },
     ],
-    tools: ['Read', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'],
+    tools: ['Read', 'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentAppend'],
     disabledTools: [],
     toolTokens: [
       { name: 'Read', tokens: 450, estimated: true },
-      { name: 'mcp__cosyee__delegate', tokens: 620 },
-      { name: 'mcp__cosyee__delegate_send', tokens: 120 },
+      { name: 'mcp__cosyee__AgentStart', tokens: 620 },
+      { name: 'mcp__cosyee__AgentAppend', tokens: 120 },
     ],
     toolLoad: {
       Read: { load: 'resident' },
-      mcp__cosyee__delegate: { load: 'resident' },
-      mcp__cosyee__delegate_send: { load: 'resident' },
+      mcp__cosyee__AgentStart: { load: 'resident' },
+      mcp__cosyee__AgentAppend: { load: 'resident' },
     },
     untilAutocompact: 150000,
     at: Date.now(),
@@ -480,20 +480,20 @@ describe('EntityPreview - 工具页', () => {
   ];
 
   const STATS: ToolStats = {
-    counts: { Read: 42, mcp__cosyee__delegate: 7 },
+    counts: { Read: 42, mcp__cosyee__AgentStart: 7 },
     sessions: 5,
     at: Date.now(),
   };
 
-  it('应用自带工具拆出描述与 JSON Schema 参数表，并可切换原始 JSON 与展示委派辅助工具', async () => {
+  it('应用自带工具拆出描述与 JSON Schema 参数表，并可切换原始 JSON，其他代理工具独立展示', async () => {
     apiMocks.getRecentCalls.mockResolvedValue({
-      name: 'mcp__cosyee__delegate',
+      name: 'mcp__cosyee__AgentStart',
       kind: 'tool',
       total: 7,
       items: [],
     });
     const { el } = await mount({
-      target: { kind: 'tool', name: 'mcp__cosyee__delegate' },
+      target: { kind: 'tool', name: 'mcp__cosyee__AgentStart' },
       usage: USAGE,
       turns: TURNS,
       toolStats: STATS,
@@ -505,8 +505,8 @@ describe('EntityPreview - 工具页', () => {
     expect(el.textContent).toContain('prompt');
     expect(el.textContent).toContain('timeout');
     expect(el.textContent).toContain('必填');
-    expect(el.textContent).toContain('配套辅助工具');
-    expect(el.textContent).toContain('delegate_send');
+    expect(el.textContent).not.toContain('配套辅助工具');
+    expect(el.textContent).not.toContain('AgentAppend');
 
     // 切换查看原始 JSON
     const toggleBtn = el.querySelector<HTMLButtonElement>('.cz-ep__schema-toggle')!;

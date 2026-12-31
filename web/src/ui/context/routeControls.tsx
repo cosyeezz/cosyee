@@ -1,6 +1,7 @@
 // 路线选择控件与纯函数（账号类型 / 模型 / 思考强度）：供 Subagents / TranslateSection / MailSettings 共用，
 // 独立于 Subagents.tsx 避免把 Markdown / FilePreview 等重模块带入邮件等轻面板。
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { modelLabels } from '../../core/accountModels';
+import { useRef, useState, type ReactNode } from 'react';
 import {
   DELEGATE_ACCOUNT_GROUPS, DELEGATE_LABELS, DELEGATE_EFFORTS, EFFORTS, backendForGroup, delegatePolicy, mainModelPolicy, claudeModelDisplayName, clampEffort, effortsFor, menuModelLabel, menuModels,
   type ApiModelMap, type CliModel, type DelegateAccountGroup, type DelegateBackendId, type DelegateEffort, type DelegateModelList,
@@ -237,11 +238,12 @@ export function buildRouteControls(o: {
     const accMap = scoped ? accData?.map : fallbackModelMap;
     const accLoading = !!accData?.loading;
     const mm = menuModels(accList, accMap);
+    const labels = modelLabels(accList);
     const levels = route.model ? effortsFor(route.model, accList) : EFFORTS.map((e) => e.id);
     const showEffort = !!levels && levels.length > 0;
     // Kiro 等账号的模型 id 是 claude-sonnet-4.5 这种写法，显示成「Sonnet 4.5」；已有显示名 / 第三方模型名原样不变
     const modelLabel = route.model
-      ? claudeModelDisplayName(menuModelLabel(route.model, accList, accMap))
+      ? labels.get(route.model) ?? claudeModelDisplayName(menuModelLabel(route.model, accList, accMap))
       : standalone ? '默认' : '跟随主会话';
     const curEffort = asClaudeEffort(route.effort);
     const effortText = curEffort ? effortLabel(curEffort) : standalone ? '不思考' : '跟随主会话';
@@ -262,8 +264,8 @@ export function buildRouteControls(o: {
       },
       ...mm.primary.map((m): MenuEntry => ({
         key: `cm:${m.id}`,
-        label: claudeModelDisplayName(m.label),
-        note: m.note,
+        label: labels.get(m.id) ?? claudeModelDisplayName(m.label),
+        tooltip: m.id, note: m.note,
         checked: route.model === m.id,
         onSelect: () => selectClaudeModel(m.id),
       })),
@@ -274,8 +276,8 @@ export function buildRouteControls(o: {
         label: mm.moreLabel,
         submenu: mm.more.map((m): MenuEntry => ({
           key: `cm:${m.id}`,
-          label: claudeModelDisplayName(m.label),
-          note: m.note,
+          label: labels.get(m.id) ?? claudeModelDisplayName(m.label),
+          tooltip: m.id, note: m.note,
           checked: route.model === m.id,
           onSelect: () => selectClaudeModel(m.id),
         })),
@@ -329,7 +331,8 @@ export function buildRouteControls(o: {
   const loading = !!entry?.loading;
   const models = list?.models ?? [];
   const cur = list?.current ?? null;
-  const nameOf = (v: string) => models.find((m) => m.value === v)?.displayName ?? v;
+  const labels = modelLabels(models);
+  const nameOf = (v: string) => labels.get(v) ?? v;
   const effortsOf = (v: string | undefined) => models.find((m) => m.value === v)?.efforts;
   const effortMode = delegatePolicy(route.backend).effort;
   const isCodex = effortMode === 'extended';
@@ -361,7 +364,7 @@ export function buildRouteControls(o: {
     },
     ...models.map((m): MenuEntry => ({
       key: `m:${m.value}`,
-      label: m.displayName,
+      label: nameOf(m.value), tooltip: m.value,
       checked: route.model === m.value,
       onSelect: () => onChangeRoute(cleanRoute({ model: m.value, effort: fitEffortFor(route.effort, m.efforts) })),
     })),
@@ -416,11 +419,11 @@ export function buildRouteControls(o: {
     : undefined;
 
   return {
-    modelLabel: route.model ? nameOf(route.model) : '默认',
-    effortText: route.effort ? effortLabel(route.effort) : standalone && !isCodex ? '最低' : '默认',
+    modelLabel: route.model ? nameOf(route.model) + (list && !currentModel ? '（不可用）' : '') : '默认',
+    effortText: route.effort ? effortLabel(route.effort) + (currentModel && !concreteEfforts.includes(route.effort) ? '（不可用）' : '') : standalone && !isCodex ? '最低' : '默认',
     modelItems,
     effortItems,
-    showEffort,
+    showEffort: showEffort || !!route.effort && !!currentModel && effortMode !== 'absent',
     onOpenModel: openDelegate,
     onOpenEffort: openDelegate,
   };
@@ -443,10 +446,12 @@ export function formatRouteSummary(
   if (route.model) {
     if (mainModelPolicy(route.backend).mode === 'account') {
       const accData = defaultAccountId ? claudeModels?.[defaultAccountId] : undefined;
-      modelText = claudeModelDisplayName(menuModelLabel(route.model, accData ? accData.list : fallbackModelList, accData ? accData.map : fallbackModelMap));
+      const scoped = defaultAccountId && claudeModels;
+      const list = scoped ? accData?.list : fallbackModelList;
+      modelText = modelLabels(list).get(route.model) ?? claudeModelDisplayName(menuModelLabel(route.model, list, scoped ? accData?.map : fallbackModelMap));
     } else {
       const list = defaultAccountId ? delegateModels?.[delegateCacheKey(route.backend, defaultAccountId)]?.list : undefined;
-      modelText = list?.models.find((m) => m.value === route.model)?.displayName ?? route.model;
+      modelText = modelLabels(list?.models).get(route.model) ?? route.model;
     }
   }
   const effortStr = route.effort ? effortLabel(route.effort) : null;
@@ -479,6 +484,7 @@ export function Pick({
   const [at, setAt] = useState<HTMLElement | null>(null);
   const ref = useRef<HTMLButtonElement>(null);
   const open = !disabled && !!at;
+  const selected = items.find(item => (!item.kind || item.kind === 'item') && item.checked && item.tooltip);
   return (
     <>
       <button
@@ -488,7 +494,7 @@ export function Pick({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`${name}：${label}`}
-        title={label}
+        title={selected && 'tooltip' in selected ? selected.tooltip : label}
         disabled={disabled}
         onClick={() => {
           if (disabled) return;
@@ -619,16 +625,7 @@ export function RouteCards({
     if (step.group !== steps[i]!.group) setOpenHint((h) => [...h, step.group]);
     commit(steps.map((x, j) => (j === i ? step : x)));
   };
-  // Codex 路线：模型列表刷新 / 换默认账号后，不再被模型支持的强度回默认 null
-  useEffect(() => {
-    if (disabled) return;
-    const next = steps.map((step) => {
-      const effort = normalizeRouteStepEffort(expandStep(step), accounts, defaultAccounts, delegateModels);
-      return effort === step.effort ? step : { ...step, effort };
-    });
-    if (next.some((s, i) => s !== steps[i])) commit(next);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [route, accounts, defaultAccounts, delegateModels, disabled]);
+  // 刷新或切换默认账号只更新可用性，不主动改写已保存的路线。
   const allowGroup = (g: DelegateAccountGroup) => (filterBackend ? filterBackend(backendForGroup(g)) : true);
   const addable = ACCOUNT_GROUPS.find(
     (g) => allowGroup(g.group) && !steps.some((st) => st.group === g.group) && accounts.some((a) => a.group === g.group),

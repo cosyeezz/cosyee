@@ -15,7 +15,7 @@ function setup() {
   const events: string[] = [];
   const note = (s: string) => () => { events.push(s); };
   const pj: PersistedJob = {
-    conversationId: 'conv', toolUseId: 'call', description: '任务', agent: '', background: false,
+    conversationId: `dlg_${'a'.repeat(24)}`, taskId: `task_${'b'.repeat(32)}`, toolUseId: 'call', description: '任务', agent: 'general-purpose', background: true,
     state: 'paused', startedAt: 1, prompt: '原任务', cwd: 'work',
     route: { backend: 'claude', group: 'claude', model: null, effort: null },
   };
@@ -40,6 +40,17 @@ function setup() {
   });
   return { resume, table, events, pj, ctx, rec, options, drainControl, closed, start, restartInterrupted, persistence };
 }
+
+it.each(['已禁用', '已删除', '改为只读'])('恢复前重新核对角色：%s 时不以占位定义重发工作', async mode => {
+  const s = setup();
+  if (mode === '已禁用') s.ctx.agents.disabled = [s.pj.agent];
+  if (mode === '已删除') s.pj.agent = 'removed-custom-role';
+  if (mode === '改为只读') s.ctx.readOnly = true;
+  s.table.restore(s.pj, false, false, undefined);
+  s.resume.resumePaused();
+  await expect.poll(() => s.restartInterrupted.mock.calls.length).toBe(1);
+  expect(s.start).not.toHaveBeenCalled();
+});
 
 it('取消排空先全部置为恢复中，合并一次落盘和推送，再按原次序读记录、续跑', async () => {
   const s = setup();
@@ -112,8 +123,74 @@ it.each(['远端无信箱记录', '缺任务', '分组变化', '账号变化', '
   expect(s.table.all[0]).toMatchObject({ state: 'error', endedAt: 5, error: mode === '技能未授权' ? RESTART_SKILL_ERROR : RESTART_ERROR });
   if (mode === '技能未授权') {
     expect(s.options.authorizeSkill).toHaveBeenCalledWith('skill', 'work');
-    expect(s.restartInterrupted).toHaveBeenCalledWith(s.pj, true, RESTART_SKILL_ERROR);
+    expect(s.restartInterrupted).toHaveBeenCalledWith(s.pj, RESTART_SKILL_ERROR);
   }
+});
+
+it.each(['编号读取拒绝', '信箱查询抛错'])('%s 只中断当前任务一次，通知包含等待期间的追加', async mode => {
+  const s = setup();
+  const failure = new Error('读取失败');
+  if (mode === '编号读取拒绝') s.persistence.resolveIdRecord.mockRejectedValueOnce(failure);
+  const mailbox = vi.fn(() => { throw failure; });
+  s.options.getPendingRemoteTask = mailbox;
+  s.resume.restore();
+  const job = s.table.all[0]!;
+  const item = { text: '读记录期间追加', steer: true };
+  job.queue.push(item);
+  await expect.poll(() => job.state).toBe('error');
+  s.resume.resumePaused();
+  await Promise.resolve();
+  expect(mailbox).toHaveBeenCalledTimes(mode === '编号读取拒绝' ? 0 : 1);
+  expect(s.persistence.resolveIdRecord).toHaveBeenCalledOnce();
+  expect(s.options.resolveResumeCtx).not.toHaveBeenCalled();
+  expect(s.start).not.toHaveBeenCalled();
+  expect(job).toMatchObject({ error: RESTART_ERROR, endedAt: 5, queue: [] });
+  expect(s.restartInterrupted).toHaveBeenCalledOnce();
+  expect(s.restartInterrupted).toHaveBeenCalledWith({ ...s.pj, followUps: [item] }, undefined);
+  expect(s.events.slice(-3)).toEqual(['interrupt', 'save:error', 'change']);
+});
+
+it('旧令牌读编号迟到拒绝不打断仍在读记录的新恢复，也不消费其追加', async () => {
+  const s = setup();
+  let rejectOld!: (err: Error) => void;
+  let resolveNew!: (rec: DelegateIdRecord) => void;
+  s.persistence.resolveIdRecord
+    .mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveNew = resolve; }));
+  s.resume.restore();
+  const job = s.table.all[0]!;
+  job.state = 'paused';
+  s.resume.resumePaused();
+  const item = { text: '新追加', steer: false };
+  job.queue.push(item);
+  s.events.length = 0;
+  rejectOld(new Error('旧读取失败'));
+  await Promise.resolve();
+  expect(s.events).toEqual([]);
+  expect(job).toMatchObject({ state: 'resuming', queue: [item] });
+  resolveNew(s.rec);
+  await expect.poll(() => s.start.mock.calls.length).toBe(1);
+  expect(s.start.mock.calls[0]![1]).toBe(RESTART_RESUME_PROMPT);
+  expect(s.restartInterrupted).not.toHaveBeenCalled();
+  expect(s.drainControl.settled).not.toHaveBeenCalled();
+});
+
+it('信箱查询中同步触发新恢复后抛错，旧令牌不能中断新代或发通知', async () => {
+  const s = setup();
+  const mailbox = vi.fn(() => null).mockImplementationOnce(() => {
+    s.table.all[0]!.state = 'paused';
+    s.resume.resumePaused();
+    throw new Error('旧信箱查询失败');
+  });
+  s.options.getPendingRemoteTask = mailbox;
+  s.resume.restore();
+  await Promise.resolve();
+  expect(s.persistence.resolveIdRecord).toHaveBeenCalledTimes(2);
+  expect(s.restartInterrupted).not.toHaveBeenCalled();
+  expect(s.table.all[0]!.state).toBe('resuming');
+  await expect.poll(() => s.start.mock.calls.length).toBe(1);
+  expect(mailbox).toHaveBeenCalledTimes(2);
+  expect(s.restartInterrupted).not.toHaveBeenCalled();
 });
 
 it('有信箱记录只接回远端一次，补齐离线机器', async () => {
@@ -125,7 +202,7 @@ it('有信箱记录只接回远端一次，补齐离线机器', async () => {
   await Promise.resolve();
   expect(s.start).toHaveBeenCalledOnce();
   expect(s.start).toHaveBeenCalledWith(expect.objectContaining({ agent: expect.objectContaining({ remote: { machine: 'peer' } }) }),
-    '原任务', s.ctx, expect.objectContaining({ attach: true, fromRestart: true, wasForeground: true, initialState: 'running' }));
+    '原任务', s.ctx, expect.objectContaining({ attach: true, fromRestart: true, initialState: 'running' }));
 });
 
 it('无会话重新授权读取技能，不用旧正文，按原提示跑', async () => {

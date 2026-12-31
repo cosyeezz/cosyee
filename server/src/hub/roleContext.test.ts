@@ -86,6 +86,29 @@ it('架构师取得当前基线、必要决定和有版本的复审退回；空�
   expect(JSON.stringify(next)).not.toContain('private-');
 });
 
+it('复审可照录完整提案，验收可对照已审契约与交付，卡号随阶段更新', () => {
+  const { apply, analyst, architect, user, binding, deps } = setup();
+  const read = () => readHubRoleContext(deps, binding());
+  const intent = apply(analyst, { type: 'baseline', baseline });
+  expect(read().intentKey).toBe(intent.intentKey);
+  apply(user, { type: 'intent', key: intent.intentKey! });
+  const design = apply(architect, { type: 'propose', artifact: { ref: 'doc', digest: 'digest' }, wiring: ['列表入口'] });
+  const proposal = read().proposal!;
+  expect(proposal).toEqual(design.proposal);
+  apply(analyst, { type: 'review', proposal, pass: true, reason: '覆盖' });
+  const pending = apply(architect, { type: 'submit', delivery: { version: 1, requirement: 1, contract: 1, commit: 'tip', base: 'base',
+    summary: '修复列表', risks: [], choices: [], evidence: [{ criterion: '刷新后正确', wiring: '列表入口',
+      environment: '隔离环境', method: '刷新', result: 'pass', log: { ref: 'log', digest: 'digest' } }] } });
+  const page = read();
+  expect(page.reviewed).toEqual(proposal);
+  expect(page.delivery).toEqual(pending.delivery);
+  page.delivery!.evidence[0].log.ref = '改副本';
+  expect(read().delivery!.evidence[0].log.ref).toBe('log');
+  const accepted = apply(analyst, { type: 'accept', version: page.delivery!.version, pass: true, reason: '通过' });
+  expect(read().deliveryKey).toBe(accepted.deliveryKey);
+  expect(read().intentKey).toBeUndefined();
+});
+
 function staleFixture() {
   const f = setup();
   const { apply, analyst, architect, user } = f;

@@ -6,13 +6,22 @@ paths:
   - client/ui/index.html
   - server/scripts/bundle.mjs
   - .github/workflows/server-dist.yml
+  - server/src/engine/runtime/placement.ts
+  - server/src/engine/host/virtualPlacement.ts
+  - server/src/accounts/loginSandbox.ts
   - server/src/vm/cliManager.ts
   - server/src/vm/cliRoute.ts
   - server/src/vm/sandbox.ts
+  - server/src/vm/directories.ts
+  - server/src/vm/paths.ts
   - server/src/vm/install.ts
   - web/src/ui/manage/VmCliInstall.tsx
 ---
 # V2 委派和 VM 放置
+
+- 逐机额外目录：`validateDirectories` 保存和挂载前分别校验，拒绝整盘、凭据根及上下级、路径别名、重叠和保留目标。`createSandboxHost` 从当前机的 `directories()` 取授权，工作区仍在 `mount` 时补挂。旧 Link 在启动前复核快照，变化时关闭旧沙箱，`RuntimePlacement` 按已关闭站点重建；不向别的实例或浏览器沙箱传播。
+
+- 主会话、委派、定时和一次性共用 `RuntimePlacement`。多机按账号路由固定 `vmId`，`sandboxFor` 在目标机取网络、占用、路径和 CLI 安装描述，实例或绑定失效即拒绝。缓存和异步复核同时比较机号与 namespace，两个实例即使都直连也不共用驱动。临时登录先由 `routing.forAccount` 查登录目标，不要求正式账号已落库。
 
 - 客户端「源码 → 启动」：服务未运行且缺仓库、目标分支不符或当前提交无匹配构建时，先下载或切分支并快进，再装依赖、暂存打包、切换提交并启动。更新与检查用各自的临时 Git 引用锁定完整提交，不读共享 FETCH_HEAD；本地有未提交改动、领先或分叉时拒绝更新，不强制覆盖。构建前后及交接时核对目标分支和提交，复用时检查记录、入口修改时间及 SHA-256；已匹配时不自动拉最新。面板按目录、仓库、分支及请求代次隔离检查结果。无 Git 和版本标记的手工目录仅编译到 `cosyee-server.next`，不覆盖当前产物，不停服、不重启。`/install` 与 `/build-staged` 编译成功不代表可启动；`/restart-staged` 在停服和切换前必须核实构建分支、完整提交、入口摘要及 Git 或归档版本证据，未换分支也不能用空记录启动。单独点编译不改变原先停止状态。
 
@@ -40,6 +49,10 @@ Pi 主会话的底层 open 必须显式给出账号和可信目录。复用或�
 受信执行配置可提供 piGuest 安装描述回调，宿主使用 piPlacement.ts 查询现有 Pi 账号服务，校验启用、登录与账号归属。与直接传入 piAdapter 的方式互斥。Pi 主会话在快照和回合结束时复用现有历史投影，将已提交帧同步到原会话记录，供既有 HTTP 历史读取。主会话没有原生工具编号时，委派列表使用独立的宿主停止编号。
 
 V2 委派停止时，stopped 表示宿主停止等待。当前任务列表的 stopEvidence 单列请求中、队列撤回、实际中断、已完成、失败或未确认。消费者在 send 之前订阅取消，先按消息编号撤回，只有活动轮次包含该编号才带 turnId 请求中断。中断请求被接受不等于中断成功。若 Runtime 串行等待接收期间任务已经完成，保留实际完成结果，不复投。当前反馈仅在本次任务代次有效，不替代持久回执。
+
+## Apple Silicon 虚拟机入口
+
+`server/src/vm/vm.ts` 的 Darwin 分派进入 `macVm.ts`，每机使用独立 `.arm64` 目录、归属标志和运行锁。`server/scripts/bundle.mjs` 将 `macGuest.py` 放到服务入口旁，供启动时读取。`runtimeBridge.ts` 将实际主机的挂载计划、代次、代次占用和清理失败通知传到 `sandbox.ts`，旧代次、授权不符或清理未确认必须阻断，不回退 Windows 路径或本机执行。`RuntimePlacement.prepare` 在允许启动时按实例、命名空间和账号生成与 `open` 相同的 key，通过 `stageBootMounts` 暂存账号和本机已授权目录，网络准备结束即释放申请，后台 `startVm:false` 不申请。`macMounts.ts` 校验授权和目录身份；运行中的设备表不热插，未纳入开机计划的其他账号、登录暂存或动态目录不能据此访问，变更设备计划需要排空并重建。Windows 上的模拟回归不能代替 Apple Silicon 实机启动、挂载、网络与账号验收。
 
 ## 运行位置与启动
 

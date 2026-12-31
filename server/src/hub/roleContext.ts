@@ -1,5 +1,5 @@
 import { randomInt } from 'node:crypto';
-import { HubError, type Baseline, type Command, type Decision, type HubTask, type JournalEntry, type MergeFact, type Role, type TaskStore } from './contract.js';
+import { HubError, type Artifact, type Baseline, type Command, type Decision, type Delivery, type Proposal, type HubTask, type JournalEntry, type MergeFact, type Role, type TaskStore } from './contract.js';
 import type { HubRoleBinding } from './roleTools.js';
 
 export interface RoleContextDeps {
@@ -44,6 +44,16 @@ function positive(n: number) { return Number.isSafeInteger(n) && n > 0; }
 function baseline(b: Baseline): Baseline {
   const { goal, criteria, scope, simpleFix, singleModule, unchangedContract, rationale } = b;
   return { goal, criteria: [...criteria], scope: [...scope], simpleFix, singleModule, unchangedContract, rationale };
+}
+function reference({ ref, digest }: Artifact): Artifact { return { ref, digest }; }
+function proposal({ version, requirement, artifact, wiring }: Proposal): Proposal {
+  return { version, requirement, artifact: reference(artifact), wiring: [...wiring] };
+}
+function delivery(d: Delivery): Delivery {
+  const { version, requirement, contract, commit, base, summary, evidence, risks, choices } = d;
+  return { version, requirement, contract, commit, base, summary, risks: [...risks], choices: [...choices],
+    evidence: evidence.map(({ criterion, wiring, environment, method, result, log }) =>
+      ({ criterion, wiring, environment, method, result, log: reference(log) })) };
 }
 function decision(d: Decision): Decision {
   const { key, kind, question, options, answer } = d;
@@ -139,6 +149,9 @@ export function readHubRoleContext(deps: RoleContextDeps, binding: RoleContextBi
     }
     const common = { taskId, revision, phase: task.phase, requirement: task.requirement, contract: task.contract,
       submission: task.submission, baseline: task.baseline && baseline(task.baseline),
+      intentKey: task.intentKey, deliveryKey: task.deliveryKey,
+      proposal: task.proposal && proposal(task.proposal), reviewed: task.reviewed && proposal(task.reviewed),
+      delivery: task.delivery && delivery(task.delivery),
       decisions: task.decisions.slice(offset, end).map(decision), decisionCount: task.decisions.length,
       offset, nextOffset: end < total ? issue(deps, { grant, binding: key, start: end }) : null };
     const result = role === 'analyst' ? {

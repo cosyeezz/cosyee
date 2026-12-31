@@ -1,4 +1,4 @@
-// Manager.entries.session（session_send 接收侧）：mode 映射、目标不存在、按 msgId 幂等、本机新建来源。
+// Manager.entries.session（普通会话消息 接收侧）：mode 映射、目标不存在、按 msgId 幂等、本机新建来源。
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';

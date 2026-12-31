@@ -647,6 +647,12 @@ export class BrowserFacade implements BrowserProfileLookup {
     return [...localRows, ...vmRows.map(row => ({ ...row }))];
   }
 
+  /** VM 专用入口清理登记时的会话，解绑后也不能触碰宿主。 */
+  async stopVm(profileId: string): Promise<void> {
+    this.dropProfileSessions(profileId);
+    await this.vm.stop(profileId);
+  }
+
   async stop(profileId: string): Promise<void> {
     const namespaceId = await this.currentBinding(profileId);
     this.dropProfileSessions(profileId);

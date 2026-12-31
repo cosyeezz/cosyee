@@ -1,13 +1,14 @@
 import { piModelProbe } from './probe.js';
+import { PiInputBoundary } from './inputBoundary.js';
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineCompaction, type EngineError, type EngineModel } from '@cosyee/shared';
 import { fault, notSent, type EngineFault, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
-  type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
+  resolvedTools, type DriverPatch, type DriverStart, type NativeSessionRef } from '../../contract.js';
 import type { SessionSpec } from '../../spec.js';
 import { safeName } from '../acp/migrate.js';
-import { effectivePolicy } from '../../resources/tools.js';
+import { agentToolInScope, effectivePolicy } from '../../resources/tools.js';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
 import { policyAllowed } from '../acp/policy.js';
 import { systemText, textContent } from '../acp/resources.js';
@@ -81,6 +82,7 @@ export class PiSession extends Session {
   private streamed = new Map<number, string>();
   // Pi 的 responseId 可能到 message_end 才有，按原生消息边界给整条流同一个身份。
   private assistantId = randomUUID();
+  private inputs = new PiInputBoundary();
   /** 已换成截短版的工具结果原文，界面仍显示它 */
   private originals = new Map<string, string>();
   private error?: EngineError;
@@ -127,8 +129,8 @@ export class PiSession extends Session {
   private permitted(name: string) {
     if (name === 'EnterPlanMode' || name === 'ExitPlanMode') return false;
     const policy = effectivePolicy(this.resources.tools, !this.sessionSpec.policy.interactive);
-    const tool = this.resources.cosyeeTools.find(t => t.name === name);
-    if (tool) return policyAllowed('pi', policy, 'mcp__cosyee__' + name, tool.category);
+    const tool = resolvedTools(this.resources).find(t => t.name === name);
+    if (tool) return agentToolInScope(this.sessionSpec, name) && policyAllowed('pi', policy, 'mcp__cosyee__' + name, tool.category);
     if (name.startsWith('mcp__')) return this.resources.mcp.some(m => name.startsWith('mcp__' + m.name + '__')) &&
       policyAllowed('pi', policy, name);
     return Object.hasOwn(native, name) && policyAllowed('pi', policy, name, native[name]);
@@ -229,7 +231,7 @@ export class PiSession extends Session {
     if (this.sessionSpec.launch.textOnly && this.sessionSpec.persistence === 'ephemeral' &&
         !this.sessionSpec.policy.interactive && s.cwd === this.ctx.workDir &&
         s.systemPrompt === '' && s.resources.tools.only?.length === 0 && !s.resources.mcp.length &&
-        !s.resources.cosyeeTools.length && !s.resources.skills.length) {
+        !resolvedTools(s.resources).length && !s.resources.skills.length) {
       Object.defineProperty(env, piModelProbe, { value: {
         accountId: s.account.accountId, cwd: this.ctx.workDir, sessionId: s.sessionId,
       } });
@@ -499,7 +501,13 @@ export class PiSession extends Session {
     const turn = this.turn;
     const payload = await this.content([m]).catch(e => { throw notSent(e); });
     if (this.turn !== turn) throw notSent(fault('CONFLICT', '原回合已结束'));
-    await this.rpc.request('steer', payload, 30_000, m.messageId);
+    const inputs = this.inputs;
+    inputs.offer(m.messageId, payload.message);
+    let queued = false;
+    try {
+      const reply = await this.rpc.request('steer', payload, 30_000, m.messageId);
+      queued = reply?.disposition === 'queued';
+    } finally { inputs.settle(m.messageId, queued); }
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }
 
@@ -614,6 +622,7 @@ export class PiSession extends Session {
   fork(o: { dropTurns: number }) { return this.branch(o.dropTurns, true); }
 
   protected override begin(turn: Turn) {
+    this.inputs = new PiInputBoundary();
     this.recorded.clear();
     super.begin(turn);
   }
@@ -649,7 +658,14 @@ export class PiSession extends Session {
     const d = e.assistantMessageEvent;
     this.activity();
     switch (e.type) {
-      case 'message_start': this.streamed.clear(); this.assistantId = randomUUID(); break;
+      case 'queue_update': this.inputs.update(e.steering); break;
+      case 'message_start':
+        this.inputs.start(m);
+        if (m?.role !== 'assistant') break;
+        this.streamed.clear();
+        this.assistantId = randomUUID();
+        this.emit({ kind: 'assistant.started', data: { assistantId: this.outputId(this.assistantId) } });
+        break;
       case 'message_update':
         if (d?.type === 'text_delta' || d?.type === 'thinking_delta') {
           if (typeof d.delta !== 'string') break;
@@ -659,11 +675,16 @@ export class PiSession extends Session {
         }
         break;
       case 'message_end':
+        if (m?.role === 'user') {
+          const id = this.inputs.end();
+          if (id) this.emit({ kind: 'input.entered', data: { messageIds: [id] } });
+        }
         if (m?.role !== 'assistant') break;
-        if (Array.isArray(m.content)) m.content.forEach((b: Json, i: number) => {
+        // 错误收尾可能是本地拼出的提示，不作为模型正文补发。
+        if (!m.errorMessage && m.stopReason !== 'error' && Array.isArray(m.content)) m.content.forEach((b: Json, i: number) => {
           if (b.type === 'toolCall') {
             const tool = piToolShape(b.name, b.arguments);
-            this.tool(b.id, tool.name, tool.rawInput, b.name);
+            this.tool(b.id, tool.name, tool.rawInput, b.name, this.outputId(this.assistantId));
           }
           if (b.type !== 'text' && b.type !== 'thinking') return;
           const full = b[b.type], sent = this.streamed.get(i) ?? '';

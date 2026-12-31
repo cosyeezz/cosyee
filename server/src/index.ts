@@ -26,6 +26,7 @@ async function main(): Promise<void> {
   let requestShutdown: (sig: string) => void = () => {};
   let tailnet: TailnetIdentity | null = null;
   const srv = await startServer({
+    desktopProjects: true,
     // 语音模型默认在后台预先下载；不需要语音时设 COSYEE_SPEECH=0
     prefetchSpeech: process.env.COSYEE_SPEECH !== '0',
     httpsUrl: () => tailnet?.httpsUrl ?? null,

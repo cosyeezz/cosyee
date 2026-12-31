@@ -23,16 +23,7 @@ import {
   type EvolveTarget,
   type ReplayArm,
 } from '@cosyee/shared';
-import type { DelegateAgent } from '../delegate/agents.js';
-import {
-  AGENT_LIST_PLACEHOLDER,
-  DELEGATE_AGENTS_TOOL,
-  DELEGATE_RESULT_TOOL,
-  DELEGATE_SEND_TOOL,
-  DELEGATE_STOP_TOOL,
-  REQUEST_COMPACTION_TOOL,
-  delegateTool,
-} from '../delegate/mcp.js';
+import { REQUEST_COMPACTION_TOOL } from '../delegate/mcp.js';
 import { applySchemaOverride, type ToolDef } from '../delegate/schemaOverride.js';
 import { CONFIG_BOUNDS, FACTORY_CONFIG } from '../delegate/texts.js';
 import { isSafeId } from '../engine/shared/pathIds.js';
@@ -43,6 +34,7 @@ import { factoryGrowthDir, parsePointDecl } from './points.js';
 import { collectFiles } from '../skillAssets.js';
 import { listWorkspaceSummaries, resolveEvolveFile, type ResolvedFile } from './roots.js';
 import { parseSpec, readSpec } from './spec.js';
+import { mergeThreeWay } from './threeWay.js';
 import { analyzeSkill, splitFrontmatter } from './structure.js';
 import {
   EVOLVE_TARGET,
@@ -63,6 +55,7 @@ import {
   markMerged,
   pendingUpstream,
   promoteToFactory,
+  readMergeSnapshot,
   syncUserAssets,
   userAssetFiles,
   userAssetsRoot,
@@ -91,7 +84,6 @@ const growthDirOf = (changesDir: string): string => path.join(path.dirname(chang
 const OWN_TOOL_SET: ReadonlySet<string> = new Set(OWN_TOOL_NAMES);
 const JS_EXTS = new Set(['.js', '.mjs', '.cjs']);
 const SCRIPT_CHECK_TIMEOUT_MS = 10_000;
-const AGENT_LIST_SENTINEL = '__COSYEE_EVOLVE_AGENT_LIST_SENTINEL__';
 
 const normalizeLf = (text: string): string => text.replace(/\r\n/g, '\n');
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -158,29 +150,6 @@ function pruneEmptyParentDirs(fileAbs: string, stopDir: string): void {
   }
 }
 
-/** 还原 delegate 工具带 {{AGENT_LIST}} 占位符的出厂定义，与 mcp.ts 保持同步 */
-function delegateBaseTool(): ToolDef {
-  const expanded = delegateTool([{ name: 'research', description: AGENT_LIST_SENTINEL } as DelegateAgent]);
-  const clone = structuredClone(expanded) as unknown as ToolDef;
-  const agentProp = clone.inputSchema.properties?.agent;
-  if (agentProp?.description) {
-    agentProp.description = agentProp.description.replace(`- research: ${AGENT_LIST_SENTINEL}`, AGENT_LIST_PLACEHOLDER);
-  }
-  return clone;
-}
-
-function ownToolBaseDefs(): Record<string, { def: ToolDef; placeholders?: string[] }> {
-  const all: Record<string, { def: ToolDef; placeholders?: string[] }> = {
-    delegate: { def: delegateBaseTool(), placeholders: [AGENT_LIST_PLACEHOLDER] },
-    delegate_send: { def: DELEGATE_SEND_TOOL as unknown as ToolDef },
-    delegate_stop: { def: DELEGATE_STOP_TOOL as unknown as ToolDef },
-    delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
-    delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
-    request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
-  };
-  return Object.fromEntries(OWN_TOOL_NAMES.map((name) => [name, all[name]!]));
-}
-
 function validateToolsJson(raw: string): string[] {
   let parsed: unknown;
   try {
@@ -190,15 +159,16 @@ function validateToolsJson(raw: string): string[] {
   }
   if (!isPlainObject(parsed)) return ['delegate/tools.json: 顶层必须是对象'];
 
-  const bases = ownToolBaseDefs();
+  const bases: Record<(typeof OWN_TOOL_NAMES)[number], ToolDef> = {
+    request_compaction: REQUEST_COMPACTION_TOOL as unknown as ToolDef,
+  };
   const errors: string[] = [];
   for (const [name, entry] of Object.entries(parsed)) {
     if (!OWN_TOOL_SET.has(name)) {
       errors.push(`delegate/tools.json: 未知或不允许覆盖的工具: ${name}`);
       continue;
     }
-    const base = bases[name]!;
-    const res = applySchemaOverride(base.def, entry, base.placeholders ? { placeholders: base.placeholders } : {});
+    const res = applySchemaOverride(bases[name as keyof typeof bases], entry, {});
     if (!res.ok) {
       for (const err of res.errors) errors.push(`delegate/tools.json (${name}): ${err}`);
     }
@@ -996,28 +966,79 @@ export function updateChangeVerdicts(
   return n;
 }
 
-/** 合并出厂更新：写入合并结果到用户副本后推进底稿 */
-export function mergeUpstream(file: string, content: string): void {
+function mergeInputs(file: string) {
   requireAssetsRoot();
   const resolved = resolveEvolveFile(file);
   if (!resolved || resolved.kind !== 'assets' || !resolved.budget.factory) {
     throw new EvolveValidationError(`文件不在可优化白名单内: ${file}`);
   }
-  if (typeof content !== 'string') {
-    throw new EvolveValidationError('content 必须是字符串');
-  }
-  const dir = dirOf(file);
-  if (dir) syncUserAssets(dir);
-  if (!pendingUpstream().some((u) => u.file === file)) {
-    throw new EvolveValidationError(`没有待合并的出厂更新: ${file}`);
+  const snapshot = readMergeSnapshot(file);
+  if (!snapshot) throw new EvolveValidationError(`没有待合并的出厂更新或文件已变化，请刷新: ${file}`, undefined, 409);
+  return { resolved, snapshot };
+}
+
+/** 按需只读预览；不从列表、启动或渲染路径触发。建议不代表已通过提交校验。 */
+export function previewUpstreamMerge(file: string) {
+  const { snapshot: { revision, base, user, next } } = mergeInputs(file);
+  return { revision, base, user, next, suggestion: mergeThreeWay(base, user, next) };
+}
+
+export type UpstreamMergeRequest =
+  | { mode: 'auto'; revision: string }
+  | { mode: 'manual'; revision: string; content: string };
+
+/** 旧接口的字符串始终是手动正文；自动合并必须显式选择并确认预览版本。 */
+export function mergeUpstream(file: string, request: string | UpstreamMergeRequest, opts?: ApplyOptions): EvolveChange {
+  const root = requireAssetsRoot();
+  const { resolved, snapshot } = mergeInputs(file);
+  const { revision, base, user, next, nextHash } = snapshot;
+  let content: string;
+  if (typeof request === 'string') {
+    content = request;
+  } else {
+    if (!request || request.revision !== revision) {
+      throw new EvolveValidationError(`合并预览已变化，请刷新: ${file}`, undefined, 409);
+    }
+    if (request.mode === 'auto') {
+      const result = mergeThreeWay(base, user, next);
+      if (result.kind === 'pending') {
+        throw new EvolveValidationError(`无法自动合并，请手动处理: ${file} (${result.reason})`, undefined, 409);
+      }
+      content = result.text;
+    } else if (request.mode === 'manual' && typeof request.content === 'string') {
+      content = request.content;
+    } else {
+      throw new EvolveValidationError('需要明确选择自动合并或提供手动正文');
+    }
   }
   const norm = normalizeLf(content);
   const errors = validateContent(file, norm, resolved, { checkTextBudget: false });
-  if (errors.length) {
-    throw new EvolveValidationError(errors[0]!, errors);
+  if (errors.length) throw new EvolveValidationError(errors[0]!, errors);
+
+  const change: EvolveChange = {
+    id: `chg_${randomBytes(8).toString('hex')}`,
+    at: (opts?.now ?? Date.now)(),
+    files: [{ file, before: user, after: norm }],
+    reasons: [typeof request !== 'string' && request.mode === 'auto' ? '自动合并出厂更新' : '手动合并出厂更新'],
+    issueIds: [], verdict: 'pending',
+  };
+  // 旧 service 只传正文；沿用 <dataHome>/assets 的同级历史目录。
+  const changesDir = opts?.changesDir ?? path.join(path.dirname(root), 'evolve', 'changes');
+  const record = path.join(changesDir, `${change.id}.json`);
+  const current = mergeInputs(file);
+  if (current.resolved.abs !== resolved.abs || current.snapshot.revision !== revision) {
+    throw new EvolveValidationError(`写入前文件已变化，请刷新: ${file}`, undefined, 409);
   }
-  writeAtomic(resolved.abs, norm, modeOf(resolved, file));
-  markMerged(file);
+  // 历史不可写时不改用户稿；提交用户稿后即使推进底稿失败也保留回退凭据。
+  writeAtomic(record, JSON.stringify(change, null, 2) + '\n', 0o644);
+  try {
+    writeAtomic(resolved.abs, norm, modeOf(resolved, file));
+  } catch (e) {
+    fs.rmSync(record, { force: true });
+    throw e;
+  }
+  markMerged(file, nextHash);
+  return change;
 }
 
 /** 仅源码模式：把用户副本回写为仓库里的出厂版本 */

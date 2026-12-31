@@ -91,7 +91,7 @@ export function beginCompact(item: UsageHost, done: Handoff, host: CompactHost):
       }
       if (ready) {
         const pending = done.runner.compact({
-          taskId: job.conversationId, parentSessionId: item.options.sessionId,
+          taskId: job.taskId, parentSessionId: item.options.sessionId,
           cwd: host.cwd, sessionId: done.sessionId, accountId: done.accountId,
           instructions: COMPACT_INSTRUCTIONS, signal: ctl.signal,
           onUpdate: u => { pushProgress(item, u); },

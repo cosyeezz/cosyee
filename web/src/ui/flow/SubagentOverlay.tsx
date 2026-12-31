@@ -8,14 +8,14 @@ import type {
 } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
 import { useMorph } from '../motion/morph';
-import { isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
+import { resolveDelegateState } from '../../core/delegateState';
 import { ConversationView } from './ConversationView';
 import type { SelectionSource } from './SelectionToolbar';
 import type { TranslationActions, TranslationItem } from './translate/useTranslations';
 import { SystemPromptCapsule } from './systemPrompt/SystemPrompt';
 import { api } from '../../core/api';
 import { SessionDock } from './SessionDock';
-import { DELEGATE_BADGE_STATE, DELEGATE_ICON, DELEGATE_ICON_CLASS, DELEGATE_TITLE_CLASS } from './SubagentList';
+import { canStopDelegate, matchingDelegateJob, DELEGATE_BADGE_STATE, DELEGATE_ICON, DELEGATE_ICON_CLASS, DELEGATE_TITLE_CLASS } from './SubagentList';
 import { SubagentStatsDock } from './SubagentStatsDock';
 import './status.css';
 import './flow.css';
@@ -39,7 +39,7 @@ export interface SubagentOverlayProps {
   modelMap?: ApiModelMap | null;
   /** 本会话的委派任务快照：运行中的委派子代理按 toolUseId 找到对应任务，显示停止按钮与耗时/排队信息 */
   delegates?: readonly DelegateJobInfo[];
-  onDelegateStop?: (toolUseId: string) => void;
+  onDelegateStop?: (toolUseId: string, taskId: string) => void;
   /** 主会话 id 与目录：委派子代理据此读组装时存档的提示词 */
   sessionId?: string | null;
   cwd?: string | null;
@@ -69,14 +69,24 @@ function OverlayPanel({
   translationActions,
 }: SubagentOverlayProps & { run: SubagentRun }) {
   // 未结束的委派任务（running / resuming / paused 且有任务快照）才能停止
-  const job = run.delegate === true ? delegates?.find((j) => j.toolUseId === run.toolUseId) : undefined;
+  // 与列表按工具编号建表一致：同编号只认最后一条快照，再核对任务编号。
+  const job = useMemo(() => {
+    if (!run.delegate || !delegates) return;
+    for (let i = delegates.length - 1; i >= 0; i--) {
+      const candidate = delegates[i]!;
+      if (candidate.toolUseId === run.toolUseId) return matchingDelegateJob(run, candidate);
+    }
+  }, [delegates, run]);
   const state = resolveDelegateState(run, job);
-  const unfinished = isDelegateUnfinished(state);
-  const stateBadge = DELEGATE_BADGE_STATE[state];
-  const canStop = unfinished && !!job && !!onDelegateStop;
+  // 未确认只在当前轮状态行写一次，标题保留静态图标。
+  const stateBadge = state === 'unconfirmed' ? undefined : DELEGATE_BADGE_STATE[state];
+  const canStop = canStopDelegate(state, job) && !!onDelegateStop;
   const scrimRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
-  const turns = useMemo(() => [...(run.prevTurns ?? []), run.turn], [run.prevTurns, run.turn]);
+  const turns = useMemo(() => {
+    const current = state === 'unconfirmed' && run.turn.status !== state ? { ...run.turn, status: state } : run.turn;
+    return [...(run.prevTurns ?? []), current];
+  }, [run.prevTurns, run.turn, state]);
   const toolUseId = run.toolUseId;
   const loadPrompt = useCallback(
     () => (sessionId && cwd ? api.subagentSystemPrompt(sessionId, toolUseId, cwd) : Promise.reject(new Error('no session'))),
@@ -100,7 +110,7 @@ function OverlayPanel({
   }, [close]);
 
   const noRecord =
-    run.delegate === true && run.status !== 'running' && run.turn.steps.length === 0 ? (
+    run.delegate === true && run.status !== 'running' && state !== 'unconfirmed' && run.turn.steps.length === 0 ? (
       <div className="cz-flow__no-record">{run.turn.answer ? '没有其它执行过程' : '没有执行过程记录'}</div>
     ) : undefined;
 
@@ -126,7 +136,12 @@ function OverlayPanel({
             </span>
           )}
           {canStop && (
-            <button type="button" className="cz-flow__head-btn" onClick={() => onDelegateStop!(run.toolUseId)} title="停止这个委派任务">
+            <button
+              type="button"
+              className="cz-flow__head-btn"
+              onClick={() => job?.taskId && onDelegateStop!(run.toolUseId, job.taskId)}
+              title="停止这个委派任务"
+            >
               <Icon name="stop" size={12} />
               停止
             </button>

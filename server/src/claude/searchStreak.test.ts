@@ -29,16 +29,16 @@ describe('classifyTool', () => {
       'Write',
       'MultiEdit',
       'NotebookEdit',
-      'mcp__cosyee__delegate',
-      'mcp__cosyee__delegate_send',
-      'mcp__cosyee__delegate_result',
+      'mcp__cosyee__AgentStart',
+      'mcp__cosyee__AgentAppend',
+      'mcp__cosyee__AgentResult',
     ]) {
       expect(classifyTool(name, {})).toBe('reset');
     }
   });
 
   it('把其他工具归为 neutral', () => {
-    for (const name of ['ToolSearch', 'Skill', 'TodoWrite', 'AskUserQuestion', 'mcp__cosyee__delegate_stop']) {
+    for (const name of ['ToolSearch', 'Skill', 'TodoWrite', 'AskUserQuestion', 'mcp__cosyee__AgentCancel', 'mcp__cosyee__AgentList']) {
       expect(classifyTool(name, {})).toBe('neutral');
     }
   });
@@ -107,7 +107,7 @@ describe('isReadOnlyShell', () => {
 describe('SearchStreak', () => {
   const read = { name: 'Read', input: { file_path: 'a.ts' } };
   const neutral = { name: 'ToolSearch', input: {} };
-  const delegate = { name: 'mcp__cosyee__delegate', input: {} };
+  const delegate = { name: 'mcp__cosyee__AgentStart', input: {} };
   const edit = { name: 'Edit', input: {} };
 
   it('连续 3 轮查找触发并清零，再次触发需重新满额', () => {

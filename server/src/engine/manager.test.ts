@@ -94,7 +94,7 @@ it('逐会话交接只消费当前运行器的阈值一次，压缩后才重新�
   const runner = manager['createEngine'](id, root, false, config, false);
   manager['runners'].set(id, runner);
   const choice = { account: 'a', model: 'model' };
-  vi.spyOn(manager.handoffs, 'resetHandoffRequest').mockReturnValue({ organize: choice, target: choice });
+  vi.spyOn(manager.handoffs, 'resetHandoffRequest').mockReturnValue({ target: choice });
   const run = vi.fn().mockResolvedValueOnce({ ok: false, error: '拒绝交接' }).mockResolvedValue({ ok: true });
   Object.assign(manager['coordinator'], { run });
   advisor.observeContext(160_000, 200_000);
@@ -332,7 +332,6 @@ it('validateEngineModels 只加载待校验账号，交接只加载目标引擎�
   manager['cwdOf'].set(id, root);
   codexModels.mockResolvedValue([{ id: 'source', name: 'Source' }]);
   const result = await manager.handoffSession(id, {
-    organize: { account: 'a', model: 'source' },
     target: { engine: 'pi', account: 'c', model: 'unsupported' },
   });
   expect(result).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
@@ -408,7 +407,7 @@ it('Pi 交接同账号只查一次，已加载空目录或解析到其他账号�
   engines.set(id, { engine: 'pi', accountId: 'a' });
   manager['cwdOf'].set(id, root);
   const choice = { account: 'a', model: 'provider/model', effort: 'custom' };
-  const start = () => manager.handoffSession(id, { organize: choice, target: choice });
+  const start = () => manager.handoffSession(id, { target: choice });
   piModels.mockResolvedValue([]);
   expect(await start()).toMatchObject({ ok: false, code: 400, error: '模型不可用' });
   expect(piModels.mock.calls).toEqual([['a', false]]);
@@ -536,7 +535,9 @@ it('agy 复制失败时回到原账号并请求交接', async () => {
   const handoff = vi.spyOn(manager, 'handoffSession').mockResolvedValue({ ok: true });
   expect(await manager.switchSessionAccount(id, 'b')).toEqual({ ok: true });
   expect(engines.get(id).accountId).toBe('a');
+  expect(sessionStore.configOf(id)).toEqual({ engine: 'agy', ...config });
   expect(handoff).toHaveBeenCalledOnce();
+  expect(handoff).toHaveBeenCalledWith(id, { target: { account: 'b', ...config } }, { record: false });
 });
 
 // 账号库按状态文件所在目录定位，额度夹具不能与主夹具共用同一库。
@@ -705,17 +706,17 @@ it('agy 上下文查询失败时使用最近上报的窗口，返回静态原生
   const usage = await manager['fetchContext'](r);
   expect(usage).toMatchObject({ usedTokens: 375, totalTokens: 1500, percent: 25, toolTokensKnown: false });
   expect(usage.toolsManaged).toBeUndefined();
-  expect(usage.tools).toEqual(expect.arrayContaining(['read_file', 'run_command', 'ask_question', 'Skill', 'mcp__cosyee__delegate']));
+  expect(usage.tools).toEqual(expect.arrayContaining(['read_file', 'run_command', 'ask_question', 'Skill', 'mcp__cosyee__AgentStart']));
   expect(usage.tools).not.toContain('invoke_subagent');
   expect(usage.toolCatalog?.ask_question).toMatchObject({ source: 'builtin', lockedReason: 'fixed_builtin' });
   expect(usage.toolCatalog?.invoke_subagent).toMatchObject({ lockedReason: 'host_blocked', active: false });
 });
 
-it('agy / pi / codex 上下文保留真实原生工具名、合并静态目录并补齐 delegate 从属项', async () => {
+it('agy / pi / codex 上下文保留真实原生工具名、合并静态目录并补齐代理工具', async () => {
   const cases = [
-    { engine: 'agy' as const, raw: ['Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate'], mustInclude: ['read_file', 'Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'] },
-    { engine: 'pi' as const, raw: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__delegate'], mustInclude: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__delegate'] },
-    { engine: 'codex' as const, raw: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__delegate'], mustInclude: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__delegate'] },
+    { engine: 'agy' as const, raw: ['Skill', 'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentStart'], mustInclude: ['read_file', 'Skill', 'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentAppend'] },
+    { engine: 'pi' as const, raw: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__AgentStart'], mustInclude: ['read', 'bash', 'find', 'ls', 'mcp__cosyee__AgentStart'] },
+    { engine: 'codex' as const, raw: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__AgentStart'], mustInclude: ['exec_command', 'view_image', 'Skill', 'mcp__cosyee__AgentStart'] },
   ];
   for (const c of cases) {
     const r = {
@@ -749,7 +750,7 @@ it('pi 上下文通过 get_context_usage 采集真实用量与缺失值，查询
   expect(req).toHaveBeenCalledWith('get_context_usage');
   expect(real).toMatchObject({ usedTokens: 2500, totalTokens: 10000, percent: 25, toolTokensKnown: false });
   expect(real.toolsManaged).toBeUndefined();
-  expect(real.tools).toEqual(expect.arrayContaining(['read', 'bash', 'ls', 'mcp__cosyee__delegate']));
+  expect(real.tools).toEqual(expect.arrayContaining(['read', 'bash', 'ls', 'mcp__cosyee__AgentStart']));
 
   req.mockResolvedValueOnce({ totalTokens: 0, maxTokens: 0 });
   const empty = await manager['fetchContext'](r);
@@ -875,12 +876,12 @@ it('跨引擎 live 广播隔离：停用仅属 pi 的 ls 不触发 agy/codex/cla
 
   // 3. apply === 'session' 仅影响目标会话 S1，另一存活未绑定会话 S2 保留原快照不受污染
   const prevAgyProfileId = rAgy.profileId;
-  await manager.applyToolProfile({ tools: { confirm_intent: false } }, 'session', rCodex.sessionId);
+  await manager.applyToolProfile({ tools: { record_decision: false } }, 'session', rCodex.sessionId);
   expect(rCodex.liveApply).toHaveBeenCalledTimes(1);
-  expect(rCodex.liveDisabled).toContain('mcp__cosyee__confirm_intent');
+  expect(rCodex.liveDisabled).toContain('mcp__cosyee__record_decision');
   expect(rAgy.liveApply).not.toHaveBeenCalled();
   expect(manager['profileIdOf'](rAgy.sessionId)).toBe(prevAgyProfileId);
-  expect(manager['profileOf'](rAgy.sessionId).disabledTools).not.toContain('confirm_intent');
+  expect(manager['profileOf'](rAgy.sessionId).disabledTools).not.toContain('mcp__cosyee__record_decision');
 
   // 4. apply === 'new' 只影响之后新建的会话，所有存活会话保留各自的快照
   const before = [rPi, rAgy, rCodex, rClaude].map(r => [r.liveApply.mock.calls.length, manager['profileIdOf'](r.sessionId)]);
@@ -929,11 +930,11 @@ it('同引擎两个会话：session 只改目标会话，live 改全部，已恢
   expect(one.liveDisabled).toContain('ls');
   expect(two.liveApply).not.toHaveBeenCalled();
   expect(manager['denyForSession'](two.sessionId)).not.toContain('ls');
-  await manager.applyToolProfile({ tools: { confirm_intent: false } }, 'live');
-  for (const runner of [one, two]) expect(runner.liveDisabled).toContain('mcp__cosyee__confirm_intent');
-  await manager.applyToolProfile({ tools: { ls: true, confirm_intent: true } }, 'live');
+  await manager.applyToolProfile({ tools: { record_decision: false } }, 'live');
+  for (const runner of [one, two]) expect(runner.liveDisabled).toContain('mcp__cosyee__record_decision');
+  await manager.applyToolProfile({ tools: { ls: true, record_decision: true } }, 'live');
   for (const runner of [one, two]) {
-    expect(runner.liveDisabled).not.toContain('mcp__cosyee__confirm_intent');
+    expect(runner.liveDisabled).not.toContain('mcp__cosyee__record_decision');
     expect(runner.liveDisabled).not.toContain('ls');
   }
 });

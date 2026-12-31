@@ -121,7 +121,7 @@ describe('normalizeForeignTool', () => {
   });
 
   it('未知工具与 Claude 原生 / MCP 工具返回 null', () => {
-    for (const name of ['Read', 'Edit', 'Write', 'Bash', 'TodoWrite', 'Grep', 'Glob', 'Agent', 'mcp__cosyee__delegate', 'mcp__x__read_file', 'unknown_tool', '']) {
+    for (const name of ['Read', 'Edit', 'Write', 'Bash', 'TodoWrite', 'Grep', 'Glob', 'Agent', 'mcp__cosyee__AgentStart', 'mcp__x__read_file', 'unknown_tool', '']) {
       expect(normalizeForeignTool(name, { Path: 'a.ts' })).toBeNull();
     }
   });

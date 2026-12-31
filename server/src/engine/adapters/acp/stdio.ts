@@ -1,3 +1,4 @@
+import { McpToolSession } from '../../resources/capabilityTools.js';
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { PrivateListener } from './privateListener.js';
@@ -44,13 +45,13 @@ export class StdioRelay {
   private proc?: DriverProcess;
   private server = new PrivateListener((client) => this.accept(client));
   private readonly pipe: string;
-  private tools: DriverInventory['tools'] = [];
+  private session?: McpToolSession;
   private state: DriverInventory['mcp'][number]['state'] = 'unknown';
   private stopping?: Promise<void>;
   private readonly bootPolicy: EffectiveToolPolicy;
 
   constructor(private ctx: DriverContext, dir: string, private s: DriverStart, private engine: string,
-    private spec: Extract<McpServerSpec, { transport: 'stdio' }>, private current: () => EffectiveToolPolicy) {
+    private spec: Extract<McpServerSpec, { transport: 'stdio' }>, private current: () => EffectiveToolPolicy, private active: () => boolean) {
     this.pipe = privatePipe(ctx, dir);
     this.bootPolicy = effectivePolicy(s.resources.tools, !s.spec.policy.interactive);
   }
@@ -61,18 +62,22 @@ export class StdioRelay {
   }
 
   inventory(): DriverInventory {
-    return { tools: this.tools, mcp: [{ name: this.spec.name, state: this.state,
-      source: 'session', toolIds: this.tools.map(t => t.id) }] };
+    const tools: DriverInventory['tools'] = (this.session?.definitions() ?? []).map(t => {
+      const id = 'mcp__' + this.spec.name + '__' + t.name;
+      return { id, name: id, source: 'mcp', server: this.spec.name, category: toolCategory(id), visible: true };
+    });
+    return { tools, mcp: [{ name: this.spec.name, state: this.state,
+      source: 'session', toolIds: tools.map(t => t.id) }] };
   }
 
   private accept(socket: Socket) {
-    if (this.socket || this.stopping) return socket.destroy();
+    if (this.socket || this.stopping || !this.active()) return socket.destroy();
     this.socket = socket;
     this.state = 'connecting';
     const fail = () => { this.state = 'failed'; socket.destroy(); };
     socket.on('error', fail);
     socket.once('close', () => {
-      this.tools = [];
+      this.session = undefined;
       if (!this.stopping) this.state = 'failed';
       void this.stop().catch(() => {});
     });
@@ -88,34 +93,20 @@ export class StdioRelay {
     child.stderr?.on('error', fail).resume();
     void this.proc.exited.then(fail, fail);
     if (!child.stdout || !child.stdin) return fail();
-    const pending = new Map<unknown, boolean>();
-    const idOf = (name: string) => 'mcp__' + this.spec.name + '__' + name;
-    const allowed = (id: string) => policyAllowed(this.engine, this.bootPolicy, id) && policyAllowed(this.engine, this.current(), id);
+    const session = this.session = new McpToolSession(name => {
+      const id = 'mcp__' + this.spec.name + '__' + name;
+      return this.active() && policyAllowed(this.engine, this.bootPolicy, id) && policyAllowed(this.engine, this.current(), id);
+    });
     const filter = lines(m => {
-      if (m.method === 'tools/list') {
-        if (pending.size >= 32) throw new Error();
-        pending.set(m.id, !!m.params?.cursor);
-      }
-      if (m.method === 'tools/call' && !allowed(idOf(m.params?.name))) {
-        socket.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'Tool disabled' } }) + '\n');
+      if ((!this.active() && m?.method !== 'notifications/cancelled') || !session.request(m)) {
+        socket.write(JSON.stringify({ jsonrpc: '2.0', id: m?.id ?? null, error: { code: -32602, message: 'Tool disabled' } }) + '\n');
         return false;
       }
       return true;
     });
     const observe = lines(m => {
-      if (!m.method && pending.has(m.id)) {
-        const more = pending.get(m.id);
-        pending.delete(m.id);
-        if (!Array.isArray(m.result?.tools)) { this.state = 'failed'; return true; }
-        if (!more) this.tools = [];
-        m.result.tools = m.result.tools.filter((t: Json) => typeof t?.name === 'string' && allowed(idOf(t.name)));
-        if (this.tools.length + m.result.tools.length > 4096) throw new Error();
-        for (const t of m.result.tools) {
-          const id = idOf(t.name);
-          this.tools.push({ id, name: id, source: 'mcp', server: this.spec.name, category: toolCategory(id), visible: true });
-        }
-        this.state = 'connected';
-      }
+      const result = session.response(m);
+      if (result) this.state = result === 'listed' ? 'connected' : 'failed';
       return true;
     });
     socket.setEncoding('utf8').pipe(filter.on('error', fail)).pipe(child.stdin.on('error', fail));

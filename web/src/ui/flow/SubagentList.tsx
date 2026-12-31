@@ -1,7 +1,7 @@
 // 子代理列表：每行一个子代理（后端图标 + 标题 + 状态徽章 + 用时 / token / 花费 + 模型 + 类型胶囊 + 后台标 + 状态图标 + 运行中委派的停止按钮），点击打开子代理浮层。
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
-import type { DelegateJobInfo, DelegateJobState, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
-import { DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
+import type { DelegateJobInfo, PriceTable, SubagentConfig, SubagentRun } from '@cosyee/shared';
+import { type DelegateDisplayState, DELEGATE_STATE_LABEL, isDelegateUnfinished, resolveDelegateState } from '../../core/delegateState';
 import { formatCredits, formatUsd, inferRunSource, sessionCost, sourceBrand } from '../context/cost';
 import { formatTokens } from '../context/formatTokens';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -9,7 +9,8 @@ import { Icon, type IconName } from '../icons/Icon';
 import { useDelegateActions } from './delegateContext';
 import { useFlowMeta } from './flowContext';
 import { machineLabel, useLocalMachine } from '../../core/localMachine';
-import { formatDuration, prettyModel, runParams } from './format';
+import { useRunModel } from './useRunModel';
+import { formatDuration, runParams } from './format';
 import type { ActivityRun } from './sessionActivity';
 import { BACKEND_LABEL } from './subagentLabels';
 import { useCollapseAnchor } from './useCollapseAnchor';
@@ -17,11 +18,13 @@ import { useCollapseAnchor } from './useCollapseAnchor';
 // 子代理标题文字特效：执行中流光（同状态行）；出错标红；完成保持正文色（图标已表示完成）
 export const SUBAGENT_TITLE_CLASS: Record<SubagentRun['status'], string> = {
   running: 'cz-st-tool',
+  unconfirmed: '',
   done: '',
   error: 'cz-st-error',
 };
 
-export const DELEGATE_ICON: Record<DelegateJobState, IconName> = {
+export const DELEGATE_ICON: Record<DelegateDisplayState, IconName> = {
+  unconfirmed: 'question',
   running: 'agent-running',
   resuming: 'refresh',
   paused: 'pause',
@@ -30,12 +33,13 @@ export const DELEGATE_ICON: Record<DelegateJobState, IconName> = {
   stopped: 'agent-stopped',
 };
 
-export const DELEGATE_ICON_CLASS: Partial<Record<DelegateJobState, string>> = {
+export const DELEGATE_ICON_CLASS: Partial<Record<DelegateDisplayState, string>> = {
   resuming: 'cz-agent-icon--resuming',
   paused: 'cz-agent-icon--paused',
 };
 
-export const DELEGATE_TITLE_CLASS: Record<DelegateJobState, string> = {
+export const DELEGATE_TITLE_CLASS: Record<DelegateDisplayState, string> = {
+  unconfirmed: '',
   running: 'cz-st-tool',
   resuming: 'cz-st-waiting',
   paused: 'cz-st-paused',
@@ -45,11 +49,21 @@ export const DELEGATE_TITLE_CLASS: Record<DelegateJobState, string> = {
 };
 
 /** 需要在行内显式展示状态胶囊的细化状态 */
-export const DELEGATE_BADGE_STATE: Partial<Record<DelegateJobState, string>> = {
+export const DELEGATE_BADGE_STATE: Partial<Record<DelegateDisplayState, string>> = {
+  unconfirmed: DELEGATE_STATE_LABEL.unconfirmed,
   resuming: DELEGATE_STATE_LABEL.resuming,
   paused: DELEGATE_STATE_LABEL.paused,
   stopped: DELEGATE_STATE_LABEL.stopped,
 };
+
+/** 工具编号可跨次复用，只有明确匹配当前任务的快照才允许控制。 */
+export function matchingDelegateJob(run: SubagentRun, job?: DelegateJobInfo) {
+  return run.delegate && !!run.taskId && job?.toolUseId === run.toolUseId && job.taskId === run.taskId ? job : undefined;
+}
+
+export function canStopDelegate(state: DelegateDisplayState, job?: DelegateJobInfo) {
+  return isDelegateUnfinished(state) && !!job?.taskId && isDelegateUnfinished(job.state);
+}
 
 /** 行内用量：总 token（输入含缓存 + 输出）、花费（按价格表折算；Kiro CLI 只有 credits） */
 export function runUsageSummary(run: SubagentRun, pricing: PriceTable | undefined, fallbackModel: string | undefined) {
@@ -87,7 +101,7 @@ const SubagentRow = memo(function SubagentRow({
   pricing?: PriceTable;
   job?: DelegateJobInfo;
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
-  onStop?: (toolUseId: string) => void;
+  onStop?: (toolUseId: string, taskId: string) => void;
 }) {
   const state = resolveDelegateState(run, job);
   const unfinished = isDelegateUnfinished(state);
@@ -107,13 +121,13 @@ const SubagentRow = memo(function SubagentRow({
     ? ''
     : remote ? (remoteIsLocal ? '本机' : BACKEND_LABEL.remote) : source === 'native' ? BACKEND_LABEL.claude : BACKEND_LABEL[source];
   const rawModel = runParams(run, cfg).model;
-  const model = prettyModel(rawModel);
+  const model = useRunModel(run.route, rawModel);
   const agentType = run.subagentType || (run.delegate !== true ? 'general-purpose' : '');
 
   const now = useTickingNow(state === 'running' || state === 'resuming');
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;
-  const durationMs = startedAt == null
+  const durationMs = state === 'unconfirmed' || startedAt == null
     ? null
     : unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null;
   const usage = useMemo(() => runUsageSummary(run, pricing, rawModel ?? undefined), [run, pricing, rawModel]);
@@ -149,19 +163,19 @@ const SubagentRow = memo(function SubagentRow({
             {costText && <span className="cz-flow__agent-stat cz-flow__agent-cost">{costText}</span>}
           </span>
         )}
-        {model && <span className="cz-flow__agent-model">{model}</span>}
+        {model && <span className="cz-flow__agent-model" title={rawModel}>{model}</span>}
         {agentType && <span className="cz-flow__ptag cz-flow__agent-type">{agentType}</span>}
         {run.background && unfinished && <span className="cz-flow__ptag cz-flow__agent-bg">后台</span>}
         <Icon name={DELEGATE_ICON[state]} size={14} className={DELEGATE_ICON_CLASS[state]} />
       </button>
       {/* 未结束的委派（running / resuming / paused）：行尾停止按钮（与整行的按钮并列，不嵌套） */}
-      {onStop && run.delegate === true && unfinished && (
+      {onStop && canStopDelegate(state, job) && (
         <button
           type="button"
           className="cz-flow__icon-btn cz-flow__agent-stop"
           aria-label="停止委派任务"
           title="停止"
-          onClick={() => onStop(run.toolUseId)}
+          onClick={() => job?.taskId && onStop(run.toolUseId, job.taskId)}
         >
           <Icon name="stop" size={12} />
         </button>
@@ -172,13 +186,16 @@ const SubagentRow = memo(function SubagentRow({
 
 export const SubagentList = memo(function SubagentList({
   runs,
+  delegates: snapshots,
   onOpenSubagent,
 }: {
   runs: readonly ActivityRun[];
+  delegates?: readonly DelegateJobInfo[];
   onOpenSubagent?: (turnId: string, toolUseId: string) => void;
 }) {
   const delegate = useDelegateActions();
-  const { subagentConfig, pricing, delegates } = useFlowMeta();
+  const { subagentConfig, pricing, delegates: contextJobs } = useFlowMeta();
+  const delegates = snapshots ?? contextJobs;
   const [finishedOpen, setFinishedOpen] = useState(false);
   const foldRef = useRef<HTMLLIElement>(null);
   const captureFoldAnchor = useCollapseAnchor(finishedOpen, foldRef);
@@ -191,16 +208,16 @@ export const SubagentList = memo(function SubagentList({
 
   // 未结束的（running / resuming / paused）始终在列表上方逐行显示；已结束的保持原顺序，
   // 超过 3 条时在下方合成一行汇总，默认收起；展开状态留在组件 state，切会话时随 SessionDock 的 key 复位
-  const unfinished: Array<{ turnId: string; run: SubagentRun; job?: DelegateJobInfo }> = [];
+  const visible: Array<{ turnId: string; run: SubagentRun; job?: DelegateJobInfo }> = [];
   const finished: Array<{ turnId: string; run: SubagentRun; job?: DelegateJobInfo }> = [];
   let doneCount = 0;
   let errorCount = 0;
   let stoppedCount = 0;
   for (const { turnId, run } of runs) {
-    const job = run.delegate === true ? delegateByTool?.get(run.toolUseId) : undefined;
+    const job = matchingDelegateJob(run, delegateByTool?.get(run.toolUseId));
     const state = resolveDelegateState(run, job);
-    if (isDelegateUnfinished(state)) {
-      unfinished.push({ turnId, run, job });
+    if (state === 'unconfirmed' || isDelegateUnfinished(state)) {
+      visible.push({ turnId, run, job });
     } else {
       finished.push({ turnId, run, job });
       if (state === 'error') errorCount += 1;
@@ -225,7 +242,7 @@ export const SubagentList = memo(function SubagentList({
 
   return (
     <ul className="cz-flow__agents-list">
-      {unfinished.map(renderRow)}
+      {visible.map(renderRow)}
       {hasFold && (
         <li
           ref={foldRef}

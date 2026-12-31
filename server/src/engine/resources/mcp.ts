@@ -1,7 +1,8 @@
 // 驱动侧入口。只依赖 Node 内置模块和类型，SDK、HTTP 共用同一个会话级处理器。
+import { bindTools } from './capabilityTools.js';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import type { CosyeeToolSpec, HostServices } from '../contract.js';
+import type { CapabilityToolSpec, HostServices } from '../contract.js';
 
 type RequestId = string | number;
 interface CallContext {
@@ -21,12 +22,13 @@ function validId(id: unknown): id is RequestId {
 export function createCosyeeMcp(
   host: Pick<HostServices, 'callTool'>,
   sessionId: string,
-  specs: readonly CosyeeToolSpec[],
+  specs: readonly CapabilityToolSpec[],
 ) {
-  // tools/list 在进程存活期保持稳定，新授予的工具等重建再暴露。调用还要检查实时权限。
-  const tools = structuredClone(specs.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })));
-  const boot = new Set(tools.map(t => t.name));
+  // Revoke immediately; never reinterpret a stale definition as a new tool.
+  const boot = bindTools(structuredClone(specs));
   let live = boot;
+  const allowed = (tool: CapabilityToolSpec) => boot.matches(tool.name, live)
+    && live.resolve(tool.name, current => current.category === tool.category) !== undefined;
   let closed = false;
   const pending = new Map<RequestId, AbortController>();
 
@@ -56,14 +58,14 @@ export function createCosyeeMcp(
       });
     }
     if (method === 'ping') return reply({});
-    if (method === 'tools/list') return reply({ tools: structuredClone(tools) });
+    if (method === 'tools/list') return reply({ tools: boot.list(allowed) });
     if (method !== 'tools/call') return error(-32601, 'Method not found');
     if (!object(params) || typeof params.name !== 'string') return error(-32602, 'Invalid tool name');
     const name = params.name;
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!object(args)) return error(-32602, 'Invalid arguments');
     const failure = (text: string) => reply({ isError: true, content: [{ type: 'text', text }] });
-    if (!boot.has(name) || !live.has(name)) return failure('工具未启用');
+    if (!boot.resolve(name, allowed)) return failure('工具未启用');
     const controller = new AbortController();
     const signal = context.signal ? AbortSignal.any([controller.signal, context.signal]) : controller.signal;
     if (signal.aborted) return error(-32800, 'Request cancelled');
@@ -93,8 +95,8 @@ export function createCosyeeMcp(
 
   return {
     handle,
-    update(next: readonly CosyeeToolSpec[]) {
-      live = new Set(next.map(t => t.name));
+    update(next: readonly CapabilityToolSpec[]) {
+      live = bindTools(structuredClone(next));
     },
     close() {
       closed = true;

@@ -8,6 +8,7 @@ import { socket } from '../../core/api';
 import { ManageHost } from './ManageHost.testUtils';
 import type { AccountRow } from '@cosyee/shared';
 import { rowAct } from './managerTestUtils';
+import * as vmApi from '../manage/vmApi';
 import { openManage } from '../manage/open';
 import {
   ACCOUNT_AUTH_CHANNEL,
@@ -226,6 +227,7 @@ describe('统一管理授权身份上下文接线', () => {
   }
   beforeEach(() => {
     client = createMockManageClient('default');
+    vi.spyOn(vmApi, 'listVms').mockResolvedValue([]);
     vi.spyOn(socket, 'on');
     vi.spyOn(socket, 'onReconnect');
     opened.length = 0;
@@ -234,9 +236,18 @@ describe('统一管理授权身份上下文接线', () => {
     mount(<ManageHost />);
   });
   afterEach(() => window.removeEventListener(BROWSER_OPEN_EVENT, receive));
+  const chooseHost = async () => {
+    expect(document.querySelector('.cz-mg-login')).toBeNull();
+    const items = document.querySelectorAll('[role="menu"][aria-label="新增账号"] [role="menuitem"]');
+    const direct = [...items].find(item => item.textContent === '本机直连');
+    expect(direct).toBeDefined();
+    click(direct!);
+    await flush();
+  };
   const begin = async (kind: AccountAuthKind) => {
     act(() => startAccountAuth('work', kind));
     await flush();
+    await chooseHost();
   };
   const press = async (label: string) => {
     const button = findButton(label);
@@ -264,10 +275,14 @@ describe('统一管理授权身份上下文接线', () => {
     const option = document.querySelector<HTMLElement>('[role="option"][data-value="codex"]')!;
     act(() => { option.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     await flush();
+    expect(start).not.toHaveBeenCalled();
+    await chooseHost();
     expect(title()).toBe('添加 Codex 账号');
     await press('开始登录');
     await press('一键授权');
     expect(opened).toEqual([{ url: client.getSnapshot().flows[0].waiting?.url, profile: 'work' }]);
+    expect(start.mock.calls[0][0]).toMatchObject({ kind: 'codex', route: { place: 'host' } });
+    expect(localStorage.getItem(AUTH_PROFILES_STORAGE_KEY)).toBeNull();
     const id = await finish();
     expect(getAccountAuthProfile('codex', id)).toBe('work');
     await press('完成');
@@ -341,7 +356,10 @@ describe('统一管理授权身份上下文接线', () => {
     await press('开始登录');
     await press('一键授权');
     const flow = client.getSnapshot().flows.at(-1)!;
+    expect(opened).toEqual([{ url: flow.waiting?.url, profile: 'work' }]);
+    const cancel = vi.spyOn(client, 'cancelLogin');
     await press('取消登录');
+    expect(cancel.mock.calls).toEqual([[flow.flowId]]);
     finishProfileBinding({ ...flow, status: 'done', accountId: 'late' });
     expect(JSON.parse(localStorage.getItem(AUTH_PROFILES_STORAGE_KEY)!)).toEqual({ 'claude:acc-1': 'work' });
   });
@@ -366,7 +384,7 @@ describe('统一管理授权身份上下文接线', () => {
     }
   });
 
-  it('主窗口接收保险箱请求后首帧打开指定 kind 和 profile', async () => {
+  it('主窗口接收保险箱请求后选择本机直连，保留指定 kind 和 profile', async () => {
     await begin('codex');
     expect(title()).toBe('添加 Codex 账号');
     await press('开始登录');

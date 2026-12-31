@@ -32,13 +32,13 @@ paths:
 
 ## 概要
 
-流内卡片标题为「意图识别」，底部操作条保留「意图确认」。点击引用时通过 REVEAL_PROMPT 展开历史轮和目标卡片，下一帧定位并闪烁。
+计划模式与审批已在 41cbb9f8 移除。主会话也不再注册、提示或执行 `confirm_intent`，明确的任务不再等待复述确认。旧工具调用不获授权，历史卡片仍可回看。
 
-主会话内置 MCP（`cosyee`）提供 `confirm_intent` / `record_decision` 两个常驻工具。意图确认支持倒计时，普通提问由 AskUserQuestion 处理。
+普通提问由 AskUserQuestion 处理，纪要由 record_decision 记录。以下意图卡和倒计时说明仅描述旧协议兼容逻辑，不是新会话入口。
 
 - **倒计时设置（`shared/src/protocol.ts` / `workspaces.ts` / `http.ts`）**：`PromptCountdownSettings { intentSeconds }` 默认 60 秒，允许 10–1800 整数或 0（不倒计时），经 `Bootstrap.promptCountdown` 下发、`GET/POST /api/prompt-countdown` 读写，变更广播 `{ t: 'promptCountdown', value }`。
 - **当前卡重新计时（`prompt.retime`）**：仅待处理且未在答复中的 `intent` 可重设。`engine/consumers/cards.ts` 接受 0 或 10–1800 的整数秒，清除手动暂停、保留自动暂停状态，按新时长重新计时，0 即停表。
-- **意图确认（`confirm_intent`）**：runner extra 工具调用后生成 `PendingPrompt`（`kind: 'intent'`，仅内存不落 `PromptStore`）并挂起等待；支持 `PromptReply`（`intentConfirm` / `intentCorrect`）、`ClientMsg` `{ t: 'prompt.hold', sessionId, id, hold, manual? }` 暂停/恢复倒计时（`holdPrompt` 将停表原因拆为 `cardHeld` 与 `paused` 两路，任一为真即停表，非 `manual` 的 `hold=false` 不清除手动暂停；停表时 `PendingPrompt` 带 `paused` / `remainingMs` 以跨刷新/多端保持）、到点自动 `timeout`、中断/退出/shutdown 自动 `cancelled`。`corrected` 不再自动向 `DecisionStore` 记原话。
+- **历史意图确认**：旧版 runner extra 工具调用后生成 `PendingPrompt`（`kind: 'intent'`，仅内存不落 `PromptStore`）并挂起等待；支持 `PromptReply`（`intentConfirm` / `intentCorrect`）、`ClientMsg` `{ t: 'prompt.hold', sessionId, id, hold, manual? }` 暂停/恢复倒计时（`holdPrompt` 将停表原因拆为 `cardHeld` 与 `paused` 两路，任一为真即停表，非 `manual` 的 `hold=false` 不清除手动暂停；停表时 `PendingPrompt` 带 `paused` / `remainingMs` 以跨刷新/多端保持）、到点自动 `timeout`、中断/退出/shutdown 自动 `cancelled`。`corrected` 不再自动向 `DecisionStore` 记原话。
 - **纪要追加与历史解析**：追加逐个非空行保存，不用历史标题解析器筛选输入。`notes/markdown.ts` 用 `+ <!--cosyee:fact:v1:长度--> ` 标识标题形事实（如冒号结尾）和必要的旧格式边界，按 UTF-16 长度校验，只拆一层，忽略纯空白帧。只解文件开头或空行隔开的独立段头 `<!--cosyee:append:v2-->` 后紧随的一帧，整理仅在已读条目仍是当前条目的逐条精确前缀时合并并发追加；续行或子项改写已读条目报冲突。保留段头前的空行条件与尾部字节，写前复核新核心、分界和新增条目逐条一致；历史同形续行与 `+ **追加** ` 仍按旧规则读取，整理时字面行用普通列表前缀隔离。普通追加中任意位置的 `#数字` 都作字面工单，前置反斜杠由 n 个变成 2n+1 个；整理候选保留转义，真实编号只经 `refs` 提交。`parseDecisionsMarkdown` 按最浅缩进分条，子项用分号连接，普通续行用空格连接。独立标题并入下一条，末尾标题丢弃。没有列表时每个非空行一条。
 - **位置与迁移**：`DecisionStore.notes`（`NotesStore`）把正文 `notes.md` 和详情 `<编号>.md` 放在 `<项目>/.cosyee/notes/<sessionId>/`。Git 工作树取主仓库；未知、网络路径、项目不可写或目录链接退到 `<stateDir>/notes/<sessionId>/`。`notes-index/<sessionId>.json` 记实际位置和上次提醒字数，重启后冷读不依赖进程。旧 `<stateDir>/decisions/` 的 `.md`、`.json` 只读带入，不再写归档。软删除、恢复和清理幽灵会话不删纪要；永久删除时在丢弃 cwd 前清理目录、索引、旧文件及归档。
 - **常驻追加**：主会话 `record_decision(text)` 每次追加一句，拒绝 `all` 和多行。决定改变也追加，写明取代了什么。超过 2000 字只在工具回执提醒，不自动整理、截断或压缩。
@@ -46,7 +46,7 @@ paths:
 - **能力和接手**：默认目录也复用 `RECORD_NOTE_TOOL`。资源解析以能力偏好和登记过滤后的清单为准；禁用时不提供工具、推荐或私有位置。启动提示用 `notesLocation` 标明位置，压缩后不再回注纪要，只在接手时读完核心原件，按最新明确决定和核实状态继续，不重复委派。应有记录缺失时说明缺口，暂停依赖它的操作，不跨任务寻找。同步落盘后回读异常与写入结果未知分别提示，先核对原件，不重复追加。
 - **读与刷新**：`GET /api/sessions/:id/decisions` 返回列表，`/decisions/archive` 只读旧归档；`archivedCount` 是归档有而当前没有的去重文本数。`/notes/:n` 只收 1–9 位、无前导零的正整数，返回 `{ text }`，缺文件为 `null`。追加后广播 `{ t: 'decisions', sessionId, items, archived }`；新链路轮末给订阅者刷新，涵盖直接编辑。`SessionDock` 按会话稳定传入 `loadDetail`，点编号才取详情。
 - **请求边界**：引擎只向宿主提交提问。历史方案仅是普通对话记录，不自动批准或重发。`useSessionStream` 只接收 `question`、`intent`、`compact` 三种交互快照，`core/promptReply.ts` 只发送有效回应。仅隐藏界面而保留工具入口会使会话一直等待，因此工具、权限、请求与展示必须同步检查。
-- **主提示词与工具登记**：`buildArgs` 中 `intentTools` 默认跟随 `Boolean(opts.delegate)`（runner 与 `manager.appPromptParts` 为 `true`）；`confirm_intent` / `record_decision` 已登记到 `OVERRIDABLE_TOOLS`、`COSYEE_DEFS` 与 `evolve/apply.ts` 的 `ownToolBaseDefs`。
+- **主提示词与工具登记**：`systemPrompt/runtime.ts` 单独检查 `record_decision`，纪要不依赖已下线的意图工具。宿主工具以 `engine/tools/registry.ts` 为准。
 - **前端**：
   - 网页流内块（`web/src/ui/prompt/PromptBlock.tsx`、`Steps.tsx`、`TurnView.tsx`）：`confirm_intent` 对应意图卡，`PromptBar` 处理意图，`PromptPanel` 处理 `question` / `compact`。
   - `intent` 仅在有未发送引用或划词回复框打开时自动暂停（`hasQuotes || selectionReplyOpen`），手动暂停独立，`compact` 随输入暂停。队首 `intent` 时输入转 `intentCorrect`。

@@ -4,12 +4,12 @@
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 
 export interface Announced {
-  /** 用户停用的工具名（可能包含 mcp__cosyee__delegate） */
+  /** 用户停用的工具名（可能包含 AgentStart） */
   deny: string[];
   disabledAgents: string[];
 }
 
-const SUBAGENT_MANAGED_TOOLS = new Set<string>([...NATIVE_SUBAGENT_TOOLS, ...DELEGATE_TOOL_NAMES]);
+const SUBAGENT_MANAGED_TOOLS = new Set<string>(NATIVE_SUBAGENT_TOOLS);
 
 function unique(list: readonly string[]): string[] {
   const out: string[] = [];
@@ -21,7 +21,7 @@ function unique(list: readonly string[]): string[] {
 
 /**
  * 对比前后已通告状态，生成增量变更通知（多行用 \n 拼接；无可见变化时返回 null）。
- * - 通用工具 diff 排除 NATIVE_SUBAGENT_TOOLS 与 DELEGATE_TOOL_NAMES（它们由固定委派规则与 gate 管理）；
+ * - 通用工具 diff 排除原生子代理工具，代理套件按实际授权分别通知；
  * - 重新放开的工具若当前不在 wire 上（wireTools 非空且不含该工具），则不通知。
  */
 export function changeNotice(
@@ -44,7 +44,7 @@ export function changeNotice(
       (t) =>
         !SUBAGENT_MANAGED_TOOLS.has(t) &&
         !nextDeny.has(t) &&
-        (o.wireTools === null || o.wireTools.has(t)),
+        (o.wireTools === null ? !DELEGATE_TOOL_NAMES.includes(t) : o.wireTools.has(t)),
     ),
   );
   if (newlyAllowed.length > 0) {
@@ -74,13 +74,13 @@ export function stateNote(s: Announced, wireTools: Set<string> | null): string |
   const lines: string[] = [];
 
   if (s.deny.includes(DELEGATE_TOOL_NAME)) {
-    lines.push('mcp__cosyee__delegate tools are disabled in this session.');
-  } else if (wireTools === null || wireTools.has('Agent') || wireTools.has('Task')) {
-    lines.push('Subagents run through mcp__cosyee__delegate; Agent and SendMessage are unavailable.');
+    lines.push('AgentStart is disabled in this session.');
+  } else if (wireTools?.has(DELEGATE_TOOL_NAME) && (wireTools.has('Agent') || wireTools.has('Task'))) {
+    lines.push(`Use ${DELEGATE_TOOL_NAME} to start subagents asynchronously; Agent and SendMessage are unavailable.`);
   }
 
   const denied = unique(
-    s.deny.filter((t) => !SUBAGENT_MANAGED_TOOLS.has(t) && (wireTools === null || wireTools.has(t))),
+    s.deny.filter((t) => t !== DELEGATE_TOOL_NAME && !SUBAGENT_MANAGED_TOOLS.has(t) && (wireTools === null || wireTools.has(t))),
   );
   if (denied.length > 0) {
     lines.push(`Disabled in this session: ${denied.join(', ')}.`);

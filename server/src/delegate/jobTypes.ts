@@ -109,7 +109,7 @@ export interface Outcome {
   response: string;
   stopReason?: string;
   error?: string;
-  /** 页脚里的 conversation_id */
+  /** 受理回执中的子会话 session_id */
   conv: string | null;
   stats: RunStats;
   files: string[];
@@ -150,8 +150,8 @@ export interface Gen {
   peakContextTokens?: number;
   /** 本代次已上报过的长上下文 / 长耗时问题类型（每代每类最多报一次） */
   longRunReported: Set<DelegateLongRunInfo['kind']>;
-  /** 取出后仍可能等待迁移；首次调用后端才算交付。 */
-  sending?: { parts: QItem[]; handedOff: boolean };
+  /** 已交付但本地新会话尚未登记时，冷启动仍需恢复原项；远端以发件箱提交为准。 */
+  sending?: { parts: QItem[]; handedOff: boolean; awaitingSession?: boolean };
   /** 跨机重启恢复模式：只等待信箱结果，不重新发信 */
   attach?: boolean;
   /** 新会话在 start() 时已固定好的委派路线；loop() 优先使用，不再重读配置 */
@@ -163,29 +163,45 @@ export interface Gen {
   lastRouteKey?: string;
 }
 
+export interface LatestAppend {
+  text: string;
+  mode: 'steer' | 'queue';
+}
+
+export function appendSummary(text: string, mode: LatestAppend['mode']): LatestAppend {
+  const line = text.trim().replace(/\s+/g, ' ');
+  const preview = line.length > 240 ? line.slice(0, 239).replace(/[\uD800-\uDBFF]$/, '') + '…' : line;
+  return { text: preview, mode };
+}
+
 export interface QItem {
   text: string;
   /** steer 追加：发出时加上「上一轮被打断」的前缀；相邻的合并成一条 */
   steer: boolean;
-  /** 这次运行本身的任务（delegate 的 prompt / 续跑的那条消息），不是 delegate_send 追加的 */
+  /** 这次运行本身的任务（AgentStart 的 prompt / 续跑的那条消息），不是 AgentAppend 纠偏 */
   initial?: boolean;
   /** 宿主自动压缩的内部轮次：handoff = 交接笔记轮（回答不进 responses），resume = 压缩后续接轮 */
   compact?: 'handoff' | 'resume';
-  /** delegate_send 追加的消息：真正下发时给前端/记录发一条 user 事件（原文） */
+  /** AgentAppend 追加的消息：真正下发时给前端/记录发一条 user 事件（原文） */
   visible?: boolean;
+  /** 即将入跨机信箱的一轮；合并发送的插话共用一个邮件号。 */
+  mailId?: string;
 }
 
-export function isFollowUp(item: QItem): boolean {
-  return !item.initial && !item.compact;
+/** 终态 AgentAppend 的首条也是待送达输入；普通启动提示和内部压缩轮不入恢复队列。 */
+export function isPendingInput(item: QItem): boolean {
+  return !item.compact && (!item.initial || item.visible !== undefined);
 }
 
-export function pendingFollowUps(job: { gen: Pick<Gen, 'sending'>; queue: readonly QItem[] }): QItem[] {
+export function pendingFollowUps(job: { gen: Pick<Gen, 'sending'>; queue: readonly QItem[] }, recovering = false): QItem[] {
   const sending = job.gen.sending;
-  const queued = job.queue.filter(isFollowUp);
-  return sending && !sending.handedOff ? sending.parts.concat(queued) : queued;
+  const queued = job.queue.filter(isPendingInput);
+  return sending && (!sending.handedOff || (recovering && sending.awaitingSession)) ? sending.parts.concat(queued) : queued;
 }
 
 export interface Job {
+  /** 每次独立受理生成；恢复与同一任务内重试沿用，不复用界面调用 id。 */
+  taskId?: string;
   toolUseId: string;
   conversationId: string;
   description: string;
@@ -251,10 +267,12 @@ export interface Job {
   slotAbort: AbortController | null;
   /** 在退避重试等待时可以取消等待（stopJob 用） */
   retryAbort: AbortController | null;
-  /** 这个会话之前用过的界面调用 id（续聊换了卡片 / delegate_send 续跑）：界面从这些卡片停止 / 追加也认 */
+  /** 这个会话之前用过的界面调用 id（续聊换了卡片 / AgentAppend 续跑）：界面从这些卡片停止 / 追加也认 */
   aliasToolUseIds: string[];
-  /** 原始任务参数（重启恢复与迁移失败兜底用） */
+  /** 本次 taskId 的原始任务参数（重启恢复与迁移失败兜底用） */
   originalPrompt: string;
+  /** 当前任务最近受理的追加，不表示已送达或执行。 */
+  latestAppend?: LatestAppend;
   cwd: string;
   /** cwd 由 delegate 调用方显式指定（跨机后端只在这种情况下把目录带过去） */
   cwdExplicit?: boolean;
@@ -264,8 +282,6 @@ export interface Job {
   skillNames: string[];
   /** true = 本次运行是服务重启后自动续接的 */
   fromRestart: boolean;
-  /** true = 原为前台委派，因服务重启转为后台续跑（完成通知需注明原前台调用） */
-  wasForeground: boolean;
   /** 正在等待工作区名额（或排空期间挂起等待名额），尚未进入执行循环 */
   queuedForSlot: boolean;
   /** 当前写入 tail 的排队提示原文（用于离开排队或中止时精确清除） */
@@ -292,7 +308,5 @@ export interface Job {
   /** 最近一次交接轮产出的交接笔记（随任务持久化，不写入项目目录） */
   compactNote?: string;
 }
-
-export type WaitResult = Outcome | 'abort';
 
 export const isActiveState = (s: DelegateJobState): boolean => s === 'running' || s === 'resuming';

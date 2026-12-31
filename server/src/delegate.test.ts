@@ -5,7 +5,6 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ensureHelloPlugin } from './hello/skill.js';
 import {
-  DELEGATE_BG_MARKER,
   type DelegateJobInfo,
   type DelegateNotification,
   formatDelegateNotification,
@@ -18,7 +17,7 @@ import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs, type DelegateJobsOptions, HELLO_MISMATCH_NOTE, helloMismatchNote, normFilePath } from './delegate/jobs.js';
 import type { DelegateCtx } from './delegate/jobTypes.js';
 import { WorkspaceLimiter } from './delegate/limiter.js';
-import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, DELEGATE_TOOLS, delegateTool } from './delegate/mcp.js';
+import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, agentTools } from './delegate/mcp.js';
 import { AcpProgress } from './delegate/progress.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import type { DelegateCommit } from './delegate/store.js';
@@ -88,259 +87,15 @@ describe('resolveAgy', () => {
   });
 });
 
-describe('委派工具定义与 DelegateJobs.callTool', () => {
-  const okResult: BackendResult = { stopReason: 'end_turn', response: '搞定', sessionId: 'sess-9999', toolCalls: 2, usage: { inputTokens: 10, outputTokens: 20 } };
-  const mk = (
-    run: any = vi.fn(async () => okResult),
-    extra: Partial<DelegateJobsOptions> = {},
-    ctxOver: Partial<DelegateCtx> = {},
-  ) => {
-    const jobs = new DelegateJobs({ run, git: noGit, limiter: new WorkspaceLimiter(), retryDelaysMs: [0, 0, 0], ...extra });
-    const ctx = makeCtx(ctxOver);
-    const invoke = (args: Json, name = 'delegate', toolUseId = '', signal = new AbortController().signal) => {
-      const normalized =
-        name === 'delegate'
-          ? { run_in_background: false, ...(!('conversation_id' in args) && !('agent' in args) ? { agent: 'general-purpose' } : {}), ...args }
-          : args;
-      return jobs.callTool(name, normalized, ctx, toolUseId, signal);
-    };
-    return { invoke, run, jobs, ctx };
-  };
-
-  it('DELEGATE_TOOLS：5 个工具全部 readOnlyHint，delegate_agents 无 alwaysLoad，无后端品牌字样，不含自定义正文与描述', () => {
-    const custom: DelegateAgent[] = [
-      ...BUILTIN_AGENTS,
-      {
-        name: 'secret-auditor',
-        description: 'UNIQUE_CUSTOM_DESCRIPTION_TEXT',
-        prompt: 'UNIQUE_CUSTOM_BODY_TEXT',
-        source: 'projectSettings',
-        omitClaudeMd: false,
-        omitGitStatus: false,
-      },
-    ];
-    const tools: Json[] = [delegateTool(custom), ...DELEGATE_TOOLS.slice(1)];
-    expect(tools.map((t) => t.name)).toEqual(['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']);
-    for (const t of tools) {
-      expect(t.annotations?.readOnlyHint).toBe(true);
-      expect(t.description).not.toMatch(/Antigravity|Gemini|\bagy\b/i);
-    }
-    const byName = new Map(tools.map((t) => [t.name, t]));
-    expect(byName.get('delegate')!._meta?.['anthropic/alwaysLoad']).toBe(true);
-    expect(byName.get('delegate_send')!._meta?.['anthropic/alwaysLoad']).toBe(true);
-    expect(byName.get('delegate_stop')!._meta?.['anthropic/alwaysLoad']).toBe(true);
-    expect(byName.get('delegate_result')!._meta?.['anthropic/alwaysLoad']).toBe(true);
-    expect(byName.get('delegate_agents')!._meta).toBeUndefined();
-
-    const props = byName.get('delegate')!.inputSchema.properties;
-    expect(props).toHaveProperty('agent');
-    expect(props).toHaveProperty('run_in_background');
-    expect(props).toHaveProperty('no_auto_skills');
-    expect(props.account_id.type).toBe('string');
-    expect(byName.get('delegate_send')!.inputSchema.properties).not.toHaveProperty('account_id');
-    expect(props).not.toHaveProperty('model');
-    expect(props).not.toHaveProperty('effort');
-
-    const serialized = JSON.stringify(tools);
-    expect(serialized).not.toContain('UNIQUE_CUSTOM_DESCRIPTION_TEXT');
-    expect(serialized).not.toContain('UNIQUE_CUSTOM_BODY_TEXT');
-    expect(serialized).not.toMatch(/Antigravity|Gemini|\bagy\b/i);
-
-    // agent 参数说明只列已启用的 research / verify / implement / ui-review
-    expect(props.agent.description).toContain('- research:');
-    expect(props.agent.description).toContain('- verify:');
-    expect(props.agent.description).toContain('- implement:');
-    expect(props.agent.description).toContain('- ui-review:');
-    expect(props.agent.description).toContain('Other agents: see delegate_agents.');
-    expect(props.agent.description).not.toContain('secret-auditor');
-    expect(byName.get('delegate')!.inputSchema.required).toEqual(['description', 'prompt']);
-
-    // 部分启用 / 全部关闭核心类型
-    const onlyVerify = delegateTool(
-      BUILTIN_AGENTS.filter((a) => !['research', 'implement', 'ui-review'].includes(a.name)),
-    ).inputSchema.properties.agent.description;
-    expect(onlyVerify).not.toContain('- research:');
-    expect(onlyVerify).toContain('- verify:');
-    expect(onlyVerify).not.toContain('- implement:');
-    expect(onlyVerify).not.toContain('- ui-review:');
-    const noneCore = delegateTool(
-      BUILTIN_AGENTS.filter((a) => !['research', 'verify', 'implement', 'ui-review'].includes(a.name)),
-    ).inputSchema.properties.agent.description;
-    expect(noneCore).toBe(
-      'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
-    );
-
-    expect(DELEGATE_TOOLS).toHaveLength(5);
-    expect(DELEGATE_TOOL_NAMES).toEqual([
-      'mcp__cosyee__delegate',
-      'mcp__cosyee__delegate_send',
-      'mcp__cosyee__delegate_stop',
-      'mcp__cosyee__delegate_result',
-      'mcp__cosyee__delegate_agents',
-    ]);
-    expect(DELEGATE_TOOL_NAME).toBe('mcp__cosyee__delegate');
-  });
-
-  it('delegate_agents 列出智能体并支持 query 过滤', async () => {
-    const { invoke } = mk();
-    const all = await invoke({}, 'delegate_agents');
-    expect(all.isError).toBeUndefined();
-    expect(all.content[0].text).toContain('- Explore:');
-    expect(all.content[0].text).toContain('- Plan:');
-    expect(all.content[0].text).toContain('- general-purpose:');
-
-    const filtered = await invoke({ query: 'architect' }, 'delegate_agents');
-    expect(filtered.content[0].text).toContain('- Plan:');
-    expect(filtered.content[0].text).not.toContain('- Explore:');
-  });
-
-  it('callTool 成功：带 hand-back 框、缩进正文、conversation_id 与 usage 页脚', async () => {
-    let t = 1000;
-    const run = vi.fn(async (_o: BackendRunOptions) => {
-      t = 1250;
-      return okResult;
-    });
-    const { invoke } = mk(run, { now: () => t });
-    const res = await invoke({ description: 'd', prompt: 'do work' });
-    const out: string = res.content[0].text;
-    expect(out).toContain('[Delegate hand-back]');
-    expect(out).toContain('\n  搞定\n');
-    expect(out).toMatch(/conversation_id: dlg_[0-9a-f]{24} \(use delegate_send to continue this conversation\)/);
-    expect(out).toContain('<usage>total_tokens: 30\ntool_uses: 2\nduration_ms: 250</usage>');
-
-    // 首条新会话带 systemPrompt 与 taskContext
-    const callArg = run.mock.calls[0]![0];
-    expect(callArg.systemPrompt).toContain('说明：');
-    expect(callArg.prompt).toContain('<system-reminder>');
-    expect(callArg.prompt.endsWith('\n\ndo work')).toBe(true);
-  });
-
-  it('新委派一上来就空结束算出错；用过工具的空报告输出占位行；max_tokens / refusal 照常返回并附说明', async () => {
-    const a = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 0 })));
-    const resA0 = await a.invoke({ description: '', prompt: 'p' });
-    expect(resA0.isError).toBe(true);
-    expect(resA0.content[0].text).toContain('后端没有返回任何内容就结束了');
-
-    const a2 = mk(vi.fn(async () => ({ stopReason: 'end_turn', response: '', sessionId: 's1', toolCalls: 2 })));
-    const outA: string = (await a2.invoke({ description: '', prompt: 'p' })).content[0].text;
-    expect(outA).toContain('  (Delegate completed but returned no output.)');
-    expect(outA).not.toContain('total_tokens');
-
-    const rf = mk(vi.fn(async () => ({ ...okResult, stopReason: 'refusal', response: 'I cannot help with that.' })));
-    const resRf = await rf.invoke({ description: 'd', prompt: 'p' });
-    expect(resRf.isError).toBeFalsy();
-    expect(resRf.content[0].text).toContain('I cannot help with that.');
-    expect(resRf.content[0].text).toContain('委派任务提前结束：refusal');
-
-    const b = mk(vi.fn(async () => ({ ...okResult, stopReason: 'max_tokens' })));
-    const outB: string = (await b.invoke({ description: '', prompt: 'p' })).content[0].text;
-    expect(outB).toContain('委派任务提前结束：max_tokens');
-    expect(outB).not.toMatch(/Antigravity|Gemini/i);
-  });
-
-  it('参数校验失败与未知智能体都是工具错误', async () => {
-    const { invoke, run } = mk();
-    const bad: Json[] = [
-      { description: 'd' },
-      { description: 'd', prompt: '  ' },
-      { description: 5, prompt: 'p' },
-      { description: 'd', prompt: 'p', agent: 123 },
-      { description: 'd', prompt: 'p', agent: 'nonexistent-agent' },
-      { description: 'd', prompt: 'p', conversation_id: 'short' },
-      { description: 'd', prompt: 'p', run_in_background: 'yes' },
-    ];
-    for (const a of bad) {
-      const r = await invoke(a);
-      expect(r.isError).toBe(true);
-    }
-    const others: [string, Json][] = [
-      ['delegate_send', { conversation_id: 'abcd-1234', message: ' ' }],
-      ['delegate_send', { conversation_id: 'x', message: 'm' }],
-      ['delegate_send', { conversation_id: 'abcd-1234', message: 'm', mode: 'now' }],
-      ['delegate_stop', {}],
-      ['delegate_result', {}],
-      ['delegate_result', { result_id: '../../x' }],
-      ['delegate_result', { result_id: `res_${'0'.repeat(32)}` }],
-      ['delegate_result', { result_id: `res_${'0'.repeat(32)}`, offset: -1 }],
-      ['delegate_agents', { query: 123 }],
-      ['delegate_status', {}],
-      ['other', {}],
-    ];
-    for (const [name, a] of others) expect((await invoke(a, name)).isError).toBe(true);
-    expect(run).not.toHaveBeenCalled();
-  });
-
-  it('其它 stopReason / 抛错 -> isError，BackendError 带页脚', async () => {
-    const a = mk(vi.fn(async () => ({ ...okResult, stopReason: 'error', response: '' })));
-    const resA = await a.invoke({ description: 'd', prompt: 'p' });
-    expect(resA.isError).toBe(true);
-    expect(resA.content[0].text).toContain('委派任务异常结束（error）');
-    expect(resA.content[0].text).not.toMatch(/Antigravity|Gemini/i);
-
-    const b = mk(vi.fn(async () => { throw new Error('未登录'); }));
-    expect((await b.invoke({ description: 'd', prompt: 'p' })).content[0].text).toContain('未登录');
-
-    const c = mk(vi.fn(async () => { throw new BackendError('卡住了', 'sess-1111'); }));
-    const resC = await c.invoke({ description: 'd', prompt: 'p' });
-    expect(resC.isError).toBe(true);
-    expect(resC.content[0].text).toContain('卡住了');
-    expect(resC.content[0].text).toMatch(/conversation_id: dlg_[0-9a-f]{24}/);
-  });
-
-  it('defaults 按调用读取；实际模型报告成 cosyee_agent_params', async () => {
-    const run = vi.fn(async (o: BackendRunOptions) => {
-      o.onModel?.({ model: 'gemini-4-neon', effort: 'high' });
-      o.onUpdate?.({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } });
-      return okResult;
-    });
-    const evs: Json[] = [];
-    let agy: any = { model: 'neon', effort: null };
-    const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
-    const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
-    await jobs.callTool('delegate', args, makeCtx({ defaults: agy }), 'toolu_1', new AbortController().signal);
-    expect(run.mock.calls[0]![0]).toMatchObject({ defaults: { model: 'neon', effort: null } });
-    // 实际路线：开始时按设置报一次，确定实际模型后再报一次（只给前端显示 / 落盘，与过程事件分开）
-    const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route');
-    const ctxBackend = makeCtx().backend.id;
-    expect(routes).toEqual([
-      { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'neon' },
-      { type: 'system', subtype: 'cosyee_delegate_route', tool_use_id: 'toolu_1', backend: ctxBackend, account_id: expect.any(String), model: 'gemini-4-neon', effort: 'high' },
-    ]);
-    const rest = evs.filter((e) => e.subtype !== 'cosyee_delegate_route' && e.subtype !== 'cosyee_delegate_prompt');
-    expect(rest[0]).toEqual({ type: 'system', subtype: 'cosyee_agent_params', tool_use_id: 'toolu_1', model: 'gemini-4-neon', effort: 'high' });
-    expect(rest[1].event.message.model).toBe('gemini-4-neon');
-    agy = { model: null, effort: null };
-    await jobs.callTool('delegate', args, makeCtx({ defaults: agy }), '', new AbortController().signal);
-    expect(run.mock.calls[1]![0]).not.toHaveProperty('defaults');
-  });
-
-  it('换了账号再报一次路线（主会话账号只对 Claude 后端算初始账号）', async () => {
-    const run = vi.fn(async (o: BackendRunOptions) => {
-      o.onSession?.('sess-1', 'acc-b');
-      return { ...okResult, accountId: 'acc-b' };
-    });
-    const evs: Json[] = [];
-    const jobs = new DelegateJobs({ run, git: noGit, onEvents: (e) => evs.push(...e) });
-    const args = { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false };
-    await jobs.callTool('delegate', args, makeCtx({ account: { id: 'acc-a' } as any }), 'toolu_2', new AbortController().signal);
-    const routes = evs.filter((e) => e.subtype === 'cosyee_delegate_route').map((e) => e.account_id);
-    expect(routes).toEqual(['default', 'acc-b']);
-  });
-
-  it('中止信号取消进行中的前台调用', async () => {
-    let sig: AbortSignal | undefined;
-    const run = vi.fn((o: BackendRunOptions) => new Promise<BackendResult>((_, rej) => {
-      sig = o.signal;
-      o.signal.addEventListener('abort', () => rej(new Error('已取消')));
-    }));
-    const { invoke } = mk(run as any);
-    const ctl = new AbortController();
-    const pending = invoke({ description: 'd', prompt: 'p' }, 'delegate', '', ctl.signal);
-    await until(() => !!sig);
-    expect(sig!.aborted).toBe(false);
-    ctl.abort();
-    expect(sig!.aborted).toBe(true);
-    expect((await pending).isError).toBe(true);
+describe('新架构工具定义', () => {
+  it('只生成当前允许的工具和角色，启动与追加互不代用', () => {
+    const defs = agentTools(BUILTIN_AGENTS.filter(a => a.name === 'research'));
+    expect(defs.map(t => 'mcp__cosyee__' + t.name)).toEqual(DELEGATE_TOOL_NAMES);
+    expect(DELEGATE_TOOL_NAME).toBe('mcp__cosyee__AgentStart');
+    expect(defs.find(t => t.name === 'AgentStart')?.inputSchema.properties?.type).toMatchObject({ enum: ['research'] });
+    expect(defs.find(t => t.name === 'AgentAppend')?.inputSchema.required).toEqual(['session_id', 'message']);
+    expect(agentTools([], { delegate: false }).map(t => t.name)).toEqual(['AgentStart', 'AgentAppend']);
+    expect(agentTools([], { delegate: false, independent: false })).toEqual([]);
   });
 });
 
@@ -403,40 +158,81 @@ describe('DelegateJobs', () => {
       limiter: new WorkspaceLimiter(),
       ...extra,
     });
+    const active = new Map<string,string>();
+    async function dispatch(name: string, args: Json, toolUseId: string, signal: AbortSignal, customCtx: DelegateCtx) {
+      const task = active.get(args.session_id);
+      if (task && !('task_id' in args) && (name === 'AgentCancel' || name === 'AgentAppend') && jobs.list().some(j => j.conversationId === args.session_id && ['running','resuming'].includes(j.state))) args = { ...args, task_id: task };
+      const result = await jobs.callTool(name, args, customCtx, toolUseId, signal);
+      if (!result.isError && (name === 'AgentStart' || name === 'AgentAppend')) {
+        const receipt = JSON.parse(text(result));
+        active.set(receipt.session_id, receipt.task_id);
+      }
+      return result;
+    }
     const tool = (name: string, args: Json, toolUseId = 'toolu_1', signal = sig(), customCtx = ctx) =>
-      jobs.callTool(name, args, customCtx, toolUseId, signal);
+      dispatch(name, args, toolUseId, signal, customCtx);
     const bg = (toolUseId = 'toolu_1', customCtx = ctx) =>
-      tool('delegate', { agent: 'general-purpose', description: '写测试', prompt: 'do it' }, toolUseId, sig(), customCtx);
+      tool('AgentStart', { type: 'general-purpose', description: '写测试', prompt: 'do it' }, toolUseId, sig(), customCtx);
     return { ...f, evs, finished, changes, jobs, tool, bg };
   };
+
+  it('AgentStart → 终态 → AgentAppend：同号新任务拒绝上一任务的纠偏和取消，旧结果独立可读', async () => {
+    const s = setup();
+    const input = { type: 'research', description: '核验', prompt: '第一项' };
+    expect((await s.tool('AgentStart', { ...input, unknown_field: false })).isError).toBe(true);
+    const first = JSON.parse(text(await s.tool('AgentStart', input)));
+    expect(first).toMatchObject({ status: 'accepted', session_id: expect.stringMatching(DLG_RE), task_id: expect.any(String) });
+    await until(() => s.calls.length === 1);
+    expect(s.finished).toHaveLength(0);
+    s.calls[0]!.finish('第一项已完成', 'end_turn', 19);
+    await until(() => s.finished.length === 1);
+    const notice = parseDelegateNotification(formatDelegateNotification(s.finished[0]!))!;
+    expect(notice.taskId).toBe(first.task_id);
+    const session_id = first.session_id;
+    const follow = JSON.parse(text(await s.tool('AgentAppend', { session_id, message: '第二项' }, 'toolu_2')));
+    expect(follow.session_id).toBe(session_id);
+    expect(follow.task_id).not.toBe(first.task_id);
+    await until(() => s.calls.length === 2);
+    const stale = { session_id, task_id: first.task_id };
+    expect((await s.tool('AgentCancel', stale)).isError).toBe(true);
+    expect((await s.tool('AgentAppend', { ...stale, message: '过期纠偏' })).isError).toBe(true);
+    expect(s.calls[1]!.o.signal.aborted).toBe(false);
+    s.calls[1]!.finish('第二项已完成');
+    await until(() => s.finished.length === 2);
+    const read = async (result_id?: string) => text(await s.tool('AgentResult', { result_id }));
+    const firstResult = await read(notice.resultId);
+    const nextResult = await read(s.finished[1]!.resultId);
+    expect(firstResult).toContain('第一项已完成');
+    expect(firstResult).toContain('tool_uses: 19');
+    expect(nextResult).toContain('第二项已完成');
+    expect(nextResult).toContain('tool_uses: 0');
+  });
 
   it('后台立刻返回 dlg_ id（不等后端会话建立），启动文本匹配约定；同 cwd 并行附提示', async () => {
     const s = setup({}, { autoSession: false });
     const r = await s.bg('toolu_1');
-    const out = text(r);
-    const lines = out.split('\n');
-    expect(lines[0]).toBe(DELEGATE_BG_MARKER);
+    const receipt = JSON.parse(text(r));
     const id = s.jobs.list()[0]!.conversationId;
     expect(id).toMatch(DLG_RE);
-    expect(lines[1]).toBe(`conversation_id: ${id} (internal ID - do not mention to user. Use delegate_send to continue this conversation.)`);
-    expect(lines[2]).toContain('You know nothing about its results until that notification arrives');
-    expect(out).not.toContain('already running in this same working directory');
+    expect(receipt).toMatchObject({ session_id: id, task_id: expect.stringMatching(/^task_[a-f0-9]{32}$/), status: 'accepted' });
+    expect(receipt.warning).toBeUndefined();
+
     expect(r.isError).toBeUndefined();
     // 此时尚未 emitSession，但后台已返回
     expect(s.jobs.list()[0]).toMatchObject({ state: 'running', background: true });
 
     // 同一 cwd 再起一个后台任务：附同目录并行提示
     const r2 = await s.bg('toolu_2');
-    expect(text(r2)).toContain('Note: another write-capable delegate is already running in this same working directory');
+    expect(text(r2)).toContain('Concurrent writers');
 
     // 只读的 Explore：不附提示（自己只读，也不算别人的写冲突）
-    const rx = await s.tool('delegate', { description: 'look', prompt: 'find', agent: 'Explore' }, 'toolu_x');
+    const rx = await s.tool('AgentStart', { description: 'look', prompt: 'find', type: 'Explore' }, 'toolu_x');
     expect(rx.isError).toBeUndefined();
-    expect(text(rx)).not.toContain('already running in this same working directory');
+    expect(text(rx)).not.toContain('Concurrent writers');
 
     // 不同 cwd 起后台任务：不附同目录提示
     const r3 = await s.bg('toolu_3', makeCtx({ cwd: '/other' }));
-    expect(text(r3)).not.toContain('already running in this same working directory');
+    expect(text(r3)).not.toContain('Concurrent writers');
 
     await until(() => s.calls.length === 4);
     s.calls[0]!.emitSession();
@@ -451,7 +247,7 @@ describe('DelegateJobs', () => {
     });
     expect(s.finished[0]!.result).toContain('[Delegate hand-back]');
     expect(s.finished[0]!.result).toContain('\n  全部完成\n');
-    expect(s.finished[0]!.result).toContain(`conversation_id: ${id}`);
+    expect(s.finished[0]!.result).toContain(`session_id: ${id}`);
     expect(s.finished[0]!.result).toContain('tool_uses: 3');
   });
 
@@ -461,22 +257,22 @@ describe('DelegateJobs', () => {
     fs.mkdirSync(other, { recursive: true });
     try {
       const s = setup({}, { autoSession: true });
-      const r = await s.tool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd');
-      expect(text(r).startsWith(DELEGATE_BG_MARKER)).toBe(true);
+      const r = await s.tool('AgentStart', { type: 'general-purpose', description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd');
+      expect(JSON.parse(text(r)).status).toBe('accepted');
       await until(() => s.calls.length === 1);
       expect(s.calls[0]!.o.cwd).toBe(path.resolve(other));
       expect(s.calls[0]!.o.cwdExplicit).toBe(true);
 
       // 续聊带 cwd：明确拒绝
       const dlg = s.jobs.list()[0]!.conversationId;
-      const bad = await s.tool('delegate', { conversation_id: dlg, description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd2');
+      const bad = await s.tool('AgentStart', { session_id: dlg, description: 'd', prompt: 'p', cwd: other }, 'toolu_cwd2');
       expect(bad.isError).toBe(true);
-      expect(text(bad)).toContain('cwd 只能用于新建委派');
+      expect(text(bad)).toContain('参数错误');
 
       // 本机（非 remote）目录不存在：报错且不启动
       const missing = await s.tool(
-        'delegate',
-        { agent: 'general-purpose', description: 'd', prompt: 'p', cwd: path.join(root, 'nope') },
+        'AgentStart',
+        { type: 'general-purpose', description: 'd', prompt: 'p', cwd: path.join(root, 'nope') },
         'toolu_cwd3',
       );
       expect(missing.isError).toBe(true);
@@ -492,7 +288,7 @@ describe('DelegateJobs', () => {
     const s = setup({ run: vi.fn(async () => { throw new Error('未登录'); }) });
     const r = await s.bg();
     expect(r.isError).toBeUndefined();
-    expect(text(r).startsWith(DELEGATE_BG_MARKER)).toBe(true);
+    expect(JSON.parse(text(r)).status).toBe('accepted');
     await until(() => s.finished.length === 1);
     expect(s.finished[0]).toMatchObject({ status: 'error' });
     expect(s.finished[0]!.result).toContain('未登录');
@@ -518,7 +314,7 @@ describe('DelegateJobs', () => {
 
     // 模拟重启：新的 DelegateJobs 实例凭借落盘的 ids 续聊
     const s2 = setup({ ids });
-    const r = await s2.tool('delegate_send', { conversation_id: dlgId, message: 'follow up' }, 'toolu_9');
+    const r = await s2.tool('AgentAppend', { session_id: dlgId, message: 'follow up' }, 'toolu_9');
     expect(r.isError).toBeUndefined();
     await until(() => s2.calls.length === 1);
     expect(s2.calls[0]!.o.sessionId).toBe('backend-sess-1');
@@ -543,8 +339,8 @@ describe('DelegateJobs', () => {
       const skillCtx = makeCtx({ cwd: root, agents: { configDir: path.join(root, 'config'), cwd: root, disabled: [] } });
       const s = setup({ pluginDir: () => path.join(root, 'plugin') });
       const r = await s.tool(
-        'delegate',
-        { description: 'd', prompt: 'TASK_TEXT', agent: 'skilled', skills: ['cosyee:video', 'mine'] },
+        'AgentStart',
+        { description: 'd', prompt: 'TASK_TEXT', type: 'skilled', skills: ['cosyee:video', 'mine'] },
         'toolu_1',
         sig(),
         skillCtx,
@@ -554,21 +350,23 @@ describe('DelegateJobs', () => {
       const first = s.calls[0]!.o;
       expect(first.prompt).toContain('TASK_TEXT\n\n<skill-content>');
       expect(first.prompt.indexOf('<system-reminder>')).toBeLessThan(first.prompt.indexOf('TASK_TEXT'));
-      expect(first.prompt).toContain(`Base directory for this skill: ${path.join(root, 'plugin', 'skills', 'video').replace(/\\/g, '/')}`);
+      const block = first.prompt.slice(first.prompt.indexOf('<skill-content>'));
+      expect(block).not.toContain('Base directory');
+      expect(block).not.toContain(path.basename(root));
       expect(first.prompt.match(/VIDEO_BODY/g)).toHaveLength(1);
       expect(first.prompt.match(/MINE_BODY/g)).toHaveLength(1);
       expect(first.prompt).not.toContain('OLD_CONFIG');
       expect(first.systemPrompt).not.toMatch(/VIDEO_BODY|MINE_BODY/);
 
       const id = s.jobs.list()[0]!.conversationId;
-      await s.tool('delegate_send', { conversation_id: id, message: 'more', mode: 'queue' }, 'toolu_2', sig(), skillCtx);
+      await s.tool('AgentAppend', { session_id: id, message: 'more', mode: 'queue' }, 'toolu_2', sig(), skillCtx);
       s.calls[0]!.finish('done 1');
       await until(() => s.calls.length === 2);
       expect(s.calls[1]!.o.prompt).toBe('more');
       s.calls[1]!.finish('done 2');
       await until(() => s.finished.length === 1);
 
-      await s.tool('delegate', { description: 'd', prompt: 'again', conversation_id: id, skills: ['cosyee:video'] }, 'toolu_3', sig(), skillCtx);
+      await s.tool('AgentAppend', { message: 'again', session_id: id }, 'toolu_3', sig(), skillCtx);
       await until(() => s.calls.length === 3);
       expect(s.calls[2]!.o.prompt).toBe('again');
       s.calls[2]!.finish('done 3');
@@ -589,7 +387,7 @@ describe('DelegateJobs', () => {
       if (mode === 'throw') throw new Error('SECRET_AUTH');
       return mode === 'allow' ? 'v1' : undefined;
     } });
-    const run = (name: string) => s.tool('delegate', { agent: 'research', description: 'd', prompt: 'go', skills: [name], no_auto_skills: true }, 'toolu_1', sig(), context);
+    const run = (name: string) => s.tool('AgentStart', { type: 'research', description: 'd', prompt: 'go', skills: [name] }, 'toolu_1', sig(), context);
     for (mode of ['deny', 'throw'] as const) {
       for (const name of ['ghost', 'private-test']) {
         const denied = await run(name);
@@ -627,7 +425,7 @@ describe('DelegateJobs', () => {
           notifiedError = data.pendingNotifications[0]?.error;
         },
         load: () => ({ jobs: [{
-          conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research', cwd: root,
+          taskId: 'task_' + '1'.repeat(32), conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research', cwd: root,
           state: 'running', background: true, description: 'test', prompt: 'go', startedAt: Date.now(),
           skills: mode === '缺失' ? ['private-test', 'ghost'] : ['private-test', '/private-test'],
         }], pendingNotifications: [] }),
@@ -676,7 +474,7 @@ describe('DelegateJobs', () => {
         backend: { ...makeFakeBackend(), id: 'codebuddy' },
       });
       const s = setup();
-      const run = (skills: unknown, ctx = skillCtx) => s.tool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), ctx);
+      const run = (skills: unknown, ctx = skillCtx) => s.tool('AgentStart', { type: 'general-purpose', description: 'd', prompt: 'p', skills }, 'toolu_1', sig(), ctx);
 
       const unknown = await run(['needs-mcp', 'ghost', 'phantom']);
       expect(unknown.isError).toBe(true);
@@ -700,7 +498,7 @@ describe('DelegateJobs', () => {
       s.calls[0]!.finish('ok');
       await until(() => s.finished.length === 1);
 
-      const schema = delegateTool(BUILTIN_AGENTS).inputSchema.properties.skills;
+      const schema = agentTools(BUILTIN_AGENTS).find(t => t.name === 'AgentStart')!.inputSchema.properties?.skills as Json;
       expect(schema).toMatchObject({ type: 'array', items: { type: 'string' } });
       expect(schema.description).not.toMatch(/Cosyee/i);
     } finally {
@@ -726,7 +524,7 @@ describe('DelegateJobs', () => {
 
       // 1) 无 docs/hello/index.md：research 不追加 cosyee:hello
       const s = setup({ pluginDir: () => pluginDir });
-      const rEmpty = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_EMPTY' }, 'toolu_e1', sig(), mkCtx(repoEmpty));
+      const rEmpty = await s.tool('AgentStart', { type: 'research', description: 'd', prompt: 'FIND_EMPTY' }, 'toolu_e1', sig(), mkCtx(repoEmpty));
       expect(rEmpty.isError).toBeUndefined();
       await until(() => s.calls.length === 1);
       expect(s.calls[0]!.o.prompt).not.toContain('Skill: cosyee:hello');
@@ -736,7 +534,7 @@ describe('DelegateJobs', () => {
       // 2) 有 docs/hello/index.md（哪怕 cwd 在 git 仓库子目录）：research 自动追加并展开 !`... root`
       fs.mkdirSync(path.join(repoWithHello, 'docs', 'hello'), { recursive: true });
       fs.writeFileSync(path.join(repoWithHello, 'docs', 'hello', 'index.md'), '- billing：账单与用量汇总\n', 'utf8');
-      const rSub = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_SUB' }, 'toolu_h1', sig(), mkCtx(subDir));
+      const rSub = await s.tool('AgentStart', { type: 'research', description: 'd', prompt: 'FIND_SUB' }, 'toolu_h1', sig(), mkCtx(subDir));
       expect(rSub.isError).toBeUndefined();
       await until(() => s.calls.length === 2);
       expect(s.calls[1]!.o.prompt).toContain('Skill: cosyee:hello');
@@ -747,8 +545,8 @@ describe('DelegateJobs', () => {
 
       // 3) 显式传入 cosyee:hello 时去重，只注入一次
       const rDup = await s.tool(
-        'delegate',
-        { agent: 'research', description: 'd', prompt: 'FIND_DUP', skills: ['cosyee:hello'] },
+        'AgentStart',
+        { type: 'research', description: 'd', prompt: 'FIND_DUP', skills: ['cosyee:hello'] },
         'toolu_h2',
         sig(),
         mkCtx(repoWithHello),
@@ -767,7 +565,7 @@ describe('DelegateJobs', () => {
       ];
       for (const [agent, expected] of cases) {
         const n = s.calls.length;
-        const r = await s.tool('delegate', { agent, description: 'd', prompt: `DO_${agent}` }, `toolu_${agent}`, sig(), mkCtx(repoWithHello));
+        const r = await s.tool('AgentStart', { type: agent, description: 'd', prompt: `DO_${agent}` }, `toolu_${agent}`, sig(), mkCtx(repoWithHello));
         expect(r.isError).toBeUndefined();
         await until(() => s.calls.length === n + 1);
         if (expected) expect(s.calls[n]!.o.prompt).toContain('Skill: cosyee:hello');
@@ -778,30 +576,13 @@ describe('DelegateJobs', () => {
 
       // 5) no_auto_skills：不自动追加，显式传入的照常带上；非布尔值报参数错误
       const nNo = s.calls.length;
-      const rNo = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_NO_AUTO', no_auto_skills: true }, 'toolu_noauto', sig(), mkCtx(repoWithHello));
-      expect(rNo.isError).toBeUndefined();
-      await until(() => s.calls.length === nNo + 1);
-      expect(s.calls[nNo]!.o.prompt).not.toContain('Skill: cosyee:hello');
-      s.calls[nNo]!.finish('done');
-      await until(() => s.finished.length === nNo + 1);
-      const rNoExplicit = await s.tool(
-        'delegate',
-        { agent: 'research', description: 'd', prompt: 'FIND_NO_AUTO_EXPLICIT', no_auto_skills: true, skills: ['cosyee:hello'] },
-        'toolu_noauto2',
-        sig(),
-        mkCtx(repoWithHello),
-      );
-      expect(rNoExplicit.isError).toBeUndefined();
-      await until(() => s.calls.length === nNo + 2);
-      expect(s.calls[nNo + 1]!.o.prompt).toContain('Skill: cosyee:hello');
-      s.calls[nNo + 1]!.finish('done');
-      await until(() => s.finished.length === nNo + 2);
-      const rBad = await s.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', no_auto_skills: 'yes' }, 'toolu_noauto3', sig(), mkCtx(repoWithHello));
+
+      const rBad = await s.tool('AgentStart', { type: 'research', description: 'd', prompt: 'p', no_auto_skills: 'yes' }, 'toolu_noauto3', sig(), mkCtx(repoWithHello));
       expect(rBad.isError).toBe(true);
 
       // 6) 设置里关闭 hello skill 时不追加
       const sOff = setup({ pluginDir: () => pluginDir, isSkillEnabled: (name) => name !== 'cosyee:hello' });
-      const rOff = await sOff.tool('delegate', { agent: 'research', description: 'd', prompt: 'FIND_OFF' }, 'toolu_off1', sig(), mkCtx(repoWithHello));
+      const rOff = await sOff.tool('AgentStart', { type: 'research', description: 'd', prompt: 'FIND_OFF' }, 'toolu_off1', sig(), mkCtx(repoWithHello));
       expect(rOff.isError).toBeUndefined();
       await until(() => sOff.calls.length === 1);
       expect(sOff.calls[0]!.o.prompt).not.toContain('Skill: cosyee:hello');
@@ -812,35 +593,21 @@ describe('DelegateJobs', () => {
     }
   });
 
-  it('旧格式 UUID/字母数字 conversation_id 视作 legacy sessionId 续聊', async () => {
-    const s = setup();
-    const legacyId = '11111111-2222-4333-8444-555555555555';
-    const r = await s.tool('delegate_send', { conversation_id: legacyId, message: '继续旧的' }, 'toolu_7');
-    expect(r.isError).toBeUndefined();
-    await until(() => s.calls.length === 1);
-    expect(s.calls[0]!.o.sessionId).toBe(legacyId);
-    expect(s.calls[0]!.o.systemPrompt).toBeDefined();
-    expect(s.calls[0]!.o.prompt).toBe('继续旧的');
-    s.calls[0]!.finish('好了');
-    await until(() => s.finished.length === 1);
-    expect(s.finished[0]!.conversationId).toBe(legacyId);
-  });
-
   it('steer 与 queue：steer 打断并带前缀，queue 顺序执行并拼入结果', async () => {
     const s = setup();
     await s.bg();
     const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
 
-    const r1 = await s.tool('delegate_send', { conversation_id: dlgId, message: '换方向' }, 'toolu_2');
-    expect(text(r1)).toContain('interrupted');
+    const r1 = await s.tool('AgentAppend', { session_id: dlgId, message: '换方向' }, 'toolu_2');
+    expect(JSON.parse(text(r1)).status).toBe('steer_requested');
     await until(() => s.calls.length === 2);
     expect(s.calls[1]!.o.prompt).toBe(STEER_PREFIX + '换方向');
     expect(s.calls[1]!.o.sessionId).toBe('backend-sess-1');
     expect(s.calls[1]!.o.systemPrompt).toBeDefined();
 
-    const r2 = await s.tool('delegate_send', { conversation_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
-    expect(text(r2)).toContain('Queued');
+    const r2 = await s.tool('AgentAppend', { session_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
+    expect(JSON.parse(text(r2)).status).toBe('queued');
     s.calls[1]!.finish('第一步');
     await until(() => s.calls.length === 3);
     expect(s.calls[2]!.o.prompt).toBe('再做一步');
@@ -859,13 +626,13 @@ describe('DelegateJobs', () => {
     await until(() => s.calls.length === 1);
     expect(userEvs(s.evs)).toHaveLength(0);
 
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '换方向' }, 'toolu_2');
+    await s.tool('AgentAppend', { session_id: dlgId, message: '换方向' }, 'toolu_2');
     await until(() => s.calls.length === 2);
     expect(userTexts(s.evs)).toEqual([{ t: '换方向', steer: true }]);
     expect(userEvs(s.evs)[0].parent_tool_use_id).toBe('toolu_1');
     expect(JSON.stringify(userEvs(s.evs)[0])).not.toContain(STEER_PREFIX);
 
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
+    await s.tool('AgentAppend', { session_id: dlgId, message: '再做一步', mode: 'queue' }, 'toolu_3');
     expect(userTexts(s.evs)).toHaveLength(1);
     s.calls[1]!.finish('第一步');
     await until(() => s.calls.length === 3);
@@ -883,8 +650,8 @@ describe('DelegateJobs', () => {
     const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
     s.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc1', kind: 'execute', status: 'in_progress' });
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令A' });
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令B' });
+    await s.tool('AgentAppend', { session_id: dlgId, message: '指令A' });
+    await s.tool('AgentAppend', { session_id: dlgId, message: '指令B' });
     await tick();
     expect(userEvs(s.evs)).toHaveLength(0);
     s.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call_update', toolCallId: 'tc1', status: 'completed' });
@@ -913,7 +680,7 @@ describe('DelegateJobs', () => {
     expect(idStore.get(id)!.toolUseId).toBe('toolu_orig');
 
     // 内存里的 job 仍在：续接
-    await s1.tool('delegate_send', { conversation_id: id, message: '继续1' }, 'toolu_s1');
+    await s1.tool('AgentAppend', { session_id: id, message: '继续1' }, 'toolu_s1');
     await until(() => s1.calls.length === 2);
     expect(userTexts(s1.evs)).toEqual([{ t: '继续1', steer: false }]);
     expect(userEvs(s1.evs)[0].parent_tool_use_id).toBe('toolu_orig');
@@ -922,7 +689,7 @@ describe('DelegateJobs', () => {
 
     // 新实例（job 不在内存）：仍用原 toolUseId
     const s2 = setup({ ids });
-    await s2.tool('delegate_send', { conversation_id: id, message: '继续2' }, 'toolu_s2');
+    await s2.tool('AgentAppend', { session_id: id, message: '继续2' }, 'toolu_s2');
     await until(() => s2.calls.length === 1);
     expect(s2.calls[0]!.o.prompt).toBe('继续2');
     expect(userTexts(s2.evs)).toEqual([{ t: '继续2', steer: false }]);
@@ -936,14 +703,14 @@ describe('DelegateJobs', () => {
     await s.bg('toolu_1');
     await until(() => s.calls.length === 1);
     await s.bg('toolu_2');
-    await s.bg('toolu_3');
+    const third = JSON.parse(text(await s.bg('toolu_3')));
     await tick();
     expect(s.calls.length).toBe(1);
     const [, j2, j3] = s.jobs.list();
     expect(j2!.state).toBe('running');
     expect(j2!.tail).toContain('排队中');
     // 停掉排队中的第三个：不会再跑
-    expect(s.jobs.stopByToolUse('toolu_3')).toBe(true);
+    expect(s.jobs.stopByToolUse('toolu_3', third.task_id)).toBe(true);
     s.calls[0]!.finish('一');
     await until(() => s.calls.length === 2);
     expect(s.calls[1]!.o.prompt).toContain('do it');
@@ -984,7 +751,7 @@ describe('DelegateJobs', () => {
       });
       const tool = (name: string, args: Json, key = 'test') => jobs.callTool(name, args, context, key, sig());
       const start = (key: string, account_id: unknown = 'second') =>
-        tool('delegate', { agent: 'research', prompt: 'test', account_id }, key);
+        tool('AgentStart', { type: 'research', description: 'test', prompt: 'test', account_id }, key);
       return { ...f, jobs, context, tool, start, offline, exhausted, fallbackRoute, migrate };
     }
 
@@ -993,16 +760,19 @@ describe('DelegateJobs', () => {
       await s.start('one');
       await until(() => s.calls.length === 1);
       expect(s.calls[0]!.o.routeAccountId).toBe('second');
-      const list = text(await s.tool('delegate_agents', { query: 'research' }));
-      expect(list).toContain('account_id="second"（剩余额度未知，并发 1/1）');
-      expect(list).toContain('account_id="first"（剩余额度未知，并发 0/1）');
-      expect(list).toContain('不可选，额度已用完');
-      expect(list).not.toMatch(/offline|incompatible|- implement:/);
+      const list = JSON.parse(text(await s.tool('AgentList', {})));
+      const role = list.roles.find((a: Json) => a.type === 'research');
+      expect(role.resources).toEqual(expect.arrayContaining([
+        expect.objectContaining({ account_id: 'second', available_slots: 0 }),
+        expect.objectContaining({ account_id: 'first', available_slots: 1 }),
+      ]));
+
+      expect(JSON.stringify(role.resources)).not.toMatch(/offline|incompatible|blocked/);
       await s.start('two');
-      await s.start('cancel');
+      const cancel = JSON.parse(text(await s.start('cancel')));
       await until(() => s.jobs.list().filter(j => j.tail.includes('排队中')).length === 2);
       expect(s.calls).toHaveLength(1);
-      expect(s.jobs.stopByToolUse('cancel')).toBe(true);
+      expect(s.jobs.stopByToolUse('cancel', cancel.task_id)).toBe(true);
       s.calls[0]!.finish('one');
       await until(() => s.calls.length === 2);
       expect(s.calls[1]!.o.routeAccountId).toBe('second');
@@ -1013,16 +783,16 @@ describe('DelegateJobs', () => {
 
     it('参数、路线、登录、模型、额度或调用类型不符时不创建任务', async () => {
       const s = fixture();
-      for (const [id, reason] of [[123, '非空字符串'], [' ', '非空字符串'], ['missing', '路线'], ['offline', '未登录'],
-        ['incompatible', '不支持模型'], ['blocked', '额度已用完']] as const) {
+      for (const [id, reason] of [[123, '非空字符串'], [' ', '非空字符串'], ['missing', '路线'], ['offline', '不可用'],
+        ['incompatible', '不可用'], ['blocked', '不可用']] as const) {
         const r = await s.start('bad', id);
         expect(r.isError).toBe(true);
         expect(text(r)).toContain(reason);
       }
-      const resume = await s.tool('delegate', { conversation_id: 'dlg_' + 'a'.repeat(24), account_id: 'second', prompt: 'go' });
-      expect(text(resume)).toContain('不能用于续聊');
+      const resume = await s.tool('AgentStart', { session_id: 'dlg_' + 'a'.repeat(24), account_id: 'second', prompt: 'go' });
+      expect(text(resume)).toContain('参数错误');
       s.context.route = () => ({ backend: { ...s.context.backend, id: 'remote' }, accountId: 'peer', defaults: { model: null, effort: null } });
-      expect(text(await s.start('remote'))).toContain('远端');
+      expect((await s.start('remote')).isError).toBe(true);
       expect(s.jobs.list()).toHaveLength(0);
     });
 
@@ -1046,7 +816,7 @@ describe('DelegateJobs', () => {
           save: async () => {},
           load: () => ({
             jobs: [{
-              conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research',
+              taskId: 'task_' + '1'.repeat(32), conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'research',
               state: 'running', background: true, description: 'test', prompt: 'go', startedAt: Date.now(),
               route: context.route!('research')!.route, requestedAccountId: 'second',
             }],
@@ -1061,7 +831,7 @@ describe('DelegateJobs', () => {
       await until(() => s.finished.length === 1);
     });
 
-    it('认证失败不换号也不走备选路线，之后 delegate_send 仍可正常迁移', async () => {
+    it('认证失败不换号也不走备选路线，之后 AgentAppend 仍可正常迁移', async () => {
       const s = fixture();
       await s.start('one');
       await until(() => s.calls.length === 1);
@@ -1071,7 +841,7 @@ describe('DelegateJobs', () => {
       expect(s.migrate).not.toHaveBeenCalled();
       expect(s.fallbackRoute).not.toHaveBeenCalled();
       s.offline.add('second');
-      await s.tool('delegate_send', { conversation_id: s.jobs.list()[0]!.conversationId, message: 'continue' });
+      await s.tool('AgentAppend', { session_id: s.jobs.list()[0]!.conversationId, message: 'continue' });
       await until(() => s.calls.length === 2);
       expect(s.calls[1]!.o.accountId).toBe('first');
       expect(s.calls[1]!.o.sessionId).toBe('migrated');
@@ -1117,19 +887,19 @@ describe('DelegateJobs', () => {
     });
 
     // 第 1 个落到 acc1
-    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't1', prompt: 'p1', run_in_background: true }, ctx, 'tu_m1', sig());
+    await jobs.callTool('AgentStart', { type: 'general-purpose', description: 't1', prompt: 'p1' }, ctx, 'tu_m1', sig());
     await until(() => f.calls.length === 1);
     expect(f.calls[0]!.o.routeAccountId).toBe('acc1');
 
     // 第 2 个看到 acc1 满额，自动换到 acc2，并重新发出路线事件更新 accountId
-    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't2', prompt: 'p2', run_in_background: true }, ctx, 'tu_m2', sig());
+    await jobs.callTool('AgentStart', { type: 'general-purpose', description: 't2', prompt: 'p2' }, ctx, 'tu_m2', sig());
     await until(() => f.calls.length === 2);
     expect(f.calls[1]!.o.routeAccountId).toBe('acc2');
     const routeEvs2 = events.filter((e) => e.subtype === 'cosyee_delegate_route' && e.tool_use_id === 'tu_m2');
     expect(routeEvs2[routeEvs2.length - 1]?.account_id).toBe('acc2');
 
     // 第 3 个两账号都满额 -> 排队，文案按账号类型提示
-    await jobs.callTool('delegate', { agent: 'general-purpose', description: 't3', prompt: 'p3', run_in_background: true }, ctx, 'tu_m3', sig());
+    await jobs.callTool('AgentStart', { type: 'general-purpose', description: 't3', prompt: 'p3' }, ctx, 'tu_m3', sig());
     await tick();
     expect(f.calls.length).toBe(2);
     const j3 = jobs.list().find((j) => j.toolUseId === 'tu_m3')!;
@@ -1183,7 +953,7 @@ describe('DelegateJobs', () => {
     });
 
     // 先在 acc1 跑完一个会话拿到 conversationId
-    const res1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'orig', prompt: 'p0', run_in_background: true }, ctx, 'tu_r0', sig());
+    const res1 = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'orig', prompt: 'p0' }, ctx, 'tu_r0', sig());
     await until(() => f.calls.length === 1);
     f.calls[0]!.finish('done 0');
     await until(() => jobs.list().every((j) => j.state === 'done'));
@@ -1191,12 +961,12 @@ describe('DelegateJobs', () => {
     expect(res1.isError).toBeFalsy();
 
     // 占满 acc1（acc2 仍有空位）
-    await jobs.callTool('delegate', { agent: 'general-purpose', description: 'busy1', prompt: 'busy', run_in_background: true }, ctx, 'tu_rbusy', sig());
+    await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'busy1', prompt: 'busy' }, ctx, 'tu_rbusy', sig());
     await until(() => f.calls.length === 2);
     expect(f.calls[1]!.o.routeAccountId).toBe('acc1');
 
     // 续接原会话 -> 必须排队等 acc1，不切到空闲的 acc2
-    await jobs.callTool('delegate_send', { conversation_id: convId, message: 'follow up' }, ctx, 'tu_rfollow', sig());
+    await jobs.callTool('AgentAppend', { session_id: convId, message: 'follow up' }, ctx, 'tu_rfollow', sig());
     await tick();
     expect(f.calls.length).toBe(2);
     expect(jobs.list().find((j) => j.conversationId === convId)!.tail).toContain('排队中');
@@ -1256,7 +1026,7 @@ describe('DelegateJobs', () => {
       limiter: new WorkspaceLimiter(1),
     });
     const dispatch = (toolUseId: string) =>
-      jobs.callTool('delegate', { agent: 'general-purpose', description: '任务', prompt: 'do it' }, routeCtx, toolUseId, sig());
+      jobs.callTool('AgentStart', { type: 'general-purpose', description: '任务', prompt: 'do it' }, routeCtx, toolUseId, sig());
 
     // 任务 1 占满唯一名额
     await dispatch('toolu_1');
@@ -1342,7 +1112,7 @@ describe('DelegateJobs', () => {
     await s.bg();
     const id = s.jobs.list()[0]!.conversationId;
     await until(() => calls.length === 1);
-    await s.tool('delegate_send', { conversation_id: id, message: '换方向' }, 'toolu_2');
+    await s.tool('AgentAppend', { session_id: id, message: '换方向' }, 'toolu_2');
     await until(() => s.finished.length === 1);
     expect(s.finished[0]!.status).toBe('done');
     expect(calls[1]!.prompt).toBe(STEER_PREFIX + '换方向');
@@ -1367,7 +1137,7 @@ describe('DelegateJobs', () => {
     const s = setup({ run });
     await s.bg();
     await until(() => calls.length === 1);
-    await s.tool('delegate_send', { conversation_id: s.jobs.list()[0]!.conversationId, message: '换方向' }, 'toolu_2');
+    await s.tool('AgentAppend', { session_id: s.jobs.list()[0]!.conversationId, message: '换方向' }, 'toolu_2');
     await until(() => s.finished.length === 1);
     expect(s.finished[0]!.status).toBe('done');
     expect(s.finished[0]!.result).toMatch(/返回值里的前半段\s+\(interrupted by a new message\)/);
@@ -1394,7 +1164,7 @@ describe('DelegateJobs', () => {
     await s.bg();
     const id = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
-    await s.tool('delegate_send', { conversation_id: id, message: '顺便更新文档', mode: 'queue' }, 'toolu_2');
+    await s.tool('AgentAppend', { session_id: id, message: '顺便更新文档', mode: 'queue' }, 'toolu_2');
     s.calls[0]!.fail(new Error('boom'));
     await until(() => s.finished.length === 1);
     expect(s.finished[0]!.status).toBe('error');
@@ -1402,7 +1172,7 @@ describe('DelegateJobs', () => {
     expect(s.finished[0]!.result).toContain('顺便更新文档');
   });
 
-  it('两个 delegate_send 同时续跑同一个空闲会话：只起一次运行，另一条改成追加', async () => {
+  it('两个 AgentAppend 同时续跑同一个空闲会话：只起一次运行，另一条改成追加', async () => {
     const idStore = new Map<string, DelegateIdRecord>();
     const ids = {
       saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
@@ -1420,19 +1190,17 @@ describe('DelegateJobs', () => {
 
     const s2 = setup({ ids });
     const [r1, r2] = await Promise.all([
-      s2.tool('delegate_send', { conversation_id: id, message: 'A', mode: 'queue' }, 'toolu_a'),
-      s2.tool('delegate_send', { conversation_id: id, message: 'B', mode: 'queue' }, 'toolu_b'),
+      s2.tool('AgentAppend', { session_id: id, message: 'A', mode: 'queue' }, 'toolu_a'),
+      s2.tool('AgentAppend', { session_id: id, message: 'B', mode: 'queue' }, 'toolu_b'),
     ]);
     expect(r1.isError).toBeUndefined();
-    expect(r2.isError).toBeUndefined();
+    expect(r2.isError).toBe(true);
     expect(s2.jobs.list().length).toBe(1);
-    expect(text(r2)).toContain('Queued');
     await until(() => s2.calls.length === 1);
     s2.calls[0]!.finish('A done');
-    await until(() => s2.calls.length === 2);
-    expect(s2.calls[1]!.o.prompt).toBe('B');
-    s2.calls[1]!.finish('B done');
     await until(() => s2.finished.length === 1);
+    expect(s2.calls).toHaveLength(1);
+
     // 界面从第二次调用的卡片也能找到这个任务
     expect(s2.jobs.list()[0]!.state).toBe('done');
   });
@@ -1449,14 +1217,16 @@ describe('DelegateJobs', () => {
     await s.bg();
     const id = s.jobs.list()[0]!.conversationId;
     await until(() => calls.length === 1);
-    await s.tool('delegate_stop', { conversation_id: id });
-    await s.tool('delegate_send', { conversation_id: id, message: '继续' }, 'toolu_2');
+    await s.tool('AgentCancel', { session_id: id });
+    await s.tool('AgentAppend', { session_id: id, message: '继续' }, 'toolu_2');
     await until(() => calls.length === 2, 1000);
-    await until(() => s.finished.length === 1);
-    expect(s.finished[0]!.result).toContain('第二次');
+    await until(() => s.finished.length === 2);
+    expect(s.finished[0]!.status).toBe('stopped');
+    expect(s.finished[1]!.result).toContain('第二次');
+
   });
 
-  it('delegate_result 分段不切开代理对；没读到结尾不算读过', async () => {
+  it('AgentResult 分段不切开代理对；没读到结尾不算读过', async () => {
     const s = setup({ sessionId: 'main' });
     await s.bg();
     await until(() => s.calls.length === 1);
@@ -1468,21 +1238,22 @@ describe('DelegateJobs', () => {
     let offset = 0;
     let all = '';
     for (let i = 0; i < 10; i++) {
-      const r = await s.tool('delegate_result', { result_id: n.resultId, offset });
-      const t = text(r);
-      const m = /\[characters \d+-(\d+) of \d+; continue with offset: (\d+)\]$/.exec(t);
-      const chunk = m ? t.slice(0, t.lastIndexOf('\n\n[characters')) : t;
+      const r = await s.tool('AgentResult', { result_id: n.resultId, offset });
+      const page = JSON.parse(text(r));
+      const chunk = page.body;
+
+
       expect(/[\uD800-\uDBFF]$/.test(chunk)).toBe(false);
       all += chunk;
-      if (!m) break;
+      if (page.eof) break;
       expect(s.jobs.unreadResultIds('main')).toEqual([n.resultId]);
-      offset = Number(m[2]);
+      offset = page.offset;
     }
     expect(all).toContain(big);
     expect(s.jobs.unreadResultIds('main')).toEqual([]);
   });
 
-  it('结果里有「## 知识库不符」时，delegate_result 最后一段与前台返回末尾追加提醒；非最后一段和没有该标题时不带', async () => {
+  it('结果里有「## 知识库不符」时，AgentResult 最后一段追加提醒；非最后一段和没有该标题时不带', async () => {
     const report = `${'x'.repeat(25_000)}\n\n## 知识库不符\n- delegate/jobs：记录写 A，实际是 B（jobs.ts:1）`;
     const s = setup();
     await s.bg();
@@ -1490,12 +1261,12 @@ describe('DelegateJobs', () => {
     s.calls[0]!.finish(report);
     await until(() => s.finished.length === 1);
     const resId = s.finished[0]!.resultId!;
-    const p1 = text(await s.tool('delegate_result', { result_id: resId }));
-    expect(p1).toContain('continue with offset: 20000');
+    const p1 = text(await s.tool('AgentResult', { result_id: resId }));
+    expect(JSON.parse(p1)).toMatchObject({ offset: 20000, eof: false });
     expect(p1).not.toContain(HELLO_MISMATCH_NOTE);
-    const p2 = text(await s.tool('delegate_result', { result_id: resId, offset: 20_000 }));
+    const p2 = text(await s.tool('AgentResult', { result_id: resId, offset: 20_000 }));
     expect(p2).toContain('## 知识库不符');
-    expect(p2.endsWith(HELLO_MISMATCH_NOTE)).toBe(true);
+    expect(JSON.parse(p2).note).toContain(HELLO_MISMATCH_NOTE);
     // 存档原文不改
     expect(s.finished[0]!.result).not.toContain(HELLO_MISMATCH_NOTE);
 
@@ -1505,18 +1276,8 @@ describe('DelegateJobs', () => {
     await until(() => s2.calls.length === 1);
     s2.calls[0]!.finish('普通报告，提到知识库不符但不是标题');
     await until(() => s2.finished.length === 1);
-    expect(text(await s2.tool('delegate_result', { result_id: s2.finished[0]!.resultId! }))).not.toContain(HELLO_MISMATCH_NOTE);
+    expect(text(await s2.tool('AgentResult', { result_id: s2.finished[0]!.resultId! }))).not.toContain(HELLO_MISMATCH_NOTE);
 
-    // 前台：有标题带提醒，没有不带
-    const s3 = setup();
-    const fg1 = s3.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', run_in_background: false });
-    await until(() => s3.calls.length === 1);
-    s3.calls[0]!.finish('结论\n\n## 知识库不符\n- a/b：旧 → 新（x.ts:2）');
-    expect(text(await fg1).endsWith(HELLO_MISMATCH_NOTE)).toBe(true);
-    const fg2 = s3.tool('delegate', { agent: 'research', description: 'd', prompt: 'p', run_in_background: false }, 'toolu_2');
-    await until(() => s3.calls.length === 2);
-    s3.calls[1]!.finish('结论');
-    expect(text(await fg2)).not.toContain(HELLO_MISMATCH_NOTE);
   });
 
   it('hello 写入规范里带指令后缀的新标题「## 知识库不符（收到的会话：…）」同样追加提醒', () => {
@@ -1540,11 +1301,29 @@ describe('DelegateJobs', () => {
     expect(s.jobs.unreadResultIds('main')).toEqual([]);
     s.jobs.ackNotification(n);
     expect(s.jobs.unreadResultIds('main')).toEqual([n.resultId]);
-    await s.tool('delegate_result', { result_id: n.resultId });
+    await s.tool('AgentResult', { result_id: n.resultId });
     expect(s.jobs.unreadResultIds('main')).toEqual([]);
   });
 
-  it('delegate_stop / stopByToolUse / delegate_result 分段与落盘', async () => {
+  it('仅有工具号或任务号不匹配时不能追加、纠偏或停止运行中的任务', async () => {
+    const s = setup();
+    const receipt = JSON.parse(text(await s.bg()));
+    await until(() => s.calls.length === 1);
+    const wrong = 'task_' + '0'.repeat(32);
+    expect(wrong).not.toBe(receipt.task_id);
+    // 模拟绕过静态类型的缺号请求，运行时也必须拒绝。
+    for (const taskId of [undefined as unknown as string, '', 'invalid', wrong]) {
+      expect(s.jobs.sendByToolUse('toolu_1', '不能排队', 'queue', taskId)).toBe(false);
+      expect(await s.jobs.sendByToolUseConfirmed('toolu_1', '不能纠偏', undefined, taskId)).toBe(false);
+      expect(s.jobs.stopByToolUse('toolu_1', taskId)).toBe(false);
+    }
+    expect(s.calls[0]!.o.signal.aborted).toBe(false);
+    s.calls[0]!.finish('正常完成');
+    await until(() => s.finished.length === 1);
+    expect(s.calls).toHaveLength(1);
+  });
+
+  it('AgentCancel / stopByToolUse / AgentResult 分段与落盘', async () => {
     const disk = new Map<string, string>();
     const results = { readResult: async (id: string) => disk.get(id) ?? null };
     const persist = { save: async (_: unknown, c: DelegateCommit) => c.results?.forEach(r => disk.set(r.id, r.text)), load: () => null };
@@ -1557,51 +1336,47 @@ describe('DelegateJobs', () => {
     const resId = s.finished[0]!.resultId!;
 
     const other = setup({ results });
-    const p1 = text(await other.tool('delegate_result', { result_id: resId }));
+    const p1 = text(await other.tool('AgentResult', { result_id: resId }));
     expect(p1).toContain('[Delegate hand-back]');
-    expect(p1).toContain('continue with offset: 20000');
-    const p2 = text(await other.tool('delegate_result', { result_id: resId, offset: 20_000 }));
+    expect(JSON.parse(p1)).toMatchObject({ offset: 20000, eof: false });
+    const p2 = text(await other.tool('AgentResult', { result_id: resId, offset: 20_000 }));
     expect(p2).toContain('bbbb');
 
     // stopByToolUse
     const s2 = setup();
-    await s2.bg();
+    const running = JSON.parse(text(await s2.bg()));
     await until(() => s2.calls.length === 1);
     s2.calls[0]!.chunk('部分');
-    expect(s2.jobs.stopByToolUse('toolu_1')).toBe(true);
+    expect(s2.jobs.stopByToolUse('toolu_1', running.task_id)).toBe(true);
+    await until(() => s2.finished.length === 1);
     expect(s2.finished[0]).toMatchObject({ status: 'stopped' });
     expect(s2.finished[0]!.result).toContain('部分');
 
-    // delegate_stop：返回 result_id + 尾部输出，完整部分输出可读
+    // AgentCancel 仅确认请求，终态通知提供完整部分输出的引用
     const s3 = setup();
     await s3.bg();
     const id3 = s3.jobs.list()[0]!.conversationId;
     await until(() => s3.calls.length === 1);
     const bigPartial = 'H'.repeat(3000) + 'TAIL_END';
     s3.calls[0]!.chunk(bigPartial);
-    const st = await s3.tool('delegate_stop', { conversation_id: id3 });
-    const stText = text(st);
-    expect(stText).toContain(`Stopped delegate ${id3}`);
-    expect(stText).toMatch(/result_id: res_[0-9a-f]{32}/);
-    expect(stText).toContain('TAIL_END');
-    expect(stText.endsWith('\n[tool_use_id: toolu_1]')).toBe(true);
-    const stopResId = /result_id: (res_[0-9a-f]{32})/.exec(stText)![1]!;
-    const stopFull = text(await s3.tool('delegate_result', { result_id: stopResId }));
+    const st = await s3.tool('AgentCancel', { session_id: id3 });
+    expect(JSON.parse(text(st))).toMatchObject({ session_id: id3, status: 'cancel_requested', rollback: false });
+    await until(() => s3.finished.length === 1);
+    const stopFull = text(await s3.tool('AgentResult', { result_id: s3.finished[0]!.resultId }));
     expect(stopFull).toContain(bigPartial);
-    await tick();
-    expect(s3.finished).toEqual([]);
+
   });
 
   it('交接不打断正在运行的委派，不插话，保留已排队的追加并汇总两轮结果', async () => {
     const s = setup();
-    await s.bg();
+    const receipt = JSON.parse(text(await s.bg()));
     await until(() => s.calls.length === 1);
     const first = s.calls[0]!;
     const tool = (toolCallId: string, status: string) => first.o.onUpdate?.({
       sessionUpdate: status === 'in_progress' ? 'tool_call' : 'tool_call_update', toolCallId, kind: 'execute', status,
     });
     tool('one', 'in_progress');
-    expect(s.jobs.sendByToolUse('toolu_1', '追加原文', 'queue')).toBe(true);
+    expect(s.jobs.sendByToolUse('toolu_1', '追加原文', 'queue', receipt.task_id)).toBe(true);
     vi.useFakeTimers();
     try {
       s.jobs.beginWrapUp();
@@ -1625,23 +1400,25 @@ describe('DelegateJobs', () => {
     await until(() => s.finished.length === 1);
     expect(s.calls).toHaveLength(2);
     expect(userTexts(s.evs).map(e => e.t)).toEqual(['追加原文']);
-    const digest = s.jobs.handoffDigest()!;
-    expect(digest.text.match(/原任务结论/g)).toHaveLength(1);
-    expect(digest.text).toContain('追加结论');
-    s.jobs.ackNotification(digest.notifications);
+    const n = s.finished[0]!;
+    expect(s.jobs.delegateStatus()).toContain(n.resultId);
+    s.jobs.ackNotification(n);
+    const full = text(await s.tool('AgentResult', { result_id: n.resultId }));
+    expect(full.match(/原任务结论/g)).toHaveLength(1);
+    expect(full).toContain('追加结论');
     expect(s.jobs.pendingNotifications()).toEqual([]);
     s.jobs.endWrapUp();
   });
 
   it('等待后端建立连接时也冻结新委派、追加和续跑，取消重试不打断也不重开任务', async () => {
     const s = setup({}, { autoSession: false });
-    await s.bg();
+    const receipt = JSON.parse(text(await s.bg()));
     await until(() => s.calls.length === 1);
     const cid = s.jobs.list()[0]!.conversationId;
     s.jobs.beginWrapUp();
     expect(text(await s.bg('new'))).toContain('正在交接');
-    expect(text(await s.tool('delegate_send', { conversation_id: cid, message: '继续' }))).toContain('正在交接');
-    expect(s.jobs.sendByToolUse('toolu_1', '继续')).toBe(false);
+    expect(text(await s.tool('AgentAppend', { session_id: cid, message: '继续' }))).toContain('正在交接');
+    expect(s.jobs.sendByToolUse('toolu_1', '继续', undefined, receipt.task_id)).toBe(false);
     expect(s.jobs.list()).toHaveLength(1);
     expect(s.calls[0]!.o.signal.aborted).toBe(false);
     s.calls[0]!.emitSession();
@@ -1657,16 +1434,16 @@ describe('DelegateJobs', () => {
     await tick();
     expect(s.jobs.list()[0]!.state).toBe('done');
     expect(s.calls).toHaveLength(1);
-    expect(text(await s.tool('delegate_send', { conversation_id: cid, message: '续跑' }))).toContain('正在交接');
-    expect(text(await s.tool('delegate', { conversation_id: cid, prompt: '重新委派' }))).toContain('正在交接');
+    expect(text(await s.tool('AgentAppend', { session_id: cid, message: '续跑' }))).toContain('正在交接');
+    expect(text(await s.tool('AgentAppend', { session_id: cid, message: '重新委派' }))).toContain('正在交接');
     s.jobs.endWrapUp();
   });
 
   it.each([false, true])('交接取消后保留已排队消息且仅执行一次，立即重试=%s', async retry => {
     const s = setup();
-    await s.bg();
+    const receipt = JSON.parse(text(await s.bg()));
     await until(() => s.calls.length === 1);
-    expect(s.jobs.sendByToolUse('toolu_1', '原始排队消息', 'queue')).toBe(true);
+    expect(s.jobs.sendByToolUse('toolu_1', '原始排队消息', 'queue', receipt.task_id)).toBe(true);
     s.jobs.beginWrapUp();
     await tick();
     s.jobs.endWrapUp();
@@ -1685,7 +1462,7 @@ describe('DelegateJobs', () => {
     s.jobs.endWrapUp();
   });
 
-  it('交接摘要排除既往未读，纳入本次交接中签收但未读的结果且不重复签收', async () => {
+  it('交接不丢既往未读和本次签收的引用，状态不包含正文', async () => {
     const s = setup();
     await s.bg('past');
     await until(() => s.calls.length === 1);
@@ -1693,7 +1470,7 @@ describe('DelegateJobs', () => {
     await until(() => s.finished.length === 1);
     s.jobs.ackNotification(s.finished[0]!);
     s.jobs.beginWrapUp();
-    expect(s.jobs.handoffDigest()).toBeNull();
+    expect(s.jobs.delegateStatus()).toContain(s.finished[0]!.resultId);
     s.jobs.endWrapUp();
     await s.bg('new');
     await until(() => s.calls.length === 2);
@@ -1701,14 +1478,14 @@ describe('DelegateJobs', () => {
     s.calls[1]!.finish('本次交回的结果');
     await until(() => s.finished.length === 2);
     s.jobs.ackNotification(s.finished[1]!);
-    const digest = s.jobs.handoffDigest()!;
-    expect(digest.notifications).toEqual([]);
-    expect(digest.text.match(/本次交回的结果/g)).toHaveLength(1);
-    expect(digest.text).not.toContain('以往未读结果');
+    expect(s.jobs.pendingNotifications()).toEqual([]);
+    const status = s.jobs.delegateStatus();
+    for (const n of s.finished) expect(status.split(n.resultId)).toHaveLength(2);
+    expect(status).not.toMatch(/本次交回的结果|以往未读结果/);
     s.jobs.endWrapUp();
   });
 
-  it('无活跃委派时，交接开始仍在待投、整理前已签收的结果仍进摘要', async () => {
+  it('无活跃委派时，交接期间已签收的结果仍未读，读完才清除', async () => {
     const s = setup();
     await s.bg();
     await until(() => s.calls.length === 1);
@@ -1716,28 +1493,31 @@ describe('DelegateJobs', () => {
     await until(() => s.finished.length === 1);
     s.jobs.beginWrapUp();
     s.jobs.ackNotification(s.finished[0]!);
-    expect(s.jobs.handoffDigest()?.text).toContain('刚送达的结果');
+    const result_id = s.finished[0]!.resultId;
+    expect(s.jobs.delegateStatus()).toContain(result_id);
     s.jobs.endWrapUp();
     s.jobs.beginWrapUp();
-    expect(s.jobs.handoffDigest()).toBeNull();
+    expect(s.jobs.delegateStatus()).toContain(result_id);
+    expect(text(await s.tool('AgentResult', { result_id }))).toContain('刚送达的结果');
+    expect(s.jobs.delegateStatus()).toBe('');
     s.jobs.endWrapUp();
   });
 
   it('取消交接后普通追加照旧', async () => {
     const s = setup();
-    await s.bg();
+    const receipt = JSON.parse(text(await s.bg()));
     await until(() => s.calls.length === 1);
     s.jobs.beginWrapUp();
     s.jobs.endWrapUp();
     await tick();
     expect(s.calls[0]!.o.signal.aborted).toBe(false);
-    expect(s.jobs.sendByToolUse('toolu_1', '正常消息', 'queue')).toBe(true);
+    expect(s.jobs.sendByToolUse('toolu_1', '正常消息', 'queue', receipt.task_id)).toBe(true);
     s.calls[0]!.finish('原轮完成');
     await until(() => s.calls.length === 2);
     expect(s.calls[1]!.o.prompt).toBe('正常消息');
     s.calls[1]!.finish('结束');
     await until(() => s.finished.length === 1);
-    expect(s.jobs.handoffDigest()!.text).not.toContain('尽快收尾');
+    expect(text(await s.tool('AgentResult', { result_id: s.finished[0]!.resultId }))).not.toContain('尽快收尾');
   });
 
   it.each([true, false])('交接不改变恢复中的委派原有提示，提前取消=%s', async cancelled => {
@@ -1746,7 +1526,7 @@ describe('DelegateJobs', () => {
         save: async () => {},
         load: () => ({
           jobs: [{
-            conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'general-purpose',
+            taskId: 'task_' + '1'.repeat(32), conversationId: 'dlg_' + 'b'.repeat(24), toolUseId: 'restart', agent: 'general-purpose',
             state: 'running', background: true, description: '恢复任务', prompt: '原任务', startedAt: Date.now(),
           }],
           pendingNotifications: [],
@@ -1767,43 +1547,6 @@ describe('DelegateJobs', () => {
     s.jobs.endWrapUp();
   });
 
-  it.each([true, false])('交接中主轮关闭前台调用，子代理继续原轮，结果只送达一次，随后取消交接=%s', async cancel => {
-    const s = setup();
-    const controller = new AbortController();
-    const fg = s.tool('delegate', { agent: 'general-purpose', description: '还在执行', prompt: '执行', run_in_background: false },
-      'toolu_fg', controller.signal);
-    await until(() => s.calls.length === 1);
-    s.jobs.beginWrapUp();
-    controller.abort();
-    expect(text(await fg)).toContain('后台执行');
-    expect(s.calls[0]!.o.signal.aborted).toBe(false);
-    expect(s.jobs.list()[0]).toMatchObject({ background: true, state: 'running' });
-    if (cancel) s.jobs.endWrapUp();
-    s.calls[0]!.finish('保留下来的前台结论');
-    await until(() => s.finished.length === 1);
-    expect(s.calls).toHaveLength(1);
-    expect(s.jobs.pendingNotifications()).toHaveLength(1);
-    if (!cancel) {
-      expect(s.jobs.handoffDigest()?.text.split('保留下来的前台结论')).toHaveLength(2);
-      s.jobs.endWrapUp();
-    }
-  });
-
-  it('前台委派自然结束后不生成通知，结果汇入摘要', async () => {
-    const s = setup();
-    const result = s.tool('delegate', { agent: 'general-purpose', description: '前台任务', prompt: '执行', run_in_background: false });
-    await until(() => s.calls.length === 1);
-    s.jobs.beginWrapUp();
-    await tick();
-    expect(s.calls).toHaveLength(1);
-    expect(s.calls[0]!.o.signal.aborted).toBe(false);
-    s.calls[0]!.finish('前台验证完毕');
-    expect(text(await result)).toContain('前台验证完毕');
-    expect(s.finished).toEqual([]);
-    expect(s.jobs.handoffDigest()?.text).toContain('前台验证完毕');
-    s.jobs.endWrapUp();
-  });
-
   it('steer 遇到进行中的工具调用时等待其结束（合并期间追加的 steer），或超 steerWaitMs 后强制打断', async () => {
     const s = setup({ steerWaitMs: 5000 });
     await s.bg();
@@ -1813,8 +1556,8 @@ describe('DelegateJobs', () => {
     // 模拟一个进行中的工具调用
     s.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc1', kind: 'execute', status: 'in_progress' });
     s.calls[0]!.chunk('打断前文字');
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令A' });
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '指令B' });
+    await s.tool('AgentAppend', { session_id: dlgId, message: '指令A' });
+    await s.tool('AgentAppend', { session_id: dlgId, message: '指令B' });
     await tick();
     // 工具还没完成：尚未 abort
     expect(s.calls[0]!.o.signal.aborted).toBe(false);
@@ -1836,7 +1579,7 @@ describe('DelegateJobs', () => {
     const id2 = s2.jobs.list()[0]!.conversationId;
     await until(() => s2.calls.length === 1);
     s2.calls[0]!.o.onUpdate?.({ sessionUpdate: 'tool_call', toolCallId: 'tc_slow', kind: 'execute', status: 'in_progress' });
-    await s2.tool('delegate_send', { conversation_id: id2, message: '别等了' });
+    await s2.tool('AgentAppend', { session_id: id2, message: '别等了' });
     expect(s2.calls[0]!.o.signal.aborted).toBe(false);
     await until(() => s2.calls.length === 2);
     expect(s2.calls[0]!.o.signal.aborted).toBe(true);
@@ -1848,22 +1591,22 @@ describe('DelegateJobs', () => {
     await s.bg();
     const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '第二轮', mode: 'queue' });
+    const second = JSON.parse(text(await s.tool('AgentAppend', { session_id: dlgId, message: '第二轮', mode: 'queue' })));
     s.calls[0]!.finish('第一轮完整回答');
     await until(() => s.calls.length === 2);
     const bigTurn = 'Z'.repeat(3500) + '_END';
     s.calls[1]!.chunk(bigTurn);
-    expect(s.jobs.stopByToolUse('toolu_1')).toBe(true);
-    expect(s.finished).toHaveLength(1);
+    expect(s.jobs.stopByToolUse('toolu_1', second.task_id)).toBe(true);
+    await until(() => s.finished.length === 1);
     const resId = s.finished[0]!.resultId!;
-    const full = text(await s.tool('delegate_result', { result_id: resId }));
+    const full = text(await s.tool('AgentResult', { result_id: resId }));
     expect(full).toContain('第一轮完整回答');
     expect(full).toContain(bigTurn);
   });
 
   it('files_changed 页脚：收集 edit/delete/move 路径，无变更省略，超过 20 个截断并附 (+N more)', async () => {
     const s = setup();
-    const p = s.tool('delegate', { agent: 'general-purpose', description: '改文件', prompt: 'edit', run_in_background: false });
+    await s.tool('AgentStart', { type: 'general-purpose', description: '改文件', prompt: 'edit' });
     await until(() => s.calls.length === 1);
     const upd = (u: Json) => s.calls[0]!.o.onUpdate?.(u);
     // 读操作不计入
@@ -1877,9 +1620,10 @@ describe('DelegateJobs', () => {
       upd({ sessionUpdate: 'tool_call', toolCallId: `x${i}`, kind: 'edit', locations: [{ path: `/work/f${i}.ts` }], status: 'completed' });
     }
     s.calls[0]!.finish('done');
-    const out = text(await p);
+    await until(() => s.finished.length === 1);
+    const out = s.finished[0]!.result;
     expect(out).not.toContain('/work/ignored.ts');
-    expect(out).toMatch(/conversation_id: dlg_[0-9a-f]{24}[^\n]*\nfiles_changed: \/work\/a\.ts, \/work\/b\.ts, \/work\/c\.ts, \/work\/d\.ts,.*\(\+3 more\)\n<usage>/);
+    expect(out).toMatch(/session_id: dlg_[0-9a-f]{24}[^\n]*\ntask_id: task_[0-9a-f]{32}\nfiles_changed: \/work\/a\.ts, \/work\/b\.ts, \/work\/c\.ts, \/work\/d\.ts,.*\(\+3 more\)\n<usage>/);
   });
 
   it('files_changed 路径归一：同一文件的不同写法只算一次（实测后端会同时报 F:/x 与 /F:/x）', () => {
@@ -1895,21 +1639,62 @@ describe('DelegateJobs', () => {
     }
   });
 
-  it('新任务缺少 agent 报错并列出可用类型；续接不传 agent 沿用原类型', async () => {
+  it('空闲续接重新核准同名角色，采用更新后的提示与交付要求，禁用或删除后不再执行', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'delegate-role-refresh-'));
+    const file = path.join(root, '.claude', 'agents', 'review-fixture.md');
+    const write = (version: string, required = '') => fs.writeFileSync(file,
+      `---\nname: review-fixture\ndescription: 核验样本\ndeliverables: 交付-${version}\n${required}---\n角色正文-${version}`);
     const s = setup();
-    const miss = await s.tool('delegate', { description: 'd', prompt: 'p' });
+    const context = makeCtx({ cwd: root, agents: { cwd: root, configDir: root, disabled: [] } });
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      write('第一版');
+      const first = await s.tool('AgentStart', { type: 'review-fixture', description: '核验', prompt: '开始' }, 'start', sig(), context);
+      expect(first.isError, text(first)).toBeUndefined();
+      const { session_id } = JSON.parse(text(first));
+      const append = () => s.tool('AgentAppend', { session_id, message: '继续' }, 'continue', sig(), context);
+      await until(() => s.calls.length === 1);
+      expect(s.calls[0]!.o.systemPrompt).toContain('角色正文-第一版');
+      s.calls[0]!.finish('完成');
+      await until(() => s.finished.length === 1);
+      write('第二版');
+      const next = await append();
+      expect(next.isError).toBeUndefined();
+      await until(() => s.calls.length === 2);
+      const prompt = s.calls[1]!.o.systemPrompt;
+      expect(prompt).toContain('角色正文-第二版');
+      expect(prompt).toContain('交付-第二版');
+      expect(prompt).not.toContain('第一版');
+      const ref = { session_id, task_id: JSON.parse(text(next)).task_id };
+      write('受限版', 'requiredCapabilities: [fixture-unavailable]\n');
+      expect((await s.tool('AgentAppend', { ...ref, message: '越权' }, 'late', sig(), context)).isError).toBe(true);
+      expect((await s.tool('AgentCancel', ref, 'cancel', sig(), context)).isError).toBe(true);
+      expect(s.calls[1]!.o.signal.aborted).toBe(false);
+      s.calls[1]!.finish('完成');
+      await until(() => s.finished.length === 2);
+      expect((await append()).isError).toBe(true);
+      write('第二版');
+      context.agents.disabled = ['review-fixture'];
+      expect((await append()).isError).toBe(true);
+      context.agents.disabled = [];
+      fs.unlinkSync(file);
+      expect((await append()).isError).toBe(true);
+      expect(s.calls).toHaveLength(2);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('新任务缺少 type 报错；续接不传 type 沿用原角色', async () => {
+    const s = setup();
+    const miss = await s.tool('AgentStart', { description: 'd', prompt: 'p' });
     expect(miss.isError).toBe(true);
-    expect(text(miss)).toContain('agent is required for a new task. Available agents:');
-    expect(text(miss)).toContain('- research:');
-    expect(text(miss)).toContain('- verify:');
-    expect(text(miss)).toContain('- implement:');
-
-    const blank = await s.tool('delegate', { description: 'd', prompt: 'p', agent: '   ' });
+    expect(text(miss)).toContain('type');
+    const blank = await s.tool('AgentStart', { description: 'd', prompt: 'p', type: '   ' });
     expect(blank.isError).toBe(true);
-    expect(text(blank)).toContain('agent is required for a new task.');
 
-    // 先用 research 启动并完成，再带 conversation_id 不传 agent 续接，沿用 research
-    const ok = await s.tool('delegate', { description: 'd', prompt: 'p1', agent: 'research' }, 'toolu_r1');
+    // 先用 research 启动并完成，再带 session_id 不传 agent 续接，沿用 research
+    const ok = await s.tool('AgentStart', { description: 'd', prompt: 'p1', type: 'research' }, 'toolu_r1');
     expect(ok.isError).toBeUndefined();
     const cid = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
@@ -1917,7 +1702,7 @@ describe('DelegateJobs', () => {
     s.calls[0]!.finish('found');
     await until(() => s.finished.length === 1);
 
-    const cont = await s.tool('delegate', { description: 'd2', prompt: 'p2', conversation_id: cid }, 'toolu_r2');
+    const cont = await s.tool('AgentAppend', { message: 'p2', session_id: cid }, 'toolu_r2');
     expect(cont.isError).toBeUndefined();
     await until(() => s.calls.length === 2);
     expect(s.calls[1]!.o.agentReadOnly).toBe(true);
@@ -1926,7 +1711,7 @@ describe('DelegateJobs', () => {
 
   it.each(['Explore', 'verify', 'ui-review', 'implement'])('内置 %s 保留自身只读约束', async agent => {
     const s = setup();
-    const result = await s.tool('delegate', { description: 'd', prompt: 'p', agent }, 'toolu_1', sig(), ctx);
+    const result = await s.tool('AgentStart', { description: 'd', prompt: 'p', type: agent }, 'toolu_1', sig(), ctx);
     expect(result.isError).toBeUndefined();
     await until(() => s.calls.length === 1);
     expect(s.calls[0]!.o.agentReadOnly).toBe(agent === 'Explore' || agent === 'ui-review' ? true : undefined);
@@ -1976,11 +1761,11 @@ describe('DelegateJobs', () => {
     expect(pending[0]!.fromRestart).toBe(true);
     expect(pending[0]!.n).toMatchObject({ conversationId: runId, status: 'error' });
     expect(pending[0]!.n.result).toContain('The delegate was interrupted because the service restarted.');
-    expect(pending[0]!.n.result).toContain(`conversation_id: ${runId}`);
+    expect(pending[0]!.n.result).toContain(`session_id: ${runId}`);
     // 通知里的原因不带页脚
     expect(formatDelegateNotification(pending[0]!.n)).toMatch(/\nerror: The delegate was interrupted .* if needed\.\n/);
     // 恢复通知的结果也可凭 result_id 取出
-    expect(text(await s2.tool('delegate_result', { result_id: pending[0]!.n.resultId! }))).toContain('service restarted');
+    expect(text(await s2.tool('AgentResult', { result_id: pending[0]!.n.resultId! }))).toContain('service restarted');
   });
 
   it('closing 期间后端抛错 / 进程池已关闭 / 异常收尾一律按 silent abort 处理：内存与 jobs.json 保持 running，不发错误通知也不重试', async () => {
@@ -2039,7 +1824,7 @@ describe('DelegateJobs', () => {
     expect(runCalls).toHaveLength(2);
     expect(fallbackRoute).not.toHaveBeenCalled();
 
-    // 2) abortAll 置 closing 后，后端再抛错同样保持内存与 jobs.json 为 running，且前台调用能正常解除等待
+    // 2) abortAll 置 closing 后，后端再抛错同样保持内存与 jobs.json 为 running，且不改变异步受理回执
     let saved2: any = null;
     const persist2 = {
       save: async (d: any) => { saved2 = structuredClone(d); },
@@ -2055,16 +1840,16 @@ describe('DelegateJobs', () => {
     );
     const s2 = setup({ persist: persist2, run: customRun2 });
     await s2.bg('toolu_bg');
-    const fgP = s2.tool('delegate', { agent: 'general-purpose', description: '前台', prompt: 'fg', run_in_background: false }, 'toolu_fg');
+    const secondStart = s2.tool('AgentStart', { type: 'general-purpose', description: '第二项', prompt: 'second' }, 'toolu_second');
     await until(() => rejects2.length === 2);
     await s2.jobs.flushPersist();
 
     s2.jobs.abortAll();
     // 模拟随后进程池 dispose 拒绝所有在飞请求
     for (const rej of rejects2) rej(new Error('已关闭'));
-    const fgRes = await fgP;
-    expect(fgRes.isError).toBeUndefined();
-    expect(text(fgRes)).toBe('委派因服务重启暂停，重启后会在后台续跑，完成后通知。');
+    const secondReceipt = await secondStart;
+    expect(secondReceipt.isError).toBeUndefined();
+    expect(JSON.parse(text(secondReceipt)).status).toBe('accepted');
     await tick();
     await s2.jobs.flushPersist();
 
@@ -2080,7 +1865,7 @@ describe('DelegateJobs', () => {
     await s.bg('toolu_err_tail');
     const dlgId = s.jobs.list()[0]!.conversationId;
     await until(() => s.calls.length === 1);
-    await s.tool('delegate_send', { conversation_id: dlgId, message: '第二步', mode: 'queue' });
+    await s.tool('AgentAppend', { session_id: dlgId, message: '第二步', mode: 'queue' });
     s.calls[0]!.finish('第一轮已完成分析');
     await until(() => s.calls.length === 2);
     s.calls[1]!.chunk('第二轮正在写入关键变更...');
@@ -2090,7 +1875,7 @@ describe('DelegateJobs', () => {
     const n = s.finished[0]!;
     expect(n.status).toBe('error');
     expect(n.error).toBe('上游连接断开');
-    const full = text(await s.tool('delegate_result', { result_id: n.resultId! }));
+    const full = text(await s.tool('AgentResult', { result_id: n.resultId! }));
     expect(full).toContain('上游连接断开');
     expect(full).toContain('第一轮已完成分析');
     expect(full).toContain('第二轮正在写入关键变更...');
@@ -2105,7 +1890,7 @@ describe('DelegateJobs', () => {
     await until(() => s2.finished.length === 1, 2000);
     expect(s2.finished[0]!.status).toBe('error');
     expect(s2.finished[0]!.error).toBe('超时');
-    const timeoutFull = text(await s2.tool('delegate_result', { result_id: s2.finished[0]!.resultId! }));
+    const timeoutFull = text(await s2.tool('AgentResult', { result_id: s2.finished[0]!.resultId! }));
     expect(timeoutFull).toContain('超时');
     expect(timeoutFull).toContain('超时前的阶段性输出');
   });
@@ -2149,58 +1934,6 @@ describe('DelegateJobs', () => {
     expect(saved.jobs[0].toolCalls).toBe(5);
   });
 
-  it('前台委派因服务关闭中断返回暂停文本，重启续跑完成通知与结果正文注明原前台调用（描述与 toolUseId）', async () => {
-    let saved: any = null;
-    const persist = {
-      save: async (d: any) => { saved = structuredClone(d); },
-      load: () => (saved ? structuredClone(saved) : null),
-    };
-    const idStore = new Map<string, DelegateIdRecord>();
-    const ids = {
-      saveId: async (id: string, rec: DelegateIdRecord) => void idStore.set(id, { ...rec }),
-      readId: async (id: string) => idStore.get(id) ?? null,
-    };
-
-    const s1 = setup({ persist, ids });
-    const fgP = s1.tool('delegate', { agent: 'general-purpose', description: '检查构建产物', prompt: 'check build', run_in_background: false }, 'toolu_fg_orig');
-    await until(() => s1.calls.length === 1);
-    s1.calls[0]!.o.onSession?.('sess-fg-1');
-    await s1.jobs.flushPersist();
-
-    s1.jobs.abortAll();
-    const fgRes = await fgP;
-    expect(fgRes.isError).toBeUndefined();
-    expect(text(fgRes)).toBe('委派因服务重启暂停，重启后会在后台续跑，完成后通知。');
-    expect(saved.jobs[0]).toMatchObject({ toolUseId: 'toolu_fg_orig', description: '检查构建产物', background: false, state: 'running' });
-
-    // 第一次重启恢复为后台续跑后，落盘应记录 wasForeground: true；续跑完成后通知与结果都注明原前台调用
-    const s2 = setup({
-      persist,
-      ids,
-      resolveResumeCtx: async () => makeCtx(),
-    });
-    await until(() => s2.calls.length === 1);
-    await s2.jobs.flushPersist();
-    expect(saved.jobs[0]).toMatchObject({ background: true, wasForeground: true });
-
-    s2.calls[0]!.finish('构建检查全部通过');
-    await until(() => s2.finished.length === 1);
-    const n = s2.finished[0]!;
-    expect(n.toolUseId).toBe('toolu_fg_orig');
-    expect(n.description).toContain('检查构建产物');
-    expect(n.description).toContain('toolu_fg_orig');
-    expect(n.description).toContain('原前台委派');
-    const wire = formatDelegateNotification(n);
-    expect(wire).toContain('tool_use_id: toolu_fg_orig');
-    expect(wire).toContain('检查构建产物');
-    expect(wire).toContain('原前台委派');
-    const full = text(await s2.tool('delegate_result', { result_id: n.resultId! }));
-    expect(full).toContain('原前台委派续跑结果');
-    expect(full).toContain('检查构建产物');
-    expect(full).toContain('toolu_fg_orig');
-    expect(full).toContain('构建检查全部通过');
-  });
-
   it('通知经 shared 的 format / parse 往返', async () => {
     const s = setup();
     await s.bg();
@@ -2209,16 +1942,13 @@ describe('DelegateJobs', () => {
     await until(() => s.finished.length === 1);
     const wire = formatDelegateNotification(s.finished[0]!);
     expect(wire).not.toContain('第一行');
-    expect(wire).toContain('delegate_result');
+    expect(wire).toContain('AgentResult');
+    expect(wire).toContain('session_id: ' + s.finished[0]!.conversationId);
     expect(parseDelegateNotification(wire)).toEqual({ ...s.finished[0], result: '' });
-    // 标签不带品牌名；旧版本写进记录的标签照样解析
     expect(wire.startsWith('<delegate-notification>\n')).toBe(true);
-    const legacy = wire.replace('<delegate-notification>', '<cosyee-delegate-notification>').replace('</delegate-notification>', '</cosyee-delegate-notification>');
-    expect(parseDelegateNotification(legacy)).toEqual({ ...s.finished[0], result: '' });
-    expect(parseDelegateNotification(wire.replace('</delegate-notification>', '</cosyee-delegate-notification>'))).toBeNull();
   });
 
-  it('会话账号绑定：新会话随 onSession 落盘 accountId，续接时传回原 accountId（旧记录缺失视为 default）', async () => {
+  it('会话账号绑定：新会话随 onSession 落盘 accountId，续接时传回原 accountId', async () => {
     const savedIds = new Map<string, DelegateIdRecord>();
     const calls: BackendRunOptions[] = [];
     const run = vi.fn(async (o: BackendRunOptions): Promise<BackendResult> => {
@@ -2238,30 +1968,30 @@ describe('DelegateJobs', () => {
     });
     const ctx = makeCtx();
     // 1) 新会话落盘 accountId
-    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p1', run_in_background: false }, ctx, 't1', new AbortController().signal);
-    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(r1.content[0].text)![1]!;
+    const r1 = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'd', prompt: 'p1' }, ctx, 't1', new AbortController().signal);
+    const cid = JSON.parse(text(r1)).session_id;
+    await until(() => jobs.list()[0]?.state === 'done');
+
     expect(savedIds.get(cid)?.accountId).toBe('acc22222');
     expect(calls[0]!.accountId).toBeUndefined();
 
     // 2) 续接时传回原 accountId
-    await jobs.callTool('delegate', { description: 'd2', prompt: 'p2', conversation_id: cid, run_in_background: false }, ctx, 't2', new AbortController().signal);
+    await jobs.callTool('AgentAppend', { message: 'p2', session_id: cid }, ctx, 't2', new AbortController().signal);
+    await until(() => calls.length === 2);
     expect(calls[1]!.accountId).toBe('acc22222');
 
-    // 3) 旧记录缺失 accountId 时视为 'default'
-    const oldCid = `dlg_${'9'.repeat(24)}`;
-    savedIds.set(oldCid, { backend: 'agy', sessionId: 'old-sess', agent: 'general-purpose', cwd: '/work', createdAt: 1 });
-    await jobs.callTool('delegate', { description: 'old', prompt: 'p3', conversation_id: oldCid, run_in_background: false }, ctx, 't3', new AbortController().signal);
-    expect(calls[2]!.accountId).toBe('default');
   });
 
   it('用量页脚：只有轮内估算点（output=0）就中途停止时说明未结算；同 id 非估算点替换后正常显示数字', async () => {
-    // 1) 只有估算点，中途 delegate_stop → 不写 output_tokens: 0，而写未结算说明
+    // 1) 只有估算点，中途 AgentCancel → 不写 output_tokens: 0，而写未结算说明
     const s1 = setup();
     await s1.bg();
     const id1 = s1.jobs.list()[0]!.conversationId;
     await until(() => s1.calls.length === 1);
     s1.calls[0]!.o.onUsage?.({ id: 'u1', turn: 1, input: 1200, create: 0, read: 0, rate: 0, output: 0, estimated: true }, null);
-    const stoppedText = text(await s1.tool('delegate_stop', { conversation_id: id1 }));
+    await s1.tool('AgentCancel', { session_id: id1 });
+    await until(() => s1.finished.length === 1);
+    const stoppedText = s1.finished[0]!.result;
     expect(stoppedText).toContain('input_tokens: 1200');
     expect(stoppedText).not.toContain('output_tokens: 0');
     expect(stoppedText).toContain('output_tokens: not reported yet (this backend reports output only when a turn finishes)');

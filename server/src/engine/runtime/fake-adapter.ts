@@ -2,13 +2,42 @@ import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { REQUIRED_CAPS, type EngineToolInfo, type ToolCategory } from '@cosyee/shared';
 import {
-  fault, type DriverEvent, type DriverInventory, type DriverSession, type DriverStart,
+  fault, resolvedTools, type DriverEvent, type DriverInventory, type DriverSession, type DriverStart,
   type EngineAdapter, type ResolvedResources,
 } from '../contract.js';
 import type { ConformanceFixture, ModelRequest, ScriptStep } from '../conformance/fixture.js';
 import { allowed } from './common.js';
 import { installFixtureProfile } from '../testing/specFixture.js';
-import { createHostTestRegistry, type HostTestOptions } from './testing.js';
+import { createHostTestRegistry, createTestResources, type HostTestOptions } from './testing.js';
+
+export function demoMcp(options: HostTestOptions): HostTestOptions {
+  const server = { name: 'demo', transport: 'http' as const, url: 'http://demo.invalid/mcp' };
+  const tool = { name: 'echo', description: '回显', inputSchema: { type: 'object' } };
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    if (String(url) !== server.url || typeof init?.body !== 'string') throw Error('未知测试请求');
+    const { id, method, params } = JSON.parse(init.body);
+    const reply = (result: unknown) => Response.json({ jsonrpc: '2.0', id, result });
+    switch (method) {
+      case 'initialize': return reply({ protocolVersion: params.protocolVersion, capabilities: { tools: {} },
+        serverInfo: { name: server.name, version: '1' } });
+      case 'notifications/initialized': return new Response(null, { status: 202 });
+      case 'tools/list': return reply({ tools: [tool] });
+      case 'tools/call': return reply({ content: [{ type: 'text', text: JSON.stringify(params.arguments) }] });
+      default: throw Error(`未知 MCP 方法 ${method}`);
+    }
+  };
+  // 空闲查询不启动发现；仅项目目录预置已知定义，会话清单必须来自实际投影。
+  const resources = createTestResources({ ...options, mcp: [server] });
+  const catalog = (seen: DriverInventory | null = null): DriverInventory => ({
+    mcp: seen?.mcp.filter(m => m.name !== server.name || m.state !== 'unknown') ?? [],
+    tools: [...(seen?.tools ?? []), { id: `mcp__${server.name}__${tool.name}`, name: tool.name,
+      category: 'other', source: 'mcp', server: server.name, visible: null }],
+  });
+  return { ...options, fetch, resources: { ...resources,
+    tools: (r, seen) => resources.tools(r, r.sessionId ? seen : catalog(seen)),
+    mcp: (r, seen) => resources.mcp!(r, r.sessionId ? seen : catalog(seen)),
+  } };
+}
 
 function barrier() {
   let release!: () => void;
@@ -16,8 +45,7 @@ function barrier() {
   return { wait, release };
 }
 
-export function fakeAdapter(machine = 'local', optional = true) {
-  const type = 'scripted';
+export function fakeAdapter(machine = 'local', optional = true, type = 'scripted') {
   installFixtureProfile(type);
   const refs = ['a', 'b', 'disabled'].map((accountId) => ({ type, machine, accountId }));
   const scripts: ScriptStep[][] = [];
@@ -30,8 +58,8 @@ export function fakeAdapter(machine = 'local', optional = true) {
   };
   function inventory(resources: ResolvedResources): DriverInventory {
     const tools: Omit<EngineToolInfo, 'enabled'>[] = [];
-    function add(id: string, category: ToolCategory, server?: string) {
-      tools.push({ id, name: id, category, source: server ? 'mcp' : 'builtin',
+    function add(id: string, category: ToolCategory, server?: string, name = id) {
+      tools.push({ id, name, category, source: server ? 'cosyee' : 'builtin',
         visible: allowed(resources.tools, id, category, type), server });
     }
     add('Read', 'read');
@@ -40,9 +68,10 @@ export function fakeAdapter(machine = 'local', optional = true) {
     if (optional) {
       add('Ask', 'ask');
     }
-    for (const m of resources.mcp) add('mcp__' + m.name + '__tool', 'other', m.name);
-    return { tools, mcp: resources.mcp.map((m) => ({ name: m.name, state: 'connected',
-      source: 'project', toolIds: tools.filter((t) => t.server === m.name).map((t) => t.id) })) };
+    const projected = resolvedTools(resources);
+    for (const t of projected) add('mcp__cosyee__' + t.name, t.category, 'cosyee', t.name);
+    return { tools, mcp: projected.length ? [{ name: 'cosyee', state: 'connected',
+      source: 'cosyee', toolIds: tools.filter((t) => t.server === 'cosyee').map((t) => t.id) }] : [] };
   }
 
   function start(spec: DriverStart, emit: (e: DriverEvent) => void): DriverSession {
@@ -184,9 +213,10 @@ export function fakeAdapter(machine = 'local', optional = true) {
   };
 }
 
-export function fixture(optional = true, options?: HostTestOptions) {
-  const f = fakeAdapter(options?.machine, optional);
-  const registry = createHostTestRegistry([f.adapter], options);
+export function fixture(optional = true, options?: HostTestOptions, type = 'scripted') {
+  const f = fakeAdapter(options?.machine, optional, type);
+  const registry = createHostTestRegistry([f.adapter], options?.resources || options?.mcp || options?.fetch
+    ? options : demoMcp(options ?? {}));
   let unregister = registry.registrations.get(f.type)!;
   return {
     ...f, registry, setEgress: registry.setEgress, disposeEngine: () => unregister(),

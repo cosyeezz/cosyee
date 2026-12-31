@@ -8,6 +8,7 @@ import {
   codexDefaultEffortNote, effortLabel, fitMainEffort, followsModelEffort, mainEffortOptions,
   catalogLevels, PERSISTENT_EFFORT_NOTE, showsCatalogLoading, usesAccountCatalog, usesDynamicCatalog,
 } from '../../core/effort';
+import { modelLabels } from '../../core/accountModels';
 import { effortSelectHint } from '../header/modelPick';
 import type { MenuEntry } from './Menu';
 
@@ -42,9 +43,10 @@ export function effortSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): st
 }
 
 export function modelTitle(config: SessionConfig, ctx: ModelMenuCtx): string {
-  const matched = !usesAccountCatalog(config.engine) ? ctx.list?.find(m => m.value === config.model) : undefined;
-  const label = matched ? matched.displayName || matched.value : menuModelLabel(config.model, ctx.list, ctx.map) || config.model;
-  return usesDynamicCatalog(config.engine) && Array.isArray(ctx.list) && config.model && !matched ? `${label}（不可用）` : label;
+  const matched = modelLabels(ctx.list).get(config.model);
+  if (matched) return matched;
+  if (!usesAccountCatalog(config.engine)) return Array.isArray(ctx.list) && config.model ? `${config.model}（不可用）` : config.model;
+  return menuModelLabel(config.model, ctx.list, ctx.map) || config.model;
 }
 
 export function modelSummary(config: SessionConfig, ctx: ModelMenuCtx = {}): string {
@@ -104,13 +106,14 @@ export function buildModelMenu(
   const defaultEffort = dynamic ? validDefaultEffort(selected) : undefined;
   const currentEffort = follows ? (options.some(o => o.id === effort) ? effort : 'default') : normalizeEffortId(effort);
   const effortMissing = dynamic && selected && currentEffort && !options.some(o => o.id === currentEffort);
+  const labels = modelLabels(ctx.list);
   const item = (m: (typeof primary)[number], withKey: boolean): MenuEntry => ({
     key: `m:${m.id}`,
-    label: m.label,
+    label: labels.get(m.id) ?? m.label,
     shortcut: withKey ? m.key : undefined,
     badge: withKey && m.isDefault ? '默认' : undefined,
     ...(!dynamic && m.note ? { note: m.note } : {}),
-    ...(dynamic && m.note && m.note !== m.label ? { tooltip: m.note } : {}),
+    tooltip: dynamic && m.note && m.note !== m.label ? `${m.id}\n${m.note}` : m.id,
     checked: current === m.id,
     copy: withKey ? undefined : m.target ?? m.id,
     onSelect: () => onChange(withModel(config, m.id, ctx)),
@@ -156,7 +159,7 @@ export function buildModelMenu(
     return [{ kind: 'text', key: 'empty', text: '该账号暂无可用模型' }, ...rest];
   }
   const entries = primary.map(m => item(m, true));
-  if (dynamic && model && !selected) entries.push({ kind: 'text', key: 'current-missing', text: `当前模型 ${menuModelLabel(model, ctx.list, ctx.map) || model} 已不可用` });
+  if (!account && model && !selected) entries.push({ kind: 'text', key: 'current-missing', text: `当前模型 ${model} 已不可用` });
   if (rest.length) entries.push({ kind: 'sep', key: 'sep1' }, ...rest);
   return entries;
 }

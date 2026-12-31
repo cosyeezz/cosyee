@@ -12,6 +12,8 @@ export interface MacHostOptions {
   cmdline: string;
   privateDir: string;
   disk?: string;
+  nat?: boolean;
+  onExit?(): void;
   cloudInit?: { userData: string; metaData: string };
   vsockPort: number;
   socketPath: string;
@@ -62,6 +64,8 @@ export function buildVfkitArgs(o: LaunchOptions): string[] {
     '--device', 'virtio-rng',
     '--device', `virtio-vsock,port=${o.vsockPort},socketURL=${o.socketPath},connect`,
   ];
+  // 仅给客体管理面提供 VZ NAT；账号进程的出口仍由客体 netns 决定。
+  if (o.nat) args.push('--device', 'virtio-net,nat');
   if (o.disk !== undefined) args.push('--device', `virtio-blk,path=${absolute(o.disk)}`);
   if (o.cloudInit !== undefined) {
     const user = seedPath(o.cloudInit.userData, 'user-data');
@@ -152,6 +156,7 @@ export function createMacHost(options: MacHostOptions, startProcess = launch) {
         controller.abort(new Error('vfkit 已关闭'));
         if (current?.child === child) current = undefined;
         resolve();
+        if (running && !stopping) o.onExit?.();
       });
     });
 

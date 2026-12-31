@@ -8,9 +8,10 @@ import { decideLiveWindows, liveQuotaWindows, familyOfKind, type AccountKind, wo
 import type { BrandKind } from '../icons/BrandIcon';
 import { fmtCountdown } from '../usage/format';
 import {
-  displayWindows, meterInfo, formatMoney, remainingOf,
+  displayWindows, meterInfo, remainingOf,
   type KiroBalanceState, type QuotaState, type QuotaWindow,
 } from './AccountQuota';
+import { walletAmounts } from './walletAmounts';
 import { agyTitle, claudeKind, claudeUsable, codebuddyTitle, codexPlan, codexTitle, dshTitle, entryTitle, kiroIssue, planChip } from './accountParts';
 
 /** 看板行里的一条窗口 */
@@ -42,7 +43,7 @@ export interface BoardRow {
   /** 已采样但没有可计算的额度窗口，不是失败或读取中。 */
   noWindow?: boolean;
   /** 大数字位置换成金额（DeepSeek） */
-  money?: string;
+  money?: string[];
   /** 金额告急（DeepSeek 余额不足） */
   low?: boolean;
   /** 各窗口；有数据时按这个画，没有（读取中 / 失败 / 金额）时按 left / money 画 */
@@ -232,10 +233,10 @@ export function buildBoard(i: BoardInput): BoardGroup[] {
     if (a.loggedIn === false) return { ...base, left: null, fail: true, issue: '需要登录' };
     const u = snapshot('dsh', a.id);
     if (u?.sampledAt == null) return { ...base, left: null };
-    const w = u.windows[0];
-    if (!w?.currency || w.amount == null) return { ...base, left: null, fail: true };
-    const low = u.windows.some(w => w.severity === 'critical');
-    return { ...base, left: 100, money: formatMoney(w.amount, w.currency), low, ...(low ? { issue: '余额不足' } : {}) };
+    const balance = walletAmounts(u);
+    if (!balance) return { ...base, left: null, fail: true };
+    const { amounts, low } = balance;
+    return { ...base, left: 100, money: amounts, low, ...(low ? { issue: '余额不足' } : {}) };
   });
   if (dshRows.length) groups.push({ kind: 'dsh', title: 'DeepSeek', unit: '余额', rows: dshRows });
 

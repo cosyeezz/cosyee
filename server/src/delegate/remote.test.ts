@@ -9,7 +9,9 @@ import { CollabPeers } from '../collab/peers.js';
 import { CollabExecutor, type PeerSessionManager } from '../collab/executor.js';
 import { MAIL_OLD_VERSION_ERROR, Mailbox, type MailEnvelope, type MailboxPeers } from '../collab/mailbox.js';
 import type { Json } from '../engine/shared/jsonLines.js';
-import { BackendError } from './backend.js';
+import { BackendError, type BackendRunOptions } from './backend.js';
+import { DelegateJobs } from './jobs.js';
+import type { PersistedJobs } from './record.js';
 import { RemoteBackend } from './remote.js';
 
 interface TwoNodeHarness {
@@ -214,13 +216,104 @@ afterEach(async () => {
 });
 
 describe('RemoteBackend (mailbox)', () => {
+  it.each(['直接完成', '无回执关服再恢复'])('跨机 pendingInitial：旧轮已完成，新指令先于后续且只发一次（%s）', async mode => {
+    const h = createTwoNodeHarness();
+    const managers: DelegateJobs[] = [];
+    cleanups.push(async () => {
+      for (const jobs of managers) { jobs.abortAll(); await jobs.flushPersist(); }
+      h.close();
+    });
+    const conversationId = 'dlg_' + 'a'.repeat(24);
+    const cwd = '/a/work';
+    const finishTurn = (index: number, reply: string) => {
+      const { sessionId, msgId } = h.bStarted[index]!;
+      h.setBReply(reply);
+      h.emitB(sessionId, { kind: 'start', msgId });
+      h.emitB(sessionId, {
+        kind: 'end', info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+      });
+    };
+    const previous = h.backendA.run({
+      cwd, taskId: conversationId, prompt: '旧指令', routeAccountId: 'mac-mini', signal: new AbortController().signal,
+    });
+    await waitUntil(() => h.bStarted.length === 1);
+    finishTurn(0, '旧轮结果');
+    const { sessionId } = await previous;
+    expect(h.dbA.getLatestTurn(conversationId)?.state).toBe('done');
+
+    let saved: PersistedJobs = {
+      jobs: [{
+        conversationId, taskId: 'task_' + 'b'.repeat(32), toolUseId: 'call', description: '继续跨机任务',
+        agent: 'implement', background: true, state: 'running', startedAt: Date.now(), cwd,
+        prompt: '新指令', pendingInitial: { visible: true }, followUps: [{ text: '后续', steer: false, visible: true }],
+      }], pendingNotifications: [],
+    };
+    const finished: string[] = [];
+    const restore = () => {
+      const jobs = new DelegateJobs({
+        git: async () => '', onFinish: n => { finished.push(n.result); },
+        getPendingRemoteTask: id => id === conversationId ? { peer: 'mac-mini', sessionId } : null,
+        resolveResumeCtx: () => ({
+          cwd, backend: h.backendA, backendFor: id => id === 'remote' ? h.backendA : null,
+          agents: { cwd, configDir: '', disabled: [] },
+        }),
+        ids: {
+          readId: async () => ({ backend: 'remote', accountId: 'mac-mini', sessionId, agent: 'implement', cwd, createdAt: 1 }),
+          saveId: async () => {},
+        },
+        persist: { load: () => structuredClone(saved), save: async data => { saved = structuredClone(data); } },
+      });
+      managers.push(jobs);
+      return jobs;
+    };
+    const realRun = h.backendA.run.bind(h.backendA);
+    // 已知旧 sessionId 时后端会立即回调；模拟 A 未收到本轮会话确认，其余投递和落库走真实后端。
+    let suppressSession = mode === '无回执关服再恢复';
+    const runs = vi.spyOn(h.backendA, 'run').mockImplementation(opts =>
+      realRun(suppressSession ? { ...opts, onSession: undefined } : opts));
+    const jobs = restore();
+    await waitUntil(() => h.bStarted.length >= 2 || finished.length > 0);
+    expect(h.bStarted.map(t => t.text)).toEqual(['旧指令', '新指令']);
+    expect(finished).toEqual([]);
+    if (suppressSession) {
+      jobs.abortAll();
+      await jobs.flushPersist();
+      expect(h.backendA['waiters'].size).toBe(0);
+      expect(saved.jobs[0]?.followUps?.map(f => f.text)).toEqual(['后续']);
+      const before = runs.mock.calls.length;
+      suppressSession = false;
+      restore();
+      await waitUntil(() => runs.mock.calls.length > before || finished.length > 0);
+      expect(runs.mock.calls[before]?.[0].attach).toBe(true);
+      expect(h.dbA.getLatestTurn(conversationId)?.turn).toBe(2);
+    }
+    finishTurn(1, '新指令结果');
+    await waitUntil(() => h.bStarted.length >= 3 || finished.length > 0);
+    expect(h.bStarted.map(t => t.text)).toEqual(['旧指令', '新指令', '后续']);
+    finishTurn(2, '后续结果');
+    await waitUntil(() => finished.length > 0 || h.bStarted.length > 3);
+    expect(finished).toEqual([expect.stringContaining('后续结果')]);
+    expect(h.bCancelled).toEqual([]);
+    expect(runs.mock.calls.map(([opts]) => !!opts.attach)).toEqual(mode === '直接完成' ? [false, false] : [false, true, false]);
+  });
+
   it('runs a new task end-to-end and supports continuation via task.append', async () => {
     const h = createTwoNodeHarness();
     cleanups.push(() => h.close());
 
+    const incoming = vi.spyOn(h.mbB, 'receive');
+    // 即使调用方误传私有启动配置，新建和续发的信封都不能带出配置。
+    const privateOptions: Pick<BackendRunOptions, 'mcpServers'> = {
+      mcpServers: [
+        { name: 'private-web', type: 'http', url: 'https://u:private-pass@example.org/mcp?sig=private-query', headers: { Authorization: 'Bearer private-header' } },
+        { name: 'private-sse', type: 'sse', url: 'https://example.org/private-path', headers: {} },
+        { name: 'private-local', type: 'stdio', command: 'node', args: ['--key=private-arg'], env: { TOKEN: 'private-env' } },
+      ],
+    };
     const sessions: { sid: string; acc?: string }[] = [];
     const run1P = h.backendA.run({
       cwd: '/a/work',
+      ...privateOptions,
       prompt: '检查服务状态',
       taskId: 'dlg_e2e_1',
       routeAccountId: 'mac-mini',
@@ -254,6 +347,7 @@ describe('RemoteBackend (mailbox)', () => {
     // Continuation (turn 2 -> task.append)
     const run2P = h.backendA.run({
       cwd: '/a/work',
+      ...privateOptions,
       prompt: '再看下内存',
       taskId: 'dlg_e2e_1',
       sessionId: turn1.sessionId,
@@ -263,6 +357,10 @@ describe('RemoteBackend (mailbox)', () => {
 
     await waitUntil(() => h.bStarted.length === 2);
     const turn2 = h.bStarted[1]!;
+    const envelopes = JSON.stringify(incoming.mock.calls);
+    expect(envelopes).toContain('检查服务状态');
+    expect(envelopes).toContain('再看下内存');
+    expect(envelopes).not.toMatch(/private-|mcpServers|Authorization/);
     expect(turn2.isNew).toBe(false);
     expect(turn2.sessionId).toBe(turn1.sessionId);
 
@@ -276,6 +374,43 @@ describe('RemoteBackend (mailbox)', () => {
     const res2 = await run2P;
     expect(res2.response).toBe('内存占用 42%');
     expect(res2.sessionId).toBe(turn1.sessionId);
+  });
+
+  it.each(['drain', 'drain-force', 'shutdown', 'forget', 'user', 'model'] as const)('%s：仅排空和关闭保留 B 端原轮供 attach', async mode => {
+    const h = createTwoNodeHarness();
+    cleanups.push(() => h.close());
+    const jobs = new DelegateJobs();
+    const taskId = 'task_' + '1'.repeat(32);
+    const job = jobs['table'].restore({
+      toolUseId: 'call', conversationId: 'dlg_' + 'a'.repeat(24), taskId, description: '任务',
+      agent: 'mac-mini', background: true, state: 'running', startedAt: Date.now(),
+    }, true, true, undefined);
+    job.state = 'running';
+    job.cur = new AbortController();
+    const enqueue = vi.spyOn(h.mbA, 'enqueue');
+    const run = h.backendA.run({ cwd: '/a/work', prompt: '长任务', taskId, routeAccountId: 'mac-mini', signal: job.cur.signal });
+    await waitUntil(() => h.bStarted.length === 1);
+    const turn = h.bStarted[0]!;
+    h.emitB(turn.sessionId, { kind: 'start', msgId: turn.msgId });
+    if (mode === 'shutdown') jobs.abortAll();
+    else if (mode === 'forget') jobs.forget();
+    else if (mode === 'user' || mode === 'model') jobs['finish'].stopJob(job, mode);
+    else job.cur.abort(mode);
+    await expect(run).rejects.toThrow('已取消');
+    expect(h.backendA['waiters'].size).toBe(0);
+    if (mode === 'forget' || mode === 'user' || mode === 'model') {
+      await waitUntil(() => h.bCancelled.length === 1);
+      expect(h.bCancelled).toEqual([{ sessionId: turn.sessionId, msgId: turn.msgId }]);
+      return;
+    }
+    expect(enqueue.mock.calls.map(call => call[1])).toEqual(['task.new']);
+    const attached = h.backendA.run({ cwd: '/a/work', prompt: '', taskId, attach: true, signal: new AbortController().signal });
+    h.emitB(turn.sessionId, {
+      kind: 'end', info: { ok: true, interrupted: false, compactedInTurn: false, compactRequestedInTurn: false },
+    });
+    await expect(attached).resolves.toMatchObject({ response: 'B执行完成', sessionId: turn.sessionId });
+    expect(enqueue).toHaveBeenCalledTimes(1);
+    expect(h.bCancelled).toHaveLength(0);
   });
 
   it('rejects immediately with 已取消 on abort and enqueues task.cancel to B', async () => {

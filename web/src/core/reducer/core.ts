@@ -3,9 +3,9 @@ import { normalizeAgyFile } from '@cosyee/shared';
 // 约定：对外的 applyXxx 都是不可变更新——先 openDraft 克隆最后一轮，在草稿上随意改，再 commit 生成新状态。
 // 簿记只服务当前这一轮，开新轮时整体重置，所以克隆的开销不随会话长度增长。
 
-import { AUTO_CONTINUE_TEXT, COMPACT_CHECK_PREFIX, DELEGATE_BG_MARKER, IDLE_CHECK_PREFIX } from '@cosyee/shared';
+import { AUTO_CONTINUE_TEXT, COMPACT_CHECK_PREFIX, IDLE_CHECK_PREFIX } from '@cosyee/shared';
 import type { BackgroundTaskInfo, CosyeeUserEvent, SessionMeta, SkillLoad, Step, SubagentRun, ThinkingStep, ToolStep, Turn, TurnStatus } from '@cosyee/shared';
-import { arr, DELEGATE_TOOL, isLocalCommand, isSubagentTool, isObj, peekJsonString, statusLine, str, textOf, toolSummary, tryParse } from './util';
+import { agentToolName, arr, DELEGATE_TOOL, isLocalCommand, isObj, peekJsonString, statusLine, str, textOf, toolSummary, tryParse } from './util';
 import { normalizeForeignTool } from './foreignTool';
 import { parseUserText } from '../composer';
 
@@ -26,7 +26,7 @@ export interface Book {
   /** `${scope}|${messageId}` → 已见到的完整 block 数（完整消息没有 index，按到达顺序对应流式 index） */
   seen: Record<string, number>;
   /** tool_use id → 位置；agent=true 表示这是主代理的子代理启动，对应 turn.subagents 而不是 steps；foreign 记录归一化前的原始工具名 */
-  tools: Record<string, { scope: string; idx: number; agent?: true; delegate?: true; foreign?: string }>;
+  tools: Record<string, { scope: string; idx: number; agent?: true; foreign?: string }>;
   /** 流式工具输入的 JSON 片段缓冲，key 同 blocks */
   bufs: Record<string, string>;
   /** scope → 当前占据 turn.answer 的块 key */
@@ -37,10 +37,6 @@ export interface Book {
   curMsg: Record<string, string>;
   /** scope → 最近一个仍在流式的思考块 key（thinking_tokens 事件回填 tokens 用） */
   thinkingKey: Record<string, string>;
-  /** 后台任务 task_id → Agent 的 tool_use id */
-  taskMap: Record<string, string>;
-  /** 后台启动（async_launched）的子代理 tool_use id */
-  asyncSubs: Record<string, true>;
   /** 活跃的 CLI 后台任务表（task_id → 分类与描述） */
   bgTasks: Record<string, BackgroundTaskInfo>;
   /** result 时仍在运行的后台委派（含更早轮发起的）：等它们的完成通知续轮，期间整轮保持进行中 */
@@ -80,8 +76,6 @@ export function newBook(now = 0): Book {
     textStreaming: {},
     curMsg: {},
     thinkingKey: {},
-    taskMap: {},
-    asyncSubs: {},
     bgTasks: {},
     bgDelegates: [],
     inRound: true,
@@ -102,8 +96,6 @@ function cloneBook(b: Book): Book {
     textStreaming: { ...b.textStreaming },
     curMsg: { ...b.curMsg },
     thinkingKey: { ...b.thinkingKey },
-    taskMap: { ...b.taskMap },
-    asyncSubs: { ...b.asyncSubs },
     bgTasks: { ...b.bgTasks },
     bgDelegates: b.bgDelegates.slice(),
   };
@@ -214,7 +206,7 @@ export function makeTurn(
 }
 
 /** 结束一轮（含其中仍在运行的子代理）；原地修改，调用方保证传入的是草稿 */
-export function finishTurn(t: Turn, status: Exclude<TurnStatus, 'understanding' | 'running'>, now: number, reason?: string): void {
+export function finishTurn(t: Turn, status: Exclude<TurnStatus, 'understanding' | 'running' | 'unconfirmed'>, now: number, reason?: string): void {
   t.status = status;
   t.endedAt = now;
   delete t.waitingTasks;
@@ -255,7 +247,7 @@ export function touch(d: Draft, scope: string): void {
 }
 
 /** 委派工具发起的子代理运行（含后台委派） */
-export const isDelegateRun = (r: SubagentRun | undefined): boolean => !!r && (r.delegate === true || r.background === true);
+export const isDelegateRun = (r: SubagentRun | undefined): boolean => r?.delegate === true;
 
 export const awaitedTasksOf = (b: Book): BackgroundTaskInfo[] =>
   Object.values(b.bgTasks).filter((t) => t.kind === 'awaited');
@@ -443,13 +435,7 @@ export function endThinking(d: Draft, key: string): void {
 
 // ───────────── 工具与子代理 ─────────────
 
-/** Agent 调用参数里的 model / effort（实际模型以子代理输出的 message.model 为准，不覆盖） */
-function applyRunParams(run: SubagentRun, o: Record<string, unknown>): void {
-  if (str(o.model) && !run.model) run.model = str(o.model);
-  if (str(o.effort)) run.effort = str(o.effort);
-}
-
-function addSubagent(d: Draft, id: string, input: unknown, delegate = false): void {
+function addSubagent(d: Draft, id: string, input: unknown): void {
   if (findRun(d, id)) return;
   const o = isObj(input) ? input : {};
   const run: SubagentRun = {
@@ -471,16 +457,15 @@ function addSubagent(d: Draft, id: string, input: unknown, delegate = false): vo
       startedAt: d.now,
     },
   };
-  if (delegate) run.delegate = true;
-  const st = delegate ? str(o.agent) : str(o.subagent_type);
-  if (st) run.subagentType = st;
-  applyRunParams(run, o);
+  run.delegate = true;
+  if (str(o.type)) run.subagentType = str(o.type);
   d.turn.subagents.push(run);
 }
 
 export function ensureTool(d: Draft, scope: string, key: string, id: string, name: string, input: unknown, streaming: boolean, rawTool?: string): void {
   const t = getTurn(d, scope);
   if (!t) return;
+  name = agentToolName(name);
   const ex = d.book.tools[id];
   if (ex) {
     d.book.blocks[key] = { scope: ex.scope, kind: 'tool', where: 'step', idx: ex.idx, toolId: id };
@@ -498,10 +483,9 @@ export function ensureTool(d: Draft, scope: string, key: string, id: string, nam
   }
   flushAnswer(d, scope);
   markRunning(t);
-  if (scope === '' && isSubagentTool(name)) {
-    const delegate = name === DELEGATE_TOOL;
-    addSubagent(d, id, input, delegate);
-    d.book.tools[id] = delegate ? { scope, idx: -1, agent: true, delegate: true } : { scope, idx: -1, agent: true };
+  if (scope === '' && name === DELEGATE_TOOL && !(isObj(input) && input.mode === 'independent')) {
+    addSubagent(d, id, input);
+    d.book.tools[id] = { scope, idx: -1, agent: true };
     d.book.blocks[key] = { scope, kind: 'tool', where: 'step', idx: -1, toolId: id };
     return;
   }
@@ -527,14 +511,17 @@ export function setToolInput(d: Draft, id: string, input: unknown): void {
     const run = findRun(d, id);
     const o = isObj(input) ? input : null;
     if (!run || !o) return;
-    if (str(o.description)) run.title = str(o.description);
-    if (ref.delegate) {
-      if (str(o.agent)) run.subagentType = str(o.agent);
-    } else if (str(o.subagent_type)) {
-      run.subagentType = str(o.subagent_type);
+    // 流式开始时还没有 mode；独立会话只保留工具步骤，不进入主轮等待名单。
+    if (o.mode === 'independent') {
+      d.turn.subagents = d.turn.subagents.filter(r => r.toolUseId !== id);
+      const idx = d.turn.steps.length;
+      d.turn.steps.push({ kind: 'tool', id, name: DELEGATE_TOOL, input, summary: toolSummary(DELEGATE_TOOL, input) });
+      d.book.tools[id] = { scope: ref.scope, idx };
+      return;
     }
+    if (str(o.description)) run.title = str(o.description);
+    if (str(o.type)) run.subagentType = str(o.type);
     if (str(o.prompt)) run.turn.userText = str(o.prompt);
-    applyRunParams(run, o);
     return;
   }
   const st = getTurn(d, ref.scope)?.steps[ref.idx];
@@ -597,7 +584,7 @@ export function endTool(d: Draft, key: string): void {
   if (!tref) return;
   if (tref.agent) {
     const run = findRun(d, ref.toolId);
-    if (run && !run.title) run.title = run.subagentType ?? 'Agent';
+    if (run && !run.title) run.title = run.subagentType ?? 'AgentStart';
   } else {
     const st = getTurn(d, tref.scope)?.steps[tref.idx];
     if (st && st.kind === 'tool') delete st.streaming;
@@ -612,38 +599,66 @@ export function endSub(d: Draft, toolUseId: string, status: 'done' | 'error'): v
   finishTurn(run.turn, status, d.now, status === 'error' ? '出错了' : undefined);
 }
 
-const isAsyncLaunch = (content: unknown, meta: unknown): boolean =>
-  (isObj(meta) && (meta.status === 'async_launched' || meta.isAsync === true)) ||
-  textOf(content).includes('Async agent launched');
+function delegateReceipt(content: unknown) {
+  const value = tryParse(textOf(content));
+  if (!isObj(value) || value.status !== 'accepted') return;
+  const conversationId = str(value.session_id).trim(), taskId = str(value.task_id).trim();
+  if (conversationId.startsWith('dlg_') && taskId) return { conversationId, taskId };
+}
 
-/** tool_result 回填。meta 为外层的 tool_use_result（实时）或 toolUseResult（历史），只用来识别后台启动 */
-export function applyToolResult(d: Draft, id: string, content: unknown, isError: boolean, meta: unknown): void {
+/** 终态后的 accepted 代表新工作；原回答留在上一子轮，不会填进新一代。 */
+export function beginDelegateWork(turn: Turn, old: SubagentRun, taskId: string, text: string, at: number): void {
+  if (old.taskId === taskId) return;
+  const prev = cloneTurn(old.turn);
+  if (isActive(prev)) finishTurn(prev, 'done', at);
+  const prevTurns = [...(old.prevTurns ?? []), prev];
+  const next: SubagentRun = {
+    ...old, taskId, background: true, status: 'running', afterStep: turn.steps.length, prevTurns,
+    turn: { ...makeTurn(0, text, at), id: `sub-${old.toolUseId}-${prevTurns.length}` },
+  };
+  delete next.delegateState;
+  const i = turn.subagents.findIndex(r => r.toolUseId === old.toolUseId);
+  if (i < 0) turn.subagents.push(next);
+  else turn.subagents[i] = next;
+}
+
+export function acceptedAppend(step: ToolStep) {
+  if (step.name !== 'mcp__cosyee__AgentAppend' || !step.result || step.result.isError || !isObj(step.input)) return;
+  const receipt = delegateReceipt(step.result.content);
+  if (receipt && receipt.conversationId === step.input.session_id) return { ...receipt, text: str(step.input.message) };
+}
+
+/** tool_result 回填。 */
+export function applyToolResult(d: Draft, id: string, content: unknown, isError: boolean, turns: readonly Turn[] = []): void {
   const ref = d.book.tools[id];
   if (!ref) return;
   if (ref.agent) {
     const run = findRun(d, id);
-    const agentId = /agentId:\s*([\w-]+)/.exec(textOf(content))?.[1] ?? (isObj(meta) ? str(meta.agentId) : '');
-    if (run && agentId && !run.taskId && !ref.delegate) run.taskId = agentId;
-    // delegate 后台启动：工具结果只是「已启动」的回执，子代理继续运行（由委派任务快照 / 完成通知收尾），回执不当回答
-    if (ref.delegate && run && !isError && textOf(content).startsWith(DELEGATE_BG_MARKER)) {
+    if (!run) return;
+    // AgentStart 成功仅表示受理，等待任务快照或完成通知。
+    if (!isError) {
       run.background = true;
+      const receipt = delegateReceipt(content);
+      if (receipt && (!run.taskId || run.taskId === receipt.taskId)) Object.assign(run, receipt);
       return;
     }
-    // delegate：过程只在实时事件里（不落盘）；历史里或没收到过程时，把最终结果当子代理的回答
-    if (ref.delegate && run && run.turn.steps.length === 0 && !run.turn.answer.trim()) {
-      run.turn.answer = textOf(content).replace(/\n*\[conversation_id: [\w-]+\]\s*$/, '');
+    if (run.turn.steps.length === 0 && !run.turn.answer.trim()) {
+      run.turn.answer = textOf(content);
     }
-    if (!ref.delegate && !isError && isAsyncLaunch(content, meta)) {
-      d.book.asyncSubs[id] = true; // 后台子代理：保持 running，等 task_notification
-      return;
-    }
-    endSub(d, id, isError ? 'error' : 'done');
+    endSub(d, id, 'error');
     return;
   }
   const st = getTurn(d, ref.scope)?.steps[ref.idx];
   if (st && st.kind === 'tool') {
     st.result = { content, isError };
     delete st.streaming;
+    const follow = ref.scope === '' && acceptedAppend(st);
+    if (follow) {
+      const find = (t: Turn) => t.subagents.find(r => r.delegate && r.conversationId === follow.conversationId);
+      let old = find(d.turn);
+      for (let i = turns.length - 1; !old && i >= 0; i--) old = find(turns[i]!);
+      if (old) beginDelegateWork(d.turn, old, follow.taskId, follow.text, d.now);
+    }
     if (st.name === 'Skill') {
       const k = findSkill(getTurn(d, ref.scope), id);
       if (k) {
@@ -763,13 +778,13 @@ export function applyAssistantMessage(d: Draft, scope: string, message: unknown)
 }
 
 /** user 消息里的 tool_result 块（实时与历史共用）；返回是否含 tool_result */
-export function applyToolResults(d: Draft, content: unknown, meta: unknown): boolean {
+export function applyToolResults(d: Draft, content: unknown, turns?: readonly Turn[]): boolean {
   let any = false;
   for (const b of arr(content)) {
     if (!isObj(b) || b.type !== 'tool_result') continue;
     const id = str(b.tool_use_id);
     if (!id) continue;
-    applyToolResult(d, id, b.content, b.is_error === true, meta);
+    applyToolResult(d, id, b.content, b.is_error === true, turns);
     any = true;
   }
   return any;

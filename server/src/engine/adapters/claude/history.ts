@@ -22,8 +22,6 @@ export interface LegacySession {
   model?: string;
   effort?: string;
   title?: string;
-  /** 主目录找不到记录时再查的项目根目录 */
-  fallbackRoot?(): string;
 }
 
 const invalid = () => fault('INVALID_ARGUMENT', '无效的 Claude 历史定位');
@@ -86,7 +84,8 @@ export class ClaudeHistory implements NativeHistory {
   }
 
   // 不跟随项目目录或记录文件上的重解析点。冷认领不依赖 CLI 或账号在线。
-  private async locate(id: string, cwd?: string, root = this.root) {
+  private async locate(id: string, cwd?: string) {
+    const root = this.root;
     if (!isSessionUuid(id)) throw invalid();
     const inDir = async (name: string) => {
       const dir = path.join(root, name);
@@ -239,18 +238,12 @@ export class ClaudeHistory implements NativeHistory {
   async adopt(id: string): Promise<AdoptedSession | null> {
     if (!isSessionUuid(id)) return null;
     const legacy = this.legacy(id);
-    let file = await this.locate(id, legacy.cwd);
-    let isolated = false;
-    if (!file && legacy.fallbackRoot) {
-      file = await this.locate(id, legacy.cwd, legacy.fallbackRoot());
-      isolated = !!file;
-    }
+    const file = await this.locate(id, legacy.cwd);
     if (!file) return null;
     const scan = newScan();
     for await (const line of lines(file)) scanLines([line], scan);
     const cwd = legacy.cwd ?? (scan.cwd && this.hostPath(scan.cwd));
     if (!cwd || !path.isAbsolute(cwd) || !legacy.accountId) throw missing();
-    if (isolated) await this.publish(file, id, cwd, undefined, true);
     return { native: { kind: 'claude', id }, cwd, accountId: legacy.accountId, kind: legacy.kind,
       model: legacy.model ?? scan.model, effort: legacy.effort, title: legacy.title ?? pickTitle(scan, id),
       createdAt: (await stat(file))?.birthtimeMs };
@@ -281,15 +274,14 @@ export class ClaudeHistory implements NativeHistory {
   }
 
   // 同目录临时文件，截断到最后一条完整对话记录，发布前读者看不到半份历史。
-  private async publish(file: string, id: string, cwd: string, anchor?: string, importLegacy = false) {
+  private async publish(file: string, id: string, cwd: string, anchor?: string) {
     const dir = path.join(this.root, encodeCwd(cwd));
     await fs.mkdir(dir, { recursive: true });
     if (!(await stat(dir))?.isDirectory()) throw invalid();
     const dest = path.join(dir, id + '.jsonl');
     const tmp = dest + '.' + crypto.randomUUID() + '.tmp';
     try {
-      if (importLegacy) await fs.copyFile(file, tmp, fs.constants.COPYFILE_EXCL);
-      else await this.writeFork(file, tmp, id, anchor);
+      await this.writeFork(file, tmp, id, anchor);
       if (await stat(dest)) throw fault('CONFLICT', 'Claude 会话已存在');
       await fs.rename(tmp, dest);
     } catch (e) {

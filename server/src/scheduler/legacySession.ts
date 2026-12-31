@@ -8,7 +8,7 @@ type Agent = Extract<ScheduleTaskPayload, { kind: 'agent' }>;
 export type LegacyUnavailable = 'not-found' | 'account' | 'handoff' | 'switching' | 'unsettled';
 
 export interface LegacyTurnRequest {
-  /** Claude 是会话编号，其他引擎是旧委派的原生会话编号 */
+  /** 任务已绑定的会话编号，仅续接原会话，不认领缺失会话 */
   sessionId: string;
   engine: string;
   /** 任务记录的目录，只用于定位原会话，不用来改目录 */

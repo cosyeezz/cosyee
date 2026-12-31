@@ -119,5 +119,5 @@ describe('会话级 PATCH 的资源入口', () => {
   }, 30_000);
 });
 
-const TOOL = 'mcp__cosyee__session_send';
+const TOOL = 'mcp__cosyee__AgentAppend';
 const lastModel = (t: Awaited<ReturnType<typeof running>>) => t.f.readTrace().filter(x => x.user).at(-1)?.model;

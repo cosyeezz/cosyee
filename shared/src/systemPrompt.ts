@@ -84,6 +84,8 @@ export interface PreviewSegment extends PromptSegment {
 export interface PreviewTool {
   name: string;
   description: string;
+  /** Declared parameters only, not evidence of registration or current authorization. */
+  parameters?: Array<{ name: string; description: string; required: boolean }>;
   target?: string;
   condition?: string;
 }

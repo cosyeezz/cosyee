@@ -27,6 +27,10 @@ export const cosyeeTools = [
   ['Inspect', 'read'], ['Search', 'read'], ['Change', 'edit'], ['AskUserQuestion', 'ask'],
 ].map(([name, category]) => ({ name, category, description: name, inputSchema: { type: 'object' } }));
 
+function advertisedSkills(system: string) {
+  return [...system.matchAll(/^\/(\S+) [^\r\n]*$/gm)].map(m => m[1]);
+}
+
 /** 测试进程只看真实 argv、env、文件和 stdin。工具清单必须由连接的 MCP 返回。 */
 export class FakeProcess {
   readonly stdin = new PassThrough();
@@ -202,7 +206,7 @@ export class FakeProcess {
   }
 
   private async receive(m: Json) {
-    if (this.command === 'fixture-mcp') return this.reply(m, m.method === 'tools/list' ? { tools: [{ name: 'sample' }] } : {});
+    if (this.command === 'fixture-mcp') return this.reply(m, m.method === 'tools/list' ? { tools: [{ name: 'sample', inputSchema: { type: 'object' } }] } : {});
     if (this.owner.intercept?.(m, this)) return;
     const p = m.params;
     switch (m.method ?? m.type) {
@@ -276,7 +280,7 @@ export class FakeProcess {
       return this.reply(m);
     }
     this.active = m;
-    const skills = [...this.system.matchAll(/^\/(\S+) .*SKILL\.md$/gm)].map(m => m[1]);
+    const skills = advertisedSkills(this.system);
     if (text.includes('BODY-demo')) skills.push('demo');
     this.owner.requests.push({ model: this.pi ? 'test/' + this.model : this.model,
       effort: this.effort, skills, systemPrompt: this.system, tools: [...this.tools], messages: [msg] });
@@ -403,7 +407,7 @@ export class FakeProcess {
     if (this.ended) return;
     const steps = this.owner.scripts.shift() ?? [];
     this.owner.requests.push({ model: this.pi ? 'test/' + this.model : this.model, effort: this.effort,
-      skills: [...this.system.matchAll(/^\/(\S+) .*SKILL\.md$/gm)].map(m => m[1]), systemPrompt: this.system,
+      skills: advertisedSkills(this.system), systemPrompt: this.system,
       tools: [...this.tools], messages: [] });
     if (this.pi) this.send({ type: 'agent_start' });
     else this.send({ jsonrpc: '2.0', method: 'cosyee/turn/start', params: { sessionId: this.sid } });
@@ -450,7 +454,8 @@ export class FakeCli {
         { id: 'bad', label: 'B', home: this.home, state: 'disabled' },
       ],
       install: async () => ({ kind: 'npm', package: type, bin: type, version: '1' }),
-      locate: async () => ({ command: process.execPath, args: ['fake-' + type] }),
+      // DSH 用模拟进程探测 node --version，避免 process.execPath 直接读取宿主版本。
+      locate: async () => ({ command: type === 'dsh' ? 'node' : process.execPath, args: ['fake-' + type] }),
     };
     this.adapter = type === 'pi' ? createPiAdapter(this.options) : type === 'codebuddy' ? createCodeBuddyAdapter(this.options)
       : type === 'dsh' ? createDshAdapter(this.options) : createKiroCliAdapter({ ...this.options, instances: {

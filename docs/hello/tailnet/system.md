@@ -1,6 +1,9 @@
 ---
 paths:
   - client/src-tauri/src/tailnet/system.rs
+  - server/src/tailnet/directApply.ts
+  - server/src/tailnet/directApplyMac.py
+  - server/src/tailnet/directApplyInstall.py
   - client/src-tauri/src/tailnet/mod.rs
   - client/src-tauri/src/tailnet/controller.rs
   - client/src-tauri/src/manage.rs
@@ -14,6 +17,18 @@ paths:
 ---
 
 ## 概要
+
+### macOS 直连修复助手：单独授权、安装与卸载
+
+`server/src/tailnet/directApply.ts` 的 `applyDirectEndpoint` 只接收本轮对端实收、保端口的公网 IPv4:10240–65535。停止临时探测后调用；调用者负责双向验收后 `commit()`，否则 `rollback()`。Windows 尚无可验证的恢复路径，直接拒绝。Mac 服务安装授权不等于允许日后免密重启，故不随安装或升级自动授权。
+
+1. 管理员须先确认系统级 LaunchDaemon 正在运行，plist 为 `system.rs` 模板（允许已有匹配端口的 `TS_DEBUG_PRETENDPOINT`）。按 `/usr/local/share/cosyee-tailscale/version` 和 `/usr/local/bin/tailscaled --version` 首行精确配对：`1.3.2` + `1.106.5`（8164e046，本次 Mac 实测该调试项直连约 5 ms，不要求品牌后缀），或 `1.3.4` + `1.106.8-cosyee1.3.4`（仍需独立验证）。不可交叉匹配。须从可信发布物取得对应守护进程 SHA-256，不能只对本机未知文件求哈希。依赖可信的 `/usr/bin/python3`（3.9+，目标机为 3.9.6）、Apple 命令行工具、默认 sudoers 包含 `/private/etc/sudoers.d`。避免并发安装、升级、手工编辑服务。
+
+   部署前只读核对：`/bin/ls -lde / /usr /usr/local /usr/local/bin /usr/local/bin/tailscaled /usr/local/share /usr/local/share/cosyee-tailscale /usr/local/share/cosyee-tailscale/version /Library /Library/LaunchDaemons /Library/LaunchDaemons/com.tailscale.tailscaled.plist /Library/PrivilegedHelperTools /private /private/etc /private/etc/sudoers.d`。助手目录可由安装器新建。各级须 root 所有、非软链、无组写或其他人写权限、无 allow ACL；文件必须为单硬链接普通文件，plist 另须 `root:wheel 0644`。尤其留意 Homebrew 管理的 `/usr/local/bin`、`/usr/local/share`，即使二进制本身安全，父目录不合格也拒绝。不要递归改权或绕过检查。可用 `/usr/bin/python3 -ISB /可信目录/directApplyMac_test.py` 在同目录运行模拟测试，无需安装。
+2. 审核并将 `directApplyInstall.py` 与 `directApplyMac.py` 放进同一个仅管理员可写的可信目录。**仅明确同意该本地账号下任何进程都可调整此服务的端口、公布公网地址并重启它时**，由管理员手动执行 `sudo /usr/bin/python3 -IS /可信目录/directApplyInstall.py install 本地短用户名 已验证的64位小写SHA256`。脚本独占创建 `/Library/PrivilegedHelperTools/com.cosyee.direct-apply`、同名 `.sha256` 和 `/private/etc/sudoers.d/cosyee-direct-apply`，仅授权固定无参数助手，不授权解释器、launchctl 或通用命令。升级后旧指纹失效，重新验明兼容性再卸装。
+3. 退出优化任务后，管理员执行 `sudo /usr/bin/python3 -IS /可信目录/directApplyInstall.py uninstall` 撤权并移除助手，不撤销已提交的端点。未提交时独立进程从修改前起计时 30 秒，断管或超时恢复原字节并重载服务。若提示状态未知或存在 `/Library/LaunchDaemons/.cosyee-direct-backup`，停止重试；由管理员确认无在途进程，比较备份与当前 plist、检查服务状态及其他直连。强杀、停电或恢复失败不保证自动恢复，不盲删备份或覆盖其他修改。
+
+### 系统服务
 
 桌面端系统级 Tailscale 的安装/更新、卸载、启停与登录流程位于 `client/src-tauri/src/tailnet/system.rs`，通过 `TailnetManager::log` 输出中文过程与报错日志（前端由已注册的 `tailnet_log` 命令按 `from` 增量拉取）。
 

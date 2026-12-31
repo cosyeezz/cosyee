@@ -55,9 +55,7 @@ function makeCtx(over: Partial<DelegateCtx> = {}): DelegateCtx {
 
 function extractConvId(res: Json): string {
   const text: string = res?.content?.[0]?.text ?? '';
-  const m = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text);
-  if (!m) throw new Error(`未找到 conversation_id: ${text}`);
-  return m[1]!;
+  return JSON.parse(text).session_id;
 }
 
 describe('DelegateJobs.drain / cancelDrain', () => {
@@ -92,7 +90,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
     const ac = new AbortController();
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '写一段总结', run_in_background: true }, makeCtx(), 'tu-text', ac.signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '写一段总结', description: '总结' }, makeCtx(), 'tu-text', ac.signal);
     const cid = extractConvId(res);
     await waitUntil(() => runOpts !== null);
 
@@ -138,7 +136,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     });
 
     const ctx = makeCtx({ fallbackRoute });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '跑测试', run_in_background: true }, ctx, 'tu-tool', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '跑测试', description: '测试' }, ctx, 'tu-tool', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => runOpts !== null);
 
@@ -163,7 +161,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(lastSaved?.jobs.find((j) => j.conversationId === cid)?.state).toBe('paused');
   });
 
-  it('前台委派在排空中暂停时返回暂停文本（非错误且不含品牌名）', async () => {
+  it('排空暂停不改变已经返回的异步受理回执', async () => {
     let runOpts: BackendRunOptions | null = null;
     const jobs = new DelegateJobs({
       git: noGit,
@@ -178,7 +176,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const fgP = jobs.callTool('delegate', { agent: 'general-purpose', prompt: '读文件', run_in_background: false }, makeCtx(), 'tu-fg', new AbortController().signal);
+    const fgP = jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '读文件', description: '读文件' }, makeCtx(), 'tu-fg', new AbortController().signal);
     await waitUntil(() => runOpts !== null);
 
     const drainP = jobs.drain({ timeoutMs: 5000 });
@@ -186,7 +184,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     const [fgRes, report] = await Promise.all([fgP, drainP]);
 
     expect(fgRes.isError).not.toBe(true);
-    expect(fgRes.content[0].text).toContain('暂停');
+    expect(JSON.parse(fgRes.content[0].text).status).toBe('accepted');
     expect(fgRes.content[0].text).not.toMatch(/cosyee/i);
     expect(report.paused).toHaveLength(1);
   });
@@ -206,7 +204,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '链式工具', run_in_background: true }, makeCtx(), 'tu-chain', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '链式工具', description: '工具' }, makeCtx(), 'tu-chain', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => runOpts !== null);
 
@@ -243,7 +241,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '先分析再改', run_in_background: true }, makeCtx(), 'tu-late', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '先分析再改', description: '分析' }, makeCtx(), 'tu-late', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => runOpts !== null);
 
@@ -281,7 +279,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '卡住', run_in_background: true }, makeCtx(), 'tu-hang', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '卡住', description: '卡住' }, makeCtx(), 'tu-hang', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => runOpts !== null);
 
@@ -292,7 +290,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(finished).toHaveLength(0);
   });
 
-  it('draining 时新委派（前台/后台）一律不启动并返回提示文本；已排队未开始任务保持排队并落盘', async () => {
+  it('draining 时新委派一律不启动并返回错误；已排队未开始任务保持排队并落盘', async () => {
     const limiter = new WorkspaceLimiter(1);
     const startedPrompts: string[] = [];
     const optsList: BackendRunOptions[] = [];
@@ -318,23 +316,23 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     });
 
     const ctx = makeCtx();
-    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '任务一', run_in_background: true }, ctx, 'tu-1', new AbortController().signal);
+    const r1 = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '任务一', description: '任务一' }, ctx, 'tu-1', new AbortController().signal);
     const cid1 = extractConvId(r1);
     await waitUntil(() => optsList.length === 1);
 
     // 任务二因工作区名额满进入排队
-    const r2 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '任务二', run_in_background: true }, ctx, 'tu-2', new AbortController().signal);
+    const r2 = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '任务二', description: '任务二' }, ctx, 'tu-2', new AbortController().signal);
     const cid2 = extractConvId(r2);
     await tick(15);
     expect(optsList).toHaveLength(1);
 
     const drainP = jobs.drain({ timeoutMs: 5000 });
 
-    // draining 期间新委派（后台 & 前台）都被拒且不启动
-    const rejectBg = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '新后台', run_in_background: true }, ctx, 'tu-3', new AbortController().signal);
-    const rejectFg = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '新前台', run_in_background: false }, ctx, 'tu-4', new AbortController().signal);
+    // draining 期间新委派都被拒且不启动
+    const rejectBg = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '新任务', description: '新任务' }, ctx, 'tu-3', new AbortController().signal);
+    const rejectFg = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '指定模式', description: '新任务', mode: 'delegate' }, ctx, 'tu-4', new AbortController().signal);
     for (const rej of [rejectBg, rejectFg]) {
-      expect(rej.isError).not.toBe(true);
+      expect(rej.isError).toBe(true);
       expect(rej.content[0].text).toBe('服务即将重启，重启后再试。');
       expect(rej.content[0].text).not.toMatch(/cosyee/i);
     }
@@ -371,7 +369,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const r = await jobs1.callTool('delegate', { agent: 'general-purpose', prompt: '初始任务', run_in_background: true }, makeCtx(), 'tu-p1', new AbortController().signal);
+    const r = await jobs1.callTool('AgentStart', { type: 'general-purpose', prompt: '初始任务', description: '初始' }, makeCtx(), 'tu-p1', new AbortController().signal);
     const cid = extractConvId(r);
     await waitUntil(() => firstOpts !== null);
 
@@ -437,12 +435,12 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     });
 
     const ctx = makeCtx();
-    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '原任务', run_in_background: true }, ctx, 'tu-c1', new AbortController().signal);
+    const r1 = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '原任务', description: '原任务' }, ctx, 'tu-c1', new AbortController().signal);
     const cid1 = extractConvId(r1);
     await waitUntil(() => calls.length === 1);
 
     // 第二个任务排队
-    const r2 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '排队任务', run_in_background: true }, ctx, 'tu-c2', new AbortController().signal);
+    const r2 = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '排队任务', description: '排队' }, ctx, 'tu-c2', new AbortController().signal);
     const cid2 = extractConvId(r2);
     await tick(10);
 
@@ -455,7 +453,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     // 放弃排空：paused 续跑 + 排队任务启动 + 新委派放行
     jobs.cancelDrain();
 
-    const r3 = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '恢复后新任务', run_in_background: true }, ctx, 'tu-c3', new AbortController().signal);
+    const r3 = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '恢复后新任务', description: '恢复' }, ctx, 'tu-c3', new AbortController().signal);
     const cid3 = extractConvId(r3);
 
     await waitUntil(() => notifications.length === 3);
@@ -546,7 +544,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       const backend = await createDelegateBackend(registry, 'codex');
       const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
       const ctx = makeCtx({ backend, cwd: dir });
-      const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run codex', run_in_background: true }, ctx, 'tu-codex', new AbortController().signal);
+      const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'run codex', description: 'codex' }, ctx, 'tu-codex', new AbortController().signal);
       const cid = extractConvId(res);
       await waitUntil(() => typeof sendNotif === 'function' && jobs.list()[0]?.state === 'running');
       await tick(20);
@@ -602,10 +600,12 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       f.cleanup();
     });
     const backend = table.pi!;
+    // 伪 CLI 不依赖宿主机的 Pi 登录态。
+    backend.accountAvailability = () => ({ ok: true });
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter() });
     const ctx = makeCtx({ cwd: f.root, backend });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'run pi', run_in_background: true }, ctx, 'tu-pi', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'run pi', description: 'pi' }, ctx, 'tu-pi', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => toolStarted);
     await tick(20);
@@ -634,7 +634,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       jobs: [
         {
           conversationId: cid,
-          toolUseId: 'tu-r1',
+          taskId: `task_${'a'.repeat(32)}`, toolUseId: 'tu-r1',
           description: '重启任务',
           agent: 'general-purpose',
           background: true,
@@ -701,7 +701,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       jobs: [
         {
           conversationId: cid,
-          toolUseId: 'tu-rq1',
+          taskId: `task_${'b'.repeat(32)}`, toolUseId: 'tu-rq1',
           description: '排队续跑',
           agent: 'general-purpose',
           background: true,
@@ -764,7 +764,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       jobs: [
         {
           conversationId: cid,
-          toolUseId: 'tu-rr1',
+          taskId: `task_${'c'.repeat(32)}`, toolUseId: 'tu-rr1',
           description: '二次重启续跑',
           agent: 'general-purpose',
           background: true,
@@ -846,7 +846,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       },
     });
 
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '原任务', run_in_background: true }, makeCtx(), 'tu-cd1', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '原任务', description: '原任务' }, makeCtx(), 'tu-cd1', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => firstOpts !== null);
 
@@ -857,7 +857,8 @@ describe('DelegateJobs.drain / cancelDrain', () => {
 
     // 在排空期间触发交接，要记住暂停的任务，不能提前将其作为完成结果。
     jobs.beginWrapUp();
-    expect(jobs.handoffDigest()).toBeNull();
+    expect(jobs.delegateStatus()).toContain('暂停待恢复');
+    expect(jobs.pendingNotifications()).toHaveLength(0);
     // cancelDrain 立即置 resuming 并落盘推送
     jobs.cancelDrain();
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('resuming');
@@ -871,12 +872,14 @@ describe('DelegateJobs.drain / cancelDrain', () => {
 
     finishSecond({ stopReason: 'end_turn', response: '已恢复完成', sessionId: 'bk-cd-1', toolCalls: 0 });
     await waitUntil(() => jobs.list().find((j) => j.conversationId === cid)?.state === 'done');
-    expect(jobs.handoffDigest()?.text).toContain('已恢复完成');
+    await jobs.flushPersist();
+    expect(jobs.delegateStatus()).toContain(jobs.pendingNotifications()[0]!.n.resultId);
+    expect(jobs.delegateStatus()).not.toContain('已恢复完成');
     jobs.endWrapUp();
     await jobs.flushPersist();
   });
 
-  it('D7: unread 随 jobs.json 落盘往返、重启恢复，delegate_result 读完后标已读并落盘', async () => {
+  it('D7: unread 随快照落盘往返、重启恢复，AgentResult 读完后标已读并落盘', async () => {
     const dir = mkTmp();
     const rec = new DelegateRecorder(dir);
     const sid = 'sess-unread-1';
@@ -892,7 +895,7 @@ describe('DelegateJobs.drain / cancelDrain', () => {
       run: async () => ({ stopReason: 'end_turn', response: longOutput, sessionId: 'bk-u1', toolCalls: 0 }),
     });
 
-    await jobs1.callTool('delegate', { agent: 'general-purpose', prompt: '生成长输出', description: '长输出任务', run_in_background: true }, makeCtx(), 'tu-u1', new AbortController().signal);
+    await jobs1.callTool('AgentStart', { type: 'general-purpose', prompt: '生成长输出', description: '长输出任务' }, makeCtx(), 'tu-u1', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
     const notif = finished[0]!;
     expect(notif.resultId).toBeTruthy();
@@ -918,14 +921,14 @@ describe('DelegateJobs.drain / cancelDrain', () => {
     expect(jobs2.unreadResultIds(sid)).toEqual([notif.resultId]);
 
     // 只读第一段（offset 0，未到结尾）：仍保留在 unread 与磁盘上
-    const rPart1 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 0 }, makeCtx(), 'tu-res1', new AbortController().signal);
-    expect(rPart1.content[0].text).toContain('continue with offset: 20000');
+    const rPart1 = await jobs2.callTool('AgentResult', { result_id: notif.resultId, offset: 0 }, makeCtx(), 'tu-res1', new AbortController().signal);
+    expect(JSON.parse(rPart1.content[0].text).offset).toBe(20000);
     await jobs2.flushPersist();
     expect(jobs2.unreadResultIds(sid)).toEqual([notif.resultId]);
     expect(rec.readJobs(sid)?.unreadNotifications).toHaveLength(1);
 
     // 读完剩余段（offset 20000）：标已读并立即落盘
-    const rPart2 = await jobs2.callTool('delegate_result', { result_id: notif.resultId, offset: 20000 }, makeCtx(), 'tu-res2', new AbortController().signal);
+    const rPart2 = await jobs2.callTool('AgentResult', { result_id: notif.resultId, offset: 20000 }, makeCtx(), 'tu-res2', new AbortController().signal);
     expect(rPart2.isError).toBeUndefined();
     await jobs2.flushPersist();
     expect(jobs2.unreadResultIds(sid)).toEqual([]);

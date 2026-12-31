@@ -6,11 +6,15 @@ import type { Effort, PromptSegment, SubagentTypeInfo } from '@cosyee/shared';
 import { frontmatterDescription, splitFrontmatter } from '../skillsDisk.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { agentPromptText, execIssueText, systemNotesText } from './texts.js';
+import { eventText } from '../promptEngineering/catalog.js';
 import { assembleDelegatePrompt, joinPromptSegments } from '../systemPrompt/assemble.js';
 
 export interface DelegateAgent {
   name: string;
   description: string;
+  deliverables?: string;
+  requiredCapabilities?: string[];
+  optionalCapabilities?: string[];
   /** body: system prompt text for the backend session */
   prompt: string;
   source: 'builtin' | 'projectSettings' | 'userSettings' | 'plugin';
@@ -136,6 +140,11 @@ export function isNonWritingAgent(a: DelegateAgent): boolean {
   return isReadOnlyAgent(a) || (a.source === 'builtin' && a.name === 'verify');
 }
 
+/** 调度与恢复复核同一角色资格，不能用历史占位角色或机器名获得执行权。 */
+export function permittedAgent(agent: DelegateAgent, readOnly?: boolean): boolean {
+  return (!readOnly || isNonWritingAgent(agent)) && !agent.remote && !agent.requiredCapabilities?.length;
+}
+
 export function toSubagentTypeInfo(a: DelegateAgent): SubagentTypeInfo {
   return {
     name: a.name,
@@ -205,6 +214,9 @@ function parseAgentEntry(
   const effortMatch = /^effort\s*:\s*(.+)$/m.exec(head);
   const rawEffort = effortMatch?.[1] ? unquote(effortMatch[1]) : '';
   const effort = EFFORT_SET.has(rawEffort) ? (rawEffort as Effort) : undefined;
+  const deliverables = unquote(/^deliverables\s*:\s*(.+)$/m.exec(head)?.[1] ?? '');
+  const requiredCapabilities = parseFrontmatterList(head, 'requiredCapabilities');
+  const optionalCapabilities = parseFrontmatterList(head, 'optionalCapabilities');
   const tools = parseFrontmatterList(head, 'tools');
   const disallowedTools = parseFrontmatterList(head, 'disallowedTools');
   const skills = parseFrontmatterList(head, 'skills');
@@ -213,6 +225,9 @@ function parseAgentEntry(
   out.set(name, {
     name,
     description,
+    ...(deliverables ? { deliverables } : {}),
+    ...(requiredCapabilities?.length ? { requiredCapabilities } : {}),
+    ...(optionalCapabilities?.length ? { optionalCapabilities } : {}),
     prompt: body.trim() ? body : EMPTY_BODY_FALLBACK,
     source,
     ...(filePath ? { path: filePath } : {}),
@@ -487,6 +502,26 @@ export function listAgents(scope: AgentScope): DelegateAgent[] {
   return listAllAgents(scope).filter((a) => !disabled.has(a.name));
 }
 
+/** Only the host knows which combinations are authorized. Machine routing aliases are not roles. */
+export function agentRoles(agents: readonly DelegateAgent[]): DelegateAgent[] {
+  const roles = new Map<string, DelegateAgent>();
+  for (const agent of agents) {
+    if (!agent.remote && agent.name.trim() && !roles.has(agent.name)) roles.set(agent.name, agent);
+  }
+  return [...roles.keys()].sort().map(name => roles.get(name)!);
+}
+
+export function roleFacts(agent: DelegateAgent): string {
+  return [
+    collapseDesc(agent.description),
+    agent.deliverables && `Deliverables: ${collapseDesc(agent.deliverables)}`,
+    agent.requiredCapabilities?.length && `Requires: ${agent.requiredCapabilities.join(', ')}`,
+    agent.optionalCapabilities?.length && `Optional if available: ${agent.optionalCapabilities.join(', ')}`,
+    agent.tools?.length && `Tool scope (subject to authorization): ${agent.tools.join(', ')}`,
+    agent.disallowedTools?.length && `Prohibited: ${agent.disallowedTools.join(', ')}`,
+  ].filter(Boolean).join(' ');
+}
+
 function collapseDesc(desc: string): string {
   const one = desc.replace(/\s+/g, ' ').trim();
   return one.length > MAX_DESC_CHARS ? one.slice(0, MAX_DESC_CHARS - 1) + '…' : one;
@@ -542,7 +577,7 @@ export function resolveAgent(scope: AgentScope, name: string | undefined): Deleg
     .map((x) => `- ${x.a.name}: ${collapseDesc(x.a.description)}`);
 
   const closest = ranked.length ? ` Closest:\n${ranked.join('\n')}\n` : ' ';
-  return { error: `Unknown agent "${target}".${closest}Call delegate_agents for the full list.` };
+  return { error: `Unknown agent "${target}".${closest}Call AgentList for the full list.` };
 }
 
 export function formatAgentList(agents: DelegateAgent[], query?: string, details?: (agent: DelegateAgent) => string): string {
@@ -557,7 +592,12 @@ export function formatAgentList(agents: DelegateAgent[], query?: string, details
     }
   }
   if (list.length === 0) return '(no agents available)';
-  return list.map((a) => `- ${a.name}: ${collapseDesc(a.description)}${details?.(a) ?? ''}`).join('\n');
+  return list.map((a) => `- ${roleDescription(a, 'main')}${details?.(a) ?? ''}`).join('\n');
+}
+
+function roleDescription(agent: DelegateAgent, audience: 'main' | 'child') {
+  const summary = roleFacts(agent);
+  return summary ? eventText('roles/description', 'role', audience, { 'fact:name': agent.name, 'fact:summary': summary }) : `${agent.name}: `;
 }
 
 /** evolveCli：自我优化开启且包装脚本已生成时传入，末尾追加「问题上报」段（见 execIssueText）；backend 仅面板预览时传入（如 'agy'） */
@@ -568,7 +608,9 @@ export function agentPromptSegments(agent: DelegateAgent, evolveCli?: string | n
       : { kind: 'user' as const, ref: agent.path ?? agent.name };
   return assembleDelegatePrompt({
     agentName: agent.name,
-    agentPrompt: agent.prompt,
+    agentPrompt: agent.prompt.trim() ? eventText('roles/assignment', 'role', 'child', {
+      'fact:description': roleDescription(agent, 'child'), 'fact:body': agent.prompt,
+    }) : roleDescription(agent, 'child'),
     agentSource,
     notes: systemNotesText(),
     global: readGlobalInjection('sub'),

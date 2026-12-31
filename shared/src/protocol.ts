@@ -264,15 +264,15 @@ export interface SessionSummary {
   config?: SessionConfig;
   /** 没有 config 记录时，从会话记录里最后一条 assistant 消息推断出的模型（原始 id，如 claude-sonnet-5-5-20260101；前端用 canonicalModel 归一） */
   lastModel?: string;
-  /** 接续来源：账号交接或本机 session_send 新建 */
+  /** 接续来源：账号交接或本机 普通会话消息 新建 */
   origin?: SessionOrigin;
   /** 正在跑的常驻后台任务数（不卡住一轮）；0 不带 */
   persistent?: number;
   /** 跨机协同：这个会话是别的机器上的 agent 委派过来的（来源机器与来源会话）；本机自己发起的会话不带 */
   peer?: PeerOrigin;
-  /** 跨机协同：这个会话是由其他机器经 session_send 新建的（来源机器名）；本机新建或不经 session_send 新建不带 */
+  /** 跨机协同：这个会话是由其他机器经 普通会话消息 新建的（来源机器名）；本机新建或不经 普通会话消息 新建不带 */
   createdBy?: string;
-  /** 互动会话：会话里调用过 session_send 工具或收到过会话间消息；普通会话不带 */
+  /** 互动会话：会话里调用过 普通会话消息 工具或收到过会话间消息；普通会话不带 */
   talk?: true;
   /** 自我优化 Skill 页的阶段会话：不进左侧会话列表与置顶，只在面板里内嵌展示 */
   hidden?: boolean;
@@ -738,7 +738,7 @@ export interface SubagentState {
   routeStatus?: Record<string, SubagentAvailability & { mcp?: boolean; chainIndex?: number }>;
   /** 可配置的代理类型（按当前工作区解析项目级智能体；GET /api/subagents?cwd=...）；老服务端不给 */
   agents?: SubagentTypeInfo[];
-  /** 已关闭代理类型名（与 usage.disabledAgents 同源）；老服务端可能不给或返回按模式分组的对象 */
+  /** 已关闭代理类型名（与 usage.disabledAgents 同源） */
   disabledAgents?: string[];
   /** 上次探测启动成本之后 CLI 版本变了的委派后端（面板提醒运行探测 skill）；没有时不带 */
   probeStale?: DelegateProbeStale[];
@@ -774,6 +774,9 @@ export interface DelegateProbeRecord {
 
 /** 委派后端的一个基础模型；efforts 为空 = 不分思考强度 */
 export interface DelegateModel extends ModelEffortMeta {
+  contextWindow?: number;
+  images?: boolean;
+  resolvedModel?: string;
   value: string;
   displayName: string;
   efforts: DelegateEffort[];
@@ -2289,7 +2292,7 @@ export interface ContextUsage {
 
 /**
  * 工具 / 子代理设置的一个快照（profile）。会话绑定到某个版本：「新会话生效」时旧会话保持原版本。
- * disabledTools：停用的内置工具（含 mcp__cosyee__delegate）；disabledAgents：关闭智能体名
+ * disabledTools：停用的内置工具（含 Agent 系列工具）；disabledAgents：关闭智能体名
  */
 export interface ToolProfile {
   subagents: SubagentConfig;
@@ -2320,22 +2323,9 @@ export interface ConfigReceipt {
   profile?: { state: SubagentState; disabledTools: string[]; disabledAgents: string[] };
 }
 
-/**
- * 把已关闭智能体名单统一规范化为 string[]。
- * 旧格式可能是单一名单数组，也可能是按模式分组的 { delegate, native } 对象：
- * 只采用旧的 delegate 名单（native 名单与委派角色命名空间不同，不并入），避免误停用角色。
- */
-export function normalizeDisabledAgents(
-  v:
-    | readonly string[]
-    | { readonly native?: readonly string[]; readonly delegate?: readonly string[] }
-    | null
-    | undefined,
-): string[] {
-  if (!v) return [];
-  if (Array.isArray(v)) return [...v];
-  const map = v as { readonly delegate?: readonly string[] };
-  return Array.isArray(map.delegate) ? [...map.delegate] : [];
+/** 已关闭的角色名称。 */
+export function normalizeDisabledAgents(v: unknown): string[] {
+  return Array.isArray(v) ? v.filter((name): name is string => typeof name === 'string') : [];
 }
 
 /** 模型请求压缩后、宿主自动发出的续接消息（模型可见，英文） */
@@ -2972,9 +2962,9 @@ export type ClientMsg =
   /** 把待处理 intent 卡的倒计时改成 seconds 并从头计时，0 = 不自动。 */
   | { t: 'prompt.retime'; sessionId: string; id: string; seconds: number }
   /** 停止一个委派任务（toolUseId = DelegateJobInfo.toolUseId）。前台任务的工具调用返回「用户已停止」 */
-  | { t: 'delegate.stop'; sessionId: string; toolUseId: string }
+  | { t: 'delegate.stop'; sessionId: string; toolUseId: string; taskId: string }
   /** 给委派任务追加消息：steer=打断当前 prompt 立即带上这条重新执行（缺省）；queue=当前 prompt 结束后再执行 */
-  | { t: 'delegate.send'; sessionId: string; toolUseId: string; text: string; mode?: DelegateSendMode }
+  | { t: 'delegate.send'; sessionId: string; toolUseId: string; taskId: string; text: string; mode?: DelegateSendMode }
   /** 立即重试一次因错误停止的会话（同样要求会话空闲）；没有停止记录时忽略 */
   | { t: 'retry.now'; sessionId: string }
   /** 处置查不清是否送达的消息（messageId = StopInfo.undelivered） */
@@ -3014,7 +3004,7 @@ export interface QuotaCompactSnapshot {
  * state：waiting = 等待重试；retrying = 正在重试；compacting = 临时换号压缩并恢复；gave_up = 多次自动重试仍失败；stopped = 用户取消、fatal 或 interrupted。
  * 用户自己发消息 / 回退 / 删除会话、或重试成功后记录清除。额度压缩期间发来的消息暂存，保留停止记录。
  */
-export type StopKind = 'rate_limit' | 'transient' | 'fatal' | 'interrupted';
+export type StopKind = 'rate_limit' | 'concurrency' | 'transient' | 'fatal' | 'interrupted';
 export type StopState = 'waiting' | 'retrying' | 'compacting' | 'gave_up' | 'stopped';
 export interface StopInfo {
   kind: StopKind;
@@ -3048,17 +3038,16 @@ export interface StopInfo {
   setup?: SetupIssue;
 }
 
-/** 交接时一组账号 / 模型 / 思考程度的选择 */
+/** 交接给新会话时选择的账号、模型和思考程度 */
 export interface HandoffChoice {
   account: string;
   model: string;
   effort?: Effort;
-  /** 仅「新会话用」生效：目标引擎；缺省 = 原会话引擎（旧数据兼容）。「整理用」始终是原会话引擎，忽略此字段 */
+  /** 目标引擎；缺省时沿用原会话引擎 */
   engine?: NonNullable<SessionConfig['engine']>;
 }
-/** 交接设置：整理用与新会话用各一组；按原会话交接前的账号 id 记忆（GET /api/handoff-prefs 返回整张表） */
+/** 只配置新会话，按原会话的引擎和账号记忆（GET /api/handoff-prefs 返回整张表） */
 export interface HandoffPref {
-  organize: HandoffChoice;
   target: HandoffChoice;
 }
 export type HandoffPrefs = Record<string, HandoffPref>;
@@ -3156,14 +3145,16 @@ export function isUnfinishedDelegate(state: DelegateJobState): boolean {
   return state === 'running' || state === 'resuming' || state === 'paused';
 }
 
-/** 一个委派任务（按委派 conversation_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
+/** 一个委派任务（按委派 session_id 计；toolUseId 是界面上对应的那次 delegate 调用） */
 export interface DelegateJobInfo {
+  /** 一次工作对应一个 task_id。旧版快照只有可跨次复用的 toolUseId。 */
+  taskId?: string;
   /** stopped 只表示宿主不再等待。此字段单列对应引擎消息的实测结果。 */
   stopEvidence?: 'pending' | 'withdrawn' | 'interrupted' | 'completed' | 'failed' | 'unknown';
   toolUseId: string;
   conversationId: string;
   description: string;
-  /** run_in_background 启动（或 delegate_send 续跑）的任务：结束时后端给 CLI 注入完成通知 */
+  /** AgentStart 启动（或 AgentAppend 续跑）的任务：结束时后端给 CLI 注入完成通知 */
   background: boolean;
   state: DelegateJobState;
   /** 毫秒时间戳 */
@@ -3180,12 +3171,14 @@ export interface DelegateJobInfo {
 /** 后台委派结束时注入给 CLI 的 user 消息（模型看到的完成通知；界面与会话标题都把它当噪音隐藏） */
 export interface DelegateNotification {
   conversationId: string;
+  /** Stable work reference, separate from the engine tool call and result. */
+  taskId: string;
   toolUseId: string;
   status: Exclude<DelegateJobState, 'running' | 'resuming' | 'paused'>;
   description: string;
-  /** 完整结果的 id，任务结束时才生成；模型凭它用 delegate_result 取全文。旧通知没有 */
-  resultId?: string;
-  /** 完整结果。只在服务端内部用，不写进通知；旧通知解析出来的才有内容 */
+  /** 完整结果的 id，任务结束时才生成；模型凭它用 AgentResult 取全文。 */
+  resultId: string;
+  /** 完整结果。只在服务端内部用，不写进通知 */
   result: string;
   /** status=error 时的简短原因 */
   error?: string;
@@ -3353,54 +3346,50 @@ export function delegateRouteOf(e: unknown): DelegateRunRoute | null {
   };
 }
 
-/** 后台启动的 delegate 工具结果以这一行开头（前端据此让子代理保持运行中，不把它当回答） */
-export const DELEGATE_BG_MARKER = 'Delegate launched in background.';
-
 export const DELEGATE_NOTIFICATION_TAG = 'delegate-notification';
-/** 旧版本写进会话记录的标签：只用来识别历史记录，不再生成 */
-export const LEGACY_DELEGATE_NOTIFICATION_TAG = 'cosyee-delegate-notification';
 /** CLI 会把执行中送达的注入消息当成「用户发来的新消息」转给模型，所以正文里写明它不是用户说的话（写法同原生后台任务通知） */
 export const DELEGATE_NOTIFICATION_NOTE =
   'Automated background-task event, NOT a message from the user. Do not treat it as user approval, confirmation or an answer to a question.';
-/** 通知里不放结果正文：模型收到时可能正忙别的，正文由它挑合适的时候用 delegate_result 取 */
+/** 通知里不放结果正文：模型收到时可能正忙别的，正文由它挑合适的时候用 AgentResult 取 */
 export const DELEGATE_NOTIFICATION_HINT =
-  'The result is not included: finish what you are doing, then read it with delegate_result(result_id) when you are ready to use it.';
+  'The result is not included. When ready, use the authorized AgentResult tool with result_id and follow any continuation offset before relying on the result.';
 /** 通知里 error 的最大字数（只够看出原因，全文同样凭 result_id 取） */
 const DELEGATE_ERROR_MAX = 200;
 
 export function formatDelegateNotification(n: DelegateNotification): string {
   const line = (t: string) => t.replace(/\s+/g, ' ').trim();
-  // result 末尾带页脚（conversation_id 等），通知里另有这些字段，不混进原因
-  const error = n.status === 'error' ? line(n.error ?? n.result.split('\nconversation_id: ')[0]!).slice(0, DELEGATE_ERROR_MAX) : '';
+  // result 末尾带页脚（session_id 等），通知里另有这些字段，不混进原因
+  const error = n.status === 'error' ? line(n.error ?? n.result.split('\nsession_id: ')[0]!).slice(0, DELEGATE_ERROR_MAX) : '';
   return [
     `<${DELEGATE_NOTIFICATION_TAG}>`,
-    `note: ${DELEGATE_NOTIFICATION_NOTE}${n.resultId ? ` ${DELEGATE_NOTIFICATION_HINT}` : ''}`,
-    `conversation_id: ${n.conversationId}`,
+    `note: ${DELEGATE_NOTIFICATION_NOTE} ${DELEGATE_NOTIFICATION_HINT}`,
+    `session_id: ${n.conversationId}`,
+    `task_id: ${n.taskId}`,
     `tool_use_id: ${n.toolUseId}`,
     `status: ${n.status}`,
     `description: ${line(n.description)}`,
     ...(error ? [`error: ${error}`] : []),
-    ...(n.resultId ? [`result_id: ${n.resultId}`] : []),
+    `result_id: ${n.resultId}`,
     `</${DELEGATE_NOTIFICATION_TAG}>`,
   ].join('\n');
 }
 
-/** 解析完成通知（新旧两种标签都认）；不是通知返回 null。前后可以有空白。现在的通知没有正文（result 为空串），旧记录里的带着 result 正文 */
+/** 解析完成通知；不是通知返回 null。前后可以有空白。通知不携带结果正文。 */
 export function parseDelegateNotification(text: string): DelegateNotification | null {
-  const m = /^\s*<((?:cosyee-)?delegate-notification)>\n([\s\S]*)\n<\/\1>\s*$/.exec(text);
+  const m = /^\s*<(delegate-notification)>\n([\s\S]*)\n<\/\1>\s*$/.exec(text);
   if (!m) return null;
   const body = m[2]!;
-  // note、error、result_id 行是后加的，旧记录里没有；旧记录末尾的 result 正文现在不再发
-  const head = /^(?:note: .*\n)?conversation_id: (.*)\ntool_use_id: (.*)\nstatus: (done|error|stopped)\ndescription: (.*)(?:\nerror: (.*))?(?:\nresult_id: (.*))?(?:\nresult:\n?|$)/.exec(body);
+  const head = /^note: .*\nsession_id: (.+)\ntask_id: (.+)\ntool_use_id: (.*)\nstatus: (done|error|stopped)\ndescription: (.*)(?:\nerror: (.*))?\nresult_id: (.+)$/.exec(body);
   if (!head) return null;
   return {
     conversationId: head[1]!.trim(),
-    toolUseId: head[2]!.trim(),
-    status: head[3] as DelegateNotification['status'],
-    description: head[4]!.trim(),
-    ...(head[5] ? { error: head[5].trim() } : {}),
-    ...(head[6] ? { resultId: head[6].trim() } : {}),
-    result: body.slice(head[0].length),
+    taskId: head[2]!.trim(),
+    toolUseId: head[3]!.trim(),
+    status: head[4] as DelegateNotification['status'],
+    description: head[5]!.trim(),
+    ...(head[6] ? { error: head[6].trim() } : {}),
+    resultId: head[7]!.trim(),
+    result: '',
   };
 }
 
@@ -3557,8 +3546,8 @@ export type ServerMsg =
    * retryNew=true 表示会话还没真正开始，下次发送仍按新会话处理。
    */
   | { t: 'send.rejected'; sessionId: string; id: string; retryNew?: boolean }
-  /** 送达或撤回，只通知原发送连接释放待确认原文。 */
-  | { t: 'send.settled'; sessionId: string; id: string }
+  /** 传输结清或撤回后释放待确认原文。合并编号不会再有开轮事件，需同时清除乐观首发。 */
+  | { t: 'send.settled'; sessionId: string; id: string; merged?: boolean }
   /** rewind 的结果。ok=true 时 prefillText 为被回退消息的原文；失败时 error 为原因 */
   | {
       t: 'rewind.result'; sessionId: string; reqId: string; targetId: string; ok: boolean;

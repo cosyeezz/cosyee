@@ -391,15 +391,23 @@ export interface ResolvedSkill {
   dir: string;
 }
 
-export interface CosyeeToolSpec {
+/** Engine-facing definition. Ownership and invocation routes stay in the capability service. */
+export interface CapabilityToolSpec {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
   category: ToolCategory;
 }
 
+/** Single read boundary for drivers, including snapshots restored from old workers. */
+export function resolvedTools(resources: ResolvedResources): CapabilityToolSpec[] {
+  return resources.cosyeeTools;
+}
+
 /** 已并入引擎默认值、会话覆盖、unattended 和 ephemeral 规则的最终结果 */
 export interface ResolvedResources {
+  /** 驱动本次绑定的宿主入口，不进入持久配置和模型参数。 */
+  agentBinding?: import('./shared/agentToolNames.js').AgentBinding;
   /** 内容哈希；相同即可跳过 */
   revision: string;
   tools: ToolPolicy;
@@ -409,14 +417,16 @@ export interface ResolvedResources {
   disabledSkills?: { id: string; name: string }[];
   /** 用户、项目、会话级 MCP；不含 Cosyee 自带工具 */
   mcp: McpServerSpec[];
-  /** 在宿主机执行的自带工具，驱动按各自方式接给模型 */
-  cosyeeTools: CosyeeToolSpec[];
+  /** 已解析的工具；沿用旧序列化键，驱动通过 resolvedTools 读取。 */
+  cosyeeTools: CapabilityToolSpec[];
   /** 委派工具调优覆盖（仅非纯文本委派会话携带） */
   tuning?: DelegateTuningPolicy;
 }
 
 export interface DriverStart {
   sessionId: string;
+  /** Execution-site launch proof. Consumed before entering the adapter, never a model argument. */
+  capabilityEpoch?: string;
   account: DriverAccount;
   /** 本位置的路径 */
   cwd: string;
@@ -451,7 +461,11 @@ export type DriverEvent =
   /** prompt 触发的回合用传入的 turnId；引擎自己续的回合由驱动生成。anchor 供回退和分叉定位，运行时原样保存 */
   | { kind: 'turn.start'; data: EngineEventMap['turn.start'] & { anchor?: string }; ts?: number }
   | { kind: 'native'; data: NativeSessionRef }
-  /** 插话已被模型读到 */
+  /** 当前轮原生上下文已纳入这些输入；不能仅凭 RPC 返回或排队成功发出。 */
+  | { kind: 'input.entered'; data: { messageIds: string[] } }
+  /** 主模型原生助手消息开始时发一次；用后续帧的 assistant_id、api_message_id 或 message.id 关联。 */
+  | { kind: 'assistant.started'; data: { assistantId: string } }
+  /** 插话传输已消费，不代表已进入模型上下文。 */
   | { kind: 'steer.consumed'; data: { messageId: string } }
   /** 进程退出；若有回合在跑，先发它的 turn.end */
   | { kind: 'exit'; data: { reason: 'closed' | 'crashed'; error?: EngineError } };
@@ -520,6 +534,8 @@ export interface EngineDriver {
 // ───────────────────────── 宿主服务：驱动反向调用 ─────────────────────────
 
 export interface CosyeeToolCall {
+  /** 驱动从启动快照取得的实际入口和版本，不能从模型参数填充。 */
+  agentRegistration?: { version: string; actual: string };
   sessionId: string;
   turnId?: string;
   toolUseId?: string;
@@ -568,6 +584,8 @@ export interface HostServices {
 // ───────────────────────── 第三层：资源解析 ─────────────────────────
 
 export interface ResourceRequest {
+  /** 宿主为本次驱动绑定生成；不属于可持久化资源策略。 */
+  agentVersion?: string;
   type: EngineType;
   accountId: string;
   cwd: string;
@@ -585,6 +603,8 @@ export interface ResourceRequest {
 export interface ResourceResolver {
   /** 本机宿主的 resolve 会提交启动权限，查询清单只能使用已有驱动。 */
   readonly liveInventoryOnly?: boolean;
+  /** Read-only call-time check: unlike resolve, never commit registrations or refresh a turn. */
+  invocationPolicy?(r: ResourceRequest): Promise<Pick<ResolvedResources,'mcp'|'tools'|'cosyeeTools'> | null>;
   resolve(r: ResourceRequest): Promise<{ resources: ResolvedResources; systemPrompt: string; mounts: SandboxMount[] }>;
   skills(r: ResourceRequest): Promise<EngineSkillInfo[]>;
   /** 把策略和驱动上报的可见性合成给界面看的列表 */
@@ -618,7 +638,7 @@ export interface RouteResolver {
   onChange(cb: (refs: AccountRef[]) => void): () => void;
 }
 
-export type PlacementTarget = { mode: 'host' } | { mode: 'vm'; namespaceId: string };
+export type PlacementTarget = { mode: 'host' } | { mode: 'vm'; namespaceId: string; vmId?: string };
 
 export interface Placement {
   /** 同步读当前位置；接入 RouteResolver 后只读账号表 place 与网络绑定 */
@@ -770,6 +790,8 @@ export interface NamespaceNetwork {
 
 /** 由 H 组实现：每个「Namespace + 账号」一个沙箱和引擎宿主程序 */
 export interface SandboxHost {
+  /** 设备只能在开机前添加的平台：仅在本次网络准备期间持有挂载申请。 */
+  stageBootMounts?(key: string, mounts: readonly SandboxMount[]): Promise<() => void>;
   open(spec: {
     key: string;
     namespaceId: string;

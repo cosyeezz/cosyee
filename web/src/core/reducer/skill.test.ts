@@ -119,7 +119,7 @@ describe('技能加载：子代理', () => {
     const sub = (e: Record<string, unknown>) => ({ ...e, parent_tool_use_id: 'toolu_agent' });
     const evs: unknown[] = [
       user('干活'),
-      { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_agent', name: 'Agent', input: { description: 'd', prompt: 'p' } }] } },
+      { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', content: [{ type: 'tool_use', id: 'toolu_agent', name: 'AgentStart', input: { type: 'research', description: 'd', prompt: 'p' } }] } },
       sub({ type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'toolu_sk', name: 'Skill', input: { skill: 'probe-skill' } }] } }),
       sub({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_sk', content: 'Launching skill: probe-skill' }] } }),
       sub({ type: 'user', isSynthetic: true, message: { content: [{ type: 'text', text: 'Base directory for this skill: /d\n\nBODY' }] } }),

@@ -34,6 +34,75 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it('换项目接受较小版本，旧提交和 A→B→A 的旧回调均不能污染新快照', async () => {
+  const a = 'aaaa0000-0000-4000-8000-000000000000', b = 'bbbb0000-0000-4000-8000-000000000000';
+  const page = (scope: string, revision: number) => new Response(JSON.stringify({ scope, revision, items: [], flow: [], workspaces: [] }));
+  let finish!: (response: Response) => void;
+  http.mockResolvedValueOnce(page(a, 8)).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(page(b, 1)).mockResolvedValueOnce(page(a, 1));
+  await render();
+  const old = hub.reply;
+  let pending!: Promise<boolean>;
+  await act(async () => { pending = old(1, '补充'); });
+  expect(http.mock.calls[1][1]?.headers).toMatchObject({ 'x-cosyee-hub-scope': a });
+  expect(body(1)).not.toHaveProperty('scope');
+  await render(1);
+  expect(hub.snapshot).toMatchObject({ scope: b, revision: 1 });
+  expect(hub.busy).toBe(false);
+  await act(async () => { finish(page(a, 10)); expect(await pending).toBe(false); });
+  expect(hub.snapshot?.scope).toBe(b);
+  await render(2);
+  expect(hub.snapshot?.scope).toBe(a);
+  expect(await old(1, '补充')).toBe(false);
+  expect(http).toHaveBeenCalledTimes(4);
+  await render(3);
+  expect(hub.snapshot?.scope).toBeUndefined();
+});
+
+it('同 key 回选不能解锁确认，换版且结构有效才可显示新选择', async () => {
+  const target = { kind: 'new', workspaceId: 'shop' };
+  const snapshot = (revision: number, key: string, selected?: unknown) => new Response(JSON.stringify({
+    revision, items: [], workspaces: [], flow: [{ kind: 'route', key, text: '修改', signal: 'new',
+      workspaceIds: ['shop'], taskIds: [], selected }],
+  }));
+  http.mockResolvedValueOnce(snapshot(1, 'old')).mockResolvedValueOnce(snapshot(2, 'old', target))
+    .mockResolvedValueOnce(snapshot(3, 'next', { kind: 'task', itemId: '2' })).mockResolvedValueOnce(snapshot(4, 'next', target));
+  await render();
+  await render(1);
+  expect(hub.snapshot?.revision).toBe(1);
+  await render(2);
+  expect(hub.snapshot?.revision).toBe(1);
+  await render(3);
+  expect(hub.snapshot?.revision).toBe(4);
+});
+
+it('路由按版本令牌选择和确认，拦截过期、冻结改选和撤权后的回调', async () => {
+  const target = { kind: 'new', workspaceId: 'shop' } as const;
+  const route = (revision: number, key: string, disabled = false) => new Response(JSON.stringify({ revision, items: [],
+    workspaces: [{ id: 'shop', name: '商城', path: '', aliases: [], description: '', lastUsed: '', disabled }],
+    flow: [{ kind: 'route', key, text: '修改', signal: 'new', workspaceIds: ['shop'], taskIds: [],
+      selected: revision > 1 ? target : undefined, frozen: revision > 2 }] }));
+  const key = 'v1:/?%';
+  http.mockResolvedValueOnce(route(1, key)).mockResolvedValueOnce(route(2, 'v2')).mockResolvedValueOnce(route(3, 'v3'));
+  await render();
+  const action = hub.action;
+  const pick = { type: 'route', key, op: 'pick', target } as const;
+  const confirm = { type: 'route', key, op: 'confirm' } as const;
+  await act(async () => {
+    expect(await action(confirm)).toBe(false);
+    expect(await action(pick)).toBe(true);
+    expect(await action(confirm)).toBe(false);
+    expect(await action({ ...confirm, key: 'v2' })).toBe(true);
+    expect(await action({ ...pick, key: 'v3' })).toBe(false);
+  });
+  expect(body(1)).toEqual({ clientId: expect.any(String), action: pick });
+  expect(body(2)).toEqual({ clientId: expect.any(String), action: { ...confirm, key: 'v2' } });
+  http.mockResolvedValueOnce(route(4, 'v3', true));
+  await render(1);
+  expect(await action({ ...confirm, key: 'v3' })).toBe(false);
+  expect(http).toHaveBeenCalledTimes(4);
+});
+
 it('问答、新建和补充只发送原文和显式目标，未知结果跨重连沿用原号', async () => {
   await render();
   expect(http.mock.calls[0][0]).toBe('/api/hub');
@@ -50,6 +119,20 @@ it('问答、新建和补充只发送原文和显式目标，未知结果跨重�
   expect(body(5)).toEqual(body(1));
   expect(body(6).target).toEqual({ kind: 'task', itemId: 7 });
   expect(hub.error).toBe('');
+});
+
+it('收件未结时加快只读刷新，收到答复后恢复普通间隔，不重复提交', async () => {
+  await render();
+  http.mockResolvedValueOnce(new Response(JSON.stringify({ revision: 2, items: [], workspaces: [],
+    flow: [{ kind: 'front', key: 'f', text: '等待', waiting: true }] }))).mockResolvedValueOnce(response(3));
+  await act(async () => { await hub.send('你好', { kind: 'auto' }); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+  expect(hub.snapshot?.revision).toBe(3);
+  expect(http.mock.calls.map(([url]) => url)).toEqual(['/api/hub', '/api/hub/send', '/api/hub']);
+  await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+  expect(http).toHaveBeenCalledTimes(3);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+  expect(http).toHaveBeenCalledTimes(4);
 });
 
 it('过期读取、旧身份与重复提交均不能覆盖较新结果', async () => {
@@ -70,6 +153,26 @@ it('过期读取、旧身份与重复提交均不能覆盖较新结果', async (
   await render(1, true, 'b');
   await act(async () => finish(response(9)));
   expect(hub.snapshot?.revision).toBe(1);
+});
+
+it('提交前按最新交付卡拦截合并，不拦截修改或放弃', async () => {
+  const card = { kind: 'deliver', key: 'v', itemId: 1, summary: '交付', alsoPushed: [], unverified: [], choices: [] };
+  const snapshot = (revision: number, flow: object[]) => new Response(JSON.stringify({ revision, items: [], workspaces: [], flow }));
+  http.mockResolvedValueOnce(snapshot(1, [card]));
+  await render();
+  const action = hub.action;
+  const blocked = [{ ...card, mergeAvailable: false }];
+  http.mockResolvedValueOnce(snapshot(2, blocked));
+  await render(1);
+  expect(hub.snapshot?.flow).toEqual(blocked);
+  expect(await action({ type: 'deliver', key: 'v', op: 'merge' })).toBe(false);
+  expect(http).toHaveBeenCalledTimes(2);
+  http.mockResolvedValueOnce(snapshot(3, blocked)).mockResolvedValueOnce(response(4));
+  await act(async () => {
+    expect(await hub.action({ type: 'deliver', key: 'v', op: 'revise', text: '调整' })).toBe(true);
+    expect(await hub.action({ type: 'deliver', key: 'v', op: 'abandon' })).toBe(true);
+  });
+  expect(http).toHaveBeenCalledTimes(4);
 });
 
 it('交付冲突和未知结果不换号，禁止推送与修改路径', async () => {
@@ -244,6 +347,9 @@ it('重复主键、残缺任务详情或卡片不覆盖快照，完整的各类�
   await reject({ items: [...valid.items, { ...valid.items[0], title: '另一任务' }] });
   await reject({ flow: [...valid.flow, { kind: 'user', key: 'd', text: '重复' }] });
   await reject({ workspaces: [...valid.workspaces, { ...valid.workspaces[0], name: '另一项目' }] });
+  for (const mergeAvailable of [true, 'false', null, 0]) {
+    await reject({ flow: [{ ...valid.flow.find(e => e.kind === 'deliver'), mergeAvailable }] });
+  }
   const rejectTask = (value: unknown) => reject({ items: [{ ...valid.items[0], task: value }] });
   for (const value of [null, {}, { ...task, stage: 'unknown' }, { ...task, skipped: [null] }]) await rejectTask(value);
   for (const [field, value] of Object.entries(task)) {
@@ -295,11 +401,24 @@ it.each([503, 401, 403])('已有快照后刷新 %i 暂停全部写入口，恢�
   expect(container.querySelector('textarea')?.value).toBe(' 草稿 ');
 });
 
+it('明确未启用时停止轮询并禁止提交，重连取得有效快照才恢复', async () => {
+  http.mockResolvedValueOnce(new Response(JSON.stringify({ code: 'HUB_DISABLED' }), { status: 503 }));
+  await render();
+  expect(hub.error).toContain('未启用管家');
+  expect(hub.writable).toBe(false);
+  expect(await hub.send('草稿', { kind: 'auto' })).toBe(false);
+  await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+  expect(http).toHaveBeenCalledTimes(1);
+  await render(1);
+  expect(hub.writable).toBe(true);
+  expect(hub.error).toBe('');
+});
+
 it.each([403, 503])('首次读取 %i 明示原因，轮询恢复后清除提示', async status => {
   http.mockResolvedValueOnce(response(0, status));
   await render();
   expect(hub.snapshot).toBeUndefined();
-  expect(hub.error).toContain(status === 403 ? '本机已登录' : '服务暂不可用');
+  expect(hub.error).toContain(status === 403 ? '登录状态和访问权限' : '服务暂不可用');
   await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
   expect(hub.snapshot?.revision).toBe(1);
   expect(hub.error).toBe('');

@@ -7,12 +7,37 @@ const stop: StopInfo = { kind: 'rate_limit', state: 'waiting', reason: '限流',
 const facts: RetryFacts = { expectedOperation: stop, currentOperation: stop, stop };
 
 it.each([
+  ['CONCURRENCY_LIMITED', true, 'concurrency'], ['CONCURRENCY_LIMITED', false, 'fatal'],
   ['RATE_LIMITED', true, 'rate_limit'], ['QUOTA_EXCEEDED', false, 'rate_limit'],
   ['CANCELLED', true, 'interrupted'], ['CANCELLED', false, 'interrupted'],
   ['TRANSPORT_LOST', true, 'fatal'], ['AUTH_REQUIRED', false, 'fatal'],
   ['AUTH_REQUIRED', true, 'transient'], ['TIMEOUT', true, 'transient'], ['INTERNAL', false, 'fatal'],
 ] as const)('%s retryable=%s → %s', (code, retryable, kind) => {
   expect(classifyEngineStop({ code, retryable, message: '错误' })).toMatchObject({ kind, reason: `[${code}] 错误` });
+});
+
+it('并发退避独立分四档，服务端时间为下限，第四次重试失败后停止', () => {
+  const event = classifyEngineStop({ code: 'CONCURRENCY_LIMITED', retryable: true, message: '', retryAt: now + 1 });
+  let previous: StopInfo | null = null;
+  for (const delay of [5_000, 10_000, 20_000, 30_000]) {
+    const scheduled = scheduleStop(event, previous, now);
+    expect(scheduled.state).toBe('waiting');
+    expect(scheduled.retryAt).toBeGreaterThanOrEqual(now + delay);
+    expect(scheduled.retryAt).toBeLessThan(now + delay + 1_000);
+    previous = retryAttempt(scheduled, 'dir', now);
+  }
+  const later = { ...event, resetsAt: now / 1000 + 120 };
+  expect(scheduleStop(later, null, now).retryAt).toBeGreaterThanOrEqual(now + 120_000);
+  expect(scheduleStop(later, previous, now)).toMatchObject({ attempts: 4, state: 'gave_up' });
+});
+
+it('并发重试只放行纯后台占用，仍拦截前台和主任务', () => {
+  const concurrent: RetryFacts = { ...facts, stop: { ...stop, kind: 'concurrency' }, background: true, engine: 'idle' };
+  expect(dueRetry(concurrent, now)).toBe('retry');
+  expect(dueRetry({ ...concurrent, engine: 'running' }, now)).toBe('skip');
+  for (const key of ['delegate', 'pending', 'prompt', 'handingOff', 'compacting', 'switching', 'holding', 'draining', 'retrying']) {
+    expect(dueRetry({ ...concurrent, [key]: true }, now)).toBe('skip');
+  }
 });
 
 it.each([[999, 1], [1000, 1], [1001, 2]] as const)('额度 %i 毫秒向上取整，即使已过期也绕过上限', (retryAt, resetsAt) => {

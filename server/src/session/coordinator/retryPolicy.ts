@@ -2,11 +2,14 @@ import { setupIssueOf, type EngineError, type RunStatus, type StopInfo } from '@
 import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import { MAX_AUTO_RETRIES, RATE_LIMIT_BUFFER_MS, RATE_LIMIT_FALLBACK_MS, transientRetryDelay } from '../../stops.js';
 
+const CONCURRENCY_BACKOFF_MS = [5_000, 10_000, 20_000, 30_000];
+
 // mainEngine.stop：只处理错误事件，正常 interrupted 结果不走这里。
 export function classifyEngineStop(error: EngineError): RunnerStopInfo {
   const limited = error.code === 'QUOTA_EXCEEDED' || error.code === 'RATE_LIMITED';
   return {
-    kind: limited ? 'rate_limit' : error.code === 'CANCELLED' ? 'interrupted'
+    kind: error.code === 'CONCURRENCY_LIMITED' && error.retryable ? 'concurrency'
+      : limited ? 'rate_limit' : error.code === 'CANCELLED' ? 'interrupted'
       : error.retryable && error.code !== 'TRANSPORT_LOST' ? 'transient' : 'fatal',
     reason: `[${error.code}] ${error.message}`,
     resetsAt: error.retryAt && Math.ceil(error.retryAt / 1000),
@@ -20,6 +23,14 @@ export function scheduleStop(event: RunnerStopInfo, previous: StopInfo | null, n
   const { kind, reason, resetsAt, setup } = event;
   const base = { kind, reason, attempts, at: now, ...(setup && { setup }) };
   if (kind === 'fatal') return { ...base, state: 'stopped' };
+  if (kind === 'concurrency') {
+    const delay = CONCURRENCY_BACKOFF_MS[attempts];
+    if (delay === undefined) return { ...base, state: 'gave_up' };
+    // 服务端给出的最早重试时间也要错峰，不能走额度重置的无限重试分支。
+    const earliest = resetsAt !== undefined && Number.isFinite(resetsAt) ? resetsAt * 1000 : 0;
+    const retryAt = Math.max(now + delay, earliest) + Math.floor(Math.random() * 1_000);
+    return { ...base, state: 'waiting', retryAt };
+  }
   // 已过期的正数仍然有效，且不受三次上限限制。
   if (kind === 'rate_limit' && resetsAt !== undefined && Number.isFinite(resetsAt) && resetsAt > 0) {
     return { ...base, state: 'waiting', resetsAt, retryAt: resetsAt * 1000 + RATE_LIMIT_BUFFER_MS };
@@ -58,7 +69,7 @@ export function due(s: Readonly<StopInfo>, now: number) {
 
 export function idleForRetry(f: Partial<RetryFacts>) {
   return !(f.handingOff || f.draining || f.holding || f.compacting || f.switching || (f.engine && f.engine !== 'idle') ||
-    f.pending || f.prompt || f.delegate || f.background);
+    f.pending || f.prompt || f.delegate || (f.background && f.stop?.kind !== 'concurrency'));
 }
 
 // 异步让出后用新事实重算。

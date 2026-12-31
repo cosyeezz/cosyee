@@ -1,5 +1,8 @@
 import type { HubTask, Letter, Role, TaskStore } from './contract.js';
 
+/** 仅明确就绪才可进入会话准备；重开、换版及并发来信均可重复核验。 */
+export type PrepareTask = (task: HubTask) => Promise<boolean>;
+
 export interface OwnerPort {
   /** 只建立或续接管理器核准的原负责人会话。 */
   ensureOwner(task: HubTask, role: Role): Promise<void>;
@@ -12,7 +15,11 @@ type Flight = { done: Promise<void>; again: boolean; stopped: boolean };
 const flights = new WeakMap<TaskStore, Flight>();
 
 export class HubDispatch {
-  constructor(private readonly store: TaskStore, private readonly port: OwnerPort) {}
+  constructor(
+    private readonly store: TaskStore & { letterById?(id: string): Letter | undefined },
+    private readonly port: OwnerPort,
+    private readonly prepareTask?: PrepareTask,
+  ) {}
 
   private stopping?: Promise<void>;
 
@@ -90,6 +97,17 @@ export class HubDispatch {
       if (!task) return false;
     }
     if (closed(task)) return this.store.mark(id, 'pending', 'cancelled');
+    if (this.prepareTask) {
+      if (!this.pending(letter)) return false;
+      const ready = await this.prepareTask(task);
+      if (flight.stopped) return false;
+      const prepared = this.ownerTask(letter);
+      if (!prepared) return false;
+      if (closed(prepared)) return this.store.mark(id, 'pending', 'cancelled');
+      if (prepared.revision !== task.revision) return 'stale';
+      if (ready !== true || !this.pending(letter)) return false;
+      task = prepared;
+    }
     await this.port.ensureOwner(task, to);
     if (flight.stopped) return false;
     // 等待期间可能撤销任务、更新授权或撤回信件。旧准备结果不能用于新版本。
@@ -101,6 +119,14 @@ export class HubDispatch {
     // 已进入宿主的投递不能撤销；stop 等真实回执写完再让宿主关库。
     const receipt = await this.port.deliverLetter({ ...letter, state: 'unknown' });
     return this.record(id, receipt);
+  }
+
+  private pending(letter: Letter): boolean {
+    const current = this.store.letterById ? this.store.letterById(letter.id)
+      : this.store.letters(letter.taskId).find(item => item.id === letter.id);
+    return current?.state === 'pending' && current.id === letter.id && current.taskId === letter.taskId
+      && current.revision === letter.revision && current.sessionId === letter.sessionId
+      && current.to === letter.to && current.text === letter.text;
   }
 
   private ownerTask({ taskId, sessionId, to }: Letter): HubTask | undefined {

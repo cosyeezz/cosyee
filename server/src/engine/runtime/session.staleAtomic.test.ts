@@ -234,7 +234,8 @@ if (process.argv[2] === '--stale-probe') {
     const database = await coldQuestion();
     const db = new DatabaseSync(database);
     const events: EngineEvent[] = [];
-    const f = fixture(true, { database, onEvent: (_, e) => events.push(e) });
+    // 退出帧由外层直接注入，不启动无关的 demo MCP 连接。
+    const f = fixture(true, { database, mcp: [], onEvent: (_, e) => events.push(e) });
     try {
       const s = await f.registry.session('s');
       const { driver } = await f.registry.placement.driver(s.record.account);

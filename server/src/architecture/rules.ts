@@ -52,7 +52,7 @@ export const R4_OWNERS: Readonly<Record<string, readonly (typeof R4_ENGINE_NAMES
   'web/src/dev/shell.tsx': ['claude', 'agy', 'codex'],
 };
 
-// 现有开发页面加载入口，生产包仍可通过 ?dev= 打开。
+// 开发页面仅在 DEV 环境通过 ?dev= 加载，生产包忽略该参数。
 export const R4_DEV_ENTRY = 'web/src/App.tsx';
 
 export type R5FactId = 'session-binding' | 'session-state' | 'message-queue' | 'account-placement';

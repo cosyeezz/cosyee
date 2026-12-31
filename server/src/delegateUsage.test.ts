@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { BUILTIN_PRICES, COSYEE_USAGE_SUBTYPE, type CachePoint, type DelegateNotification, ZERO_COST, addCost, cosyeeUsageEvent, isCosyeeUsageEvent, parseDelegateNotification, requestCost, uncachedCost } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { DelegateJobs, type DelegateProgressNotice } from './delegate/jobs.js';
 import { delegateToolId } from './delegate/progress.js';
@@ -168,13 +168,14 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     });
 
     await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', prompt: '检查文件', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: '检查', prompt: '检查文件' },
       { cwd, backend: stubBackend, agents: { cwd, configDir: tmp, disabled: [] } },
       TOOL_USE_ID,
       new AbortController().signal,
     );
 
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
     const usageEvs = emitted.filter(isCosyeeUsageEvent);
     expect(usageEvs).toHaveLength(1);
     expect(usageEvs[0]).toEqual({
@@ -306,7 +307,7 @@ describe('DelegateJobs + DelegateRecorder + 历史接口', () => {
     const convCodex = 'dlg_aaaaaaaaaaaaaaaaaaaaaaaa';
     await recorder.saveId(convCodex, { backend: 'codex', agent: 'code-reviewer', cwd, createdAt: 1 }, SRC_SID);
     await recorder.saveJobs(SRC_SID, {
-      jobs: [{ conversationId: convCodex, toolUseId: 'toolu_dlg_codex', description: 'review', agent: 'code-reviewer', background: true, state: 'done', startedAt: 1 }],
+      jobs: [{ conversationId: convCodex, taskId: `task_${'c'.repeat(32)}`, toolUseId: 'toolu_dlg_codex', description: 'review', agent: 'code-reviewer', background: true, state: 'done', startedAt: 1 }],
       pendingNotifications: [],
     });
     recorder.write(SRC_SID, [
@@ -401,9 +402,8 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
   };
   const done = (usage?: Json) => ({ stopReason: 'end_turn', response: 'ok', sessionId: 's1', toolCalls: 1, ...(usage ? { usage } : {}) });
   const pt = (id: string, over: Partial<CachePoint> = {}): CachePoint => ({ id, turn: 0, input: 0, create: 0, read: 0, rate: 0, output: 0, ...over });
-  const call = async (jobs: DelegateJobs, background = false): Promise<string> =>
-    (await jobs.callTool('delegate', { agent: 'general-purpose', description: '查 日志', prompt: 'p', run_in_background: background }, ctx, 'toolu_u', new AbortController().signal))
-      .content[0].text;
+  const start = (jobs: DelegateJobs) =>
+    jobs.callTool('AgentStart', { type: 'general-purpose', description: '查 日志', prompt: 'p' }, ctx, 'toolu_u', new AbortController().signal);
   const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
   it('<usage> 按点 id 累计：估算点换精确值 / 流式补全是覆盖，优先于后端整轮合计', async () => {
@@ -424,7 +424,9 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
         return done({ totalTokens: 7 });
       },
     });
-    expect(await call(jobs)).toContain(
+    await start(jobs);
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
+    expect(jobs.pendingNotifications()[0]!.n.result).toContain(
       '<usage>input_tokens: 12965\ncache_read_tokens: 9314\ncache_write_tokens: 500\noutput_tokens: 812\ntotal_tokens: 23591\ntool_uses: 1\nduration_ms: 500</usage>',
     );
   });
@@ -438,7 +440,9 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
         return done();
       },
     });
-    expect(await call(jobs)).toContain('<usage>tool_uses: 1\nduration_ms: 0</usage>');
+    await start(jobs);
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
+    expect(jobs.pendingNotifications()[0]!.n.result).toContain('<usage>tool_uses: 1\nduration_ms: 0</usage>');
   });
 
   it('token 阈值按最近一次请求的上下文计，与时间阈值各只提醒一次，不打断任务；续跑重新计', async () => {
@@ -458,7 +462,7 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
         return new Promise((r) => (finish = () => r(done())));
       },
     });
-    await call(jobs, true);
+    const receipt = JSON.parse((await start(jobs)).content[0].text);
     for (let i = 0; i < 400 && !opts; i++) await wait(5);
     opts.onUsage?.(pt('a', { input: 900 }), null);
     opts.onUsage?.(pt('a', { input: 900 }), null);
@@ -473,12 +477,13 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
     const cid = jobs.list()[0]!.conversationId;
     const byTokens = notices.find((n) => n.kind === 'tokens')!;
     expect(byTokens).toMatchObject({ conversationId: cid, toolUseId: 'toolu_u', description: '查 日志', contextTokens: 5000 });
-    expect(byTokens.text).toContain(`conversation_id: ${cid}`);
+    expect(byTokens.text).toContain(`session_id: ${cid}`);
+    expect(byTokens.text).toContain(`task_id: ${receipt.task_id}`);
     expect(byTokens.text).toContain('description: 查 日志');
     expect(byTokens.text).toContain('context_tokens: 5000');
     expect(byTokens.text).toMatch(/elapsed_ms: \d+/);
-    expect(byTokens.text).toContain('delegate_send');
-    expect(byTokens.text).toContain('delegate_stop');
+    expect(byTokens.text).toContain('AgentAppend');
+    expect(byTokens.text).toContain('AgentCancel');
     for (const n of notices) {
       expect(n.text).not.toMatch(/cosyee/i);
       // 不能被认成完成通知
@@ -493,7 +498,7 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
 
     // 续跑是新的一次运行
     notices.length = 0;
-    await jobs.callTool('delegate_send', { conversation_id: cid, message: 'more' }, ctx, 'toolu_u2', new AbortController().signal);
+    await jobs.callTool('AgentAppend', { session_id: cid, message: 'more' }, ctx, 'toolu_u2', new AbortController().signal);
     for (let i = 0; i < 400 && !notices.length; i++) await wait(5);
     expect(notices.map((n) => n.kind)).toEqual(['time']);
     expect(notices[0]!.contextTokens).toBeUndefined();
@@ -501,7 +506,7 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
     finish();
   });
 
-  it('前台委派不提醒；任务提前结束后时间提醒不再触发', async () => {
+  it('任务提前结束后时间提醒不再触发', async () => {
     const notices: DelegateProgressNotice[] = [];
     const make = (ms: number) =>
       new DelegateJobs({
@@ -515,11 +520,8 @@ describe('DelegateJobs 用量页脚与进度提醒', () => {
           return done();
         },
       });
-    await call(make(50));
-    expect(notices).toHaveLength(0);
-
     const quick = make(0);
-    await call(quick, true);
+    await start(quick);
     for (let i = 0; i < 400 && quick.list()[0]!.state === 'running'; i++) await wait(5);
     await wait(50);
     expect(notices.map((n) => n.kind)).toEqual(['tokens']);

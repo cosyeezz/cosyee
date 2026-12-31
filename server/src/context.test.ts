@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { DELEGATE_AGENTS_TOOL } from './delegate/mcp.js';
+import { agentTools, DELEGATE_TOOL_NAMES } from './delegate/mcp.js';
+const listTool = agentTools([]).find(t => t.name === 'AgentList')!;
 import { toContextUsage } from './context.js';
 import { correctAgentTokens, type ContextUsage, type SkillMode } from '@cosyee/shared';
 
@@ -363,11 +364,11 @@ describe('toContextUsage', () => {
   });
 
   it('mcpServers：带上 mcp_status 的工具描述；cosyee 自带工具缺描述时补上注册的定义', () => {
-    const u = toContextUsage({ mcpTools: [{ name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 900 }] }, 1, {
+    const u = toContextUsage({ mcpTools: [{ name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 900 }] }, 1, {
       mcpStatus: {
         mcpServers: [
           { name: 'gh', status: 'connected', tools: [{ name: 'search', description: '  搜索仓库 ' }, { name: 'plain' }] },
-          { name: 'cosyee', status: 'connected', tools: [{ name: 'delegate' }] },
+          { name: 'cosyee', status: 'connected', tools: [{ name: 'AgentStart' }] },
         ],
       },
     });
@@ -375,10 +376,10 @@ describe('toContextUsage', () => {
     expect(gh.tools).toEqual([{ name: 'search', tokens: null, description: '搜索仓库' }, { name: 'plain', tokens: null }]);
     const co = u.mcpServers.find((s) => s.name === 'cosyee')!;
     expect(co.tools[0]!.tokens).toBe(900);
-    expect(co.tools[0]!.description).toMatch(/^Launch a delegate agent[\s\S]*input_schema: \{/);
+    expect(co.tools[0]!.description).toMatch(/^Start asynchronously[\s\S]*input_schema: \{/);
   });
 
-  it('mcpServers / 分类明细：cosyee 的 delegate_agents 补上定义并按延迟加载归入 System tools (deferred)', () => {
+  it('mcpServers / 分类明细：cosyee 的 AgentList 补上定义并按延迟加载归入 System tools (deferred)', () => {
     const u = toContextUsage(
       {
         maxTokens: 10_000,
@@ -390,28 +391,28 @@ describe('toContextUsage', () => {
           { name: 'System tools (deferred)', tokens: 600, kind: 'deferred' },
         ],
         mcpTools: [
-          { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 260, isLoaded: false },
+          { name: 'mcp__cosyee__AgentList', serverName: 'cosyee', tokens: 260, isLoaded: false },
         ],
       },
       1,
       {
-        tools: ['Bash', 'mcp__cosyee__delegate_agents'],
+        tools: ['Bash', 'mcp__cosyee__AgentList'],
         mcpStatus: {
-          mcpServers: [{ name: 'cosyee', status: 'connected', tools: [{ name: 'delegate_agents' }] }],
+          mcpServers: [{ name: 'cosyee', status: 'connected', tools: [{ name: 'AgentList' }] }],
         },
       },
     );
     const co = u.mcpServers.find((s) => s.name === 'cosyee')!;
-    const rep = co.tools.find((t) => t.name === 'delegate_agents')!;
+    const rep = co.tools.find((t) => t.name === 'AgentList')!;
     expect(rep.tokens).toBe(260);
-    expect(rep.description).toBe(DELEGATE_AGENTS_TOOL.description + '\n\ninput_schema: ' + JSON.stringify(DELEGATE_AGENTS_TOOL.inputSchema, null, 2));
+    expect(rep.description).toBe(listTool.description + '\n\ninput_schema: ' + JSON.stringify(listTool.inputSchema, null, 2));
     expect(u.deferred).toEqual([
       { name: 'MCP tools (deferred)', tokens: 140 },
       { name: 'System tools (deferred)', tokens: 860 },
     ]);
-    expect(u.toolLoad?.mcp__cosyee__delegate_agents).toEqual({ load: 'deferred', source: 'session' });
-    expect(u.toolTokens?.find((t) => t.name === 'mcp__cosyee__delegate_agents')).toEqual({
-      name: 'mcp__cosyee__delegate_agents',
+    expect(u.toolLoad?.mcp__cosyee__AgentList).toEqual({ load: 'deferred', source: 'session' });
+    expect(u.toolTokens?.find((t) => t.name === 'mcp__cosyee__AgentList')).toEqual({
+      name: 'mcp__cosyee__AgentList',
       tokens: 260,
       deferred: true,
     });
@@ -429,8 +430,8 @@ describe('toContextUsage', () => {
         { name: 'System tools (deferred)', tokens: 600, kind: 'deferred' },
       ],
       mcpTools: [
-        { name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 900 },
-        { name: 'mcp__cosyee__delegate_agents', server: 'cosyee', tokens: 250, isLoaded: false },
+        { name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 900 },
+        { name: 'mcp__cosyee__AgentList', server: 'cosyee', tokens: 250, isLoaded: false },
         { name: 'mcp__github__search', serverName: 'github', tokens: 600 },
         { name: 'mcp__github__list', serverName: 'github', tokens: 150, isLoaded: false },
       ],
@@ -459,8 +460,8 @@ describe('toContextUsage', () => {
         { name: 'MCP tools (deferred)', tokens: 300, kind: 'deferred' },
       ],
       mcpTools: [
-        { name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 900 },
-        { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 300, isLoaded: false },
+        { name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 900 },
+        { name: 'mcp__cosyee__AgentList', serverName: 'cosyee', tokens: 300, isLoaded: false },
       ],
     }, 1);
     expect(u.categories).toEqual([
@@ -482,8 +483,8 @@ describe('toContextUsage', () => {
         { name: 'MCP tools (deferred)', tokens: 100, kind: 'deferred' },
       ],
       mcpTools: [
-        { name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 2000 },
-        { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 500, isLoaded: false },
+        { name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 2000 },
+        { name: 'mcp__cosyee__AgentList', serverName: 'cosyee', tokens: 500, isLoaded: false },
       ],
     }, 1);
     expect(capped.categories).toEqual([{ name: 'System tools', tokens: 1500, percent: 15 }]);
@@ -494,7 +495,7 @@ describe('toContextUsage', () => {
       maxTokens: 10000,
       totalTokens: 500,
       categories: [{ name: 'Messages', tokens: 500, kind: 'used' }],
-      mcpTools: [{ name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 900 }],
+      mcpTools: [{ name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 900 }],
     }, 1);
     expect(noSrc.categories).toEqual([{ name: 'Messages', tokens: 500, percent: 5 }]);
     expect(noSrc.deferred).toEqual([]);
@@ -504,7 +505,7 @@ describe('toContextUsage', () => {
       maxTokens: 10000,
       totalTokens: 1000,
       categories: [{ name: 'MCP tools', tokens: 1000, kind: 'used' }],
-      mcpTools: [{ name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 400 }],
+      mcpTools: [{ name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 400 }],
     }, 1);
     expect(partial.categories).toEqual([
       { name: 'System tools', tokens: 400, percent: 4 },
@@ -531,18 +532,18 @@ describe('toContextUsage', () => {
           { name: 'System tools (deferred)', tokens: 5_000, kind: 'deferred' },
         ],
         mcpTools: [
-          { name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 900, isLoaded: true },
-          { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 250, isLoaded: false },
+          { name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 900, isLoaded: true },
+          { name: 'mcp__cosyee__AgentList', serverName: 'cosyee', tokens: 250, isLoaded: false },
           { name: 'mcp__github__search', serverName: 'github', tokens: 600, isLoaded: true },
         ],
       },
       1,
       {
-        tools: ['Bash', 'Read', 'Edit', 'WebFetch', 'Monitor', 'UnknownTool', 'mcp__cosyee__delegate', 'mcp__cosyee__delegate_agents'],
+        tools: ['Bash', 'Read', 'Edit', 'WebFetch', 'Monitor', 'UnknownTool', 'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentList'],
         disabledTools: ['WebSearch'],
         sessionToolLoad: {
           seenDelta: true,
-          deferred: new Set(['WebFetch', 'Monitor', 'mcp__cosyee__delegate_agents']),
+          deferred: new Set(['WebFetch', 'Monitor', 'mcp__cosyee__AgentList']),
           loaded: new Set(['WebFetch']),
           weights: new Map([['Monitor', 8000]]),
         },
@@ -557,8 +558,8 @@ describe('toContextUsage', () => {
 
     const by = new Map((r.toolTokens ?? []).map((t) => [t.name, t]));
     // Cosyee 工具保留精确值（无 estimated）
-    expect(by.get('mcp__cosyee__delegate')).toEqual({ name: 'mcp__cosyee__delegate', tokens: 900 });
-    expect(by.get('mcp__cosyee__delegate_agents')).toEqual({ name: 'mcp__cosyee__delegate_agents', tokens: 250, deferred: true });
+    expect(by.get('mcp__cosyee__AgentStart')).toEqual({ name: 'mcp__cosyee__AgentStart', tokens: 900 });
+    expect(by.get('mcp__cosyee__AgentList')).toEqual({ name: 'mcp__cosyee__AgentList', tokens: 250, deferred: true });
     // 内置工具标 estimated: true，WebFetch 带 loaded: true
     expect(by.get('Bash')?.estimated).toBe(true);
     expect(by.get('WebFetch')?.estimated).toBe(true);
@@ -604,28 +605,28 @@ describe('toContextUsage', () => {
           { name: 'System tools (deferred)', tokens: 1_000, kind: 'deferred' },
         ],
         mcpTools: [
-          { name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 920, isLoaded: true },
-          { name: 'mcp__cosyee__delegate_send', serverName: 'cosyee', tokens: 680, isLoaded: true },
-          { name: 'mcp__cosyee__delegate_stop', serverName: 'cosyee', tokens: 260, isLoaded: true },
-          { name: 'mcp__cosyee__delegate_result', serverName: 'cosyee', tokens: 540, isLoaded: true },
-          { name: 'mcp__cosyee__delegate_agents', serverName: 'cosyee', tokens: 220, isLoaded: false },
+          { name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 920, isLoaded: true },
+          { name: 'mcp__cosyee__AgentAppend', serverName: 'cosyee', tokens: 680, isLoaded: true },
+          { name: 'mcp__cosyee__AgentCancel', serverName: 'cosyee', tokens: 260, isLoaded: true },
+          { name: 'mcp__cosyee__AgentResult', serverName: 'cosyee', tokens: 540, isLoaded: true },
+          { name: 'mcp__cosyee__AgentList', serverName: 'cosyee', tokens: 220, isLoaded: false },
         ],
       },
       1,
       {
-        tools: ['Bash', 'WebFetch', 'mcp__cosyee__delegate'],
+        tools: ['Bash', 'WebFetch', 'mcp__cosyee__AgentStart'],
         sessionToolLoad: {
           seenDelta: true,
-          deferred: new Set(['WebFetch', 'mcp__cosyee__delegate_agents']),
+          deferred: new Set(['WebFetch', 'mcp__cosyee__AgentList']),
           loaded: new Set(),
           weights: new Map(),
         },
       },
     );
-    expect(active.toolLoad?.mcp__cosyee__delegate_send).toEqual({ load: 'resident', source: 'session' });
-    expect(active.toolLoad?.mcp__cosyee__delegate_stop).toEqual({ load: 'resident', source: 'session' });
-    expect(active.toolLoad?.mcp__cosyee__delegate_result).toEqual({ load: 'resident', source: 'session' });
-    expect(active.toolLoad?.mcp__cosyee__delegate_agents).toEqual({ load: 'deferred', source: 'session' });
+    expect(active.toolLoad?.mcp__cosyee__AgentAppend).toEqual({ load: 'resident', source: 'session' });
+    expect(active.toolLoad?.mcp__cosyee__AgentCancel).toEqual({ load: 'resident', source: 'session' });
+    expect(active.toolLoad?.mcp__cosyee__AgentResult).toEqual({ load: 'resident', source: 'session' });
+    expect(active.toolLoad?.mcp__cosyee__AgentList).toEqual({ load: 'deferred', source: 'session' });
     const resSum = (active.toolTokens ?? []).filter((t) => !t.deferred).reduce((s, t) => s + t.tokens, 0);
     const defSum = (active.toolTokens ?? []).filter((t) => t.deferred).reduce((s, t) => s + t.tokens, 0);
     expect(resSum).toBe(4_400);
@@ -635,10 +636,10 @@ describe('toContextUsage', () => {
     const off = toContextUsage(
       { maxTokens: 100_000, totalTokens: 5_000, categories: [{ name: 'System tools', tokens: 2_000, kind: 'used' }] },
       1,
-      { tools: ['Bash'], disabledTools: ['mcp__cosyee__delegate'] },
+      { tools: ['Bash'], disabledTools: [...DELEGATE_TOOL_NAMES] },
     );
-    expect(off.toolLoad?.mcp__cosyee__delegate_send).toEqual({ load: 'resident', source: 'static' });
-    expect(off.toolLoad?.mcp__cosyee__delegate_agents).toEqual({ load: 'deferred', source: 'static' });
+    expect(off.toolLoad?.mcp__cosyee__AgentAppend).toEqual({ load: 'resident', source: 'static' });
+    expect(off.toolLoad?.mcp__cosyee__AgentList).toEqual({ load: 'deferred', source: 'static' });
     expect((off.toolTokens ?? []).some((t) => t.name.startsWith('mcp__cosyee__'))).toBe(false);
   });
 
@@ -703,11 +704,11 @@ describe('toContextUsage', () => {
 
   it('运行中停用的常驻 MCP 工具（CLI 漏计）按学到的 token 补回总量、分类与 toolTokens（inactive）', () => {
     const learned = new Map<string, number>([
-      ['mcp__cosyee__delegate', 920],
-      ['mcp__cosyee__delegate_send', 680],
-      ['mcp__cosyee__delegate_stop', 260],
-      ['mcp__cosyee__delegate_result', 540],
-      ['mcp__cosyee__delegate_agents', 220],
+      ['mcp__cosyee__AgentStart', 920],
+      ['mcp__cosyee__AgentAppend', 680],
+      ['mcp__cosyee__AgentCancel', 260],
+      ['mcp__cosyee__AgentResult', 540],
+      ['mcp__cosyee__AgentList', 220],
     ]);
     const r = toContextUsage(
       {
@@ -726,13 +727,13 @@ describe('toContextUsage', () => {
       1,
       {
         tools: ['Bash', 'Read'],
-        disabledTools: ['mcp__cosyee__delegate'],
-        liveDisabled: ['mcp__cosyee__delegate'],
+        disabledTools: [...learned.keys()],
+        liveDisabled: [...learned.keys()],
         learnedToolTokens: learned,
       },
     );
 
-    // 4 个常驻 delegate 工具共 2400 token 补回；懒加载的 delegate_agents 不补回
+    // 4 个常驻 delegate 工具共 2400 token 补回；懒加载的 AgentList 不补回
     expect(r.usedTokens).toBe(12_400);
     expect(r.percent).toBeCloseTo(12.4, 5);
     expect(r.untilAutocompact).toBe(67_000 - 12_400);
@@ -744,11 +745,11 @@ describe('toContextUsage', () => {
     ]);
 
     const by = new Map((r.toolTokens ?? []).map((t) => [t.name, t]));
-    expect(by.get('mcp__cosyee__delegate')).toEqual({ name: 'mcp__cosyee__delegate', tokens: 920, inactive: true });
-    expect(by.get('mcp__cosyee__delegate_send')).toEqual({ name: 'mcp__cosyee__delegate_send', tokens: 680, inactive: true });
-    expect(by.get('mcp__cosyee__delegate_stop')).toEqual({ name: 'mcp__cosyee__delegate_stop', tokens: 260, inactive: true });
-    expect(by.get('mcp__cosyee__delegate_result')).toEqual({ name: 'mcp__cosyee__delegate_result', tokens: 540, inactive: true });
-    expect(by.has('mcp__cosyee__delegate_agents')).toBe(false);
+    expect(by.get('mcp__cosyee__AgentStart')).toEqual({ name: 'mcp__cosyee__AgentStart', tokens: 920, inactive: true });
+    expect(by.get('mcp__cosyee__AgentAppend')).toEqual({ name: 'mcp__cosyee__AgentAppend', tokens: 680, inactive: true });
+    expect(by.get('mcp__cosyee__AgentCancel')).toEqual({ name: 'mcp__cosyee__AgentCancel', tokens: 260, inactive: true });
+    expect(by.get('mcp__cosyee__AgentResult')).toEqual({ name: 'mcp__cosyee__AgentResult', tokens: 540, inactive: true });
+    expect(by.has('mcp__cosyee__AgentList')).toBe(false);
     // 内置工具只分摊原本的 3000，不被补回的 2400 撑大
     expect((by.get('Bash')?.tokens ?? 0) + (by.get('Read')?.tokens ?? 0)).toBe(3_000);
     const resSum = (r.toolTokens ?? []).filter((t) => !t.deferred).reduce((s, t) => s + t.tokens, 0);
@@ -790,19 +791,19 @@ describe('toContextUsage', () => {
           { name: 'System tools', tokens: 2_000, kind: 'used' },
           { name: 'MCP tools', tokens: 920, kind: 'used' },
         ],
-        mcpTools: [{ name: 'mcp__cosyee__delegate', serverName: 'cosyee', tokens: 920, isLoaded: true }],
+        mcpTools: [{ name: 'mcp__cosyee__AgentStart', serverName: 'cosyee', tokens: 920, isLoaded: true }],
       },
       1,
       {
         tools: ['Bash'],
-        disabledTools: ['mcp__cosyee__delegate'],
-        liveDisabled: ['mcp__cosyee__delegate'],
-        learnedToolTokens: new Map([['mcp__cosyee__delegate', 920]]),
+        disabledTools: ['mcp__cosyee__AgentStart'],
+        liveDisabled: ['mcp__cosyee__AgentStart'],
+        learnedToolTokens: new Map([['mcp__cosyee__AgentStart', 920]]),
       },
     );
     expect(stillReported.usedTokens).toBe(5_000);
-    const dlg = stillReported.toolTokens?.find((t) => t.name === 'mcp__cosyee__delegate');
-    expect(dlg).toEqual({ name: 'mcp__cosyee__delegate', tokens: 920, inactive: true });
+    const dlg = stillReported.toolTokens?.find((t) => t.name === 'mcp__cosyee__AgentStart');
+    expect(dlg).toEqual({ name: 'mcp__cosyee__AgentStart', tokens: 920, inactive: true });
 
     // 3. 启动时已停用（不在 liveDisabled）：即使 learnedToolTokens 有记录也不补回
     const startDenied = toContextUsage(
@@ -815,8 +816,8 @@ describe('toContextUsage', () => {
       1,
       {
         tools: ['Bash'],
-        disabledTools: ['mcp__cosyee__delegate'],
-        learnedToolTokens: new Map([['mcp__cosyee__delegate', 920]]),
+        disabledTools: ['mcp__cosyee__AgentStart'],
+        learnedToolTokens: new Map([['mcp__cosyee__AgentStart', 920]]),
       },
     );
     expect(startDenied.usedTokens).toBe(5_000);

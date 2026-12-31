@@ -1,6 +1,11 @@
 ---
 paths:
   - web/src/ui/evolve/EvolvePanel.tsx
+  - web/src/ui/evolve/ExecutionMode.tsx
+  - web/src/ui/evolve/PromptCatalog.tsx
+  - web/src/ui/evolve/PromptReceipt.tsx
+  - web/src/ui/evolve/UpstreamMerge.tsx
+  - web/src/ui/evolve/UpstreamMerge.css
   - web/src/ui/evolve/model.ts
   - web/src/dev/network.tsx
   - web/src/ui/evolve/SkillsTab.tsx
@@ -16,13 +21,16 @@ paths:
 ## 页签结构
 
 - 一级 7 个（`model.ts` 的 `STATUS_TAB` / `TAB_LABEL`）：Skill、Prompt、自成长、记忆、运行、网络、问题。只有「问题」带数量（summary 各对象 count 之和）。打开时的落点由 `tabForTarget(focusTarget)` 决定：无对象或 skill 对象 → Skill；`delegate:*` / `global:injection` / `config:delegate` / `agent:*` / `tool:*` → Prompt；其余 → 问题。
+- 本机主会话页：`ExecutionMode` 选择全局 Standard/Ultra 或会话覆盖，保存不打断当前轮；`PromptCatalog` 按需读出厂目录，工具参数独立展示，不并入可编辑正文。`PromptReceipt` 按会话与消息编号点查驱动回执，有本代装配证据时显示主责和 Ultra 版本、命中或跳过原因；历史回退不推断版本，未查到不代表未发送，受理不证明系统段被模型采用。远端不展示此组本机操作。
 - 「Prompt」页顶部 `SegmentedControl` 切 主会话 / 子代理 / 用户偏好（`PROMPT_TAB`），`promptSection(target)` 反查：`global:injection` → 用户偏好，`delegate:guidance` / `tool:*` / `PROMPT_MAIN_EXTRA_TARGETS`（delegate:progress、config:delegate）→ 主会话，`agent:*` → 子代理。主会话 / 子代理由 `PromptTab.tsx` 的 `PromptDoc` 渲染：数据来自 `api.evolvePromptMain(sessionId)` / `api.evolvePromptSub(backend, agent)`（`GET /api/evolve/prompt-preview`，与运行时同一组 assemble 函数产出），左列目录按 段 / 工具 / 首条消息 / 其他对象 分组（序号、来源色点、计数角标），右列逐段卡片 `SegCard`（来源、`Badge` 标可编辑性：可优化 / 可直接编辑 / 代码常量 / 后端内置、字数、生效条件，展开看全文与所属对象的上报问题、优化记录 `TargetDetail`）；子代理视图顶部两个 `Select` 选后端与代理并显示系统提示通道说明。底栏「优化」只对「可优化」段可用，新建会话发送 `/cosyee:evolve <target>` 并关闭面板。用户偏好由 `PromptPref.tsx` 渲染：左列 `MdEditor` 编辑 `hello/global.md`（`api.evolveList('global:injection')` 读、`api.evolveApply` 写，300 字上限），右列两栏为主会话 / 子代理实际收到的文本（`api.evolvePromptPref()`），提示「新会话立即生效，当前会话压缩后生效」。`EvolvePanel` 的 `sessionId` 由 `MainApp` 传当前会话。
 - 「问题」页顶部 `Chip` 单选筛状态（`ISSUE_STATUS`），底部「优化 / 解决 bug」只在「待处理」显示；`focusTarget` 打开按 `tabForTarget` 落点，`openEvolve(target, 'skills')` 直接开到 Skill 页并选中目标（面板已开时通过 `focusNonce` 切页签与选中）。Skill 页的「上报的问题」折叠段为 `skillopt/SkillIssues.tsx`（「查看问题 N」展开并滚动过去）。
 - 「运行」页顶部 `SegmentedControl` 切 指标 / 监控（`RUN_TAB`），头部刷新作用于当前子页。
-- 「网络」的子页只剩代理、Tailscale。原「网络拓扑」已移出自我优化面板，改为右侧栏最下方的「虚拟机与网络」小节与独立窗口（`web/src/ui/network/`）。开发预览用 `?dev=network&net=topology|section&topo=...`。
+- 「网络」的子页只剩代理、Tailscale。虚拟机和节点在「管理」中操作，右侧栏不再提供「虚拟机与网络」小节。
 - `.cz-evolve` 所有页签同一尺寸：宽高 `min(1680px, calc(100vw - 28px))` × `min(960px, calc(100dvh - 28px))`，≤600px 仍铺满；切换页签不再改尺寸（`.is-wide` 已删）。Skill 页三列：skill 列表 `.so-list` | 阶段结果 `.so-main` | 阶段对话 `.so-chat`；容器 `so` 宽度 <1080px 时 `.so-chat` 改成盖住整页的一层，头部「对话」按钮展开、左上返回收起。
 
 ## 各页
+
+- 问题 → 待处理 → 出厂版本有更新：本机 `UpstreamMerge` 逐文件展开时才 GET `merge-preview`，对照共同基线、本地、出厂新版。建议可手动修改；冲突从本地稿起编。核对结果后显式确认才 POST `merge`（带 revision，仅 manual 发 content）。409 重读，保留组件内手动稿，须重新确认；成功刷新问题摘要和历史。远程只显示提示，不借本机桥读写。
 
 - Skill `SkillsTab`（质感样式 `SkillOpt.css`，子组件在 `skillopt/`）：
   - 左列 `SkillList` 合并当前会话 `ContextUsage.skills` 与 `api.evolveSkills()`（`cosyee:x ↔ skill:cosyee:x`、`userSettings ↔ skill:user:x`；无上下文时退回仅 evolve 行），按来源分组（内置 / 各插件 / 项目 / 自装），组内按 开 → 手动 → 关 排序；支持选择模式批量设模式（带撤销条）与移除自装 skill（单条、批量都弹居中确认卡）；顶部「触发冲突」入口行（`swap-h` 图标，角标为已确认对数，检测中为脉冲点）；底部展示官方 `skill-creator` 上游版本（`GET /api/evolve/upstream`），点击立即检查（`POST /api/evolve/upstream/check`）。

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, formatDelegateNotification, isSafeEffortValue, type DelegateNotification, type Effort, type SessionConfig } from '@cosyee/shared';
+import { formatMainDelegateNotification } from '../../delegate/notifications.js';
+import { defaultMainEffort, hasAccountCatalog, mainModelPolicy, isSafeEffortValue, type DelegateNotification, type Effort, type SessionConfig } from '@cosyee/shared';
 import type { Manager, PeerTurnStartParams } from '../../claude/manager.js';
 import { isSafeId } from '../../engine/shared/pathIds.js';
 import { effortAllowedForEngine, pickPiEffort } from '../../engine/validate.js';
@@ -66,7 +67,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
     },
 
     /**
-     * 会话间消息投递（session_send 的接收侧）：返回 'ok' 表示信箱已受理；
+     * 会话间消息投递（AgentAppend 的普通会话接收侧）：返回 'ok' 表示信箱已受理；
      * 'not_found' 表示目标会话不存在且没指定 cwd（永久失败）；'bad_cwd' 表示要新建但目录不可用。
      * createCwd 有值 = 目标不存在时按普通会话新建（不进 peerSessions / peers），新会话 id 由调用方先用 session_id 决定。
      * 其余异常（如写 stdin 失败）原样抛出，由信箱保留重试。同一 msgId 重复调用不产生重复轮次。
@@ -81,7 +82,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       const { bound } = p;
       if (bound !== undefined && (!bound || bound.engine !== 'pi' || typeof bound.accountId !== 'string' || !bound.accountId.trim() ||
           typeof bound.model !== 'string' || !bound.model.trim() || p.handoff !== undefined || p.handoffFrom !== undefined ||
-          p.notesBundle !== undefined || p.permissionMode !== undefined || (p.source && p.source !== 'peer'))) return 'bad_binding';
+          p.permissionMode !== undefined || (p.source && p.source !== 'peer'))) return 'bad_binding';
       if (bound && (typeof p.createCwd !== 'string' || !path.isAbsolute(p.createCwd) ||
           (process.platform === 'win32' && path.parse(p.createCwd).root.length < 3))) return 'bad_cwd';
       // 正文含发送方会话页脚；另外核对受信来源，不能只凭目标和消息编号唤醒。
@@ -161,8 +162,8 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         }
       }
       if (p.permissionMode) config = { ...config, permissionMode: p.permissionMode };
-      if (creating && (p.handoff || p.notesBundle)) {
-        const copied = port.copyNotes(p.handoff ? p.handoffFrom : p.notesBundle, p.toId, cwd!);
+      if (creating && p.handoff) {
+        const copied = port.copyNotes(p.handoffFrom, p.toId, cwd!);
         // 直接交接原文已含完整纪要；仍复制独立文件，但不再附加旧提示或重复正文。
         const record = p.handoffFrom && port.activeHandoffs.get(p.handoffFrom)?.record;
         const direct = record && record.direct && record.targetS === p.toId && record.messageId === p.msgId;
@@ -222,7 +223,7 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
       const blocked = () => port.controlledOwner(id) || port.purging.has(id) || port.activeAccountSwitches.has(id) || port.activeHandoffs.has(id) || port.shuttingDown || port.coordinator.isDraining(id) ||
         port.coordinator.isHolding(id) || port.isQuotaCompactActive(id);
       if (blocked()) return false;
-      const messageId = n.resultId ?? `delegate:${n.conversationId}:${n.toolUseId}`;
+      const messageId = n.resultId;
       const key = `${id}:${messageId}`;
       let mine = false;
       try {
@@ -243,21 +244,45 @@ export function createEntries(port: ReturnType<Manager['entryPorts']>) {
         if (jobs && !jobs.hasPendingNotification(n)) return true;
         // 另一次调用正在投这一条，补发可以接着投后面的
         if (delivering.has(key)) return true;
-        const runner = port.runners.get(id);
-        const allowSpawn = opts.allowSpawn, account = runner?.accountId;
+        let runner = port.runners.get(id);
+        const allowSpawn = opts.allowSpawn;
         const engine = port.engineIdOf(id), binding = port.deliveryAccount(id, engine);
-        if (!binding || (runner ? !runner.alive || runner.exited : !allowSpawn)) return false;
-        if (runner) port.checkRunnerAccount(id, runner);
+        if (!binding || (!runner && !allowSpawn)) return false;
         delivering.add(key);
         mine = true;
-        const config = await port.resolveConfig(id, cwd);
-        if (blocked() || port.delegateJobs.get(id) !== jobs || opts.allowSpawn !== allowSpawn ||
-            port.runners.get(id) !== runner || port.engineIdOf(id) !== engine || port.deliveryAccount(id, engine) !== binding ||
-            (runner && (!runner.alive || runner.exited || runner.accountId !== account))) return false;
-        if (runner) port.checkRunnerAccount(id, runner);
-        if (jobs && !jobs.hasPendingNotification(n)) return true;
-        await port.send(id, cwd, formatDelegateNotification(n), config, {
-          msgId: messageId, mode: isAcpEngine(port.engineIdOf(id)) ? 'later' : 'next', source: 'system',
+        let config: SessionConfig;
+        for (;;) {
+          const account = runner?.accountId;
+          if (runner) {
+            if (!runner.alive || runner.exited) return false;
+            port.checkRunnerAccount(id, runner);
+          }
+          config = await port.resolveConfig(id, cwd);
+          if (blocked() || port.delegateJobs.get(id) !== jobs || opts.allowSpawn !== allowSpawn ||
+              port.engineIdOf(id) !== engine || port.deliveryAccount(id, engine) !== binding) return false;
+          const current = port.runners.get(id);
+          if (current !== runner) {
+            // 并发补投可能先拉起实例。只允许从空到活一次，保留原绑定和同号投递锁。
+            if (runner || !allowSpawn || !current?.alive || current.exited) return false;
+            if (jobs && !jobs.hasPendingNotification(n)) return true;
+            runner = current;
+            continue;
+          }
+          if (runner) {
+            if (!runner.alive || runner.exited || runner.accountId !== account) return false;
+            port.checkRunnerAccount(id, runner);
+          }
+          if (jobs && !jobs.hasPendingNotification(n)) return true;
+          break;
+        }
+        let ultra = false;
+        // An optional reminder must not delay or suppress a durable result reference.
+        if (runner && n.status === 'done') {
+          try { ultra = port.ultraNoticeAllowed(id); } catch { /* unknown authority: normal notice only */ }
+        }
+        await port.send(id, cwd, formatMainDelegateNotification(n, ultra), config, {
+          // AgentCancel 可在本轮工具回执返回之前产生停止通知；不要让通知与本轮结束争抢插话确认。
+          msgId: messageId, mode: n.status === 'stopped' || isAcpEngine(engine) ? 'later' : 'next', source: 'system',
           external: 'notice', trigger: { by: 'system', reason: 'delegate-result' },
         });
         if (port.delegateJobs.get(id) !== jobs) return false;

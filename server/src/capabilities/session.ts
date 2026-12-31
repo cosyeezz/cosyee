@@ -7,7 +7,7 @@ import {
   type CapabilityEdit, type CapabilityKind, type CapabilityMatches, type CapabilityMode, type CapabilityOverview, type CapabilityQuery,
   type CapabilitySettingsInput, type EngineToolSnapshot, type SkillMode, type SkillPolicyView,
 } from '@cosyee/shared';
-import { renderSkillBlock, TASK_SKILL_NOTE } from '../engine/shared/skillMention.js';
+import { renderSkillBlock, SKILL_BODY_MAX, TASK_SKILL_NOTE } from '../engine/shared/skillMention.js';
 import { accessTo, capabilityId, CapabilityGrant, digest, explicitMentions, scopeKey, type AccessRule, type Binding, type Timeline } from './access.js';
 import { Operation } from './activity.js';
 import {
@@ -16,6 +16,7 @@ import {
 import { cleanKeywords, discover, discoverySummary, localWords, type Generators, type SearchEntry } from './discovery.js';
 import { requireSafe } from './files.js';
 import { LocalRanking } from './ranking.js';
+import { referenceTarget } from './skillReference.js';
 import { observations } from './local.js';
 import type { CapabilityService, PolicyOwner } from './service.js';
 import { activeOverlapBases, BUILTIN_OVERLAP_SKILLS } from './skillMode.js';
@@ -50,7 +51,8 @@ function usage(def: Definition, engine: string) {
     if (adapterPolicy(engine)?.startupSkills === 'fixed') return '按启动清单读取技能，遵循现有读取权限';
     return 'Skill({skill:' + JSON.stringify(def.name) + '})';
   }
-  const id = def.reference ?? def.name;
+  // The private registration reference is not a model-facing tool name.
+  const id = def.name;
   if (engineTools(engine).route === 'native') return '使用原生工具 ' + id + '。未列出时用 tool_search 激活';
   return '按当前工具清单及权限调用 ' + id;
 }
@@ -68,6 +70,7 @@ export class CapabilitySession {
   private generation = new AbortController();
   private grant?: CapabilityGrant;
   private readonly delivered = new Set<string>();
+  private readonly loaded = new Map<string,string>();
   private closed = false;
   private offered?: Set<string>;
   private readonly startedSkills = new Set<string>();
@@ -298,7 +301,8 @@ export class CapabilitySession {
     return {...config, revision:this.revision(rows), items:rows.map(r=>r.item), summary, limitations, events:this.events.rows()};
   }
   summary() {
-    const entries = this.entries(this.build());
+    // Source grouping is useful in the management view, not in the model's index.
+    const entries = this.entries(this.build()).map(({provider: _provider, ...entry}) => entry);
     return discoverySummary(entries, this.owner.preferences.view({}).settings.summaryBudget).text;
   }
   edit(input: CapabilityEdit) {
@@ -574,7 +578,7 @@ export class CapabilitySession {
     const id = this.events.start('load',rule);
     try {
       const doc = def.document();
-      requireSafe(doc.root && doc.name === def.name);
+      requireSafe(doc.root && doc.name === def.name && doc.body.length <= SKILL_BODY_MAX);
       this.delivered.add(def.id);
       this.events.note(id,'success');
       return doc;
@@ -592,7 +596,27 @@ export class CapabilitySession {
       throw Error('技能未启用、已经交付或需要用户点名');
     }
     // A driver cannot claim an unconsumed user mention by supplying a name, path or id.
-    return this.deliver(choices[0], undefined, this.sessionOverlapHidden(docs));
+    const def = choices[0];
+    const doc = this.deliver(def, undefined, this.sessionOverlapHidden(docs));
+    this.loaded.set(def.id, digest([def.version, def.installation, doc.root]));
+    return doc;
+  }
+  /** Internal only. Never serialize the result. Read must supply the actual execution
+   * site (not the catalog environment) and run its normal path approval and sandbox. */
+  resolveSkillReference(site: string, name: string, relative: string) {
+    try {
+      this.assertCurrent();
+      requireSafe(site === 'local' && this.binding.environment === 'local' && this.host.allowed('tool','Read'));
+      requireSafe(typeof name === 'string' && typeof relative === 'string' && relative.length <= 140);
+      const docs = this.definitions();
+      const choices = docs.filter(d => d.name === name);
+      const def = choices[0];
+      requireSafe(choices.length === 1 && def.document && !def.conflict && this.delivered.has(def.id)
+        && this.loaded.has(def.id) && !accessTo(this.rule(def,this.sessionOverlapHidden(docs)),'load',this.binding));
+      const doc = def.document();
+      requireSafe(doc.name === name && this.loaded.get(def.id) === digest([def.version, def.installation, doc.root]));
+      return referenceTarget(doc, relative);
+    } catch { throw Error('技能参考文件不可用'); }
   }
   expand(text: string, messageId?: string, steer = false) {
     this.assertCurrent();
@@ -609,6 +633,7 @@ export class CapabilitySession {
       this.grant?.close();
       this.grant = token;
       this.delivered.clear();
+      this.loaded.clear();
     }
     const content = [];
     const startup = adapterPolicy(this.binding.engine)?.startupSkills;
@@ -636,6 +661,7 @@ export class CapabilitySession {
     this.grant?.close();
     this.grant = undefined;
     this.delivered.clear();
+    this.loaded.clear();
     for (const op of this.calls) if (op.manual) op.cancel();
     if (had) this.notify();
   }
@@ -649,6 +675,7 @@ export class CapabilitySession {
     }
   }
   refreshSkills(names: ReadonlySet<string>) {
+    this.loaded.clear();
     this.indices.clear();
     this.generation.abort();
     this.generation = new AbortController();
@@ -666,6 +693,7 @@ export class CapabilitySession {
     try { this.host.policyChanged?.(); } catch { /* best effort. The execution guard always reads live policy. */ }
   }
   refresh(revokedId?: string) {
+    this.loaded.clear();
     this.indices.clear();
     this.generation.abort();
     this.generation = new AbortController();

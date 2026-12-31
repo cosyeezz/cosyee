@@ -1,4 +1,4 @@
-// 子代理委派路线、旧配置迁移、DelegateJobs 按类型路由、/api/delegate/models 校验与后端 accountAvailability 测试。
+// 子代理委派路线、配置校验、DelegateJobs 按类型路由、/api/delegate/models 校验与后端 accountAvailability 测试。
 import fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -11,9 +11,9 @@ import {
   type DelegateAccountGroup, type SubagentAccountOption, type SubagentAccountPatch, type SubagentAvailability,
   type SubagentConfig, type SubagentRoute,
 } from '@cosyee/shared';
-import { writeApiConfig } from './accounts/api-config.js';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { DelegateJobs } from './delegate/jobs.js';
+import { runTask } from './delegate/taskFixture.js';
 import type { DelegateIdRecord } from './delegate/record.js';
 import { delegateQuota, QuotaMemory } from './delegate/quota.js';
 import { accountCandidates, delegateAvailability, modelForAccount, resolveRoute, routeAvailability, routeBackendIds, routeDefaults, routeFallbacks, routeStatus, type RouteDeps } from './delegate/routes.js';
@@ -22,7 +22,7 @@ import { Manager, type ManagerOptions } from './claude/manager.js';
 import { activeConfigDir, baseClaudeHome, setActiveConfigDir } from './paths.js';
 import { DotState } from './state.js';
 import { testSessionPorts } from './session/sessionFixture.js';
-import { migrateSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
+import { sanitizeSubagents, parseSubagents, sanitizeRoute, StateStore, Workspaces } from './workspaces.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const temps: string[] = [];
@@ -73,7 +73,7 @@ const noGit = async () => {
 };
 
 function makeFakeBackend(
-  id: 'claude' | 'agy',
+  id: 'claude' | 'agy' | 'pi',
   opts: {
     avail?: Record<string, SubagentAvailability>;
     defaultAvail?: SubagentAvailability;
@@ -82,7 +82,7 @@ function makeFakeBackend(
 ): DelegateBackend {
   return {
     id,
-    label: id === 'claude' ? 'Claude' : 'Antigravity',
+    label: id === 'claude' ? 'Claude' : id === 'pi' ? 'Pi' : 'Antigravity',
     available: () => opts.defaultAvail?.ok ?? true,
     accountAvailability: (accountId) => opts.avail?.[accountId] ?? opts.defaultAvail ?? { ok: true },
     models: async () => ({ models: [], current: null, at: 0 }),
@@ -120,7 +120,7 @@ describe('delegate/routes.ts 路线计算', () => {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
           Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
-          Plan: { backend: 'claude', group: 'api', model: 'opus', effort: 'high' },
+          Plan: { backend: 'claude', group: 'api', model: null, effort: null },
         },
       },
     };
@@ -421,18 +421,12 @@ describe('delegate/routes.ts 路线计算', () => {
         return r ? { backend: r.backend, accountId: r.accountId, defaults: routeDefaults(r, 'verify', {}, deps) } : null;
       },
     };
-    const out = await jobs.callTool(
-      'delegate',
-      { description: 'verify', prompt: 'check tests', agent: 'verify', run_in_background: false },
-      ctx,
-      'tu-verify',
-      new AbortController().signal,
-    );
+    const out = await runTask(jobs, ctx, 'tu-verify', { description: 'verify', prompt: 'check tests', type: 'verify' });
     expect(out.isError).toBeUndefined();
     expect(runs.codex).toHaveLength(1);
     expect(runs.codex[0]!.routeAccountId).toBe('codex1');
     expect(runs.codebuddy).toHaveLength(0);
-    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(out.content[0].text)![1]!;
+    const cid = out.outcome!.conv!;
     expect(savedIds.get(cid)).toMatchObject({ backend: 'codex', accountId: 'codex1' });
   });
 
@@ -525,6 +519,36 @@ describe('delegate/routes.ts 路线计算', () => {
     expect(accountCandidates('agy', { pool: 'gemini', deps })).toEqual(['a2', 'a1', 'a3']);
   });
 
+  it('Pi 旧路线即使短名唯一或与显示别名相同也不补齐提供方', () => {
+    const ids = ['cosyee-custom/gpt-6.3-astra'];
+    const deps: RouteDeps = { backendFor: () => null, cachedModels: () => ({
+      models: ids.map(value => ({ value, displayName: 'gpt-6.3-astra', efforts: ['low'] })), current: null, at: 1,
+    }) };
+    const route: SubagentRoute = { backend: 'pi', group: 'pi', model: 'gpt-6.3-astra', effort: 'low' };
+    expect(modelForAccount(route, 'p', deps)).toBeNull();
+    expect(modelForAccount({ ...route, model: 'other/gpt-6.3-astra' }, 'p', deps)).toBeNull();
+    ids.push('other/gpt-6.3-astra');
+    expect(modelForAccount(route, 'p', deps)).toBeNull();
+    expect(modelForAccount({ ...route, model: ids[0]! }, 'p', deps)).toBe(ids[0]);
+  });
+
+  it('同名模型按账号隔离强度；指定账号不能偷换，显式备选保留每一步失败', () => {
+    const pi = makeFakeBackend('pi');
+    const deps: RouteDeps = {
+      backendFor: id => id === 'pi' ? pi : null,
+      accountsForGroup: () => ['a', 'b'],
+      cachedModels: (_, id) => ({ models: [{ value: 'p/m', displayName: 'm', efforts: id === 'a' ? ['low'] : ['high'] }], current: null, at: 1 }),
+    };
+    const route: SubagentRoute = { backend: 'pi', group: 'pi', model: 'p/m', effort: 'high' };
+    const cfg: SubagentConfig = { delegate: { default: { ...route, model: null, effort: null }, agents: { test: route } } };
+    expect(resolveRoute(cfg, 'test', deps)?.accountId).toBe('b');
+    route.pinAccount = 'a';
+    expect(resolveRoute(cfg, 'test', deps)).toBeNull();
+    expect(routeAvailability(route, deps).reason).toContain('不支持强度 high');
+    route.fallbacks = [{ group: 'codex', model: 'other', effort: null }];
+    expect(routeAvailability(route, deps).reason).toMatch(/不支持强度 high.*Codex/);
+  });
+
   it('modelForAccount：拿不到列表原样返回，模型在列表中原样返回，不在列表中返回 null', () => {
     const deps: RouteDeps = {
       backendFor: () => null,
@@ -546,212 +570,13 @@ describe('delegate/routes.ts 路线计算', () => {
   });
 });
 
-describe('workspaces 旧版 subagents 迁移与校验', () => {
-  it('migrateSubagents：旧 kind=claude / agy / codex / native 及 agents 覆写迁移', () => {
-    // 1. kind=claude：转成 group='claude'，agents 覆盖搬成自有路线且缺省字段跟随默认
-    expect(
-      migrateSubagents({
-        accounts: { subagent: { claude: 'subAcc1' } },
-        subagents: {
-          kind: 'claude',
-          native: { model: 'opus', effort: 'high' },
-          claude: {
-            model: 'sonnet',
-            effort: 'medium',
-            agents: {
-              Explore: { model: 'haiku', effort: null },
-              Plan: { model: null, effort: 'max' },
-            },
-          },
-        },
-      }),
-    ).toEqual({
-      delegate: {
-        default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
-        agents: {
-          Explore: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'medium' },
-          Plan: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'max' },
-        },
-      },
-    });
-
-    // kind=claude 无 accounts.subagent.claude 时同样转成 group='claude'
-    expect(
-      migrateSubagents({
-        subagents: { kind: 'claude', claude: { model: null, effort: null } },
-      }).delegate.default,
-    ).toEqual({ backend: 'claude', group: 'claude', model: null, effort: null });
-
-    // 2. kind=agy：agents 覆盖搬成自有路线，转为 group='agy'
-    expect(
-      migrateSubagents({
-        agyAccounts: {
-          active: 'agy2',
-          list: [
-            { id: 'agy1', label: 'A', dir: '/tmp/a', createdAt: 1 },
-            { id: 'agy2', label: 'B', dir: '/tmp/b', createdAt: 2 },
-          ],
-        },
-        subagents: {
-          kind: 'agy',
-          native: { model: 'sonnet', effort: 'medium' },
-          agy: {
-            model: 'gemini-4-pro',
-            effort: 'high',
-            agents: {
-              Explore: { model: 'gemini-4-flash', effort: 'low' },
-            },
-          },
-        },
-      }),
-    ).toEqual({
-      delegate: {
-        default: { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'high' },
-        agents: {
-          Explore: { backend: 'agy', group: 'agy', model: 'gemini-4-flash', effort: 'low' },
-        },
-      },
-    });
-
-    // kind=agy 无 active 时取 list 第一个
-    expect(
-      migrateSubagents({
-        agyAccounts: {
-          active: null,
-          list: [{ id: 'agyFirst', label: 'A', dir: '/tmp/a', createdAt: 1 }],
-        },
-        subagents: { kind: 'agy', agy: { model: 'm1', effort: null } },
-      }),
-    ).toEqual({
-      delegate: { default: { backend: 'agy', group: 'agy', model: 'm1', effort: null } },
-    });
-
-    // 3. kind=codex -> 空委派配置（旧原生配置丢弃）
-    expect(
-      migrateSubagents({
-        subagents: {
-          kind: 'codex',
-          native: { model: 'haiku', effort: 'low' },
-          codex: { model: 'gpt-5', effort: 'high' },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
-
-    // 4. kind=native -> 空委派配置（旧原生配置丢弃）
-    expect(
-      migrateSubagents({
-        subagents: {
-          kind: 'native',
-          native: { model: 'opus', effort: 'max', agents: { Explore: { model: 'haiku', effort: 'low' } } },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
-  });
-
-  it('StateStore 迁移：旧路线 accountId 按实际类型转成 group、写入 delegateDefaultAccounts、toolProfiles 与 accounts.subagent.claude 一起迁移', async () => {
-    const dir = mkTmp('cosyee-migrate-groups-');
-    const apiDir = path.join(dir, 'api1');
-    const kiroDir = path.join(dir, 'kiro1');
-    const subDir = path.join(dir, 'sub1');
-    fs.mkdirSync(apiDir, { recursive: true });
-    fs.mkdirSync(kiroDir, { recursive: true });
-    fs.mkdirSync(subDir, { recursive: true });
-    writeApiConfig(apiDir, { baseUrl: 'https://api.example.com', authType: 'apiKey', apiKey: 'sk-test-1234' });
-    writeApiConfig(kiroDir, {
-      baseUrl: 'http://127.0.0.1:18080',
-      authType: 'authToken',
-      apiKey: 'kiro-key',
-      kiro: { method: 'builderId', credentialId: 1, keyId: 2 },
-    });
-
-    const stateFile = path.join(dir, 'state.json');
-    fs.writeFileSync(
-      stateFile,
-      JSON.stringify({
-        accounts: {
-          list: [
-            { id: 'api1', label: 'API', dir: apiDir, createdAt: 1 },
-            { id: 'kiro1', label: 'Kiro', dir: kiroDir, createdAt: 2 },
-            { id: 'sub1', label: 'Sub', dir: subDir, createdAt: 3 },
-          ],
-          active: null,
-          mode: 'switch',
-          sessions: {},
-          subagent: { claude: 'sub1' },
-        },
-        agyAccounts: { list: [{ id: 'agy1', label: 'A1', dir: path.join(dir, 'agy1'), createdAt: 4 }], active: 'agy1' },
-        currentProfile: 'p2',
-        toolProfiles: {
-          p1: {
-            disabledTools: [],
-            disabledAgents: [],
-            subagents: {
-              mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium' },
-              delegate: {
-                default: { backend: 'claude', accountId: 'kiro1', model: 'sonnet', effort: null },
-              },
-            },
-          },
-          p2: {
-            disabledTools: [],
-            disabledAgents: [],
-            subagents: {
-              mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium' },
-              delegate: {
-                default: { backend: 'claude', accountId: 'api1', model: 'opus', effort: 'high' },
-                agents: {
-                  Explore: { backend: 'agy', accountId: 'agy1', model: 'gemini-4-pro', effort: 'low' },
-                },
-              },
-            },
-          },
-        },
-      }),
-    );
-
-    const store = await openStore(stateFile);
-    // 当前快照 p2 的路线已迁移为 group，不再保留 accountId
-    expect(store.state.subagents.delegate.default).toEqual({
-      backend: 'claude',
-      group: 'api',
-      model: 'opus',
-      effort: 'high',
-    });
-    expect(store.state.subagents.delegate.agents?.Explore).toEqual({
-      backend: 'agy',
-      group: 'agy',
-      model: 'gemini-4-pro',
-      effort: 'low',
-    });
-    // 历史快照 p1 也一起迁移
-    expect(store.state.toolProfiles.p1?.subagents.delegate.default).toEqual({
-      backend: 'claude',
-      group: 'kiro',
-      model: 'sonnet',
-      effort: null,
-    });
-    // 各类型默认账号：p2 的 api1 / agy1、p1 的 kiro1、兜底 subagent.claude 的 sub1 均已迁移
-    expect(store.state.delegateDefaultAccounts).toEqual({
-      api: 'api1',
-      agy: 'agy1',
-      kiro: 'kiro1',
-      claude: 'sub1',
-    });
-  });
-
-  it('纯历史路线指向未登记账号时保留路线分组，不写悬空委派默认', async () => {
-    const file = path.join(mkTmp(), 'state.json');
-    const route = { backend: 'agy', accountId: 'ghost99', model: 'gemini-4-pro', effort: 'low' };
-    fs.writeFileSync(file, JSON.stringify({ subagents: { mode: 'delegate', delegate: { default: route } } }));
-    const store = await openStore(file);
-    expect(store.state.subagents.delegate.default).toEqual({ backend: 'agy', group: 'agy', model: route.model, effort: route.effort });
-    expect(store.accountDb.snapshot().delegateDefaults.agy).toBeUndefined();
+describe('workspaces subagents 校验', () => {
+  it('按后端分组的旧配置不产生路线', () => {
+    for (const kind of ['claude', 'agy', 'codex', 'native']) {
+      const old = { kind, [kind]: { model: 'old', agents: { Explore: { model: 'other' } } } };
+      expect(sanitizeSubagents(old)).toEqual({ delegate: { default: null } });
+      expect(parseSubagents(old)).toBeNull();
+    }
   });
 
   it('sanitizeRoute 与 parseSubagents 校验非法输入并忽略废弃的 accountId', () => {
@@ -777,7 +602,7 @@ describe('workspaces 旧版 subagents 迁移与校验', () => {
     expect(parseSubagents(valid)).toEqual(valid);
     expect(parseSubagents({ ...valid, mode: 'claude' })).toBeNull();
     expect(parseSubagents({ ...valid, mode: 'native', native: { model: 'bad', effort: 'medium' } })).toBeNull();
-    expect(parseSubagents({ ...valid, mode: 'delegate', native: { model: 'bad', effort: 'medium' } })).toEqual(valid);
+    expect(parseSubagents({ ...valid, mode: 'delegate' })).toBeNull();
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'unknown', group: 'unknown', model: null, effort: null } } })).toBeNull();
     expect(parseSubagents({ ...valid, delegate: { default: { backend: 'agy', group: 'claude', model: null, effort: null } } })).toBeNull();
   });
@@ -815,33 +640,21 @@ describe('DelegateJobs 按类型路由与续聊隔离', () => {
     });
 
     // 1. Explore -> agy + routeAccountId=accA
-    const rExp = await jobs.callTool(
-      'delegate',
-      { description: 'explore', prompt: 'find files', agent: 'Explore', run_in_background: false },
-      ctx(),
-      'tu-exp',
-      new AbortController().signal,
-    );
+    const rExp = await runTask(jobs, ctx(), 'tu-exp', { description: 'explore', prompt: 'find files', type: 'Explore' });
     expect(rExp.isError).toBeUndefined();
     expect(agyRuns).toHaveLength(1);
     expect(agyRuns[0]!.routeAccountId).toBe('accA');
     expect(agyRuns[0]!.defaults).toEqual({ model: 'gemini-4-flash', effort: 'low' });
-    const expCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rExp.content[0].text)![1]!;
+    const expCid = rExp.outcome!.conv!;
     expect(savedIds.get(expCid)).toMatchObject({ backend: 'agy', accountId: 'accA' });
 
     // 2. Plan -> claude + routeAccountId=accB
-    const rPlan = await jobs.callTool(
-      'delegate',
-      { description: 'plan', prompt: 'make plan', agent: 'Plan', run_in_background: false },
-      ctx(),
-      'tu-plan',
-      new AbortController().signal,
-    );
+    const rPlan = await runTask(jobs, ctx(), 'tu-plan', { description: 'plan', prompt: 'make plan', type: 'Plan' });
     expect(rPlan.isError).toBeUndefined();
     expect(claudeRuns).toHaveLength(1);
     expect(claudeRuns[0]!.routeAccountId).toBe('accB');
     expect(claudeRuns[0]!.defaults).toEqual({ model: 'opus', effort: 'high' });
-    const planCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rPlan.content[0].text)![1]!;
+    const planCid = rPlan.outcome!.conv!;
     expect(savedIds.get(planCid)).toMatchObject({ backend: 'claude', accountId: 'accB' });
 
     // 3. 修改路由配置（Explore 改走 claude accC，Plan 改走 agy accD）后，续聊仍沿用原后端与原账号
@@ -850,28 +663,14 @@ describe('DelegateJobs 按类型路由与续聊隔离', () => {
       Plan: { backend: agy, accountId: 'accD', defaults: { model: 'gemini-4-pro', effort: 'high' } },
     };
 
-    await jobs.callTool(
-      'delegate_send',
-      { conversation_id: expCid, message: 'more explore' },
-      ctx(),
-      'tu-exp-2',
-      new AbortController().signal,
-    );
-    for (let i = 0; i < 50 && agyRuns.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((await runTask(jobs, ctx(), 'tu-exp-2', { session_id: expCid, message: 'more explore' })).isError).toBeUndefined();
     expect(agyRuns).toHaveLength(2);
     expect(agyRuns[1]!.sessionId).toBe('agy-accA-sid');
     expect(agyRuns[1]!.accountId).toBe('accA');
     expect(agyRuns[1]!.routeAccountId).toBeUndefined();
     expect(claudeRuns).toHaveLength(1);
 
-    await jobs.callTool(
-      'delegate_send',
-      { conversation_id: planCid, message: 'more plan' },
-      ctx(),
-      'tu-plan-2',
-      new AbortController().signal,
-    );
-    for (let i = 0; i < 50 && claudeRuns.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    expect((await runTask(jobs, ctx(), 'tu-plan-2', { session_id: planCid, message: 'more plan' })).isError).toBeUndefined();
     expect(claudeRuns).toHaveLength(2);
     expect(claudeRuns[1]!.sessionId).toBe('claude-accB-sid');
     expect(claudeRuns[1]!.accountId).toBe('accB');
@@ -1166,7 +965,7 @@ describe('公共委派账号视图', () => {
     ['codebuddy', 'old-model', 'old-model', 'old-model 模型'],
     ['agy', 'gemini-pro', 'gemini', 'Gemini 模型'],
     ['claude', 'sonnet', 'sonnet', 'Sonnet 每周'],
-  ] as const)('%s 已知不支持时回到默认模型，支持与无缓存时保留路线的模型额度', async (group, model, pool, label) => {
+  ] as const)('%s 已知不支持时路线不可用，支持与无缓存时保留路线的模型额度', async (group, model, pool, label) => {
     let values: string[] | null = ['new-model'];
     const cached = vi.fn((backend: shared.DelegateBackendId, id: string) => {
       if (backend !== group || id !== 'default' || !values) return null;
@@ -1180,8 +979,8 @@ describe('公共委派账号视图', () => {
         subagents: { ...config, delegate: { ...config.delegate, agents: { 'cb-model': route } } },
       }, 'live');
       const capability = group === 'agy' ? { mcp: false } : {};
-      expect(initial.routeStatus?.['agent:cb-model']).toEqual({ ok: true, ...capability });
-      expect(initial.routeFallbacks).toEqual({});
+      expect(initial.routeStatus?.['agent:cb-model']).toEqual({ ok: false, reason: '路线不可用', ...capability });
+      expect(initial.routeFallbacks).toEqual({ 'cb-model': '路线不可用' });
       expect(cached).toHaveBeenCalledWith(group, 'default');
       expect(cached).toHaveBeenCalledTimes(1);
       values = [model];

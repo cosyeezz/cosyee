@@ -13,6 +13,7 @@ import {
   listChanges,
   listForCli,
   mergeUpstream,
+  previewUpstreamMerge,
   promote,
   computeVerdict,
   readFileInfo,
@@ -82,7 +83,7 @@ beforeEach(() => {
     factoryFile('delegate', 'prompts/agents/research.md'),
     'You investigate and report back; you change nothing.\nRead files directly when you know the path.\n',
   );
-  write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__delegate.\n');
+  write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__AgentStart.\n');
   write(factoryFile('delegate', 'prompts/system-notes.md'), 'Notes:\n- Keep replies concise.\n');
   write(factoryFile('delegate', 'prompts/progress.md'), 'Progress template.\n');
   write(factoryFile('delegate', 'tools.json'), '{}\n');
@@ -134,7 +135,8 @@ describe('targets 白名单与映射', () => {
     expect(ids).toContain('agent:ui-review');
     expect(ids).toContain('delegate:guidance');
     expect(ids).toContain('delegate:progress');
-    expect(ids).toContain('tool:delegate');
+    expect(ids).toContain('tool:request_compaction');
+    expect(ids).not.toContain('tool:delegate');
     expect(ids).not.toContain('tool:report_issue');
     expect(ids).toContain('config:delegate');
     expect(ids.some((id) => id.includes('evolve'))).toBe(false);
@@ -157,7 +159,7 @@ describe('targets 白名单与映射', () => {
     expect(targetOfFile('delegate/prompts/guidance.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/system-notes.md')).toBe('delegate:guidance');
     expect(targetOfFile('delegate/prompts/progress.md')).toBe('delegate:progress');
-    expect(targetOfFile('delegate/tools.json')).toBe('tool:delegate');
+    expect(targetOfFile('delegate/tools.json')).toBe('tool:request_compaction');
     expect(targetOfFile('delegate/config.json')).toBe('config:delegate');
 
     expect(targetOfFile('evolve/SKILL.md')).toBeNull();
@@ -289,24 +291,17 @@ describe('applyChanges 校验与落盘', () => {
     const before = fs.readFileSync(userFile(file), 'utf8');
 
     // 新增不存在的参数
-    const addParam = JSON.stringify({ delegate_stop: { properties: { hacked: { description: 'no' } } } }, null, 2);
+    const addParam = JSON.stringify({ request_compaction: { properties: { hacked: { description: 'no' } } } }, null, 2);
     expect(() =>
       applyChanges({ files: [{ file, before, after: addParam }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
     ).toThrow(/不能新增参数/);
 
-    // 放宽 enum
-    const widenEnum = JSON.stringify({ delegate_send: { properties: { mode: { enum: ['steer', 'queue', 'force'] } } } });
-    expect(() =>
-      applyChanges({ files: [{ file, before, after: widenEnum }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
-    ).toThrow(/enum/);
-
-    // 丢失 delegate 的 {{AGENT_LIST}} 占位符
-    const dropPlaceholder = JSON.stringify({
-      delegate: { properties: { agent: { description: 'Which agent runs it.' } } },
-    });
-    expect(() =>
-      applyChanges({ files: [{ file, before, after: dropPlaceholder }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
-    ).toThrow(/占位符/);
+    // 旧工具已退役，动态代理定义不能被静态覆盖。
+    for (const name of ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']) {
+      const after = JSON.stringify({ [name]: { description: 'override' } });
+      expect(() => applyChanges({ files: [{ file, before, after }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }))
+        .toThrow(/未知或不允许覆盖/);
+    }
 
     // 未知工具名
     const unknownTool = JSON.stringify({ Bash: { description: 'hijack' } });
@@ -320,17 +315,17 @@ describe('applyChanges 校验与落盘', () => {
       applyChanges({ files: [{ file, before, after: removedTool }], reasons: ['bad'], issueIds: [] }, issues, { changesDir }),
     ).toThrow(/未知或不允许覆盖/);
 
-    // 合法覆盖（收紧 enum）
+    // 合法覆盖（修改说明）
     const valid = JSON.stringify(
       {
-        delegate_send: { properties: { mode: { enum: ['steer'] } } },
+        request_compaction: { description: 'Request compaction.' },
       },
       null,
       2,
     );
     const chg = applyChanges({ files: [{ file, before, after: valid }], reasons: ['ok'], issueIds: [] }, issues, { changesDir });
     expect(chg.files[0]!.file).toBe(file);
-    expect(JSON.parse(fs.readFileSync(userFile(file), 'utf8'))).toMatchObject({ delegate_send: { properties: { mode: { enum: ['steer'] } } } });
+    expect(JSON.parse(fs.readFileSync(userFile(file), 'utf8'))).toMatchObject({ request_compaction: { description: 'Request compaction.' } });
   });
 
   it('delegate/config.json 校验：越界、未知字段、severeCallMs < slowCallMs 被拒', () => {
@@ -418,6 +413,101 @@ describe('revertChange / mergeUpstream / promote', () => {
     expect(fs.readFileSync(userFile(file), 'utf8')).toBe('# Browser\nV3 manual edit.\n');
   });
 
+  const mergeFile = 'browser/SKILL.md';
+  const mine = '# Mine\nUse browser wrapper to inspect pages.\n';
+  const incoming = '# Browser\nUpstream v2.\n';
+  function prepareMerge(user = mine) {
+    write(userFile(mergeFile), user);
+    write(factoryFile('browser', 'SKILL.md'), incoming);
+    syncUserAssets('browser');
+    return previewUpstreamMerge(mergeFile);
+  }
+
+  it('同步、预览与列表只给出待合并状态，显式确认后记录历史、推进新出厂底稿且能回退', () => {
+    const preview = prepareMerge();
+    const after = '# Mine\nUpstream v2.\n';
+    expect(preview.suggestion).toEqual({ kind: 'merged', text: after });
+    listForCli(issues, 'skill:cosyee:browser');
+    expect(previewUpstreamMerge(mergeFile)).toEqual(preview);
+    expect(listChanges(changesDir)).toEqual([]);
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(mine);
+    const change = mergeUpstream(mergeFile, { mode: 'auto', revision: preview.revision }, { changesDir, now: () => now });
+    expect(change).toMatchObject({ at: now, files: [{ file: mergeFile, before: mine, after }] });
+    expect(listChanges(changesDir)).toEqual([change]);
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(after);
+    expect(fs.readFileSync(userFile('.factory/' + mergeFile), 'utf8')).toBe(incoming);
+    expect(pendingUpstream()).toEqual([]);
+    revertChange(change.id, issues, { changesDir });
+    syncUserAssets('browser');
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(mine);
+  });
+
+  it('冲突保留用户、底稿和 next，可显式改为手动合并', () => {
+    const preview = prepareMerge('# Browser\nMine.\n');
+    expect(preview.suggestion).toEqual({ kind: 'pending', reason: 'conflict' });
+    const revision = preview.revision;
+    expect(() => mergeUpstream(mergeFile, { mode: 'auto', revision })).toThrow(/conflict/);
+    expect(previewUpstreamMerge(mergeFile)).toEqual(preview);
+    expect(listChanges(changesDir)).toEqual([]);
+    mergeUpstream(mergeFile, { mode: 'manual', revision, content: 'auto' });
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe('auto');
+    expect(listChanges(changesDir)).toHaveLength(1);
+  });
+
+  it.each(['缺失', '损坏'])('底稿%s时不推测共同基线', (state) => {
+    prepareMerge();
+    const base = userFile('.factory/' + mergeFile);
+    if (state === '缺失') fs.unlinkSync(base);
+    else write(base, 'wrong');
+    const { revision, suggestion } = previewUpstreamMerge(mergeFile);
+    expect(suggestion).toEqual({ kind: 'pending', reason: 'no-base' });
+    expect(() => mergeUpstream(mergeFile, { mode: 'auto', revision })).toThrow(/no-base/);
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(mine);
+    expect(pendingUpstream()).toHaveLength(1);
+  });
+
+  it.each(['用户', '底稿', 'next', '出厂'])('预览后%s变化，自动与手动均拒绝陈旧提交', (part) => {
+    const { revision } = prepareMerge();
+    const paths = { 用户: userFile(mergeFile), 底稿: userFile('.factory/' + mergeFile),
+      next: userFile('.factory/next/' + mergeFile), 出厂: factoryFile('browser', 'SKILL.md') };
+    write(paths[part as keyof typeof paths], 'changed');
+    expect(() => mergeUpstream(mergeFile, { mode: 'auto', revision })).toThrow(/变化/);
+    expect(() => mergeUpstream(mergeFile, { mode: 'manual', revision, content: 'manual' })).toThrow(/变化/);
+    expect(listChanges(changesDir)).toEqual([]);
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(part === '用户' ? 'changed' : mine);
+    expect(pendingUpstream()).toHaveLength(1);
+  });
+
+  it('提交前再次核查，历史不可写时也不覆盖用户稿', () => {
+    const { revision } = prepareMerge();
+    const request = { mode: 'auto', revision } as const;
+    write(changesDir, 'not a directory');
+    expect(() => mergeUpstream(mergeFile, request, { changesDir })).toThrow();
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe(mine);
+    fs.unlinkSync(changesDir);
+    expect(() => mergeUpstream(mergeFile, request, { changesDir, now: () => {
+      write(userFile(mergeFile), 'new edit');
+      return now;
+    } })).toThrow(/写入前/);
+    expect(fs.readFileSync(userFile(mergeFile), 'utf8')).toBe('new edit');
+    expect(listChanges(changesDir)).toEqual([]);
+    expect(pendingUpstream()).toHaveLength(1);
+  });
+
+  it('白名单外拒绝预览与提交，候选结果仍须通过原有内容校验', () => {
+    expect(() => previewUpstreamMerge('evolve/SKILL.md')).toThrow(/白名单/);
+    expect(() => mergeUpstream('evolve/SKILL.md', { mode: 'auto', revision: '' })).toThrow(/白名单/);
+    const file = 'browser/scripts/helper.mjs';
+    write(userFile(file), '// mine\nexport const x = 1;\n');
+    write(factoryFile('browser', 'scripts/helper.mjs'), 'export const x = ;\n');
+    syncUserAssets('browser');
+    const preview = previewUpstreamMerge(file);
+    expect(preview.suggestion.kind).toBe('merged');
+    expect(() => mergeUpstream(file, { mode: 'auto', revision: preview.revision })).toThrow(/语法/);
+    expect(previewUpstreamMerge(file)).toEqual(preview);
+    expect(listChanges(changesDir)).toEqual([]);
+  });
+
   it('mergeUpstream 写入合并结果并推进底稿', () => {
     write(userFile('browser/SKILL.md'), '# Browser\nMine.\n');
     write(factoryFile('browser', 'SKILL.md'), '# Browser\nUpstream v2.\n');
@@ -425,6 +515,7 @@ describe('revertChange / mergeUpstream / promote', () => {
     expect(pendingUpstream()).toHaveLength(1);
 
     mergeUpstream('browser/SKILL.md', '# Browser\nMine + Upstream v2.\n');
+    expect(listChanges(changesDir)).toHaveLength(1);
     expect(fs.readFileSync(userFile('browser/SKILL.md'), 'utf8')).toBe('# Browser\nMine + Upstream v2.\n');
     expect(pendingUpstream()).toEqual([]);
 

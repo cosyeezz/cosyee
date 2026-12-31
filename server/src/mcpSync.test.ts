@@ -3,14 +3,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
-  acpMcpServers,
   availableMcpNames,
   backendMcpTransports,
-  codexMcpConfig,
   mcpServersFor,
   readMainMcpServers,
   type SyncedMcp,
 } from './delegate/mcpSync.js';
+import { localDelegateMcpPolicy } from './capabilities/delegateSource.js';
 import { resolveMcpCommand } from './engine/resources/command.js';
 
 let tmp: string;
@@ -38,7 +37,7 @@ const write = (p: string, v: unknown) => fs.writeFileSync(p, JSON.stringify(v), 
 
 function makeExecutable(dir: string, name: string, mode = 0o755): string {
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, name);
+  const file = path.join(dir, process.platform === 'win32' ? `${name}.CMD` : name);
   fs.writeFileSync(file, '#!/bin/sh\n');
   fs.chmodSync(file, mode);
   return file;
@@ -67,6 +66,28 @@ describe('readMainMcpServers', () => {
       { name: 'dup', type: 'http', url: 'https://p/mcp', headers: { A: 'b' } },
       { name: 'filed', type: 'sse', url: 'https://f/sse', headers: {} },
     ]);
+  });
+
+  it('按字段回退默认账号，保留本机凭据但不授予工具权限，跨机不认领本机依赖', () => {
+    const base = process.env.CLAUDE_CONFIG_DIR!;
+    fs.mkdirSync(base);
+    write(path.join(base, '.claude.json'), { mcpServers: {
+      web: { transport: 'http', url: 'https://u:${KEY}@example.org/?sig=${KEY}', headers: { Authorization: 'Bearer ${KEY}' } },
+      cli: { command: './tool', args: ['${KEY}'], env: { TOKEN: '${KEY}' } },
+      hidden: { command: 'disabled' }, cosyee: { command: 'reserved' },
+    } });
+    write(path.join(configDir, '.claude.json'), { projects: { [cwd]: { disabledMcpjsonServers: ['hidden'] } } });
+    const input = { cwd, accountDir: configDir, env: { KEY: 'local' } };
+    const sources = readMainMcpServers(input);
+    const policy = localDelegateMcpPolicy(mcpServersFor('codex', sources));
+    expect(policy).toEqual({ mcp: { add: [
+      { name: 'web', transport: 'http', url: 'https://u:local@example.org/?sig=local', headers: { Authorization: 'Bearer local' } },
+      { name: 'cli', transport: 'stdio', command: path.join(cwd, 'tool'), args: ['local'], env: { TOKEN: 'local' } },
+    ] } });
+    expect(readMainMcpServers({ ...input, backendId: 'remote' })).toEqual([]);
+    expect(availableMcpNames(sources, 'remote').size).toBe(0);
+    expect(mcpServersFor('remote', sources)).toEqual([]);
+    expect(localDelegateMcpPolicy([])).toBeUndefined();
   });
 
   it('配置不存在时返回空', () => {
@@ -144,19 +165,19 @@ describe('按后端过滤', () => {
   });
 });
 
-describe('格式转换', () => {
-  it('ACP：stdio 恒传，http / sse 看能力', () => {
-    expect(acpMcpServers(servers, { http: false, sse: false })).toEqual([{ name: 'loc.al', command: 'c', args: [], env: [] }]);
-    expect(acpMcpServers(servers, { http: true, sse: true })).toHaveLength(3);
-    expect(acpMcpServers(undefined, { http: true, sse: true })).toEqual([]);
+describe('委派统一来源契约', () => {
+  it('ACP 后端支持的三种来源都只形成能力增量，不再拼接 session/new 参数', () => {
+    expect(localDelegateMcpPolicy(mcpServersFor('codebuddy', servers))).toEqual({mcp:{add:[
+      {name:'loc.al', transport:'stdio', command:'c', args:[], env:{}},
+      {name:'web', transport:'http', url:'https://w', headers:{}},
+      {name:'old', transport:'sse', url:'https://o', headers:{}},
+    ]}});
   });
 
-  it('codex：每个 server 一个 mcp_servers.<名字> 键，sse 跳过，空时 undefined', () => {
-    expect(codexMcpConfig(servers)).toEqual({
-      'mcp_servers.loc_al': { command: 'c', args: [] },
-      'mcp_servers.web': { url: 'https://w' },
-    });
-    expect(codexMcpConfig([servers[2]!])).toBeUndefined();
-    expect(codexMcpConfig([])).toBeUndefined();
+  it('Codex 授权范围不扩大，不再拼接 CLI 配置，跨机不生成本机增量', () => {
+    const policy = localDelegateMcpPolicy(mcpServersFor('codex', servers));
+    expect(policy?.mcp?.add?.map(s => s.name)).toEqual(['loc.al','web']);
+    expect(JSON.stringify(policy)).not.toContain('mcp_servers.');
+    expect(localDelegateMcpPolicy(mcpServersFor('remote', servers))).toBeUndefined();
   });
 });

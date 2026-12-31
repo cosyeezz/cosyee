@@ -1,5 +1,6 @@
 ---
 paths:
+  - server/src/session/userDedup.ts
   - server/src/pastes.ts
   - web/src/ui/composer/draft.ts
   - web/src/ui/composer/draftWrites.ts
@@ -7,6 +8,7 @@ paths:
   - web/src/ui/composer/mdEditorDom.ts
   - web/src/ui/composer/Composer.tsx
   - web/src/app/rejectedSends.ts
+  - web/src/app/startingSend.ts
   - web/src/app/MainApp.tsx
   - web/src/core/promptReply.ts
   - web/src/core/newDraftId.ts
@@ -14,6 +16,10 @@ paths:
 ---
 
 ## 概要
+
+- 普通本机发送先按消息编号幂等，再按会话、发送模式、原文、按序上传摘要与引用做 SHA-256；离上次实际受理 0–1000 ms 含边界时只确认，重复不续窗。`pastes.ts` 在上传时算摘要，未知附件不冒险合并。`send.settled.merged` 只清同号乐观首发，不回填草稿；普通回执仍等真实开轮。
+
+- `MainApp.dispatchSend` 对空闲及新会话首发按会话号和消息号记录，`projectStartingSend` 先把用户气泡投影到会话流，仅隐藏同号的普通队列项；不写历史，不触发 `queue.sendNow`。真实开轮接替，拒发恢复草稿，暂扣和错误重新露出队列；执行中的插话和排队不走该路径。
 - 输入框粘贴图片随请求带上会话与项目，服务端核对会话目录或已打开的工作空间，保存到项目 `.cosyee-attachments/`。不要命名为 `pastes`，否则历史缩略图会误走全局按名读取接口。无项目调用与旧图仍用全局目录；自动标题只识别当前项目受管图片和原有全局附件。
 
 - 输入框草稿按会话存：`web/src/ui/composer/draft.ts`，键 `cosyee.draft.<会话id>`，值含正文与引用卡片，不按条数淘汰，也不在每次保存时扫描整个存储。配额不足时仅在本页保留，刷新前应另存。

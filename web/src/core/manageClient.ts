@@ -5,7 +5,7 @@ import {
 import { accountStore, mergeAccountReceipt, refreshAccount } from './accounts';
 import { api, socket } from './api';
 import { uiClientHeader } from './uiClient';
-import { accountDisplayName, LoginInProgressError, type ManageClient } from '../ui/manage/client';
+import { accountDisplayMeta, LoginInProgressError, type ManageClient } from '../ui/manage/client';
 import { requiresReview, TopologyModel } from '../ui/evolve/topology/topology';
 
 const encode = encodeURIComponent;
@@ -117,10 +117,7 @@ export function createManageClient(): ManageClient {
       }
       const row = index.get(`${familyOfKind(kind)}:${id}`);
       if (!row) return;
-      return { row, ...accountDisplayName(row), plan: row.plan,
-        quotaWindows: row.unifiedQuota.windows.flatMap(w => w.kind === 'balance' || w.unavailableReason || (w.usedPercent == null && w.value) ? [] : [
-          { key: w.key, label: w.label, usedPercent: w.usedPercent, reported: w.severity, rejected: w.rejected, resetsAt: w.resetsAt },
-        ]) };
+      return accountDisplayMeta(row);
     },
     removed: () => accountStore.getSnapshot()?.removed ?? [],
     refresh: (kind, id) => refreshAccount({ family: familyOfKind(kind), id }),
@@ -150,9 +147,8 @@ export function createManageClient(): ManageClient {
     onReconnect: listener => socket.onReconnect(listener),
     setRoute: (kind, id, route, options) => request(`${account(kind, id)}/route`, { route, ...options }),
     previewRemove: (kind, id) => request(`${account(kind, id)}/removal`),
-    async removeAccount(kind, id) {
-      if (arguments.length > 2) throw new Error('不支持强制移除');
-      await request(`${account(kind, id)}/remove`, {});
+    async removeAccount(kind, id, force) {
+      await request(`${account(kind, id)}/remove`, force === true ? { force: true } : {});
     },
     purge: (kind, id) => request(`${account(kind, id)}/purge`, { confirm: 'purge' }),
     setDisabled: (kind, id, disabled) => request(`${account(kind, id)}/disabled`, { disabled }),
@@ -169,6 +165,7 @@ export function createManageClient(): ManageClient {
     testAccount: (kind, id, signal) => request(`${account(kind, id)}/test`, {}, signal),
     runAction: (kind, id, action, payload) => request(`${account(kind, id)}/actions/${action}`, payload ?? {}),
     models: (kind, id, refresh) => request(`${account(kind, id)}/models?refresh=${refresh ? 1 : 0}`),
+    accountModels: api.accountModels,
     modelMap: (kind, id) => request(`model-map?kind=${kind}&id=${encode(id)}`),
     groupModelMap: tag => request(`model-map?tag=${encode(tag)}`),
     saveGroupModelMap: (tag, models) => request('model-map', { tag, models }),

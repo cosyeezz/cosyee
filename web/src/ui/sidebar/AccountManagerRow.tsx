@@ -21,6 +21,7 @@ import {
 import { IconButton } from '../kit/IconButton';
 import type { QuotaRemainTone } from '@cosyee/shared';
 import { planChip } from './accountParts';
+import { copyText } from '../../core/browser';
 
 /** ⋯ 菜单里的一项 */
 interface RowAct {
@@ -89,6 +90,7 @@ export interface RowModel {
   tag?: string | null;
   /** 名字旁的网络标签（统一配置页用） */
   route?: ReactNode;
+  routeProblem?: boolean;
   /** 行下方的附加内容，不随详情收起（统一配置页的线路图） */
   below?: ReactNode;
 }
@@ -112,7 +114,7 @@ function Meter({ s }: { s: RowSummary }) {
       </span>
     );
   }
-  if (s.kind === 'money') return <span className="cz-am-bar" data-tone={s.low ? 'danger' : 'ok'}><span className="cz-am-bar__fill" style={{ '--cz-am-w': '100%' } as CSSProperties} /></span>;
+
   if (s.kind === 'loading') return <span className="cz-am-bar is-loading" data-testid="quota-skeleton" />;
   return null;
 }
@@ -205,13 +207,19 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
   const list = open ? items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1)) : [];
   return (
     <DropdownMenu open={open} onOpenChange={changeOpen}>
-      <DropdownMenuTrigger asChild>
+      <DropdownMenuTrigger asChild onPointerDown={e => {
+        // 底部面板会覆盖触发点。等 click 再展开，避免同一次抬手选中刚出现的菜单项。
+        if (e.button === 0 && window.matchMedia?.('(max-width: 719px), (pointer: coarse)').matches) e.preventDefault();
+      }}>
         <IconButton
           ref={triggerRef}
           className={`cz-am-more${open ? ' is-on' : ''}`}
           aria-label={`「${title}」更多操作`}
           title="更多操作"
-          onClick={(e) => e.stopPropagation()}
+          onClick={e => {
+            e.stopPropagation();
+            if (!e.ctrlKey && !open) changeOpen(true);
+          }}
         >
           <Icon name="more" size={15} />
         </IconButton>
@@ -228,6 +236,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
           }
         }}
         onEscapeKeyDown={e => e.stopImmediatePropagation()}>
+        <div className="cz-am-menu__title">{title}</div>
         {list.map((it, i) => it === 'sep' ? (
           <DropdownMenuSeparator key={`sep${i}`} />
         ) : it.sub ? (
@@ -313,6 +322,12 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
   onCancelRemove: () => void;
 }) {
   const eyeOn = m.shown && m.hasQuota;
+  const [copyResult, setCopyResult] = useState('');
+  useEffect(() => {
+    if (!copyResult) return;
+    const timer = window.setTimeout(() => setCopyResult(''), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copyResult]);
   const onHeadClick = (e: MouseEvent<HTMLDivElement>) => {
     // 菜单 / 确认气泡是 portal 出去的，React 事件仍会冒泡到这里：只处理行自己范围内、不在按钮和输入框上的点击
     if (!e.currentTarget.contains(e.target as Node)) return;
@@ -344,7 +359,6 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
               {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
               {m.active && <Badge variant="accent">当前</Badge>}
               {m.tag && <Badge title="类型：用于账号分组和共享模型映射">{m.tag}</Badge>}
-              {m.route}
               {m.badges.filter((b) => !m.disabled || b.tone === 'danger').map((b) => (
                 <Badge key={b.text} variant={b.tone === 'delegate' ? 'accent' : b.tone === 'danger' ? 'danger' : 'neutral'} data-tone={b.tone} title={b.title}>{b.text}</Badge>
               ))}
@@ -360,7 +374,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
               </div>
             ) : lined && !m.sub && !m.flag ? null : (
               <div className="cz-am-row__line2">
-                {!lined && <Meter s={m.summary} />}
+                {m.summary.kind === 'money' ? <Big s={m.summary} /> : !lined && <Meter s={m.summary} />}
                 {(m.sub || m.note || m.flag) && (
                   <span className="cz-am-sub" title={m.sub ?? m.note}>
                     {m.sub || (m.summary.kind === 'pct' || m.summary.kind === 'money' ? '' : m.note) || ''}
@@ -371,7 +385,7 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
             )}
           </div>
         )}
-        {!m.editing && !m.problem && !lined && <Big s={m.summary} />}
+        {!m.editing && !m.problem && !lined && m.hasQuota && m.summary.kind !== 'money' && <Big s={m.summary} />}
         <span className="cz-am-actions">
           <IconButton
             className={`cz-am-eye${eyeOn ? ' is-on' : ''}`}
@@ -389,10 +403,18 @@ export function AccountRow({ model: m, open, onToggle, removing, removeUsage, on
           <RowMenu title={m.title} items={m.menu} />
         </span>
       </div>
+      {m.routeProblem && m.route}
       {removing && <RemoveConfirm model={m} usage={removeUsage} onCancel={onCancelRemove} />}
       {open && !m.editing && (
         <div className="cz-am-detail">
+          <div className="cz-am-identity">
+            <span>{m.title}</span>
+            <Button size="sm" variant="ghost" aria-label="复制账号全名" onClick={async () => {
+              setCopyResult(await copyText(m.title) ? '已复制' : '请手动复制');
+            }}><Icon name="copy" size={14} /><span aria-live="polite">{copyResult || '复制'}</span></Button>
+          </div>
           {m.detail}
+          {!m.routeProblem && m.route}
         </div>
       )}
       {m.below}

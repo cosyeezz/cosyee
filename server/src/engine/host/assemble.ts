@@ -8,7 +8,7 @@ import { isBackendDirect } from '../../proxy/env.js';
 import { onProxyRuntimeChange, proxyPending, waitProxyReady } from '../../proxy/runtime.js';
 import { claudeEnv, resolveClaude } from '../../claude/bin.js';
 import { readCodexVersion, resolveCodexInfo } from '../../delegate/codex.js';
-import { baseClaudeHome, cosyeeHome, subagentAccountDir } from '../../paths.js';
+import { baseClaudeHome, cosyeeHome } from '../../paths.js';
 import { isSafeId } from '../shared/pathIds.js';
 import { importPiFile } from '../adapters/acp/migrate.js';
 import { locateAgy, locateCodeBuddy, locateDsh } from './cliFiles.js';
@@ -41,10 +41,9 @@ import { hostOnlyRouteResolver, RuntimeRegistry } from '../runtime/index.js';
 import type { Session } from '../runtime/session.js';
 import type { RecordData } from '../runtime/store.js';
 import { HandoffStore } from '../../session/coordinator/handoffStore.js';
-import { nativeEvidence, nativeFile } from '../runtime/nativeEvidence.js';
+import { nativeEvidence, nativeFile, nativeOutputEvidence } from '../runtime/nativeEvidence.js';
 import { SEARCH_TOOL } from '../../toolResults/recall.js';
 import { rtkRewrite } from '../../toolkit/rtk.js';
-import { legacyDelegate } from './delegateBackend.js';
 import { localSpawn } from './localProcess.js';
 import { resolveSpawnDirect, withoutDirectScope } from './directScope.js';
 import { runnerTools } from './appTools.js';
@@ -78,7 +77,68 @@ function localAdapter(adapter: EngineAdapter, o: LocalDualOptions, type: 'claude
 type Owner = { context: LocalDualContext; session: Session; unregister(): void; reported?: string };
 
 // 仅在宿主已经开始准备环境时暂扣。停止、故障和缺安装仍走原启动/报错路径。
-export function mailboxVmEnv({ host, usesVm }: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
+export function mailboxVmEnv(options: NonNullable<LocalDualOptions['mailboxVm']>): MailboxEnvPort {
+  if ('vmIdOf' in options) {
+    // 生命周期已有同步状态缓存；目录查询不探测宿主，也不取得启动租约。
+    type Lifecycle = NonNullable<ReturnType<typeof options.lifecycle>>;
+    const watches = new Map<string, { source: Lifecycle; off(): void; preparing: boolean }>();
+    const held = new Map<string, string>();
+    let ready: ((id: string) => void) | undefined;
+    let waiting: (() => void) | undefined;
+    const busy = (state: ReturnType<Lifecycle['status']>['state']) => state === 'starting' || state === 'installing';
+    const release = (vmId: string) => {
+      // 回调会重新查询绑定；只唤醒曾等待这台机器的会话。
+      for (const [id, key] of [...held]) {
+        if (key !== vmId) continue;
+        held.delete(id);
+        ready?.(id);
+      }
+    };
+    return {
+      needsWait(id, openingOf) {
+        const vmId = options.vmIdOf(id, openingOf);
+        const source = vmId && options.lifecycle(vmId);
+        if (held.get(id) !== vmId) held.delete(id);
+        if (!vmId || !source || !ready) return false;
+        let watch = watches.get(vmId);
+        if (watch?.source !== source) {
+          watch?.off();
+          const off = source.onStatus(({ state }) => {
+            const current = watches.get(vmId);
+            if (!current || current !== watch || current.preparing === busy(state)) return;
+            current.preparing = busy(state);
+            if (current.preparing) waiting?.();
+            else release(vmId);
+          });
+          watch = { source, off, preparing: busy(source.status().state) };
+          watches.set(vmId, watch);
+        }
+        if (!watch.preparing) return false;
+        held.set(id, vmId);
+        return true;
+      },
+      onReady(notify, onWaiting) {
+        ready = notify;
+        waiting = onWaiting;
+        const unsubscribe = options.onChange(() => {
+          for (const [key, watch] of [...watches]) {
+            if (options.lifecycle(key) === watch.source) continue;
+            watches.delete(key);
+            watch.off();
+            release(key);
+          }
+        });
+        return () => {
+          ready = waiting = undefined;
+          unsubscribe();
+          for (const watch of watches.values()) watch.off();
+          watches.clear();
+          held.clear();
+        };
+      },
+    };
+  }
+  const { host, usesVm } = options;
   let waiting = false;
   let probed = false;
   let probe: (() => void) | undefined;
@@ -243,7 +303,8 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       if (ref) renew(ref);
       o.onProcessesIdle?.(account);
     },
-    sandbox: routing?.sandbox, route: routing ? routing.route : hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
+    sandbox: routing?.sandbox, forAccount: routing?.forAccount, forVm: routing?.forVm,
+    route: routing ? routing.route : hostOnlyRouteResolver(), onEvent: o.onEvent, acquireSessionUse: o.acquireSessionUse, installed: o.installed, onProbe: o.onProbe,
     bindings: routing?.bindings ?? { namespaceOf: () => null, info: () => ({ mode: 'direct', state: 'ok' }), onChange: () => () => {} },
     async fetch() { throw fault('UNSUPPORTED', '本机宿主未开放任意网络请求'); },
   });
@@ -274,8 +335,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     legacy: id => {
       const c = claims.get(id);
       if (c?.engine === 'claude') return { accountId: c.accountId, cwd: c.init.cwd, kind: 'chat' };
-      const old = legacyDelegate('claude', id);
-      return old && { ...old, fallbackRoot: () => path.join(subagentAccountDir(old.accountId), 'projects') };
+      return undefined;
     },
     placement: () => registry.placement,
     toolGate: sessionId => owners.get(sessionId)?.context.toolGate?.() ?? null,
@@ -314,11 +374,7 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     accounts: { list: () => codexAccounts.list({ probe: false }), accountFor: id => codexAccounts.accountFor(id) },
     async legacy(id) {
       const c = claims.get(id);
-      if (!c) {
-        const row = legacyDelegate('codex', id);
-        return row && isSafeId(id) ? { engine: 'codex', ...row } : null;
-      }
-      if (c.engine !== 'codex' || !c.nativeId) return null;
+      if (c?.engine !== 'codex' || !c.nativeId) return null;
       return { engine: c.engine, accountId: c.accountId, nativeId: c.nativeId, cwd: c.init.cwd, kind: 'chat' };
     },
   }), o, 'codex', () => resolveCodexInfo()?.execPath, command => readCodexVersion(command, codexAccountEnv(null))));
@@ -330,14 +386,11 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     onProcReady: agyProcReady && ((id, pid) => {
       if (!disposed && registry.placement.resolve(refOf('agy', id)).mode === 'host') agyProcReady(id, pid);
     }),
-    legacy: id => legacyDelegate('agy', id),
   });
   if (agy) {
-    const delegate = agy.legacy;
     agy.legacy = async id => {
       const c = claims.get(id);
-      if (!c) return await delegate?.(id) ?? null;
-      if (c.engine !== 'agy' || !c.nativeId) return null;
+      if (c?.engine !== 'agy' || !c.nativeId) return null;
       return { engine: 'agy', accountId: c.accountId, cwd: c.init.cwd, nativeId: c.nativeId, kind: 'chat' };
     };
   }
@@ -345,12 +398,9 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
   if (agyAdapter) registry.register(agyAdapter);
   const sites = new Map<string, EngineAdapter>();
   for (const adapter of [o.piAdapter, agyAdapter]) if (adapter) sites.set(adapter.type, adapter);
-  if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine,
-    legacy: id => legacyDelegate('codebuddy', id) })));
-  if (o.dsh) registry.register(createDshAdapter(createDshHost({ locate: locateDsh, ...o.dsh, machine,
-    legacy: id => legacyDelegate('dsh', id) })));
-  const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli,
-    vm: !!routing?.sandbox, legacy: id => legacyDelegate('kirocli', id) }) });
+  if (o.codebuddy) registry.register(createCodeBuddyAdapter(createCodeBuddyHost({ ...o.codebuddy, machine })));
+  if (o.dsh) registry.register(createDshAdapter(createDshHost({ locate: locateDsh, ...o.dsh, machine })));
+  const kiroAdapter = o.kirocli && createKiroCliAdapter({ machine, ...createKiroHost({ ...o.kirocli, vm: !!routing?.sandbox }) });
   if (kiroAdapter) registry.register(kiroAdapter);
 
   // 主会话由会话层管，这里只算委派、一次性、压缩等其余会话。
@@ -455,6 +505,30 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
     if (storage && 'transcript' in storage) return storage.transcript(row.native?.id ?? row.sessionId, row.cwd, baseClaudeHome) ?? null;
     const dir = await directory(type, accountId);
     return dir ? nativeFile(row, dir) : undefined;
+  }
+  // 非阻塞补记：不创建回合、不重发。每个未决会话只读一次原生尾部，异步返回后复核绑定。
+  async function recoverOutputEvidence(active: () => boolean) {
+    const groups = new Map<string, string[][]>();
+    for (const { sessionId, ids } of store.receipts.lifecycle.unobserved()) {
+      const attempts = groups.get(sessionId) ?? [];
+      attempts.push(ids);
+      groups.set(sessionId, attempts);
+    }
+    for (const [id, attempts] of groups) {
+      if (!active()) return;
+      try {
+        const row = store.get(id);
+        if (!row || row.kind !== 'chat' || row.account.machine !== machine) continue;
+        const epoch = store.bindingEpoch(id);
+        const file = await recordFile(row);
+        if (!file || !active()) continue;
+        const observed = await nativeOutputEvidence(file, row.account.type, attempts);
+        if (!observed.length || !active() || epoch !== store.bindingEpoch(id) || !store.matchesSession(row)) continue;
+        store.receipts.lifecycle.observe(id, observed);
+      } catch (error) {
+        if (active()) console.warn('[delivery] 无法核实原生输出，保留待确认', id, error);
+      }
+    }
   }
   async function evidence(id: string, ids: readonly string[]) {
     try {
@@ -619,8 +693,9 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       });
     });
   }
-  return { registry, store, handoffs, mailbox, nativeId, evidence,
-    vmLogin: loginSandbox(machine, routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }), async type => (await registry.get(type)).adapter),
+  return { registry, store, handoffs, mailbox, nativeId, evidence, recoverOutputEvidence,
+    vmLogin: loginSandbox(machine, routing?.forVm ? undefined : routing?.sandbox, new AccountSites({ machine, accounts, ...fileAccountSites() }),
+      async type => (await registry.get(type)).adapter, routing?.forAccount),
     open: c => withoutDirectScope(() => serial(c.init.sessionId, () => acquire(c))),
     release: (id, expected) => serial(id, () => release(id, expected)),
     switchAccount: (id, from, to, restore) => serial(id, async () => {

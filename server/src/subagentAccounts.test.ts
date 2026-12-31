@@ -1,4 +1,4 @@
-// 子代理账号（服务端）：持久化迁移与 sanitize、子代理配置空间隔离与共享链接、
+// 子代理账号（服务端）：委派默认账号校验、子代理配置空间隔离与共享链接、
 // 双向较新者胜凭据同步（含主空间登录中保护与 macOS 钥匙串 mock）、账号移除清理。
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
@@ -161,71 +161,7 @@ async function addClaudeAccount(
   return { id, dir };
 }
 
-describe('StateStore 迁移与 sanitize（accounts.subagent）', () => {
-  it('老数据没有 subagent 时保留 active 或 null，不写显式委派默认', async () => {
-    const file = path.join(tmp, 'state-migrate.json');
-    const dirA = path.join(root, 'acc001');
-    writeJson(file, {
-      accounts: {
-        list: [{ id: 'acc001', label: 'A', dir: dirA, createdAt: 1 }],
-        active: 'acc001',
-        mode: 'switch',
-        sessions: {},
-      },
-    });
-    const store1 = openStore(file);
-    await store1.load();
-    expect(store1.state.accounts.active).toBe('acc001');
-    expect(store1.state.delegateDefaultAccounts.claude).toBeUndefined();
-
-    const file2 = path.join(tmp, 'state-migrate-default.json');
-    writeJson(file2, {
-      accounts: {
-        list: [{ id: 'acc001', label: 'A', dir: dirA, createdAt: 1 }],
-        active: null,
-        mode: 'switch',
-        sessions: {},
-      },
-    });
-    const store2 = openStore(file2);
-    await store2.load();
-    expect(store2.state.accounts.active).toBeNull();
-    expect(store2.state.delegateDefaultAccounts.claude).toBeUndefined();
-  });
-
-  it('旧 subagent.claude 指向不存在的账号 id 时忽略；存在时迁移进 delegateDefaultAccounts.claude', async () => {
-    const file = path.join(tmp, 'state-sanitize.json');
-    const dirA = path.join(root, 'acc001');
-    writeJson(file, {
-      accounts: {
-        list: [{ id: 'acc001', label: 'A', dir: dirA, createdAt: 1 }],
-        active: null,
-        mode: 'switch',
-        sessions: {},
-        subagent: { claude: 'ghost99' },
-      },
-    });
-    const ghost = openStore(file);
-    await ghost.load();
-    expect(ghost.state.accounts.list.map(a => a.id)).toEqual(['acc001']);
-    expect(ghost.state.delegateDefaultAccounts.claude).toBeUndefined();
-    expect(ghost.accountDb.snapshot().delegateDefaults.claude).toBeUndefined();
-
-    const validFile = path.join(tmp, 'state-valid.json');
-    writeJson(validFile, {
-      accounts: {
-        list: [{ id: 'acc001', label: 'A', dir: dirA, createdAt: 1 }],
-        active: null,
-        mode: 'switch',
-        sessions: {},
-        subagent: { claude: 'acc001' },
-      },
-    });
-    const valid = openStore(validFile);
-    await valid.load();
-    expect(valid.state.delegateDefaultAccounts.claude).toBe('acc001');
-    expect(valid.accountDb.snapshot().delegateDefaults.claude).toBe('acc001');
-  });
+describe('StateStore 委派默认账号校验', () => {
 
   it('显式委派默认指向孤儿账号仍拒绝迁移', async () => {
     const file = path.join(tmp, 'orphan.json');

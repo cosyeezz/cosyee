@@ -79,7 +79,7 @@ describe('browserCallerInfo / registerBrowserCaller / findBrowserCaller', () => 
     expect(listBrowserCallers().map((x) => x.caller).sort()).toEqual([c1, c2].sort());
   });
 
-  it('反查 findBrowserCaller：支持主会话 id 与委派 conversation_id（池化进程级覆盖登记取最新）', () => {
+  it('反查 findBrowserCaller：支持主会话 id 与受管子会话 session_id（池化进程级覆盖登记取最新）', () => {
     const titles = new Map<string, string>([['sess-a', '会话 A']]);
     setBrowserSessionLookup({
       titleOf: (id) => titles.get(id) ?? '',

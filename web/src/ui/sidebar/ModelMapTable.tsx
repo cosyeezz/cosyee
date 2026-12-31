@@ -24,6 +24,8 @@ export interface ModelMapTableProps {
   hint: string | null;
   /** hint 是失败原因（红字） */
   hintError?: boolean;
+  manualOnly?: boolean;
+  onPendingExtra?(pending: boolean): void;
 }
 
 /** 猜别名对应的实际模型：先按别名字样匹配，再按常见第三方模型的定位退让 */
@@ -38,8 +40,12 @@ function guess(alias: ModelAlias, options: string[]): string | undefined {
   return options[Math.min(rank.indexOf(alias), options.length - 1)] ?? options[0];
 }
 
-export function ModelMapTable({ value, onChange, options, onFetch, fetching, hint, hintError }: ModelMapTableProps) {
-  const [extraDraft, setExtraDraft] = useState('');
+export function ModelMapTable({ value, onChange, options, onFetch, fetching, hint, hintError, manualOnly, onPendingExtra }: ModelMapTableProps) {
+  const [extraDraft, setDraft] = useState('');
+  const setExtraDraft = (text: string) => {
+    setDraft(text);
+    onPendingExtra?.(!!text.trim());
+  };
 
   const setAlias = (alias: ModelAlias, patch: Partial<ApiModelTarget>) => {
     const cur = value.alias?.[alias] ?? { id: '' };
@@ -96,7 +102,7 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
             把 Claude Code 的模型别名指向这个服务商的实际模型。留空的别名不重映射，也不出现在模型菜单里；全部留空 = 不介入。
           </span>
         </div>
-        <div className="cz-mmap__actions">
+        {!manualOnly && <div className="cz-mmap__actions">
           <Button size="sm" disabled={fetching} onClick={onFetch}>
             {fetching ? '正在获取…' : '获取模型列表'}
           </Button>
@@ -108,7 +114,7 @@ export function ModelMapTable({ value, onChange, options, onFetch, fetching, hin
           >
             一键设置
           </Button>
-        </div>
+        </div>}
       </div>
       {hint && (
         <p className={`cz-mmap__hint ${hintError ? 'cz-adlg__error' : 'cz-adlg__note'}`} role="status">

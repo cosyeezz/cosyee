@@ -1,23 +1,23 @@
-import { type DelegateJobState, type DelegateNotification, isUnfinishedDelegate } from '@cosyee/shared';
-import { HANDBACK_HEADER, handbackFooter, MAX_JOBS, RESTART_NOTIFY_TEXT, RESULT_RE, unsentMessages } from './format.js';
+import { type DelegateJobState, type DelegateNotification, DELEGATE_NOTIFICATION_HINT, formatDelegateNotification, isUnfinishedDelegate } from '@cosyee/shared';
+import { eventText } from '../promptEngineering/catalog.js';
+import { DLG_RE, TASK_RE, RESTART_NOTIFY_TEXT, RESULT_RE, unsentMessages } from './format.js';
 import type { DelegatePersistence } from './persistence.js';
-import type { ArchiveProof } from './store.js';
 import type { PersistedJob, PersistedJobs } from './record.js';
 
 export type NoticeRef = Pick<DelegateNotification, 'conversationId' | 'toolUseId' | 'resultId'>;
 
 // 按原引用顺序保留缺席项，不能把缺席当成已签收。现代结果编号唯一，工具编号可为空。
 export function resolveNotices(refs: readonly NoticeRef[], pending: readonly DelegateNotification[]) {
-  const key = (n: NoticeRef) => n.resultId ? `result:${n.resultId}` : JSON.stringify([n.conversationId, n.toolUseId]);
   const wanted = new Map<string, number>();
   const found = refs.map((): DelegateNotification | undefined => undefined);
   for (const [i, ref] of refs.entries()) {
-    const id = key(ref);
-    if (!ref.conversationId || (!ref.resultId && !ref.toolUseId) || wanted.has(id)) return null;
+    const id = ref.resultId;
+    if (!DLG_RE.test(ref.conversationId) || !id || !RESULT_RE.test(id) || wanted.has(id)) return null;
     wanted.set(id, i);
   }
   for (const n of pending) {
-    const i = wanted.get(key(n));
+    if (!n.resultId) continue;
+    const i = wanted.get(n.resultId);
     if (i === undefined) continue;
     if (found[i] || refs[i]!.conversationId !== n.conversationId) return null;
     found[i] = n;
@@ -25,20 +25,37 @@ export function resolveNotices(refs: readonly NoticeRef[], pending: readonly Del
   return found;
 }
 
+type TaskNotice = DelegateNotification & { readOffset?: number };
+
+// 仅当前进程真实完成的待投原件可附提醒；恢复、交接副本不继承资格。
+const released = new WeakSet<DelegateNotification>();
+
+/** 仅供主会话现有投递入口使用。重试沿用同一 result_id，签收前格式化不消费资格。 */
+export function formatMainDelegateNotification(n: DelegateNotification, ultraAuthorized = false): string {
+  const wire = formatDelegateNotification(n);
+  if (ultraAuthorized !== true || n.status !== 'done' || !released.has(n)) return wire;
+  const hint = eventText('delegate-events/slot-released', 'notice', 'main');
+  return wire.replace(DELEGATE_NOTIFICATION_HINT, prefix => `${prefix} ${hint}`);
+}
+
 interface NotificationJob {
+  taskId?: string;
   conversationId: string;
   toolUseId: string;
   description: string;
   agent: { name: string };
+  originalPrompt?: string;
+  latestAppend?: { text: string; mode: 'steer' | 'queue' };
   state: DelegateJobState;
   background: boolean;
   queuedForSlot?: boolean;
+  queue?: readonly unknown[];
   lastResponse: string;
   tail: string;
   filesChanged: ReadonlySet<string>;
   error?: string;
-  wasForeground: boolean;
   fromRestart: boolean;
+  loopP?: Promise<void>;
 }
 
 interface NotificationOptions {
@@ -48,14 +65,14 @@ interface NotificationOptions {
 }
 
 type NotificationStorage = Pick<DelegatePersistence,
-  'storeResult' | 'getCachedResult' | 'setHandoff' | 'hasPendingHandoff' | 'schedulePersist'>;
+  'storeResult' | 'setHandoff' | 'hasPendingHandoff' | 'schedulePersist'> & Partial<Pick<DelegatePersistence, 'flushPersist' | 'resultRead'>>;
 
 export class DelegateNotifications {
   private wrapTargets?: Set<NotificationJob>;
   /** 只补本次交接期间签收、整理时仍未读的通知。 */
-  private readonly wrapAcknowledged = new Set<string>();
   private readonly pending: { n: DelegateNotification; fromRestart: boolean }[] = [];
   private readonly unread = new Map<string, DelegateNotification>();
+  readonly readBeforeAck = new WeakSet<DelegateNotification>();
 
   constructor(private readonly persistence: NotificationStorage, private readonly o: NotificationOptions) {}
 
@@ -68,7 +85,7 @@ export class DelegateNotifications {
   }
 
   enqueue(n: DelegateNotification, fromRestart: boolean): void {
-    this.pending.push({ n, fromRestart });
+    if (DLG_RE.test(n.conversationId) && TASK_RE.test(n.taskId ?? '') && RESULT_RE.test(n.resultId ?? '')) this.pending.push({ n, fromRestart });
   }
 
   restore(saved: Pick<PersistedJobs, 'pendingNotifications' | 'unreadNotifications'>): void {
@@ -77,69 +94,97 @@ export class DelegateNotifications {
   }
 
   clear(): void {
+    for (const { n } of this.pending) released.delete(n);
     this.pending.length = 0;
     this.unread.clear();
   }
 
   private markUnread(n: DelegateNotification): void {
-    if (!n.resultId) return;
+    if (!n.resultId || !RESULT_RE.test(n.resultId) || !DLG_RE.test(n.conversationId) || !TASK_RE.test(n.taskId ?? '')) return;
     this.unread.set(n.resultId, n);
-    while (this.unread.size > MAX_JOBS) this.unread.delete(this.unread.keys().next().value!);
+  }
+
+  resultNotice(resultId: string): TaskNotice | undefined {
+    return this.unread.get(resultId) ?? this.pending.find(p => p.n.resultId === resultId)?.n;
+  }
+
+  advance(n: TaskNotice, offset: number): void {
+    if ((n.readOffset ?? 0) >= offset) return;
+    n.readOffset = offset;
+    this.persistence.schedulePersist(true);
   }
 
   markRead(resultId: string): void {
     // 状态提示可能先于信箱补投被读完；迟到的签收不得复活这条未读。
     const idx = this.pending.findIndex(p => p.n.resultId === resultId);
-    if (idx >= 0) this.pending.splice(idx, 1);
-    if (this.unread.delete(resultId) || idx >= 0) this.persistence.schedulePersist(true);
+    if (idx >= 0) {
+      this.readBeforeAck.add(this.pending[idx]!.n);
+      released.delete(this.pending[idx]!.n);
+      this.pending.splice(idx, 1);
+    }
+    if (this.unread.delete(resultId) || idx >= 0) {
+      this.persistence.resultRead?.(resultId);
+      this.persistence.schedulePersist(true);
+    }
   }
 
-  restartInterrupted(pj: PersistedJob, wasForeground: boolean, reason?: string): void {
+  restartInterrupted(pj: PersistedJob, reason?: string): void {
+    if (!pj.taskId || !TASK_RE.test(pj.taskId) || !DLG_RE.test(pj.conversationId)) return;
     const notice = reason ?? RESTART_NOTIFY_TEXT;
-    const wasFg = wasForeground || !pj.background || pj.wasForeground === true;
     const unsent = pj.followUps?.length ? unsentMessages(pj.followUps.map(item => item.text)) : '';
-    const baseText = [notice, handbackFooter(pj.conversationId), unsent].filter(Boolean).join('\n');
-    const resultText = wasFg
-      ? `[原前台委派中断] 对应调用：${pj.description || '(无描述)'} (tool_use_id: ${pj.toolUseId})\n\n${baseText}`
-      : baseText;
-    const description = wasFg
-      ? `${pj.description ? `${pj.description} ` : ''}(原前台委派，因服务重启中断，tool_use_id: ${pj.toolUseId})`
-      : pj.description;
+    const footer = `session_id: ${pj.conversationId}\ntask_id: ${pj.taskId}`;
+    const resultText = [notice, footer, unsent].filter(Boolean).join('\n');
+    const description = pj.description;
     const resultId = this.persistence.storeResult(resultText, pj.conversationId);
-    this.enqueue({
+    const n: TaskNotice = {
       conversationId: pj.conversationId,
+      taskId: pj.taskId,
       toolUseId: pj.toolUseId,
       status: 'error',
       description,
       resultId,
       result: resultText,
       error: notice,
-    }, true);
+    };
+    this.enqueue(n, true);
+    // restore 可能仍在整表装载，等调用方统一提交后再投递；异步恢复失败也不必等下次用户发言。
+    queueMicrotask(() => this.deliverAfterSave(n, true));
   }
 
   /** result_id 只在结束时生成，避免模型在任务执行期间轮询。 */
   notify(job: NotificationJob, status: DelegateNotification['status'], result: string, error?: string): void {
-    if (!this.o.onFinish || this.o.isClosed()) return;
-    const fullResult = job.wasForeground
-      ? `[原前台委派续跑结果] 对应调用：${job.description || '(无描述)'} (tool_use_id: ${job.toolUseId})\n\n${result}`
-      : result;
-    const description = job.wasForeground
-      ? `${job.description ? `${job.description} ` : ''}(原前台委派，因服务重启转为后台续跑，tool_use_id: ${job.toolUseId})`
-      : job.description;
-    const resultId = this.persistence.storeResult(fullResult, job.conversationId);
-    const n: DelegateNotification = {
+    if (this.o.isClosed() || !job.taskId || !TASK_RE.test(job.taskId) || !DLG_RE.test(job.conversationId)) return;
+    const description = job.description;
+    const resultId = this.persistence.storeResult(result, job.conversationId);
+    const n: TaskNotice = {
       conversationId: job.conversationId,
+      taskId: job.taskId,
       toolUseId: job.toolUseId,
       status,
       description,
       resultId,
-      result: fullResult,
+      result,
       ...(error ? { error } : {}),
     };
     const fromRestart = job.fromRestart;
     this.enqueue(n, fromRestart);
+    // endGen 在 runGen 的 finally 归还名额前触发。未观察到本代退场就不提示，也不等候或补发。
+    if (status === 'done' && job.state === 'done' && job.background && !fromRestart && !this.wrapping) {
+      void job.loopP?.then(() => {
+        if (!this.o.isClosed() && !this.wrapping && this.hasPendingNotification(n)) released.add(n);
+      }, () => {});
+    }
     this.persistence.schedulePersist(true);
-    this.o.onFinish(n, fromRestart ? { fromRestart: true } : undefined);
+    this.deliverAfterSave(n, fromRestart);
+  }
+
+  private deliverAfterSave(n: TaskNotice, fromRestart: boolean): void {
+    const deliver = () => {
+      if (!this.o.isClosed() && this.hasPendingNotification(n)) this.o.onFinish?.(n, fromRestart ? { fromRestart: true } : undefined);
+    };
+    // V2 先确认正文和待投通知同批保存，失败保留待补投记录。
+    if (this.persistence.flushPersist) void this.persistence.flushPersist(true).then(deliver, () => {});
+    else deliver();
   }
 
   get wrapping(): boolean {
@@ -156,67 +201,40 @@ export class DelegateNotifications {
 
   endWrapUp(): void {
     this.wrapTargets = undefined;
-    this.wrapAcknowledged.clear();
   }
 
   /** 只给状态与续接编号，不把结果正文或已读历史重新写进上下文。 */
-  delegateStatus(jobs: readonly NotificationJob[]): string {
-    const lines = new Map<string, string>();
+  delegateStatus(jobs: readonly NotificationJob[], canRead?: (id: string, conversation: string) => boolean): string {
+    const groups = new Map<string, Map<string, string>>();
+    const group = (session: string) => {
+      let rows = groups.get(session);
+      if (!rows) groups.set(session, rows = new Map());
+      return rows;
+    };
+    const seen = new Set<string>();
     const brief = (text: string) => text.slice(0, 160).replace(/\s+/g, ' ').trim();
     for (const j of jobs) {
       if (!isUnfinishedDelegate(j.state)) continue;
       const state = j.queuedForSlot ? '等待名额' : j.state === 'paused' ? '暂停待恢复' : j.state === 'resuming' ? '恢复中' : '运行中';
-      lines.set(j.conversationId, `conversation_id: ${j.conversationId}（${state}）${brief(j.description)}`);
+      const task = ` task_id: ${j.taskId}`;
+      const goal = brief(j.originalPrompt || j.description);
+      const change = j.latestAppend ? `；最近${j.latestAppend.mode === 'queue' ? '排队追加' : '纠偏'}请求：${brief(j.latestAppend.text)}` : '';
+      const attempt = j.fromRestart ? '，原任务恢复尝试' : '';
+      const queued = j.queue?.length ? `，待发 ${j.queue.length} 项` : '';
+      group(j.conversationId).set(j.taskId ?? j.toolUseId, `session_id: ${j.conversationId}${task}（${state}${attempt}${queued}）角色：${brief(j.agent.name)}；${brief(j.description)}${goal === brief(j.description) ? '' : `；目标：${goal}`}${change}`);
     }
-    const add = (n: DelegateNotification) => {
-      const key = n.resultId || JSON.stringify([n.conversationId, n.toolUseId]);
-      if (lines.has(key)) return;
-      const id = n.resultId ? ` result_id: ${n.resultId}` : '';
-      lines.set(key, `conversation_id: ${n.conversationId}${id}（${n.status}，未读）${brief(n.description)}`);
+    const add = (n: TaskNotice) => {
+      const key = n.resultId;
+      if (!key || seen.has(key) || (canRead && !canRead(key, n.conversationId))) return;
+      seen.add(key);
+      const id = ` result_id: ${key}`;
+      const task = ` task_id: ${n.taskId}`;
+      const cursor = n.readOffset ? ` offset: ${n.readOffset}` : '';
+      group(n.conversationId).set(key, `session_id: ${n.conversationId}${task}${id}${cursor}（${n.status}，未读）${brief(n.description)}`);
     };
-    for (const { n } of this.pending.slice(-MAX_JOBS)) add(n);
+    for (const { n } of this.pending) add(n);
     for (const n of this.unread.values()) add(n);
-    return [...lines.values()].join('\n');
-  }
-
-  handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
-    const notifications = this.pending.slice(-MAX_JOBS).map(p => p.n);
-    const entries = new Map<string, DelegateNotification>();
-    const acknowledged = [...this.unread.values()].filter(n => n.resultId && this.wrapAcknowledged.has(n.resultId));
-    for (const n of [...notifications, ...acknowledged]) {
-      const key = n.resultId || n.conversationId;
-      if (!entries.has(key) && entries.size < MAX_JOBS) entries.set(key, n);
-    }
-    // 前台委派由工具直接返回，没有后台通知。
-    for (const job of this.wrapTargets ?? []) {
-      if (job.background || isUnfinishedDelegate(job.state)) continue;
-      entries.set(job.conversationId, {
-        conversationId: job.conversationId, toolUseId: job.toolUseId, description: job.description,
-        status: job.state === 'done' ? 'done' : job.state === 'stopped' ? 'stopped' : 'error',
-        result: [job.lastResponse || job.tail, handbackFooter(job.conversationId, undefined, [...job.filesChanged])].join('\n'),
-        error: job.error,
-      });
-    }
-    if (!entries.size) return null;
-    const limit = Math.min(4000, Math.floor(40_000 / entries.size));
-    const sections: string[] = [];
-    for (const n of entries.values()) {
-      const result = (n.resultId && this.persistence.getCachedResult(n.resultId)) || n.result;
-      const footer = result.lastIndexOf(`\nconversation_id: ${n.conversationId} `);
-      const files = footer < 0 ? undefined : /^files_changed: (.+)$/m.exec(result.slice(footer))?.[1];
-      const unsent = footer < 0 ? undefined : /^unsent_messages: (.+)$/m.exec(result.slice(footer))?.[1];
-      const body = footer < 0 ? result : result.slice(0, footer);
-      const output = body.startsWith(HANDBACK_HEADER) ? body.slice(HANDBACK_HEADER.length + 1) : body;
-      sections.push([
-        `任务：${n.description.slice(0, 200)}（${n.status}）`,
-        ...(n.resultId ? [`result_id: ${n.resultId}`] : []),
-        ...(files ? [`改动文件：${files.slice(0, 500)}`] : []),
-        ...(unsent ? [`未送达的追加消息：${unsent.slice(0, 1000)}`] : []),
-        ...(n.error ? [`错误：${n.error.slice(0, 300)}`] : []),
-        (output || '（请用 delegate_result 读取全文）').slice(-limit),
-      ].join('\n').replace(/^/gm, '  '));
-    }
-    return { text: sections.join('\n\n'), notifications };
+    return [...groups.values()].flatMap(rows => [...rows.values()]).join('\n');
   }
 
   pendingNotifications() {
@@ -227,23 +245,22 @@ export class DelegateNotifications {
     return this.pending.some(p => p.n === n);
   }
 
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string, proof?: ArchiveProof): void {
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
     let list: readonly DelegateNotification[] = Array.isArray(notification) ? notification : [notification];
     if (target && list.length) {
       const matched = resolveNotices(list, this.pending.map(p => p.n));
       if (!matched || !matched.every((n): n is DelegateNotification => !!n)) return;
       list = matched;
-      if (proof) this.persistence.setHandoff(target, list, proof);
-      else this.persistence.setHandoff(target, list);
+      this.persistence.setHandoff(target, list);
     }
     let changed = false;
     for (const n of list) {
       const idx = this.pending.findIndex((p) => p.n === n || (!target && n.resultId && p.n.resultId === n.resultId));
       if (idx < 0) continue;
-      this.pending.splice(idx, 1);
+      const [entry] = this.pending.splice(idx, 1);
+      released.delete(entry!.n);
       changed = true;
-      if (n.resultId && this.wrapping) this.wrapAcknowledged.add(n.resultId);
-      this.markUnread(n);
+      this.markUnread(entry!.n);
     }
     if (changed || this.persistence.hasPendingHandoff()) this.persistence.schedulePersist(true);
   }

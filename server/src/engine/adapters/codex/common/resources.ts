@@ -1,13 +1,16 @@
+import { approvalIdentity, approvalPolicy, invokeCapability } from '../../../resources/invocation.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { readFile, stat } from 'node:fs/promises';
+import { lstat, readFile, realpath, stat } from 'node:fs/promises';
+import { renderSkillBody } from '../../../shared/skillMention.js';
 import path from 'node:path';
 import { canonicalCosyeeToolName, isLockedTool, type EngineContent, type EngineReply,
   type EngineRequest, type ReplyResult, type ToolCategory, type ToolPolicy } from '@cosyee/shared';
-import { fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
+import { resolvedTools, type CapabilityToolSpec, fault, type DriverStart, type DriverEvent, type DriverContext, type DriverInventory, type ResolvedResources } from '../../../contract.js';
 import { ADAPTER_DECLARATIONS } from '../../declarations.js';
-import { effectivePolicy, toolAllowed } from '../../../resources/tools.js';
+import { AGENT_HOST_TOOL_NAMES } from '../../../shared/agentToolNames.js';
+import { agentToolInScope, effectivePolicy, toolAllowed, toolCategory } from '../../../resources/tools.js';
 import type { SessionSpec } from '../../../spec.js';
 import { cleanQuestions, formatCardReply } from '../../../shared/questionReply.js';
 import type { Json } from './rpc.js';
@@ -82,9 +85,10 @@ export function codexNativeHidden(policy: ToolPolicy, id: string): boolean {
   return false;
 }
 
-function bridgeTools(type: Family, resources: ResolvedResources, unattended?: boolean) {
+function bridgeTools(type: Family, resources: ResolvedResources, unattended?: boolean, spec?: SessionSpec) {
   const policy = effectivePolicy(resources.tools, unattended);
-  return resources.cosyeeTools.filter(t => {
+  return resolvedTools(resources).filter(t => {
+    if (spec && !agentToolInScope(spec, t.name)) return false;
     if (t.name === 'EnterPlanMode' || t.name === 'ExitPlanMode') return false;
     const id = 'mcp__cosyee__' + t.name;
     const locked = isLockedTool(id, type);
@@ -94,7 +98,7 @@ function bridgeTools(type: Family, resources: ResolvedResources, unattended?: bo
   });
 }
 
-function bridgeInventory(list: ResolvedResources['cosyeeTools'], seen = false): DriverInventory {
+function bridgeInventory(list: CapabilityToolSpec[], seen = false): DriverInventory {
   const tools = list.map(t => ({
     id: 'mcp__cosyee__' + t.name, name: t.name, description: t.description, server: 'cosyee',
     category: t.category, source: 'cosyee' as const, visible: seen || null,
@@ -196,7 +200,12 @@ function mcpInvalid(s: ResolvedResources['mcp'][number]): string | undefined {
 
 export function instructions(spec: DriverStart) {
   const list = spec.resources.skills.filter(s => s.mode === 'on').map(s => '- ' + s.name + ' ' + (s.description ?? ''));
-  return [spec.systemPrompt, list.length ? '可用技能\n' + list.join('\n') : ''].filter(Boolean).join('\n\n');
+  if (!list.length) return spec.systemPrompt;
+  const type = spec.spec.account.type === 'agy' ? 'agy' : 'codex';
+  const tool = bridgeTools(type, spec.resources, isUnattended(spec), spec.spec).find(t => t.name === 'Skill');
+  const prefix = ADAPTER_DECLARATIONS[type].policy.prompt?.prefix ?? 'mcp__cosyee__';
+  const title = tool ? `可用技能：调用 ${prefix}${tool.name} 工具，传入完整技能名 skill 获取正文。` : '可用技能';
+  return [spec.systemPrompt, title + '\n' + list.join('\n')].filter(Boolean).join('\n\n');
 }
 
 export async function expand(spec: DriverStart, content: EngineContent[]) {
@@ -208,9 +217,12 @@ export async function expand(spec: DriverStart, content: EngineContent[]) {
     if (skill) {
       const file = path.join(skill.dir, 'SKILL.md');
       try {
-        if ((await stat(file)).size > 1024 * 1024) throw Error();
-        const text = await readFile(file, 'utf8');
-        out.push({ type: 'text', text: '<skill-content name="' + skill.name + '">\n' + text + '\n</skill-content>' });
+        const info = await lstat(file);
+        if (!path.isAbsolute(file) || !info.isFile() || info.nlink !== 1 || info.size > 1024 * 1024 ||
+          path.relative(file, await realpath(file))) throw Error();
+        const body = (await readFile(file, 'utf8')).replace(/^﻿?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+        const text = renderSkillBody(skill.name, body, skill.dir);
+        out.push({ type: 'text', text: '<skill-content>\n' + text + '\n</skill-content>' });
       } catch { throw fault('INVALID_ARGUMENT', '无法加载点名的技能'); }
     }
     out.push(block);
@@ -232,8 +244,7 @@ export async function imageBlock(block: Extract<EngineContent, { type: 'image' }
 }
 
 type Card = { kind: 'question'; questions: Extract<EngineRequest, { kind: 'question' }>['questions'] };
-const eager = new Set(['Skill', 'AskUserQuestion', 'delegate', 'delegate_send',
-  'delegate_result', 'delegate_stop', 'request_compaction', 'confirm_intent', 'record_decision', 'session_send']);
+const eager = new Set(['Skill', 'AskUserQuestion', ...AGENT_HOST_TOOL_NAMES, 'request_compaction', 'record_decision']);
 
 /** 只给引擎的结果钩子用，模型看不到也搜不到 */
 export const SHAPE_TOOL = 'cosyee_tool_output';
@@ -259,6 +270,8 @@ export class Bridge {
   private cards = new Map<string, { resolve: (reply: EngineReply) => void }>();
   private controller = new AbortController();
   private seen = false;
+  private readonly snapshot: ResolvedResources;
+  private externalAllowed?: (id: string) => boolean;
   private resources: ResolvedResources;
   private boot;
   private current;
@@ -270,12 +283,30 @@ export class Bridge {
   shape?: (call: Json, signal: AbortSignal) => Promise<string | null>;
 
   constructor(private type: Family, private ctx: DriverContext, private spec: DriverStart, private emit: Emit) {
-    this.resources = spec.resources;
+    this.snapshot = this.resources = spec.resources;
     this.boot = this.current = this.tools();
   }
 
   private tools() {
-    return bridgeTools(this.type, this.resources, !this.spec.spec.policy.interactive);
+    return bridgeTools(this.type, this.resources, !this.spec.spec.policy.interactive, this.spec.spec)
+      .filter(t => this.permitsIdentity(t.name));
+  }
+
+  // 启动快照决定真实调用目标；热更新不能把外部工具改成内置工具或反向替换。
+  externalId(name: string) {
+    return approvalIdentity(this.snapshot, name);
+  }
+
+  private permitsIdentity(name: string) {
+    const id = this.externalId(name);
+    if (id !== approvalIdentity(this.resources, name)) return false;
+    return id === undefined || (allowed(approvalPolicy(this.resources), id, toolCategory(id), this.type, !this.spec.spec.policy.interactive) &&
+      (!this.externalAllowed || this.externalAllowed(id)));
+  }
+
+  restrictExternal(accept: (id: string) => boolean) {
+    this.externalAllowed = accept;
+    this.boot = this.current = this.boot.filter(t => this.permitsIdentity(t.name));
   }
 
   get unattended() {
@@ -305,12 +336,12 @@ export class Bridge {
     return this.current.some(t => !this.boot.some(b => b.name === t.name));
   }
   permitsExternal(id: string, server: string) {
-    return allowed(this.resources.tools, id, 'other', this.type, !this.spec.spec.policy.interactive) &&
+    return allowed(approvalPolicy(this.resources), id, 'other', this.type, !this.spec.spec.policy.interactive) &&
       (!this.spec.resources.mcp.some(m => m.name === server) || this.resources.mcp.some(m => m.name === server));
   }
   permits(name: string) {
     const t = this.current.find(t => t.name === name);
-    return !!t && this.boot.some(b => b.name === name);
+    return !!t && this.boot.some(b => b.name === name) && this.permitsIdentity(name);
   }
 
   ask(card: Card, toolUseId?: string): Promise<EngineReply> {
@@ -427,8 +458,8 @@ export class Bridge {
       const reply = await this.ask({ kind: 'question', questions }, toolUseId);
       return result(formatCardReply(reply));
     }
-    const value = await this.ctx.host.callTool({ name, args, sessionId: this.spec.sessionId, turnId: this.turnId, toolUseId },
-      { signal: this.controller.signal });
+    const value = await invokeCapability(this.snapshot, this.ctx.host, { name, args, sessionId: this.spec.sessionId, turnId: this.turnId, toolUseId },
+      { signal: this.controller.signal }, id);
     return { ...base, result: { ...value, content: value.content.map(c => c.type === 'image' ?
       { type: c.type, data: c.data, mimeType: c.mediaType } : c) } };
   }

@@ -1,5 +1,8 @@
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { LoginTargets } from '../../accounts/loginTargets.js';
+import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -100,6 +103,89 @@ function setup(pair: readonly Link[] = memoryPair()) {
   return { ...f, registry, change, setEnsure(fn: typeof ensureNetwork) { ensureNetwork = fn; }, open, mount, close, site, hostFetch, hostSpawn, hostDriver, vmFetch, vmSpawn,
     release, starts, guest, extra, resource, p: registry.placement };
 }
+
+it('仅前台开机申请本次账号挂载，同一 key 打开，换线时撤销并拒绝旧请求', async () => {
+  const { registry, p, change, open, hostFetch } = setup();
+  const release = vi.fn();
+  const stage = vi.fn<NonNullable<SandboxHost['stageBootMounts']>>(async () => release);
+  registry.options.sandbox!.host.stageBootMounts = stage;
+  change('idle');
+  await p.prepare(ref, { startVm: false });
+  expect(stage).not.toHaveBeenCalled();
+  change('idle');
+  await p.prepare(ref);
+  await p.driver(ref);
+  expect(stage).toHaveBeenCalledWith(open.mock.calls[0]![0].key, []);
+  expect(release).toHaveBeenCalledOnce();
+  change('idle');
+  stage.mockImplementationOnce(async () => { change('idle', 'changed'); return release; });
+  await expect(p.prepare(ref)).rejects.toThrow();
+  expect(release).toHaveBeenCalledTimes(2);
+  expect(hostFetch).not.toHaveBeenCalled();
+});
+
+it('同 namespace 跨机隔离安装、网络、后台占用与已缓存驱动，不回退根机', async () => {
+  const { registry, p, change, open, hostFetch } = setup();
+  const root = registry.options.sandbox!;
+  const selectedOpen = vi.fn(root.host.open);
+  const guestInstall = vi.fn(async () => ({ kind: 'npm' as const, package: 'selected', version: '1', bin: 'selected' }));
+  const acquire = vi.fn(root.vmUse.acquire);
+  const ensure = vi.fn(root.network!.ensure);
+  const selected = { ...root, guestInstall, host: { open: selectedOpen }, vmUse: { acquire }, network: { ensure } };
+  const rootOpen = vi.fn(async () => { throw Error('误用根机'); });
+  root.host.open = rootOpen;
+  let vmId: string | undefined = 'second';
+  registry.options.route.routeOf = () => ({ place: 'vm', via: 'node', nodeId: 'shared', vmId });
+  registry.options.forVm = id => id === 'second' ? { sandbox: selected } : {};
+  change('idle');
+  expect(await (await p.vmFetch(ref, 'https://example.invalid')).text()).toBe('vm');
+  expect(acquire).toHaveBeenCalledWith(expect.objectContaining({ kind: 'background' }), expect.objectContaining({ start: false }));
+  expect(ensure).toHaveBeenCalledWith('space', { startVm: false });
+  expect(guestInstall).toHaveBeenCalledWith(ref.type);
+  expect(selectedOpen).toHaveBeenCalledWith(expect.objectContaining({ startVm: false }));
+  const previous = p.resolve(ref);
+  await p.driver(ref);
+  expect(open).toHaveBeenCalledTimes(1);
+  vmId = 'missing';
+  expect(() => p.check(ref, previous)).toThrow();
+  await expect(p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+  vmId = undefined;
+  await expect(p.driver(ref)).rejects.toMatchObject({ code: 'EGRESS_BLOCKED' });
+  expect(rootOpen).not.toHaveBeenCalled();
+  expect(hostFetch).not.toHaveBeenCalled();
+});
+
+it('未入库的临时登录按目标实例查网络与安装，不查根机适配器', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'login-routing-'));
+  vi.stubEnv('COSYEE_HOME', home);
+  const controller = new AbortController();
+  try {
+    const { registry, vmFetch, close } = setup();
+    const root = registry.options.sandbox!;
+    const loginTargets = new LoginTargets(() => {});
+    const network = Object.assign(Object.create(NamespaceNetworks.prototype), { loginTargets });
+    const account = { machine, type: 'pi', accountId: 'temporary' };
+    loginTargets.register({ ...account, flowId: 'flow', attempt: 1, generation: 1, signal: controller.signal,
+      dir: join(home, 'engine-isolated', 'accounts', 'pi', account.accountId),
+      route: { place: 'vm', vmId: 'second', via: 'direct' },
+      execution: { browser: 'none', command: 'pi', port: null, args: () => [],
+        site: () => ({ home: '/home/user', env: {}, mounts: [] }) } });
+    const guestInstall = vi.fn(async () => ({ kind: 'npm' as const, package: 'selected', version: '1', bin: 'pi' }));
+    const select = vi.fn(() => ({ sandbox: { ...root, network, guestInstall } }));
+    const login = loginSandbox(machine, undefined, {} as never, async () => { throw Error('误用根机'); }, select);
+    await login.fetch('pi', account.accountId, 'https://example.invalid', {});
+    expect(select).toHaveBeenCalledWith(account);
+    expect(guestInstall).toHaveBeenCalledWith('pi');
+    expect(vmFetch).toHaveBeenCalledOnce();
+    controller.abort();
+    expect(close).toHaveBeenCalledOnce();
+    await expect(login.fetch('pi', account.accountId, 'https://example.invalid', {})).rejects.toMatchObject({ code: 'ACCOUNT_UNAVAILABLE' });
+  } finally {
+    controller.abort();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 async function echoServer() {
   let connections = 0;

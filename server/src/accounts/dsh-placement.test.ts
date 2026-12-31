@@ -45,7 +45,7 @@ async function fixture(baseUrl: string | null = null) {
     fs.mkdirSync(home, { recursive: true });
     fs.writeFileSync(path.join(home, DSH_CRED_FILE), renderApiKeyCredentials('fixture'));
     writeDshAccountMeta(home, { method: 'apiKey', baseUrl });
-    store.accountDb.write([{ op: 'add', family: 'dsh', place, account: { id: path.basename(home), dir: home, label: place, createdAt: 1,
+    store.accountDb.write([{ op: 'add', family: 'dsh', place, ...(place === 'vm' && { vmId: 'legacy' }), account: { id: path.basename(home), dir: home, label: place, createdAt: 1,
       identityHash: hashDshApiKey(baseUrl ? 'fixture@' + baseUrl : 'fixture') } }]);
   }
   await store.accountDb.directoriesReady();
@@ -98,7 +98,7 @@ it.each(['成功', '失败'])('余额请求期间只换位置，迟到的%s不�
   onTestFinished(() => acc.dispose());
   const refreshed = await acc.refreshSnapshot(key.id, before.generation, new AbortController().signal);
   expect(guest).toHaveBeenCalledOnce();
-  expect(db.get(key)).toEqual({ ...before, place: 'host', directoryPlace: 'vm' });
+  expect(db.get(key)).toEqual({ ...before, place: 'host', vmId: undefined, directoryPlace: 'vm' });
   expect(db.placeOf(key)).toBeNull();
   expect(refreshed).toBe(false);
 });

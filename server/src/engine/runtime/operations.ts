@@ -3,7 +3,8 @@ import { isMainEngineId } from '@cosyee/shared';
 import { ADAPTER_DECLARATIONS } from '../adapters/declarations.js';
 import type { AccountRef, ConfigField, ConfigureResult, ConfigureSession, DelegateTuningPolicy, ResourcePolicy } from '@cosyee/shared';
 import { DeliveryLane } from './deliveryLane.js';
-import { EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
+import { resolvedTools, EngineFault, fault, type DriverPatch, type NativeSessionRef, type ResolvedResources } from '../contract.js';
+import { AGENT_HOST_TOOL_NAMES } from '../shared/agentToolNames.js';
 import { normalizeTuning } from '../resources/tools.js';
 import { accountKey, asFault, mergePolicy, resolveResources, supported, tuningEqual } from './common.js';
 import { migrateWithGate } from './gate.js';
@@ -47,7 +48,8 @@ function mergeActiveResources(
   return {
     revision: toolsOk && skillsOk && mcpOk ? next.revision : current.revision,
     tools: toolsOk ? next.tools : current.tools,
-    cosyeeTools: toolsOk ? next.cosyeeTools : current.cosyeeTools,
+    cosyeeTools: resolvedTools(toolsOk ? next : current),
+    agentBinding: (toolsOk ? next : current).agentBinding,
     tuning: toolsOk ? next.tuning : current.tuning,
     skills: skillsOk ? next.skills : current.skills,
     disabledSkills: skillsOk ? next.disabledSkills : current.disabledSkills,
@@ -129,10 +131,11 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
   const tuningChanged = hasTuning && !tuningEqual(prevTuning, resources?.tuning);
   if (patch.resources || patch.systemPrompt !== undefined) {
     const request = s.engine.request({ ...r, resources, systemPrompt: patch.systemPrompt ?? r.systemPrompt });
-    const result = await resolveResources(s.registry.resources, { ...request, paths: s.paths });
+    const result = await resolveResources(s.registry.resources, { ...request, paths: s.paths, agentVersion: s.agentRegistrationVersion });
     if (s.live) await s.registry.placement.mount(r.account, result.mounts, r.cwd);
     if (patch.resources && (keys.length || readOnlyChanged || tuningChanged)) {
-      changes.resources = result.resources;
+      changes.resources = resolvedTools(result.resources).some(t => AGENT_HOST_TOOL_NAMES.some(name => name === t.name))
+        ? s.bindAgentResources(result.resources) : result.resources;
       requested.push(...keys);
       if ((readOnlyChanged || tuningChanged) && !keys.includes('tools')) requested.push('tools');
     }
@@ -176,7 +179,7 @@ export async function configure(s: Session, patch: ConfigureSession): Promise<Co
       hasTuning, tuning: resources?.tuning,
     });
   }
-  if (changes.resources && !fields.tools?.error) s.tools = new Set(changes.resources.cosyeeTools.map((t) => t.name));
+  if (changes.resources && !fields.tools?.error) s.tools = new Set(resolvedTools(changes.resources).map((t) => t.name));
   if (patch.title !== undefined) {
     r.title = patch.title;
     fields.title = { effective: 'now' };

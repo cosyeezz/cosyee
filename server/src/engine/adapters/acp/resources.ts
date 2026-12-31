@@ -1,26 +1,38 @@
 import { piPipe } from '../../shared/piReminder.js';
 import { randomUUID } from 'node:crypto';
-import { readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, readFile, realpath, writeFile } from 'node:fs/promises';
+import { renderSkillBody } from '../../shared/skillMention.js';
+import { adapterPolicy } from '../declarations.js';
 import type { Socket } from 'node:net';
 import path from 'node:path';
 import type { EngineReply, McpServerSpec, ReplyResult } from '@cosyee/shared';
 import {
   fault, type DriverInventory, type CosyeeToolCall, type CosyeeToolResult, type DriverContext, type DriverEvent, type DriverMessage, type DriverProcess, type DriverStart,
-  type ResolvedResources,
+  resolvedTools, type CapabilityToolSpec, type ResolvedResources,
 } from '../../contract.js';
+import { isDeepStrictEqual } from 'node:util';
+import { capabilityTools } from '../../resources/capabilityTools.js';
 import { createCosyeeMcp } from '../../resources/mcp.js';
 import type { EffectiveToolPolicy } from '../../resources/tools.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { cleanQuestions, formatCardReply } from '../../shared/questionReply.js';
-import { effectivePolicy } from '../../resources/tools.js';
+import { agentToolInScope, effectivePolicy } from '../../resources/tools.js';
 import { policyAllowed } from './policy.js';
+import { invokeCapability } from '../../resources/invocation.js';
 import { PrivateListener } from './privateListener.js';
 import { privatePipe, StdioRelay } from './stdio.js';
 import { bounded, type Json } from './rpc.js';
 
 export function systemText(s: DriverStart) {
   const skills = s.resources.skills.filter(k => k.mode === 'on');
-  return [s.systemPrompt, ...skills.map(k => '/' + k.name + ' ' + (k.description ?? '') + ' — ' + path.join(k.dir, 'SKILL.md'))]
+  if (!skills.length) return s.systemPrompt;
+  const engine = s.spec.account.type;
+  const policy = effectivePolicy(s.resources.tools, !s.spec.policy.interactive);
+  const tool = capabilityTools(resolvedTools(s.resources)).find(t => t.name === 'Skill' &&
+    agentToolInScope(s.spec, t.name) && policyAllowed(engine, policy, 'mcp__cosyee__Skill', t.category));
+  const prefix = adapterPolicy(engine)?.prompt?.prefix ?? 'mcp__cosyee__';
+  return [s.systemPrompt, tool && `调用 ${prefix}${tool.name} 工具，传入完整技能名 skill 获取正文。`,
+    ...skills.map(k => '/' + k.name + ' ' + (k.description ?? ''))]
     .filter(Boolean).join('\n');
 }
 
@@ -32,8 +44,13 @@ export async function textContent(messages: DriverMessage[], resources: Resolved
     const skill = name && resources.skills.find(k => k.name === name);
     if (skill) {
       const file = path.join(skill.dir, 'SKILL.md');
-      if ((await stat(file)).size > 512 * 1024) throw fault('INVALID_ARGUMENT', 'Skill 正文过长');
-      output.push('/' + skill.name + '\n' + await readFile(file, 'utf8'));
+      try {
+        const info = await lstat(file);
+        if (!path.isAbsolute(file) || !info.isFile() || info.nlink !== 1 || info.size > 512 * 1024 ||
+          path.relative(file, await realpath(file))) throw Error();
+        const body = (await readFile(file, 'utf8')).replace(/^﻿?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+        output.push(renderSkillBody(skill.name, body, skill.dir));
+      } catch { throw fault('INVALID_ARGUMENT', '无法加载点名的技能'); }
     }
     output.push(text);
   }
@@ -80,7 +97,8 @@ export class ToolBridge {
   private current: ResolvedResources;
   private policy: EffectiveToolPolicy;
   private closed = false;
-  tools: ResolvedResources['cosyeeTools'];
+  private readonly bootTools: CapabilityToolSpec[];
+  tools: CapabilityToolSpec[];
   readonly pipe: string;
   turnId?: string;
   seen?: (tools: string[], active: string[]) => void;
@@ -92,22 +110,27 @@ export class ToolBridge {
   constructor(private ctx: DriverContext, private s: DriverStart, private emit: Emit, dir: string, private engine: string) {
     this.current = s.resources;
     this.policy = effectivePolicy(s.resources.tools, !s.spec.policy.interactive);
-    this.tools = s.resources.cosyeeTools.filter(t => this.permitted(t.name));
+    this.bootTools = capabilityTools(resolvedTools(s.resources)).filter(t => this.allowed(t));
+    this.tools = this.bootTools;
     this.pipe = privatePipe(ctx, dir);
     this.service = createCosyeeMcp({ callTool: (call, o) => this.invoke(call, o!.signal!) }, s.sessionId, this.tools);
   }
 
-  permitted(name: string) {
+  private allowed({ name, category }: CapabilityToolSpec) {
     if (name === 'EnterPlanMode' || name === 'ExitPlanMode') return false;
-    const t = this.current.cosyeeTools.find(t => t.name === name);
-    if (!t) return false;
-    return policyAllowed(this.engine, this.policy, 'mcp__cosyee__' + name, t.category);
+    return agentToolInScope(this.s.spec, name) && policyAllowed(this.engine, this.policy, 'mcp__cosyee__' + name, category);
+  }
+
+  permitted(name: string) {
+    return this.tools.some(t => t.name === name);
   }
 
   update(resources: ResolvedResources) {
     this.current = resources;
     this.policy = effectivePolicy(resources.tools, !this.s.spec.policy.interactive);
-    this.tools = resources.cosyeeTools.filter(t => this.permitted(t.name));
+    // inventory 和 Pi 扩展也只能看到启动时已授权、当前定义未变的工具。
+    const live = new Map(capabilityTools(resolvedTools(resources)).map(t => [t.name, t]));
+    this.tools = this.bootTools.filter(t => this.allowed(t) && isDeepStrictEqual(t, live.get(t.name)));
     this.service.update(this.tools);
   }
 
@@ -171,7 +194,9 @@ export class ToolBridge {
     const servers: McpServerSpec[] = [];
     for (const m of list) {
       if (m.transport !== 'stdio') { servers.push(m); continue; }
-      const relay = new StdioRelay({ ...this.ctx, spawn: this.spawnRelay }, dir, this.s, this.engine, m, () => this.policy);
+      const binding = structuredClone(m);
+      const relay = new StdioRelay({ ...this.ctx, spawn: this.spawnRelay }, dir, this.s, this.engine, binding, () => this.policy,
+        () => !this.closed && isDeepStrictEqual(this.current.mcp.filter(s => s.name === binding.name), [binding]));
       this.relays.push(relay);
       servers.push(await relay.listen(file));
     }
@@ -183,6 +208,7 @@ export class ToolBridge {
     if (this.clients.size >= 8) return socket.destroy();
     this.clients.add(socket);
     const abort = new AbortController();
+    const client = randomUUID();
     let buf = '';
     socket.on('error', () => socket.destroy()).once('close', () => {
       abort.abort();
@@ -200,7 +226,7 @@ export class ToolBridge {
         if (!m || typeof m.method !== 'string') return socket.destroy();
         if (this.active >= 64 || socket.writableLength > 8 * 1024 * 1024) return socket.destroy();
         this.active++;
-        void this.handle(m, abort.signal).then(reply => {
+        void this.handle(m, abort.signal, client).then(reply => {
           if (socket.writable && reply) socket.write(JSON.stringify(reply) + '\n');
         }).catch(() => {
           if (socket.writable) socket.destroy();
@@ -209,7 +235,7 @@ export class ToolBridge {
     });
   }
 
-  private async handle(m: Json, signal: AbortSignal) {
+  private async handle(m: Json, signal: AbortSignal, client: string) {
     const { method, params, id } = m;
     const reply = (result: unknown) => ({ jsonrpc: '2.0', id, result });
     switch (method) {
@@ -236,13 +262,22 @@ export class ToolBridge {
         return reply(verdict === true ? null : verdict || '工具已禁用');
       }
     }
+    // MCP 请求号只在本连接内唯一；保留数字与字符串的区别，不改宿主 toolUseId。
+    const scoped = (value: unknown) => typeof value === 'string' || typeof value === 'number'
+      ? `${client}:${typeof value}:${value}` : value;
+    if (id !== undefined) m.id = scoped(id);
+    if (method === 'notifications/cancelled' && params && typeof params === 'object') {
+      params.requestId = scoped(params.requestId);
+    }
     const response = await this.service.handle(m, { turnId: this.turnId,
       toolUseId: params?._meta?.['claudecode/toolUseId'] ?? String(id), signal: AbortSignal.any([signal, this.turn.signal]) });
-    if (method === 'tools/list' && response && 'result' in response) {
+    if (response && response.id !== null) response.id = id;
+    if (method === 'tools/list' && response && 'result' in response && Array.isArray(response.result.tools)) {
       this.listed = true;
-      if (this.seen) return reply({ tools: this.tools.map(({ name, inputSchema, description, category }) =>
-        ({ name, inputSchema, description, exposure: category === 'other' ? 'deferred' : 'direct' })) });
-      return reply({ tools: this.tools.map(({ name, inputSchema, description }) => ({ name, inputSchema, description })) });
+      if (this.seen) {
+        const categories = new Map(this.tools.map(t => [t.name, t.category]));
+        for (const tool of response.result.tools) tool.exposure = categories.get(tool.name) === 'other' ? 'deferred' : 'direct';
+      }
     }
     return response;
   }
@@ -271,7 +306,7 @@ export class ToolBridge {
         this.emit({ kind: 'request', data: { ...base, kind: 'question', questions } });
       });
     }
-    return this.ctx.host.callTool(call, { signal: cancel });
+    return invokeCapability(this.s.resources, this.ctx.host, call, { signal: cancel });
   }
 
   async reply(id: string, reply: EngineReply): Promise<ReplyResult> {

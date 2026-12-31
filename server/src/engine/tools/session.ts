@@ -5,7 +5,7 @@ import {
   type EngineToolActivity, type EngineToolMode, type EngineToolPermission,
   type EngineToolStatus, type ToolDriverCapabilities,
 } from '@cosyee/shared';
-import { fault, type CosyeeToolResult, type CosyeeToolSpec } from '../contract.js';
+import { fault, type CosyeeToolResult, type CapabilityToolSpec } from '../contract.js';
 import { retiredTool, toolAllowed, type PolicyView } from '../resources/tools.js';
 
 export interface ToolScope {
@@ -16,7 +16,7 @@ export interface ToolScope {
 }
 
 /** 只有宿主能赋予 read/control。外部服务自报的只读提示不构成授权。 */
-export interface ToolDefinition extends CosyeeToolSpec {
+export interface ToolDefinition extends CapabilityToolSpec {
   source: EngineToolStatus['source'];
   server?: string;
   mode: EngineToolMode;
@@ -202,7 +202,7 @@ export class EngineTools {
     return result;
   }
 
-  definition(id: string, subagent = false): CosyeeToolSpec | undefined {
+  definition(id: string, subagent = false): CapabilityToolSpec | undefined {
     const a = this.access(), d = this.items.get(id);
     if (!d || !this.enabled(id, d, a, subagent)) return;
     return { name: d.name, description: d.description, category: d.category, inputSchema: structuredClone(d.inputSchema) };

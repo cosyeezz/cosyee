@@ -5,7 +5,7 @@ import { type FailureClassification, MAX_SAME_ACCOUNT_RETRIES } from './failure.
 import { routeText, type StaleInfo, staleSummary, TRUNCATED } from './format.js';
 import type { DelegateCtx, DelegateRouteChoice } from './jobTypes.js';
 import { isErrorReply } from './replyCheck.js';
-import { groupLabel, modelForAccount, type RouteDeps } from './routes.js';
+import { groupLabel, accountModelError, type RouteDeps } from './routes.js';
 import { runDefaults } from './routing.js';
 
 type Attempt = { started: boolean; sawText: boolean; model: string | null };
@@ -94,7 +94,7 @@ export class TurnRecovery {
   private readonly failedAccounts = new Map<string, string>();
   private sameAccountRetries = 0;
   private usedDefaultFallback = false;
-  private usedAccountDefault = false;
+  private readonly reasons: string[] = [];
   private readonly chainFailed: { group: DelegateAccountGroup; own: boolean }[] = [];
   private fellBack?: Fallback;
   private readonly skipped?: Fallback;
@@ -135,7 +135,12 @@ export class TurnRecovery {
     if (canSwitch && group && accountClass) {
       this.failedAccounts.set(accountId, message);
       const { ids, route, deps } = candidates(group);
-      const nextAcc = ids.find((id) => !this.failedAccounts.has(id) && (!route?.model || modelForAccount(route, id, deps) !== null));
+      const nextAcc = ids.find(id => {
+        if (this.failedAccounts.has(id)) return false;
+        const error = route && accountModelError(route, id, deps);
+        if (error) this.failedAccounts.set(id, error);
+        return !error;
+      });
       if (nextAcc) {
         this.sameAccountRetries = 0;
         return { kind: 'account', accountId: nextAcc, group, reasonLabel, route, deps };
@@ -144,7 +149,12 @@ export class TurnRecovery {
 
     const notStarted = !tried.started && (!tried.sawText || facts.replyIsError);
     const startFailed = initialIsNewSession && facts.responses === 0 && notStarted && message !== '已取消';
-    if (canSwitch && startFailed && !this.usedAccountDefault) {
+    let detail = message;
+    if (this.failedAccounts.size > 1) {
+      const details = [...this.failedAccounts].map(([acc, r]) => `${acc}（${r}）`).join('；');
+      detail = `所有候选账号均失败：${details}`;
+    }
+    if (canSwitch && startFailed) {
       const failed = { backend, accountId, model: tried.model };
       if (group) this.chainFailed.push({ group, own: facts.own ?? !this.skipped });
       const opts = {
@@ -153,18 +163,19 @@ export class TurnRecovery {
         ...(this.usedDefaultFallback ? { afterDefault: true } : {}),
       };
       const fb = ctx.fallbackRoute?.(agent.name, Object.keys(opts).length ? opts : undefined);
-      if (fb) {
-        const model = runDefaults(agent, fb.backend.id, fb.defaults, fb.accountDefault === true).resolvedDefaults?.model ?? null;
-        const to = fb.fallbackKind ?? (fb.accountDefault ? 'accountDefault' : 'default');
+      if (fb && !fb.accountDefault && fb.fallbackKind !== 'accountDefault' && (!tried.model || fb.fallbackKind === 'chain')) {
+        const model = runDefaults(agent, fb.backend.id, fb.defaults, false).resolvedDefaults?.model ?? null;
+        const to = fb.fallbackKind ?? 'default';
         // 没带 fallbackKind 的旧回调只有一次机会。
         const legacyUsed = !fb.fallbackKind && this.usedDefaultFallback;
         if (!legacyUsed && !(fb.backend.id === backend && fb.accountId === accountId && model === failed.model)) {
-          this.fellBack = { reason: message, from: failed, to };
+          if (fb.chainSkipped?.length) detail += '；' + fb.chainSkipped.map(s => `${groupLabel(s.group)}：${s.reason}`).join('；');
+          this.reasons.push(`${routeText(failed)} 没能开始：${detail}`);
+          this.fellBack = { reason: detail, from: failed, to };
           const target = routeText({ backend: fb.backend.id, accountId: fb.accountId, model });
-          const what = to === 'accountDefault' ? '同账号的默认模型' : to === 'chain' ? `备选账号类型 ${groupLabel(fb.group ?? group ?? 'claude')}` : '默认路线';
-          const note = `${routeText(failed)} 没能开始（${message}），已改用${what} ${target} 重新运行`;
-          if (to === 'accountDefault') this.usedAccountDefault = true;
-          if (to === 'default' || to === 'accountDefault') this.usedDefaultFallback = true;
+          const what = to === 'chain' ? `备选账号类型 ${groupLabel(fb.group ?? group ?? 'claude')}` : '默认路线';
+          const note = `${routeText(failed)} 没能开始（${detail}），已改用${what} ${target} 重新运行`;
+          if (to === 'default') this.usedDefaultFallback = true;
           this.failedAccounts.clear();
           this.sameAccountRetries = 0;
           return { kind: 'fallback', choice: fb, note };
@@ -177,14 +188,7 @@ export class TurnRecovery {
       const info = ctx.chainInfo?.(agent.name, group);
       if (info?.hasChain) stale = { label: groupLabel(group), accounts: [...this.failedAccounts], next: info.next?.label ?? null };
     }
-    let detail = message;
-    if (this.failedAccounts.size > 1) {
-      const details = [...this.failedAccounts].map(([acc, r]) => `${acc}（${r}）`).join('；');
-      detail = `所有候选账号均失败：${details}`;
-    }
-    if (this.fellBack) {
-      detail = `${detail}（这是回退后的重跑；原来的 ${routeText(this.fellBack.from)} 也没能开始：${this.fellBack.reason}）`;
-    }
+    if (this.reasons.length) detail = `${detail}（这是回退后的重跑；原来的 ${this.reasons.join('；')}）`;
     // 交接失败事件用原始详情，任务结果才替换为中途失效摘要。
     return { kind: 'end', detail, error: stale ? staleSummary(stale, reasonLabel) : detail, stale };
   }

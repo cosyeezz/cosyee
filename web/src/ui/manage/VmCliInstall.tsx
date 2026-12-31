@@ -15,7 +15,7 @@ function describe(status: VmCliStatus) {
   }
 }
 
-function Row({ client, type, locked }: { client: ManageClient; type: VmEngineId; locked: boolean }) {
+function Row({ client, type, locked }: { client: Pick<ManageClient, 'vmCli'>; type: VmEngineId; locked: boolean }) {
   const [status, setStatus] = useState<VmCliStatus>();
   const [busy, setBusy] = useState(false);
   const request = useRef<AbortController>();
@@ -55,7 +55,7 @@ function Row({ client, type, locked }: { client: ManageClient; type: VmEngineId;
   </div>;
 }
 
-export function VmCliInstall({ client, locked }: { client: ManageClient; locked: boolean }) {
+export function VmCliInstall({ client, locked }: { client: Pick<ManageClient, 'vmCli'>; locked: boolean }) {
   return <>
     <h4 className="cz-mg-sub">虚拟机命令行</h4>
     {MAIN_ENGINE_IDS.map(type => supportsVm(type)

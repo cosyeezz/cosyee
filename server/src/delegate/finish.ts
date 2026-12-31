@@ -1,9 +1,9 @@
 import { isNonWritingAgent } from './agents.js';
 import type { DelegateDrain } from './drain.js';
-import { formatHandback, handbackFooter, staleBody, TRUNCATED } from './format.js';
+import { DLG_RE, formatHandback, handbackFooter, staleBody, TASK_RE, TRUNCATED } from './format.js';
 import { clearRun, collectPartialOutput, statsOf } from './job.js';
 import type { DelegateJobResultInfo, DelegateJobsOptions } from './jobs.js';
-import { type Gen, isActiveState, type Job, type Outcome, type StopBy } from './jobTypes.js';
+import { type Gen, isActiveState, type Job, type Outcome, pendingFollowUps, type StopBy } from './jobTypes.js';
 import type { DelegateNotifications } from './notifications.js';
 import type { OrphanChecks } from './orphans.js';
 import type { DelegatePersistence } from './persistence.js';
@@ -19,6 +19,11 @@ interface FinishHost {
   routing: Pick<DelegateRouting, 'releaseAfterGrace'>;
   drainControl: Pick<DelegateDrain, 'settled'>;
   orphans: Pick<OrphanChecks, 'prepare'>;
+}
+
+// 旧任务可能缺少有效编号，notify 会跳过它们，仍需单独保存终态。
+function canNotify(job: Job): boolean {
+  return TASK_RE.test(job.taskId ?? '') && DLG_RE.test(job.conversationId);
 }
 
 function clearSlotQueue(job: Job): void {
@@ -123,31 +128,29 @@ export class DelegateFinish {
     clearRun(job);
     clearSlotQueue(job);
     gen.resolve(o);
+    // notify 同批保存终态、正文和待投通知，先于可能重入的回调。
+    if (!canNotify(job)) {
+      this.h.persistence.schedulePersist(true);
+    } else if (o.state === 'done') {
+      const body = o.stopReason && TRUNCATED.has(o.stopReason)
+        ? `${o.response}\n\n（委派任务提前结束：${o.stopReason}）` : o.response;
+      this.h.notifications.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
+    } else {
+      const errText = o.error ?? '未知错误';
+      const body = staleText ?? (o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText);
+      const foot = handbackFooter(o.conv, o.stats, o.files);
+      this.h.notifications.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
+    }
     if (checkOrphans && (o.state === 'error' || hadOpen || gen.hadCancelledOrBackgrounded)) {
       checkOrphans();
     }
-    this.h.persistence.schedulePersist(true);
     this.h.changed();
     this.h.drainControl.settled(job, 'finished');
     this.emitJobResult(job, gen, { state: raw.state, ...(raw.state === 'error' && o.error ? { error: o.error } : {}), files, response, at: endedAt });
-    if (job.background) {
-      if (o.state === 'done') {
-        const body =
-          o.stopReason && TRUNCATED.has(o.stopReason)
-            ? `${o.response}\n\n（委派任务提前结束：${o.stopReason}）`
-            : o.response;
-        this.h.notifications.notify(job, 'done', formatHandback(body, o.conv, o.stats, o.files));
-      } else {
-        const errText = o.error ?? '未知错误';
-        const body = staleText ?? (o.response ? `${errText}\n\n已有输出：\n${o.response}` : errText);
-        const foot = handbackFooter(o.conv, o.stats, o.files);
-        this.h.notifications.notify(job, 'error', `${body}${foot ? `\n${foot}` : ''}`, errText);
-      }
-    }
   }
 
   /** 强制停止（用户 / 模型 / 调用被取消 / 超时 / 服务端关闭）。silent：不发 onChange / onFinish、不改内存与磁盘的 running/resuming 状态 */
-  stopJob(job: Job, by: StopBy, silent = false): boolean {
+  stopJob(job: Job, by: StopBy, silent = false, mode: 'shutdown' | 'forget' = 'shutdown'): boolean {
     if (!isActiveState(job.state)) return false;
     const gen = job.gen;
     const isSilent = silent || this.closing;
@@ -156,8 +159,6 @@ export class DelegateFinish {
     const timeout = by === 'timeout';
     const endedAt = this.h.now();
     const stats = statsOf(job, endedAt, isSilent);
-    // 原前台调用已因暂停返回，恢复启动前被停止也只能由通知交还待发消息。
-    const stoppedDuringResume = job.state === 'resuming' && !!stats.dropped?.length;
     const full = collectPartialOutput(job);
     const files = [...job.filesChanged];
     const nextState: 'error' | 'stopped' = timeout ? 'error' : 'stopped';
@@ -175,25 +176,30 @@ export class DelegateFinish {
       job.endedAt = endedAt;
     }
     clearRun(job);
-    job.cur?.abort();
-    job.slotAbort?.abort();
+    const conv = job.conversationId || null;
+    const slotAbort = job.slotAbort;
+    clearSlotQueue(job);
+    // abort 监听器可同步重入，先保存完整终态。
+    if (!isSilent) {
+      if ((by === 'user' || timeout || by === 'model') && canNotify(job)) {
+        const foot = handbackFooter(conv, stats, files);
+        const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
+        this.h.notifications.notify(job, timeout ? 'error' : 'stopped', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
+      } else {
+        this.h.persistence.schedulePersist(true);
+      }
+    }
+    job.cur?.abort(silent && by === 'abort' && mode === 'shutdown' ? 'shutdown' : undefined);
+    slotAbort?.abort();
     job.retryAbort?.abort();
     job.retryAbort = null;
     this.h.routing.releaseAfterGrace(job, this.h.prevRunWaitMs);
-    clearSlotQueue(job);
-    const conv = job.conversationId || null;
     gen.resolve({ state: nextState, by, response: full, ...(timeout ? { error: '超时' } : {}), conv, stats, files });
     if (isSilent) return true;
-    this.h.persistence.schedulePersist(true);
     this.h.changed();
     this.h.drainControl.settled(job, 'finished');
     if (by !== 'user') {
       this.emitJobResult(job, gen, { state: nextState, stopBy: by, ...(timeout ? { error: '超时' } : {}), files, response: full, at: endedAt });
-    }
-    if ((job.background || stoppedDuringResume) && (by === 'user' || timeout)) {
-      const foot = handbackFooter(conv, stats, files);
-      const base = timeout ? (full ? `超时\n\n已有输出：\n${full}` : '超时') : full || '(no output)';
-      this.h.notifications.notify(job, by === 'user' ? 'stopped' : 'error', `${base}${foot ? `\n${foot}` : ''}`, timeout ? '超时' : undefined);
     }
     return true;
   }
@@ -211,11 +217,8 @@ export class DelegateFinish {
     gen.retired = true;
     const forced = bucket === 'forced';
     job.state = 'paused';
-    if (!job.background) job.wasForeground = true;
-    // 换号或回退可能清掉原会话；此时恢复会重跑原任务，追加仍须按合并前的原项发送。
-    if (gen.sending && (!gen.sending.handedOff || !this.h.persistence.getId(job.conversationId)?.sessionId)) {
-      job.queue = gen.sending.parts.concat(job.queue);
-    }
+    // 显式暂停与冷启动使用相同的可恢复边界；远端入箱后不依赖会话回执。
+    job.queue = pendingFollowUps(job, true);
     clearRun(job);
     if (forced) {
       if (job.cur && !job.cur.signal.aborted) {

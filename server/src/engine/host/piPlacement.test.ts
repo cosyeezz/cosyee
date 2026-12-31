@@ -1,12 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { PiAccounts } from '../../accounts/pi.js';
 import { piPlacement } from './piPlacement.js';
-
-const claimed = vi.hoisted(() => ({ row: null as null | { kind: 'delegate'; accountId: string; cwd: string } }));
-vi.mock('./delegateBackend.js', () => ({ legacyDelegate: () => claimed.row }));
 
 const ensure = vi.hoisted(() => vi.fn(async (_dir: string) => {}));
 vi.mock('../../accounts/pi-status.js', async original => ({
@@ -45,24 +39,6 @@ it('does not borrow another account while one is logging in', () => {
   loggingIn.add('pi-b');
   expect(host.piLaunch('pi-b')).toBeUndefined();
   expect(host.piLaunch(row.id)?.dir).toBe(process.cwd());
-});
-
-it('旧委派有历史文件才认领，没有就当作不存在', async () => {
-  const { host, ref } = fixture();
-  ref.dir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-pi-legacy-')));
-  const id = crypto.randomUUID();
-  try {
-    expect(await host.piAdapter.adopt!(id)).toBeNull();
-    claimed.row = { kind: 'delegate', accountId: 'pi-a', cwd: ref.dir };
-    expect(await host.piAdapter.adopt!(id)).toBeNull();
-    const dir = path.join(ref.dir, 'sessions', 'work');
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `2026-01-01_${id}.jsonl`), JSON.stringify({ type: 'session', id, cwd: ref.dir }) + '\n');
-    expect(await host.piAdapter.adopt!(id)).toMatchObject({ kind: 'delegate', accountId: 'pi-a', cwd: ref.dir, native: { kind: 'uuid', id } });
-  } finally {
-    claimed.row = null;
-    fs.rmSync(ref.dir, { recursive: true, force: true });
-  }
 });
 
 it('启动前补全账号自定义模型能力；绑了节点或账号不可用时不从本机请求', async () => {

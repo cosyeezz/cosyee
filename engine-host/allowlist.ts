@@ -38,6 +38,12 @@ export const HOST_BUNDLE_ALLOWED_SERVER_FILES = [
   'server/src/browser/vm/pipe.ts',
   'server/src/browser/vm/protocol.ts',
   'server/src/browser/vm/window.ts',
+  // 仅执行端 MCP 连接、协议与工具路由；不引入宿主配置或凭据存储。
+  'server/src/capabilities/mcpClient.ts',
+  'server/src/capabilities/mcpProcess.ts',
+  'server/src/capabilities/mcpToolSession.ts',
+  'server/src/capabilities/mcpWeb.ts',
+  'server/src/capabilities/toolRoutes.ts',
   'server/src/egress/entry/protocol.ts',
 ] as const;
 

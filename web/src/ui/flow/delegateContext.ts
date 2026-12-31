@@ -4,7 +4,7 @@ import { createContext, useContext } from 'react';
 
 export interface DelegateActions {
   /** 停止委派任务（toolUseId = 那次 delegate 调用） */
-  stop: (toolUseId: string) => void;
+  stop: (toolUseId: string, taskId: string) => void;
 }
 
 export const DelegateContext = createContext<DelegateActions | null>(null);

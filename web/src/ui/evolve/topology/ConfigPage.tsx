@@ -88,6 +88,7 @@ function statusOf(view: TopologyView, info: TopologyMemberInfo, node?: TopologyN
 }
 
 export interface ConfigPageProps {
+  linesOnly?: boolean;
   view?: TopologyView;
   /** 滚到这个账号并把焦点放进它的网络选择框 */
   focusMember?: string;
@@ -250,7 +251,7 @@ export function ConfigPage(props: ConfigPageProps) {
           <DropdownMenu>
             <DropdownMenuTrigger asChild><IconButton aria-label={`分组 ${ns.name} 的更多操作`}><Icon name="more" size={16} /></IconButton></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem disabled={!!busy || !!view.readOnly} onSelect={() => onPick(ns)}><Icon name="check" size={14} />选择账号</DropdownMenuItem>
+              {!props.linesOnly && <DropdownMenuItem disabled={!!busy || !!view.readOnly} onSelect={() => onPick(ns)}><Icon name="check" size={14} />选择账号</DropdownMenuItem>}
               <DropdownMenuItem disabled={!!busy} onSelect={() => onRename({ kind: 'namespace.rename', ns })}><Icon name="pencil" size={14} />改名</DropdownMenuItem>
               <DropdownMenuSeparator />
               <DropdownMenuItem className="ntc-danger" disabled={!!busy} onSelect={() => onDeleteGroup(ns)}><Icon name="trash" size={14} />删除分组</DropdownMenuItem>
@@ -269,22 +270,22 @@ export function ConfigPage(props: ConfigPageProps) {
       {view.readOnly && !view.blocked && (
         <div className="ntc-note">
           <p>虚拟机执行环境不可用，网络配置只读。请检查虚拟机状态后重启 Cosyee。</p>
-          {needsVm && <Button onClick={e => onOpenVm(e.currentTarget)}>安装虚拟机</Button>}
+          {needsVm && !props.linesOnly && <Button onClick={e => onOpenVm(e.currentTarget)}>安装虚拟机</Button>}
         </div>
       )}
       {total === 0 && !view.blocked && (
         <section className="ntc-first">
           <h2>先添加一个节点</h2>
-          <p>有了节点，就能给每个账号单独选出口。不用节点的账号可以在下面选直连。</p>
+          <p>{props.linesOnly ? '添加节点后，在账号管理中选择出口。' : '有了节点，就能给每个账号单独选出口。不用节点的账号可以在下面选直连。'}</p>
           <AddNodeBox submitLabel="添加节点" busy={!!busy} onSubmit={add} />
         </section>
       )}
       {total === 0 && importRow}
-      <section className="ntc-sec" aria-labelledby="ntc-accounts">
+      {!props.linesOnly && <section className="ntc-sec" aria-labelledby="ntc-accounts">
         <header className="ntc-sec__head"><h2 id="ntc-accounts">账号</h2><span className="ntc-sec__count">{accounts.length}</span></header>
         {accounts.length ? <ul className="ntc-panel ntc-list">{sorted.map(row)}</ul> : <div className="ntc-note"><p>还没有账号，请先添加账号。</p></div>}
-      </section>
-      {browsers.length > 0 && (
+      </section>}
+      {!props.linesOnly && browsers.length > 0 && (
         <section className="ntc-sec" aria-labelledby="ntc-browser">
           <header className="ntc-sec__head"><h2 id="ntc-browser">AI 浏览器</h2></header>
           <ul className="ntc-panel ntc-list">{browsers.map(row)}</ul>

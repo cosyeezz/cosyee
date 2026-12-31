@@ -252,14 +252,14 @@ describe('TopologyService', () => {
     return { impact, view };
   }
 
-  const direct = { place: 'vm', via: 'direct' } as const;
-  const node = { place: 'vm', via: 'node', nodeId: 'n1' } as const;
+  const direct = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
+  const node = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' } as const;
   const ref = refOf('claude', 'pending');
   const member = { kind: 'account', type: ref.type, accountId: ref.accountId } as const;
   const fileDb = (home: string) => new AccountDatabase({ file: path.join(home, 'accounts.sqlite'),
     legacy: { raw: {}, sanitized: sanitize({}), groupsFile: path.join(home, 'groups.json') } });
 
-  it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '关停', '端口占用'])('临时登录回传：%s，撤销监听并可立即复用端口', async mode => {
+  it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '关停', '端口占用'])('客体临时登录：%s，不建立宿主监听并回收沙箱', async mode => {
     const { service: s, home } = await setup();
     const db = fileDb(home);
     const probe = createServer();
@@ -294,7 +294,7 @@ describe('TopologyService', () => {
         return { done, cancel() { fail(new Error('取消')); } };
       } } as unknown as ClaudeAdapterDeps);
     const execution = adapter.vmLogin('oauth')!;
-    adapter.vmLogin = () => ({ ...execution, port });
+    adapter.vmLogin = () => ({ ...execution, port: mode === '端口占用' ? port : null });
     const release = vi.fn();
     const facade = createAccountFacade({ db, adapters: { claude: adapter } as never, loginTargets: s.loginTargets, management: {} as never, updateLimit: vi.fn(),
       vmLifecycle: { acquire: async () => ({ release }) } as never, routeResolver: createRouteResolver({ placeOf: () => undefined, bindings: s.bindings }),
@@ -306,21 +306,23 @@ describe('TopologyService', () => {
       const status = () => facade.getLogin(flowId)?.status;
       if (mode === '端口占用') {
         await vi.waitFor(() => expect(status()).toBe('failed'));
-        expect(facade.getLogin(flowId)?.error).toContain('端口已被占用');
+        expect(facade.getLogin(flowId)?.error).toContain('虚拟机登录不能使用本机浏览器或本机回调');
         expect(spawn).not.toHaveBeenCalled();
         await closeProbe();
       } else {
         await vi.waitFor(() => expect(status()).toBe('waiting'));
-        await expect(listen(port)).rejects.toMatchObject({ code: 'EADDRINUSE' });
+        expect(spawn).toHaveBeenCalledOnce();
+        await listen(port);
+        await closeProbe();
         if (mode === '虚拟机停止') {
           links.b.close();
-          expect(off).toHaveBeenCalledOnce();
+          expect(off).not.toHaveBeenCalled();
           await listen(port);
           await closeProbe();
           fail(new Error('停止'));
         } else if (mode === '成功') {
-          finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
-            db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
+          finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place, vmId }) {
+            db.write([{ op: 'add', family: 'claude', place, vmId, account: { id, dir, label, createdAt: 1 } }]);
           } });
         } else if (mode === '失败') fail(new Error('失败'));
         else if (mode === '关停') await facade.dispose();
@@ -330,9 +332,9 @@ describe('TopologyService', () => {
       await listen(port);
       exit();
       await facade.dispose();
-      expect(close).toHaveBeenCalledOnce();
-      expect(release).toHaveBeenCalledOnce();
-      expect(off).toHaveBeenCalledTimes(mode === '端口占用' ? 0 : 1);
+      expect(close).toHaveBeenCalledTimes(mode === '端口占用' ? 0 : 1);
+      expect(release).toHaveBeenCalledTimes(mode === '端口占用' ? 0 : 1);
+      expect(off).not.toHaveBeenCalled();
     } finally {
       exit(); links.a.close();
       if (probe.listening) await closeProbe();
@@ -379,9 +381,9 @@ describe('TopologyService', () => {
       if (!host) expect(s.browserEgress.namespaceOf(profile)).toBe(active.namespaceId);
       if (mode === '关停') await facade.dispose();
       else if (mode === '成功') {
-        finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place }) {
+        finish({ dir: ctx.dir, identityHash: null, sameIdentity: () => false, canCompareIdentity: true, commitAccount({ id, dir, label, place, vmId }) {
           if (!s.bindings.namespaceOf(key) || s.loginTargets.lookup(key)) throw new Error('转正顺序错误');
-          db.write([{ op: 'add', family: 'claude', place, account: { id, dir, label, createdAt: 1 } }]);
+          db.write([{ op: 'add', family: 'claude', place, vmId, account: { id, dir, label, createdAt: 1 } }]);
         } });
         await vi.waitFor(() => expect(facade.getLogin(flowId)?.status).toBe('done'));
       } else if (mode === '失败' || mode === '超时') {
@@ -839,7 +841,7 @@ describe('TopologyService', () => {
 
     expect(service.browserEgress.namespaceOf('login-claude-b1')).toBeNull();
     const release = service.loginTargets.register({ ...refOf('claude', 'b1'), execution: createClaudeAdapter({} as never).vmLogin('oauth'), flowId: 'f', attempt: 1, generation: 2,
-      dir: 'test', signal: new AbortController().signal, route: { place: 'vm', via: 'node', nodeId: 'n1' } });
+      dir: 'test', signal: new AbortController().signal, route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' } });
     const loginId = service.browserEgress.namespaceOf('login-claude-b1')!;
     expect(service.network.view(loginId).nodeId).toBe('n1');
     expect(service.bindings.namespaceOf(refOf('claude', 'b1'))).toBe('ns2');
@@ -1526,7 +1528,7 @@ describe('TopologyService', () => {
         machine: 'local',
         bindings: service.bindings,
         route: { routeOf: () => ({ place: 'vm', via: 'node', nodeId: 'n1' }), onChange: service.bindings.onChange },
-        sandbox: { network: service.network } as unknown as SandboxOptions,
+        sandbox: { network: service.network, host: { open: async () => { throw Error('不得创建账号沙箱'); } } } as unknown as SandboxOptions,
       },
       () => ({} as EngineAdapter),
       () => ({} as HostServices),

@@ -237,6 +237,7 @@ function makeCommitAccount(
     id: string;
     dir: string;
     place: AccountPlace;
+    vmId?: string;
     label: string;
     identityHash: string | null;
     replaces: Array<{ key: { family: typeof family; id: string }; hideIdentity?: string }>;
@@ -252,7 +253,7 @@ function makeCommitAccount(
       {
         op: 'add',
         family,
-        place: params.place,
+        place: params.place, vmId: params.vmId,
         ...(api ? { api } : {}),
         account: {
           id: params.id,
@@ -526,21 +527,46 @@ it('七类引擎均声明登录环境，能否启动只由登记表决定', () =
     if (kind === 'api') { expect(adapter.vmLogin('apiKey')).toBeNull(); continue; }
     types.add(type);
     for (const method of adapter.capabilities().loginMethods) {
+      if (!method.places.includes('vm')) continue;
       const spec = adapter.vmLogin(method.id)!;
       expect(spec.command).toBeTruthy();
       expect(spec.site).toBeTypeOf('function');
       expect(spec.args).toBeTypeOf('function');
-      expect(['vm', 'host', 'none']).toContain(spec.browser);
-      expect(spec.port).toBeDefined();
+      expect(['vm', 'none']).toContain(spec.browser);
+      expect(spec.port).toBeNull();
       if (kind === 'pi') expect(spec).toMatchObject({ browser: method.id === 'oauth' ? 'vm' : 'none', port: null });
-      else if (kind === 'dsh') expect(spec).toMatchObject(method.id === 'account' ? { browser: 'host', port: 1455 } : { browser: 'none', port: null });
+      else if (kind === 'dsh') expect(spec).toMatchObject({ browser: 'none', port: null });
       else if (supportsVm(type) && kind !== 'codex') expect(spec).toMatchObject({ browser: 'vm', port: null });
     }
   }
   expect(types).toEqual(new Set(MAIN_ENGINE_IDS));
-  expect(adapters.codex.vmLogin('chatgpt')).toMatchObject({ port: 1455, browser: 'host' });
+  expect(() => adapters.codex.vmLogin('chatgpt')).toThrow(/本机浏览器/);
+  expect(() => adapters.dsh.vmLogin('account')).toThrow(/本机浏览器/);
   expect(adapters.codex.vmLogin('deviceAuth')).toMatchObject({ browser: 'vm', port: null });
   expect(adapters.codex.vmLogin('apiKey')).toMatchObject({ browser: 'none', port: null });
+});
+
+it('管理列表只展示实际登录的本机身份，保留登录失效的手动账号', () => {
+  const root = createTempDir(), db = createMemoryDb();
+  tempRoots.push(root); openDbs.push(db);
+  const facade = createAccountFacade({ ...createBaseFacadeDeps(db), adapterDeps: createFullAdapterDeps(root, db) });
+  activeFacades.push(facade);
+  expect(facade.list()).toEqual([]);
+  for (const family of ['claude', 'codex', 'agy'] as const) {
+    const key = { family, id: 'default' };
+    db.write([{ op: 'observe', key, generation: db.get(key)!.generation, value: { at: 1, login: { status: 'loggedIn' } } }]);
+  }
+  expect(facade.list().map(a => a.kind).sort()).toEqual(['claude', 'codex']);
+  expect(facade.list('agy')).toEqual([]);
+  const key = { family: 'agy', id: 'manual01' } as const;
+  db.write([
+    { op: 'add', family: key.family, place: 'host', account: { id: key.id, dir: path.join(root, key.id), createdAt: 1, label: '' } },
+    { op: 'active', family: key.family, id: key.id },
+    { op: 'observe', key, generation: 1, value: { at: 2, login: { status: 'invalid' } } },
+  ]);
+  expect(facade.list('agy')).toMatchObject([{ id: key.id, loggedIn: false, isDefault: true }]);
+  db.write([{ op: 'remove', key, at: 3 }]);
+  expect(facade.list('agy')).toEqual([]);
 });
 
 it('跨族同 ID 不共享委派默认和当前账号', () => {
@@ -607,6 +633,18 @@ it('管理 HTTP：真实桥接主账号的生命周期与 Claude、DSH 去重', 
     expect(await call('logins', { kind: 'api', accountId: 'default', route: { place: 'host' }, method: 'apiKey' }, 400)).toEqual({ error: '账号请求参数不合法' });
     expect(await call(`model-map?kind=api&id=${id}`)).toMatchObject({ models: ['m'] });
     await call(prefix + 'actions/model-map', { models: { fallback: 'm' } });
+    for (const models of [
+      { fallback: 'm', alias: { sonnet: { id: 'bad id' } } },
+      { fallback: 'bad id', extra: [{ id: 'ok' }] },
+      { fallback: 'm', extra: [{ id: 'ok' }, { id: 'bad id' }] },
+      { extra: [{ id: 'ok' }, { id: 'ok' }] },
+      { extra: Array.from({ length: 31 }, (_, i) => ({ id: `m-${i}` })) },
+    ]) {
+      for (const result of [await call(prefix + 'actions/model-map', { models }, 400),
+        await call('model-map', { tag: 'team', models }, 400)]) {
+        expect(result).toMatchObject({ error: expect.stringContaining('模型 ID') });
+      }
+    }
     await call(prefix + 'actions/api-tag', { tag: 'team' });
     await call(prefix + 'label', { label: 'bridge' });
     await call(prefix + 'max-runs', { maxRuns: 3 });
@@ -713,7 +751,10 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     await check(prefix + 'place', { place: 'host' });
     await call(prefix + 'place', { place: 'host' }, 409);
     await check(prefix + 'route', { route: { place: 'host' } });
-    await call(prefix + 'route', { route: { place: 'vm', via: 'direct' } }, 400, '');
+    await call(prefix + 'route', { route: { place: 'vm', vmId: 'legacy', via: 'direct' } }, 400, '');
+    await call(prefix + 'route', { route: { place: 'vm', via: 'direct' } }, 400);
+    await call(prefix + 'route', { route: { place: 'vm', vmId: 'legacy', via: 'unset' } }, 400);
+    await call(prefix + 'route', { route: { place: 'host', vmId: 'legacy' } }, 400);
     await check(prefix + 'label', { label: 'new' });
     await call(prefix + 'label', { label: 'x'.repeat(4096) }, 413);
     await check(prefix + 'shown', { shown: false });
@@ -755,7 +796,8 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     await check(prefix + 'actions/reset-probe-enabled', { enabled: true });
     await call(prefix + 'actions/service-stop', {}, 400);
     await check('model-map?tag=team'); await check('model-map', { tag: 'team', models: { fallback: 'm' } });
-    await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY });
+    await call('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY }, 409);
+    await check('api-models', { baseUrl: '', apiKey: SYNTH_API_KEY, place: 'host' });
     await call('api-models', { apiKey: 'x'.repeat(1024 * 1024) }, 413);
     const login = { kind: 'claude', route: { place: 'host' } };
     await call('logins', login, 400, '');
@@ -782,7 +824,15 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     vi.restoreAllMocks();
     await call(path + '/cancel', { unknown: true }, 400); await call(path + '/cancel', {}, 200, other);
     expect(driver.logins[0].cancelled).toBe(true);
-    await check(prefix + 'removal'); await check(prefix + 'remove', {});
+    await check(prefix + 'removal');
+    await call(prefix + 'remove', { force: 'true' }, 400);
+    const remove = vi.spyOn(facade, 'remove').mockResolvedValueOnce().mockResolvedValueOnce();
+    await check(prefix + 'remove', { force: true });
+    expect(remove).toHaveBeenLastCalledWith(key.id, 'claude', true);
+    await check(prefix + 'remove', { force: false });
+    expect(remove).toHaveBeenLastCalledWith(key.id, 'claude');
+    await check(prefix + 'remove', {});
+    expect(remove).toHaveBeenLastCalledWith(key.id, 'claude');
     await check(prefix + 'purge', { confirm: 'purge' }); expect(purge).toHaveBeenCalledTimes(1);
     for (const secret of [SYNTH_URL, SYNTH_EMAIL, SYNTH_CODE, SYNTH_API_KEY, owner, other]) expect(seen.some(s => s.includes(secret))).toBe(false);
   } finally {
@@ -899,7 +949,7 @@ describe('真实管理器延迟提交', () => {
       { op: 'patch', key: { family, id: 'target01' }, patch: { maxRuns: 5 } }]);
     const fresh = add('fresh001');
     const commit = (second: string) => commitStagedAccount(db, fresh, [], {
-      ...fresh.account, place: 'vm', identityHash: null,
+      ...fresh.account, place: 'vm', vmId: 'legacy', identityHash: null,
       replaces: ['source01', second].map(id => ({ key: { family, id } })),
     });
     const before = db.snapshot();
@@ -993,13 +1043,14 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
 
     let running = 0;
     const boundSessions = 3;
+    const forceRemove = vi.fn(async (_ref: AccountRef) => {});
     const removeSpy = vi.fn((id: string) => {
       db.write([{ op: 'remove', key: { family: 'claude', id }, at: Date.now() }]);
     });
 
     const facade = createAccountFacade({
       ...createBaseFacadeDeps(db, {
-        checkUsage: () => ({ running, boundSessions, isDefault: false, delegateDefault: [] }),
+        forceRemove, checkUsage: () => ({ running, boundSessions, isDefault: false, delegateDefault: [] }),
       }),
       adapterDeps: createFullAdapterDeps(root, db, {
         claude: { remove: removeSpy },
@@ -1022,7 +1073,12 @@ describe('AccountFacade 能力契约、必填依赖与委托语义（A2/A3/A11/B
     const previewBusy = facade.previewRemove('acc1', 'claude');
     expect(previewBusy.canRemove).toBe(false);
     await expect(facade.remove('acc1', 'claude')).rejects.toThrow(/正在使用/);
-    await expect(facade.setRoute('acc1', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(/正在使用/);
+    await expect(facade.remove('acc1', 'claude', false)).rejects.toThrow(/正在使用/);
+    expect(forceRemove).not.toHaveBeenCalled();
+    await facade.remove('acc1', 'claude', true);
+    expect(forceRemove).toHaveBeenCalledWith(expect.objectContaining({ type: 'claude', accountId: 'acc1' }));
+    expect(removeSpy).not.toHaveBeenCalled();
+    await expect(facade.setRoute('acc1', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude')).rejects.toThrow(/正在使用/);
 
     // running = 0 且 boundSessions = 3 → 可以正常移除
     running = 0;
@@ -1276,6 +1332,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const driver = createDeferredDriver(db);
     const sameHash = sha('local-default-identity');
 
+    db.setPlace({ family: 'claude', id: 'default' }, 'host');
     // 给 claude 本机默认账号补上 identityHash 与 displayGroup
     db.write([
       { op: 'displayGroup', value: { family: 'claude', id: 'grp1', name: '主力', position: 1 } },
@@ -1295,7 +1352,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     activeFacades.push(facade);
 
     // 1. 本机 default → VM：走登录并单事务隐藏 default、迁移 active/delegate/displayGroup/maxRuns
-    const res1 = await facade.setRoute('default', { place: 'vm', via: 'direct' }, 'claude');
+    const res1 = await facade.setRoute('default', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(res1.status).toBe('login-started');
     if (res1.status !== 'login-started') throw new Error('expected login-started');
     const d1 = await waitFor(() => driver.logins[0]);
@@ -1346,13 +1403,85 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const accDir = path.join(root, 'claude', 'host', 'legacy1');
     fs.mkdirSync(accDir, { recursive: true });
     db.setNodeBindingCheck(() => 'node');
-    db.write([{ op: 'add', family: 'claude', account: { id: 'legacy1', dir: accDir, label: 'Legacy', createdAt: 1 } }]);
+    db.write([{ op: 'add', family: 'claude', directoryPlace: 'host', account: { id: 'legacy1', dir: accDir, label: 'Legacy', createdAt: 1 } }]);
     db.setNodeBindingCheck(undefined);
     expect(db.placeOf({ family: 'claude', id: 'legacy1' })).toBeNull();
 
+    fs.rmdirSync(accDir);
+    await expect(facade.setRoute('legacy1', { place: 'host' }, 'claude')).rejects.toThrow(/恢复目录/);
+    expect(db.selectedPlace({ family: 'claude', id: 'legacy1' })).toBeNull();
+    fs.mkdirSync(accDir);
     const res = await facade.setRoute('legacy1', { place: 'host' }, 'claude');
     expect(res).toEqual({ status: 'updated', accountId: 'legacy1', route: { place: 'host' } });
     expect(db.selectedPlace({ family: 'claude', id: 'legacy1' })).toBe('host');
+  });
+
+  it.each([
+    ['host', 'vm'], ['vm', 'vm'], ['vm', 'host'], ['unknown-vm', 'vm'], ['unknown-vm', 'host'],
+  ] as const)('旧目录 %s 显式选 %s：独立登录，取消或失败保持不可运行，回滚后可重试', async (source, destination) => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const key = { family: 'claude', id: 'oldroute' } as const;
+    const dir = path.join(root, 'claude', source === 'host' ? 'host' : 'vm', key.id);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'marker'), 'synthetic');
+    const identityHash = sha('oldroute');
+    db.write([{ op: 'add', family: key.family, directoryPlace: source === 'host' ? 'host' : 'vm',
+      account: { id: key.id, dir, label: 'Legacy', createdAt: 1, identityHash } }]);
+    // 当前写接口禁止生成缺 vm_id 的行，模拟旧库升级后的原始状态。
+    if (source === 'unknown-vm') db['db'].exec("UPDATE accounts SET place='vm' WHERE id='oldroute'");
+    const before = db.get(key);
+    const driver = createDeferredDriver(db);
+    const setNetworkBinding = vi.fn(() => { expect(db.placeOf(key)).toBeNull(); });
+    const clearNetworkBinding = vi.fn();
+    const facade = createAccountFacade({
+      ...createBaseFacadeDeps(db, { setNetworkBinding, clearNetworkBinding }),
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+    });
+    activeFacades.push(facade);
+    const route: Route = destination === 'host' ? { place: 'host' } : { place: 'vm', vmId: 'legacy', via: 'direct' };
+    for (const attempt of ['cancel', 'login-error', 'write-error', 'success']) {
+      const index = driver.logins.length;
+      const result = await facade.setRoute(key.id, route, key.family);
+      if (result.status !== 'login-started') throw new Error('expected independent login');
+      const login = await waitFor(() => driver.logins[index]);
+      expect(login.ctx.dir).not.toBe(dir);
+      expect(fs.existsSync(path.join(login.ctx.dir, 'marker'))).toBe(false);
+      expect(db.placeOf(key)).toBeNull();
+      if (source === 'host') {
+        await expect(facade.setRoute(key.id, { place: 'host' }, key.family)).rejects.toThrow(/正在/);
+        await expect(facade.confirmInitialPlace(key.id, 'host', key.family)).rejects.toThrow(/正在/);
+      }
+      if (attempt === 'cancel') await facade.cancelLogin(result.flow.flowId);
+      else if (attempt === 'login-error') login.reject(new Error('synthetic login failure'));
+      else login.resolve({ dir: login.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude', {
+        onBeforeWrite() { if (attempt === 'write-error') throw new Error('synthetic rollback'); },
+      }) });
+      const flow = await waitFor(() => {
+        const value = facade.getLogin(result.flow.flowId);
+        return value && (value.status === 'failed' || value.status === 'done') ? value : null;
+      });
+      if (attempt !== 'success') {
+        expect(flow.status).toBe('failed');
+        if (attempt === 'cancel') expect(login.cancelled).toBe(true);
+        else expect(flow.error).toContain(attempt === 'write-error' ? 'synthetic rollback' : 'synthetic login failure');
+        expect(db.get(key)).toEqual(before);
+        expect(db.placeOf(key)).toBeNull();
+        expect(db.readable(key)).toBeUndefined();
+        expect(fs.existsSync(login.ctx.dir)).toBe(false);
+        const writes = attempt === 'write-error' && destination === 'vm' ? 1 : 0;
+        expect(setNetworkBinding).toHaveBeenCalledTimes(writes);
+        expect(clearNetworkBinding).toHaveBeenCalledTimes(writes);
+      } else {
+        expect(flow.status).toBe('done');
+        expect(db.get(key)?.movedTo).toBe(flow.accountId);
+        expect(db.get({ ...key, id: flow.accountId! })).toMatchObject({ place: destination, dir: login.ctx.dir,
+          ...(destination === 'vm' ? { vmId: 'legacy' } : {}) });
+      }
+      expect(fs.readFileSync(path.join(dir, 'marker'), 'utf8')).toBe('synthetic');
+    }
   });
 
   it('A6：重登遇 node-down 后重试或同位置换出口仍沿用原目录，跨位置改出口被拒绝', async () => {
@@ -1384,12 +1513,12 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
 
     const vmAccDir = path.join(root, 'claude', 'vm', 'vmacc1');
     fs.mkdirSync(vmAccDir, { recursive: true });
-    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmacc1', dir: vmAccDir, label: 'VM', createdAt: 1 } }]);
 
     const flow = facade.startLogin({
       kind: 'claude',
       accountId: 'vmacc1',
-      route: { place: 'vm', via: 'node', nodeId: 'n1' },
+      route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' },
     });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'node-down');
 
@@ -1397,12 +1526,120 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await expect(facade.updateLoginRoute(flow.flowId, { place: 'host' })).rejects.toThrow(/跨位置/);
 
     // 同在 VM 改用直连后继续重登，仍传入原目录 vmAccDir
-    await facade.updateLoginRoute(flow.flowId, { place: 'vm', via: 'direct' });
+    await facade.updateLoginRoute(flow.flowId, { place: 'vm', vmId: 'legacy', via: 'direct' });
     const d = await waitFor(() => driver.logins[0]);
     expect(d.ctx.dir).toBe(vmAccDir);
     expect(d.ctx.accountId).toBe('vmacc1');
     await facade.cancelLogin(flow.flowId);
     await vmLifecycle.shutdown();
+  });
+
+  it.each(['host', 'b'] as const)('具名 VM：新增到 %s 时确认替换复核的是来源机', async destination => {
+    const db = createMemoryDb(), root = createTempDir();
+    openDbs.push(db); tempRoots.push(root);
+    const key = { family: 'claude', id: 'original' } as const;
+    const identityHash = sha('duplicate');
+    db.write([{ op: 'add', family: key.family, place: 'vm', vmId: 'a', directoryPlace: 'vm',
+      account: { id: key.id, dir: path.join(root, key.id), label: '', createdAt: 1, identityHash } }]);
+    const driver = createDeferredDriver(db);
+    const setNetworkBinding = vi.fn();
+    const vm = createBaseFacadeDeps(db, { setNetworkBinding });
+    const facade = createAccountFacade({ ...createBaseFacadeDeps(db), forVm: id => {
+      if (id !== 'b') throw new Error('不应访问来源机');
+      return vm;
+    }, adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }) });
+    activeFacades.push(facade);
+    const route: Route = destination === 'host' ? { place: 'host' } : { place: 'vm', vmId: destination, via: 'direct' };
+    const { flowId } = facade.startLogin({ kind: 'claude', route });
+    const login = await waitFor(() => driver.logins[0]);
+    login.resolve({ dir: login.ctx.dir, identityHash, commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flowId)?.status === 'duplicate');
+    expect(setNetworkBinding).not.toHaveBeenCalled();
+    expect((await facade.resolveDuplicate(flowId, 'use-new')).status).toBe('done');
+    expect(db.get(key)?.movedTo).toBe(login.ctx.accountId);
+    expect(setNetworkBinding).toHaveBeenCalledTimes(destination === 'host' ? 0 : 1);
+  });
+
+  it('具名 VM：七引擎临时登录仅登记选中实例，取消撤销浏览器目标和租约', async () => {
+    const db = createMemoryDb(), root = createTempDir();
+    openDbs.push(db); tempRoots.push(root);
+    const driver = createDeferredDriver(db);
+    const adapters = createFullAdapterDeps(root, db);
+    const vmLifecycle = createTrackedVmLifecycle(createFakeVmHost().host);
+    const vm = createBaseFacadeDeps(db, { vmLifecycle });
+    const legacy = createBaseFacadeDeps(db);
+    const cases = [ ['claude', 'oauth'], ['agy', 'oauth'], ['kiro', 'builderId'], ['pi', 'oauth'],
+      ['codebuddy', 'browser'], ['codex', 'deviceAuth'], ['dsh', 'apiKey'] ] as const;
+    for (const [kind] of cases) adapters[kind].beginLogin = driver.beginLogin;
+    const facade = createAccountFacade({ ...legacy, forVm: id => {
+      if (id !== 'b') throw new Error('实例不存在');
+      return vm;
+    }, adapterDeps: adapters });
+    activeFacades.push(facade);
+    const route = { place: 'vm', vmId: 'b', via: 'node', nodeId: 'same' } as const;
+    const acquire = vi.spyOn(vmLifecycle, 'acquire');
+    for (const [kind, method] of [['codex', 'chatgpt'], ['dsh', 'account']] as const) {
+      const { flowId } = facade.startLogin({ kind, method, route });
+      await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
+      expect(facade.getLogin(flowId)?.error).toContain('本机浏览器');
+    }
+    expect(acquire).not.toHaveBeenCalled();
+    expect(driver.logins).toHaveLength(0);
+    for (const [kind, method] of cases) {
+      const { flowId } = facade.startLogin({ kind, method, route });
+      const login = await waitFor(() => driver.logins.find(l => l.ctx.flowId === flowId));
+      const ref = { machine: 'local', type: ACCOUNT_KIND_ENGINE[kind], accountId: login.ctx.accountId };
+      const target = vm.loginTargets.lookup(ref)!;
+      expect(target.route).toEqual(route);
+      expect(legacy.loginTargets.lookup(ref)).toBeUndefined();
+      expect(facade.getLogin(flowId)?.waiting?.openIn).toEqual(kind === 'dsh' ? null : { profile: `login-${ref.type}-${ref.accountId}` });
+      await facade.cancelLogin(flowId);
+      expect(target.lifetime.aborted).toBe(true);
+      expect(vm.loginTargets.lookup(ref)).toBeUndefined();
+      expect(vmLifecycle.activeLeases()).toBe(0);
+    }
+  });
+
+  it('具名 VM：临时登录、核验和绑定仅使用选中实例，跨机须另开登录', async () => {
+    const db = createMemoryDb();
+    openDbs.push(db);
+    const root = createTempDir();
+    tempRoots.push(root);
+    const driver = createDeferredDriver(db);
+    const setNetworkBinding = vi.fn();
+    const checkRoute = vi.fn(() => ({ ok: true as const }));
+    const vm = createBaseFacadeDeps(db, { setNetworkBinding, checkRoute });
+    const legacy = createBaseFacadeDeps(db, { setNetworkBinding: vi.fn() });
+    const facade = createAccountFacade({
+      ...legacy, forVm: id => {
+        if (id === 'b') return vm;
+        if (id === 'legacy') return legacy;
+        throw fault('CONFLICT', '指定虚拟机不存在');
+      },
+      adapterDeps: createFullAdapterDeps(root, db, { claude: { beginLogin: driver.beginLogin } }),
+    });
+    activeFacades.push(facade);
+    const route = { place: 'vm', vmId: 'b', via: 'node', nodeId: 'n1' } as const;
+    for (const bad of [{ ...route, vmId: undefined }, { ...route, vmId: 'missing' }, { ...route, via: 'unset' as const }])
+      expect(() => facade.startLogin({ kind: 'claude', route: bad })).toThrow();
+    const flow = facade.startLogin({ kind: 'claude', route });
+    const d = await waitFor(() => driver.logins[0]);
+    const ref = { machine: 'local', type: 'claude', accountId: d.ctx.accountId } as const;
+    expect(vm.loginTargets.lookup(ref)?.route).toEqual(route);
+    expect(legacy.loginTargets.lookup(ref)).toBeUndefined();
+    expect(checkRoute).toHaveBeenCalledWith(route, expect.any(AbortSignal));
+    d.resolve({ dir: d.ctx.dir, identityHash: sha('vm-b'), commitAccount: makeCommitAccount(db, 'claude') });
+    await waitFor(() => facade.getLogin(flow.flowId)?.status === 'done');
+    expect(vm.loginTargets.lookup(ref)).toBeUndefined();
+    expect(db.vmIdOf({ family: 'claude', id: ref.accountId })).toBe('b');
+    expect(setNetworkBinding).toHaveBeenCalledWith(ref, route, expect.objectContaining({ permit: expect.anything() }));
+    expect(legacy.setNetworkBinding).not.toHaveBeenCalled();
+    const other = { ...route, vmId: 'legacy' };
+    expect(() => facade.startLogin({ kind: 'claude', route: other, accountId: ref.accountId })).toThrow(/跨位置/);
+    const moved = await facade.setRoute(ref.accountId, other, 'claude');
+    expect(moved.status).toBe('login-started');
+    if (moved.status === 'login-started') await facade.cancelLogin(moved.flow.flowId);
+    expect(db.vmIdOf({ family: 'claude', id: ref.accountId })).toBe('b');
   });
 
   it('A7：VM 提交先写网络绑定再写库（绑定失败不写库）；写库后删暂存标记失败只记 warning 且保持 done', async () => {
@@ -1434,7 +1671,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const initialCount = db.snapshot().accounts.length;
 
     // 1. 网络绑定失败 → 数据库绝不写入，流程失败并删暂存目录
-    const f1 = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'FailBind' });
+    const f1 = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'FailBind' });
     const d1 = await waitFor(() => driver.logins[0]);
     d1.resolve({
       dir: d1.ctx.dir,
@@ -1449,7 +1686,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     // 2. 网络绑定成功 → 先 binding 后 db；写库后若删暂存标记失败，保持 done + warning
     order.length = 0;
     failBinding = false;
-    const f2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'WarnMarker' });
+    const f2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'WarnMarker' });
     const d2 = await waitFor(() => driver.logins[1]);
     const unlinkSpy = vi.spyOn(fs, 'unlinkSync').mockImplementationOnce(() => {
       throw Object.assign(new Error('EPERM: marker locked'), { code: 'EPERM' });
@@ -1508,7 +1745,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     activeFacades.push(facade);
 
     // 1. 提交中遭遇并发 cancelLogin → 等待提交完成后返回 done，且 done 只触发一次
-    const f1 = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Race1' });
+    const f1 = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Race1' });
     const d1 = await waitFor(() => driver.logins[0]);
     d1.resolve({ dir: d1.ctx.dir, identityHash: sha('race1'), commitAccount: makeCommitAccount(db, 'claude') });
     await waitFor(() => bindingCalls === 1);
@@ -1529,7 +1766,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const dupHash = sha('dup-race');
     db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'duporig1', dir: hostDir, label: 'Orig', createdAt: 1, identityHash: dupHash } }]);
 
-    const f2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Race2' });
+    const f2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Race2' });
     const d2 = await waitFor(() => driver.logins[1]);
     let commitCount = 0;
     d2.resolve({
@@ -1559,7 +1796,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     places.forEach((place, i) => {
       const dir = path.join(root, 'claude', place, `dup${place}`);
       fs.mkdirSync(dir, { recursive: true });
-      db.write([{ op: 'add', family: 'claude', place, account: { id: `dup${place}`, dir, label: place, createdAt: i + 1, identityHash: hash } }]);
+      db.write([{ op: 'add', family: 'claude', place, vmId: place === 'vm' ? 'legacy' : undefined, account: { id: `dup${place}`, dir, label: place, createdAt: i + 1, identityHash: hash } }]);
     });
     const driver = createDeferredDriver(db);
     const facade = createAccountFacade({
@@ -1627,11 +1864,11 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const seed = (accountId: string, place: 'host' | 'vm') => {
       const dir = path.join(root, 'claude', place, accountId);
       fs.mkdirSync(dir, { recursive: true });
-      db.write([{ op: 'add', family: 'claude', place, account: { id: accountId, dir, label: '', createdAt: 1, identityHash } }]);
+      db.write([{ op: 'add', family: 'claude', place, vmId: place === 'vm' ? 'legacy' : undefined, account: { id: accountId, dir, label: '', createdAt: 1, identityHash } }]);
     };
     seed(id, 'host');
     const relogin = () => facade.startLogin({ kind: 'claude', accountId: id, route: { place: 'host' } });
-    const start = duplicate ? await facade.setRoute(id, { place: 'vm', via: 'direct' }, 'claude') : null;
+    const start = duplicate ? await facade.setRoute(id, { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude') : null;
     if (start && start.status !== 'login-started') throw new Error('应启动换位置登录');
     const { flowId } = start ? start.flow : relogin();
     const d = await waitFor(() => driver.logins[0]);
@@ -1698,7 +1935,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     });
     activeFacades.push(facade);
 
-    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Hang' });
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Hang' });
     const d = await waitFor(() => hangDriver.logins[0]);
     expect(vmLifecycle.activeLeases()).toBe(1);
 
@@ -1746,7 +1983,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     activeFacades.push(facade);
 
     // 1. need-vm → 释放（0 占用）
-    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n1' }, label: 'LeaseTest' });
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' }, label: 'LeaseTest' });
     await waitFor(() => facade.getLogin(f.flowId)?.status === 'need-vm');
     expect(vmLifecycle.activeLeases()).toBe(0);
 
@@ -1782,7 +2019,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     // 6. restart 状态也保持 0 占用
     vmCtrl.setNeedInstall(true);
     vmCtrl.setNeedRestartAfterInstall(true);
-    const fRestart = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'RestartTest' });
+    const fRestart = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'RestartTest' });
     await waitFor(() => facade.getLogin(fRestart.flowId)?.status === 'need-vm');
     await facade.confirmInstallVm(fRestart.flowId);
     await waitFor(() => facade.getLogin(fRestart.flowId)?.status === 'restart');
@@ -1808,7 +2045,7 @@ describe('AccountFacade 数据库事务回滚与 moved_to 成环检测', () => {
 
     expect(() =>
       db.write([
-        { op: 'add', family: 'claude', place: 'vm', account: { id: 'acc02', dir: d2, label: 'A2', createdAt: 2 } },
+        { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'acc02', dir: d2, label: 'A2', createdAt: 2 } },
         { op: 'replaceMoved', from: { family: 'claude', id: 'missing1' }, to: { family: 'claude', id: 'acc02' }, at: 3 },
       ]),
     ).toThrow();
@@ -1910,7 +2147,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facade);
 
-    const flow = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item2' });
+    const flow = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Item2' });
     const d = await waitFor(() => driver.logins[0]);
     d.resolve({
       dir: d.ctx.dir,
@@ -2008,7 +2245,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facadeA);
 
-    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item4a' });
+    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Item4a' });
     await waitFor(() => facadeA.getLogin(fA.flowId)?.status === 'waiting');
     const rA = await facadeA.cancelLogin(fA.flowId);
     expect(rA.status).toBe('failed');
@@ -2038,7 +2275,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facadeB);
 
-    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item4b' });
+    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Item4b' });
     await waitFor(() => facadeB.getLogin(fB.flowId)?.status === 'waiting');
     const rB = await facadeB.cancelLogin(fB.flowId);
     expect(rB.status).toBe('failed');
@@ -2070,11 +2307,11 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facadeA);
 
-    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n1' }, label: 'Item5a' });
+    const fA = facadeA.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' }, label: 'Item5a' });
     await waitFor(() => facadeA.getLogin(fA.flowId)?.status === 'node-down');
 
     const p1 = facadeA.updateLoginRoute(fA.flowId, { place: 'host' });
-    await expect(facadeA.updateLoginRoute(fA.flowId, { place: 'vm', via: 'direct' })).rejects.toThrow(/节点不可用/);
+    await expect(facadeA.updateLoginRoute(fA.flowId, { place: 'vm', vmId: 'legacy', via: 'direct' })).rejects.toThrow(/节点不可用/);
     await p1;
     await facadeA.cancelLogin(fA.flowId);
 
@@ -2104,7 +2341,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facadeB);
 
-    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item5b' });
+    const fB = facadeB.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Item5b' });
     await acquireEntered.promise;
     await facadeB.cancelLogin(fB.flowId);
     acquireGate.resolve({
@@ -2186,7 +2423,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       }),
     });
 
-    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Item7' });
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Item7' });
     const d = await waitFor(() => driver.logins[0]);
     d.resolve({ dir: d.ctx.dir, identityHash: sha('item7'), commitAccount: makeCommitAccount(db, 'claude') });
     await bindingEntered.promise;
@@ -2219,7 +2456,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     db.write([{ op: 'add', family: 'claude', place: 'host', account: { id: 'acc89', dir: accDir, label: 'A89', createdAt: 1, identityHash: idHash } }]);
 
     // 发起换位置流程（host -> vm）
-    const reloc = await facade.setRoute('acc89', { place: 'vm', via: 'direct' }, 'claude');
+    const reloc = await facade.setRoute('acc89', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(reloc.status).toBe('login-started');
     if (reloc.status !== 'login-started') throw new Error('expected login-started');
     const relocFlowId = reloc.flow.flowId;
@@ -2244,10 +2481,10 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     expect(preview.canRemove).toBe(false);
     expect(preview.reasons.some(r => r.includes(relocFlowId))).toBe(true);
     await expect(facade.remove('acc89', 'claude')).rejects.toThrow(new RegExp(relocFlowId));
-    await expect(facade.setRoute('acc89', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(new RegExp(relocFlowId));
+    await expect(facade.setRoute('acc89', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude')).rejects.toThrow(new RegExp(relocFlowId));
 
     // 第 9 项：另一笔新登录命中 duplicate 指向 acc89，在 reloc 进行期间拒绝替换
-    const fDup = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Dup89' });
+    const fDup = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Dup89' });
     const dDup = await waitFor(() => driver.logins[1]);
     dDup.resolve({ dir: dDup.ctx.dir, identityHash: idHash, commitAccount: makeCommitAccount(db, 'claude') });
     await waitFor(() => facade.getLogin(fDup.flowId)?.status === 'duplicate');
@@ -2293,12 +2530,12 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     fs.mkdirSync(dirV, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'acch10', dir: dirH, label: 'H10', createdAt: 1, identityHash: sameHash } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'accv10', dir: dirV, label: 'V10', createdAt: 2, identityHash: sameHash } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'accv10', dir: dirV, label: 'V10', createdAt: 2, identityHash: sameHash } },
       { op: 'active', family: 'claude', id: 'acch10' },
     ]);
 
     // 未带 onDuplicate：立即返回 duplicate，不启 VM、不建目录
-    const resDup = await facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude');
+    const resDup = await facade.setRoute('acch10', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(resDup).toEqual({ status: 'duplicate', existingAccountId: 'accv10', existingPlace: 'vm' });
     expect(vmAcquireCount).toBe(0);
     expect(facade.activeStagingDirs().size).toBe(0);
@@ -2306,17 +2543,17 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 目标账号处于停用且原账号为默认账号 → 给出清晰中文错误
     db.write([{ op: 'patch', key: { family: 'claude', id: 'accv10' }, patch: { disabled: true } }]);
     await expect(
-      facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' }),
+      facade.setRoute('acch10', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' }),
     ).rejects.toThrow(/已停用/);
 
     // 启用目标账号后带 onDuplicate: 'use-existing' → 单事务切换到 accv10
     db.write([{ op: 'patch', key: { family: 'claude', id: 'accv10' }, patch: { disabled: false } }]);
-    const resSwitch = await facade.setRoute('acch10', { place: 'vm', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' });
+    const resSwitch = await facade.setRoute('acch10', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude', { onDuplicate: 'use-existing' });
     expect(resSwitch).toEqual({
       status: 'restored',
       accountId: 'accv10',
       previousAccountId: 'acch10',
-      route: { place: 'vm', via: 'direct' },
+      route: { place: 'vm', vmId: 'legacy', via: 'direct' },
     });
     expect(db.get({ family: 'claude', id: 'acch10' })?.movedTo).toBe('accv10');
     expect(db.snapshot().active.claude).toBe('accv10');
@@ -2345,7 +2582,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     ]);
 
     // 身份不一致 → 失败且删暂存目录、原账号不变
-    const r1 = await facade.setRoute('acc11h', { place: 'vm', via: 'direct' }, 'claude');
+    const r1 = await facade.setRoute('acc11h', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     if (r1.status !== 'login-started') throw new Error('expected login-started');
     const d1 = await waitFor(() => driver.logins[0]);
     d1.resolve({ dir: d1.ctx.dir, identityHash: sha('user-b'), commitAccount: makeCommitAccount(db, 'claude') });
@@ -2358,7 +2595,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     expect(db.get({ family: 'claude', id: 'acc11h' })?.removedAt).toBeNull();
 
     // 新登录无身份（identityHash === null）→ 允许完成
-    const r2 = await facade.setRoute('acc11h', { place: 'vm', via: 'direct' }, 'claude');
+    const r2 = await facade.setRoute('acc11h', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     if (r2.status !== 'login-started') throw new Error('expected login-started');
     const d2 = await waitFor(() => driver.logins[1]);
     d2.resolve({ dir: d2.ctx.dir, identityHash: null, commitAccount: makeCommitAccount(db, 'claude') });
@@ -2393,7 +2630,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       { op: 'add', family: 'claude', place: 'host', account: { id: 'acc12h', dir: dirH, label: 'H12', createdAt: 1, identityHash: sameHash } },
     ]);
 
-    const reloc = await facade.setRoute('acc12h', { place: 'vm', via: 'direct' }, 'claude');
+    const reloc = await facade.setRoute('acc12h', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     if (reloc.status !== 'login-started') throw new Error('expected login-started');
     const d = await waitFor(() => driver.logins[0]);
 
@@ -2401,7 +2638,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     const dirV = path.join(root, 'claude', 'vm', 'acc12v');
     fs.mkdirSync(dirV, { recursive: true });
     db.write([
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'acc12v', dir: dirV, label: 'V12', createdAt: 2, identityHash: sameHash } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'acc12v', dir: dirV, label: 'V12', createdAt: 2, identityHash: sameHash } },
     ]);
 
     d.resolve({ dir: d.ctx.dir, identityHash: sameHash, commitAccount: makeCommitAccount(db, 'claude') });
@@ -2444,6 +2681,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     });
     activeFacades.push(facade);
 
+    db.setPlace({ family: 'claude', id: 'default' }, 'host');
     // 13a：重登 default 必须传入 defaultAccountDir，绝不是 rootDir('host')
     const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'default', route: { place: 'host' } });
     const d = await waitFor(() => driver.logins[0]);
@@ -2456,7 +2694,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     fs.mkdirSync(vmDir, { recursive: true });
     db.write([
       { op: 'patch', key: { family: 'claude', id: 'default' }, patch: { identityHash: sha('def13') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vm13acc', dir: vmDir, label: 'V13', createdAt: 1, identityHash: sha('def13') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vm13acc', dir: vmDir, label: 'V13', createdAt: 1, identityHash: sha('def13') } },
       { op: 'replaceMoved', from: { family: 'claude', id: 'default' }, to: { family: 'claude', id: 'vm13acc' }, at: 2, hideIdentity: sha('def13') },
     ]);
     const restored = await facade.setRoute('vm13acc', { place: 'host' }, 'claude');
@@ -2515,7 +2753,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     activeFacades.push(facade);
 
     // 15a：新账号写库失败 → 清除本次新写的网络绑定
-    const fNew = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n1' }, label: 'RollbackNew' });
+    const fNew = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' }, label: 'RollbackNew' });
     const dNew = await waitFor(() => driver.logins[0]);
     dNew.resolve({
       dir: dNew.ctx.dir,
@@ -2529,10 +2767,10 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
     // 15b：VM 重登改出口后写库失败 → 恢复原网络绑定
     const vmDir = path.join(root, 'claude', 'vm', 'vm15acc');
     fs.mkdirSync(vmDir, { recursive: true });
-    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
-    bindings.set('claude:vm15acc', { place: 'vm', via: 'node', nodeId: 'n1' });
+    db.write([{ op: 'add', directoryPlace: 'vm', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vm15acc', dir: vmDir, label: 'VM15', createdAt: 1 } }]);
+    bindings.set('claude:vm15acc', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' });
 
-    const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'vm15acc', route: { place: 'vm', via: 'direct' } });
+    const fRelogin = facade.startLogin({ kind: 'claude', accountId: 'vm15acc', route: { place: 'vm', vmId: 'legacy', via: 'direct' } });
     const dRelogin = await waitFor(() => driver.logins[1]);
     dRelogin.resolve({
       dir: vmDir,
@@ -2540,7 +2778,7 @@ describe('AccountFacade 返工2（第 1–15 项）', () => {
       commitAccount: () => { throw new Error('sqlite write failed'); },
     });
     await waitFor(() => facade.getLogin(fRelogin.flowId)?.status === 'failed');
-    expect(bindings.get('claude:vm15acc')).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+    expect(bindings.get('claude:vm15acc')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' });
   });
 });
 
@@ -2588,7 +2826,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
       { op: 'shown', key: { family: 'claude', id: 'orig1a' }, shown: true },
     ]);
 
-    const res1a = await facade.setRoute('orig1a', { place: 'vm', via: 'node', nodeId: 'n1' }, 'claude');
+    const res1a = await facade.setRoute('orig1a', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' }, 'claude');
     expect(res1a.status).toBe('login-started');
     if (res1a.status !== 'login-started') return;
     const d1a = await waitFor(() => driver.logins[0]);
@@ -2598,7 +2836,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
       {
         op: 'add',
         family: 'claude',
-        place: 'vm',
+        place: 'vm', vmId: 'legacy',
         account: { id: 'dup1a', dir: dupDir, label: 'Dup1A', createdAt: 2, identityHash: sha('r3-1a') },
       },
       { op: 'patch', key: { family: 'claude', id: 'dup1a' }, patch: { displayGroup: 'grpB', maxRuns: 9, disabled: true } },
@@ -2643,7 +2881,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     expect(rowNew?.shown).toBe(true);
     expect(snap1a.active.claude).toBe(newId1a);
     expect(snap1a.delegateDefaults.claude).toBe(newId1a);
-    expect(bindings.get(`claude:${newId1a}`)).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+    expect(bindings.get(`claude:${newId1a}`)).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' });
 
     // 1b：原账号已停用、目标处重复账号是默认+委派默认 → 不整单失败且新账号不变成停用的默认账号
     const origDirB = path.join(root, 'claude', 'host', 'orig1b');
@@ -2659,7 +2897,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
       },
       { op: 'patch', key: { family: 'claude', id: 'orig1b' }, patch: { displayGroup: 'grpA', maxRuns: 2, disabled: true } },
     ]);
-    const res1b = await facade.setRoute('orig1b', { place: 'vm', via: 'direct' }, 'claude');
+    const res1b = await facade.setRoute('orig1b', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(res1b.status).toBe('login-started');
     if (res1b.status !== 'login-started') return;
     const d1b = await waitFor(() => driver.logins[1]);
@@ -2668,7 +2906,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
       {
         op: 'add',
         family: 'claude',
-        place: 'vm',
+        place: 'vm', vmId: 'legacy',
         account: { id: 'dup1b', dir: dupDirB, label: 'Dup1B', createdAt: 4, identityHash: sha('r3-1b') },
       },
       { op: 'patch', key: { family: 'claude', id: 'dup1b' }, patch: { displayGroup: 'grpB', maxRuns: 7 } },
@@ -2703,12 +2941,12 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'orig1c', dir: origDirC, label: 'Orig1C', createdAt: 5, identityHash: sha('r3-1c') } },
     ]);
-    const res1c = await facade.setRoute('orig1c', { place: 'vm', via: 'direct' }, 'claude');
+    const res1c = await facade.setRoute('orig1c', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(res1c.status).toBe('login-started');
     if (res1c.status !== 'login-started') return;
     const d1c = await waitFor(() => driver.logins[2]);
     db.write([
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'dup1c', dir: dupDirC, label: 'Dup1C', createdAt: 6, identityHash: sha('r3-1c') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'dup1c', dir: dupDirC, label: 'Dup1C', createdAt: 6, identityHash: sha('r3-1c') } },
     ]);
     d1c.resolve({
       dir: d1c.ctx.dir,
@@ -2778,15 +3016,15 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     fs.mkdirSync(vmOldDirA, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host2a', dir: hostDirA, label: 'H2A', createdAt: 1, identityHash: sha('r3-2a') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2a', dir: vmOldDirA, label: 'VO2A', createdAt: 2, identityHash: sha('r3-2a') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmold2a', dir: vmOldDirA, label: 'VO2A', createdAt: 2, identityHash: sha('r3-2a') } },
       { op: 'remove', key: { family: 'claude', id: 'vmold2a' }, at: 10 },
     ]);
 
     let releaseInspect!: () => void;
     inspectGate = { promise: new Promise<void>(r => { releaseInspect = r; }), release: () => releaseInspect() };
     const settledP = Promise.allSettled([
-      facade.setRoute('host2a', { place: 'vm', via: 'direct' }, 'claude'),
-      facade.setRoute('host2a', { place: 'vm', via: 'direct' }, 'claude'),
+      facade.setRoute('host2a', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude'),
+      facade.setRoute('host2a', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude'),
     ]);
     await waitFor(() => inspectEntered === 1);
     inspectGate.release();
@@ -2798,7 +3036,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     expect(okCount).toBe(1);
     expect(errCount).toBe(1);
     expect(db.resolveMovedTo({ family: 'claude', id: 'host2a' }).id).toBe('vmold2a');
-    expect(bindings.get('claude:vmold2a')).toEqual({ place: 'vm', via: 'direct' });
+    expect(bindings.get('claude:vmold2a')).toEqual({ place: 'vm', vmId: 'legacy', via: 'direct' });
 
     // 2a-2：inspectDir 等待期间原账号开始运行 → 写网络绑定前重查即拒绝，不改绑定也不写库
     const hostDirD = path.join(root, 'claude', 'host', 'host2d');
@@ -2807,13 +3045,13 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     fs.mkdirSync(vmOldDirD, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host2d', dir: hostDirD, label: 'H2D', createdAt: 7, identityHash: sha('r3-2d') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2d', dir: vmOldDirD, label: 'VO2D', createdAt: 8, identityHash: sha('r3-2d') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmold2d', dir: vmOldDirD, label: 'VO2D', createdAt: 8, identityHash: sha('r3-2d') } },
       { op: 'remove', key: { family: 'claude', id: 'vmold2d' }, at: 30 },
     ]);
     let releaseInspectD!: () => void;
     inspectEntered = 0;
     inspectGate = { promise: new Promise<void>(r => { releaseInspectD = r; }), release: () => releaseInspectD() };
-    const pD = facade.setRoute('host2d', { place: 'vm', via: 'direct' }, 'claude');
+    const pD = facade.setRoute('host2d', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     await waitFor(() => inspectEntered === 1);
     runningMap.set('host2d', 1);
     inspectGate.release();
@@ -2830,16 +3068,16 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     fs.mkdirSync(vmOldDirB, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host2b', dir: hostDirB, label: 'H2B', createdAt: 3, identityHash: sha('r3-2b') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmold2b', dir: vmOldDirB, label: 'VO2B', createdAt: 4, identityHash: sha('r3-2b') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmold2b', dir: vmOldDirB, label: 'VO2B', createdAt: 4, identityHash: sha('r3-2b') } },
       { op: 'remove', key: { family: 'claude', id: 'vmold2b' }, at: 20 },
     ]);
 
     let releaseBindB!: () => void;
     bindingEntered = 0;
     bindingGate = { promise: new Promise<void>(r => { releaseBindB = r; }), release: () => releaseBindB() };
-    const pB = facade.setRoute('host2b', { place: 'vm', via: 'node', nodeId: 'n1' }, 'claude');
+    const pB = facade.setRoute('host2b', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' }, 'claude');
     await waitFor(() => bindingEntered === 1);
-    expect(bindings.get('claude:vmold2b')).toEqual({ place: 'vm', via: 'node', nodeId: 'n1' });
+    expect(bindings.get('claude:vmold2b')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' });
     runningMap.set('host2b', 1);
     bindingGate.release();
     bindingGate = null;
@@ -2857,7 +3095,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host2c', dir: hostDirC, label: 'H2C', createdAt: 5, identityHash: sha('r3-2c') } },
     ]);
-    const res2c = await facade.setRoute('host2c', { place: 'vm', via: 'node', nodeId: 'n2' }, 'claude');
+    const res2c = await facade.setRoute('host2c', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n2' }, 'claude');
     expect(res2c.status).toBe('login-started');
     if (res2c.status !== 'login-started') return;
     const d2c = await waitFor(() => driver.logins[0]);
@@ -2916,7 +3154,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host3', dir: hostDir, label: 'H3', createdAt: 1, identityHash: sha('r3-3') } },
     ]);
 
-    const res = await facade.setRoute('host3', { place: 'vm', via: 'node', nodeId: 'bad-node' }, 'claude');
+    const res = await facade.setRoute('host3', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'bad-node' }, 'claude');
     expect(res.status).toBe('login-started');
     if (res.status !== 'login-started') return;
     await waitFor(() => facade.getLogin(res.flow.flowId)?.status === 'node-down');
@@ -2928,7 +3166,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
 
     // 仍在目标位置 vm 改直连出口：允许并顺利完成换位置
     routeOk = true;
-    await facade.updateLoginRoute(res.flow.flowId, { place: 'vm', via: 'direct' });
+    await facade.updateLoginRoute(res.flow.flowId, { place: 'vm', vmId: 'legacy', via: 'direct' });
     const d3 = await waitFor(() => driver.logins[0]);
     d3.resolve({
       dir: d3.ctx.dir,
@@ -2938,7 +3176,7 @@ describe('AccountFacade 返工3（第 1–3 项）', () => {
     await waitFor(() => facade.getLogin(res.flow.flowId)?.status === 'done');
     const done = facade.getLogin(res.flow.flowId)!;
     expect(db.resolveMovedTo({ family: 'claude', id: 'host3' }).id).toBe(done.accountId);
-    expect(bindings.get(`claude:${done.accountId}`)).toEqual({ place: 'vm', via: 'direct' });
+    expect(bindings.get(`claude:${done.accountId}`)).toEqual({ place: 'vm', vmId: 'legacy', via: 'direct' });
   });
 });
 
@@ -3001,18 +3239,18 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     fs.mkdirSync(vmCand, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host1a', dir: hostA, label: 'H1A', createdAt: 1, identityHash: sha('id-A') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmcand1a', dir: vmCand, label: 'VC1A', createdAt: 2, identityHash: sha('id-A') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmcand1a', dir: vmCand, label: 'VC1A', createdAt: 2, identityHash: sha('id-A') } },
       { op: 'remove', key: { family: 'claude', id: 'vmcand1a' }, at: 10 },
     ]);
-    bindings.set('claude:vmcand1a', { place: 'vm', via: 'node', nodeId: 'old-n' });
+    bindings.set('claude:vmcand1a', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'old-n' });
 
     let release1a!: () => void;
     inspectGate = { promise: new Promise<void>(r => { release1a = r; }), release: () => release1a() };
-    const p1a = facade.setRoute('host1a', { place: 'vm', via: 'direct' }, 'claude');
+    const p1a = facade.setRoute('host1a', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     await waitFor(() => inspectEntered === 1);
     // 候选发生 ABA：恢复 → 改成身份 B → 再次软移除
     db.write([
-      { op: 'restore', key: { family: 'claude', id: 'vmcand1a' }, place: 'vm' },
+      { op: 'restore', key: { family: 'claude', id: 'vmcand1a' }, place: 'vm', vmId: 'legacy' },
       { op: 'patch', key: { family: 'claude', id: 'vmcand1a' }, patch: { identityHash: sha('id-B') } },
       { op: 'remove', key: { family: 'claude', id: 'vmcand1a' }, at: 20 },
     ]);
@@ -3020,7 +3258,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     inspectGate = null;
 
     await expect(p1a).rejects.toThrow(/身份已变更/);
-    expect(bindings.get('claude:vmcand1a')).toEqual({ place: 'vm', via: 'node', nodeId: 'old-n' });
+    expect(bindings.get('claude:vmcand1a')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'old-n' });
     expect(db.snapshot(true).accounts.find(a => a.id === 'host1a')?.removedAt).toBeNull();
 
     // 1b：检查目录期间原账号身份被改成 B → 不得把身份 A 的旧目录恢复给已变成身份 B 的原账号
@@ -3030,13 +3268,13 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     fs.mkdirSync(vmCandB, { recursive: true });
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host1b', dir: hostB, label: 'H1B', createdAt: 3, identityHash: sha('id-A') } },
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vmcand1b', dir: vmCandB, label: 'VC1B', createdAt: 4, identityHash: sha('id-A') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vmcand1b', dir: vmCandB, label: 'VC1B', createdAt: 4, identityHash: sha('id-A') } },
       { op: 'remove', key: { family: 'claude', id: 'vmcand1b' }, at: 30 },
     ]);
     let release1b!: () => void;
     inspectEntered = 0;
     inspectGate = { promise: new Promise<void>(r => { release1b = r; }), release: () => release1b() };
-    const p1b = facade.setRoute('host1b', { place: 'vm', via: 'direct' }, 'claude');
+    const p1b = facade.setRoute('host1b', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     await waitFor(() => inspectEntered === 1);
     db.write([{ op: 'patch', key: { family: 'claude', id: 'host1b' }, patch: { identityHash: sha('id-B') } }]);
     inspectGate.release();
@@ -3075,11 +3313,11 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'host2a', dir: host2a, label: 'H2A', createdAt: 1, identityHash: sha('id-2a') } },
     ]);
-    const r2a = await facade.setRoute('host2a', { place: 'vm', via: 'direct' }, 'claude');
+    const r2a = await facade.setRoute('host2a', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     expect(r2a.status).toBe('login-started');
     if (r2a.status !== 'login-started') return;
     const d2a = await waitFor(() => driver.logins[0]);
-    db.setPlace({ family: 'claude', id: 'host2a' }, 'vm');
+    db.setPlace({ family: 'claude', id: 'host2a' }, 'vm', 'legacy');
     d2a.resolve({
       dir: d2a.ctx.dir,
       identityHash: sha('id-2a'),
@@ -3095,7 +3333,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     db.write([
       { op: 'add', family: 'claude', place: 'host', account: { id: 'hostdup2b', dir: hostDup, label: 'Dup2B', createdAt: 2, identityHash: sha('id-2b') } },
     ]);
-    const f2b = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'New2B' });
+    const f2b = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'New2B' });
     const d2b = await waitFor(() => driver.logins[1]);
     d2b.resolve({
       dir: d2b.ctx.dir,
@@ -3157,28 +3395,28 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const vmDir = path.join(root, 'claude', 'vm', 'vm03');
     fs.mkdirSync(vmDir, { recursive: true });
     db.write([
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vm03', dir: vmDir, label: 'VM3', createdAt: 1, identityHash: sha('id-3') } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vm03', dir: vmDir, label: 'VM3', createdAt: 1, identityHash: sha('id-3') } },
     ]);
-    bindings.set('claude:vm03', { place: 'vm', via: 'node', nodeId: 'n-old' });
+    bindings.set('claude:vm03', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-old' });
 
     // 3a：readNetworkBinding 返回 unreadable → 直接拒绝，绝不写也不清空
     readOverride = () => ({ status: 'unreadable', reason: '配置文件损坏' });
-    await expect(facade.setRoute('vm03', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(/不可读/);
+    await expect(facade.setRoute('vm03', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude')).rejects.toThrow(/不可读/);
     expect(setCalls).toBe(0);
     expect(clearCalls).toBe(0);
-    expect(bindings.get('claude:vm03')).toEqual({ place: 'vm', via: 'node', nodeId: 'n-old' });
+    expect(bindings.get('claude:vm03')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-old' });
     readOverride = null;
 
     // 3b：setNetworkBinding 本身抛错 → 自动恢复原绑定 n-old，而非残留 direct 或清空
     failSetOnNext = true;
-    await expect(facade.setRoute('vm03', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(/disk full/);
-    expect(bindings.get('claude:vm03')).toEqual({ place: 'vm', via: 'node', nodeId: 'n-old' });
+    await expect(facade.setRoute('vm03', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude')).rejects.toThrow(/disk full/);
+    expect(bindings.get('claude:vm03')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-old' });
     expect(clearCalls).toBe(0);
 
     // 3c：回滚本身也失败 → 抛出含“网络出口未能恢复，请检查”的错误
     failSetOnNext = true;
     failRollback = true;
-    await expect(facade.setRoute('vm03', { place: 'vm', via: 'direct' }, 'claude')).rejects.toThrow(/网络出口未能恢复，请检查/);
+    await expect(facade.setRoute('vm03', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude')).rejects.toThrow(/网络出口未能恢复，请检查/);
     failRollback = false;
   });
 
@@ -3230,7 +3468,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       { op: 'add', family: 'claude', place: 'host', account: { id: 'exist5', dir: hostExist, label: 'E5', createdAt: 1, identityHash: sha('id-5') } },
     ]);
 
-    const flow = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'New5' });
+    const flow = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'New5' });
     await waitFor(() => facade.getLogin(flow.flowId)?.status === 'duplicate');
     const stagedDir = [...facade.activeStagingDirs()][0]!;
     expect(stagedDir).toBeTruthy();
@@ -3246,7 +3484,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     // 迟到释放旧 cleanup 后，再开一个新流程，等待 cleanup 完成后再放弃 → 目录被安全删除
     releaseCleanup();
     cleanupPromise = Promise.resolve();
-    const flow2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'New5b' });
+    const flow2 = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'New5b' });
     await waitFor(() => facade.getLogin(flow2.flowId)?.status === 'duplicate');
     const stagedDir2 = [...facade.activeStagingDirs()][0]!;
     await facade.resolveDuplicate(flow2.flowId, 'discard');
@@ -3285,7 +3523,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       }),
     });
 
-    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'Disp6' });
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'Disp6' });
     const d = await waitFor(() => driver.logins[0]);
     d.resolve({
       dir: d.ctx.dir,
@@ -3438,7 +3676,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       { op: 'add', family: 'claude', place: 'host', account: { id: 'dup8', dir: hostDir, label: 'D8', createdAt: 1, identityHash: sha('id-8') } },
     ]);
 
-    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'node', nodeId: 'n8' }, label: 'New8' });
+    const f = facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n8' }, label: 'New8' });
     const d = await waitFor(() => driver.logins[0]);
     d.resolve({
       dir: d.ctx.dir,
@@ -3467,7 +3705,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     runningMap.delete('dup8');
     const res = await facade.resolveDuplicate(f.flowId, 'use-new');
     expect(res.status).toBe('done');
-    expect(bindings.get(`claude:${d.ctx.accountId}`)).toEqual({ place: 'vm', via: 'node', nodeId: 'n8' });
+    expect(bindings.get(`claude:${d.ctx.accountId}`)).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n8' });
     expect(db.resolveMovedTo({ family: 'claude', id: 'dup8' }).id).toBe(d.ctx.accountId);
   });
 
@@ -3505,7 +3743,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       const dir = path.join(root, 'claude', place, id);
       fs.mkdirSync(dir, { recursive: true });
       db.write([{
-        op: 'add', family: 'claude', place,
+        op: 'add', family: 'claude', place, vmId: place === 'vm' ? 'legacy' : undefined,
         account: { id, dir, label: id, createdAt: 1, ...(identity ? { identityHash: sha(identity) } : {}) },
       }]);
     };
@@ -3515,7 +3753,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
   it('主会话补丁：发起时没有身份的原账号中途有了身份，而新登录读不到身份时拒绝替换', async () => {
     const t = createGatedFacade('r4-main1');
     t.addAccount('noid1', 'host');
-    const r = await t.facade.setRoute('noid1', { place: 'vm', via: 'direct' }, 'claude');
+    const r = await t.facade.setRoute('noid1', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     if (r.status !== 'login-started') throw new Error(r.status);
     const d = await waitFor(() => t.driver.logins[0]);
     t.db.write([{ op: 'patch', key: { family: 'claude', id: 'noid1' }, patch: { identityHash: sha('someone') } }]);
@@ -3530,11 +3768,11 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const t = createGatedFacade('r4-main2');
     t.addAccount('vmr1', 'vm');
     t.addAccount('vmr2', 'vm');
-    for (const id of ['vmr1', 'vmr2']) t.bindings.set(`claude:${id}`, { place: 'vm', via: 'node', nodeId: 'old' });
+    for (const id of ['vmr1', 'vmr2']) t.bindings.set(`claude:${id}`, { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'old' });
     let release!: () => void;
     t.gate.read = new Promise<void>(r => { release = r; });
-    const removed = t.facade.setRoute('vmr1', { place: 'vm', via: 'direct' }, 'claude');
-    const closed = t.facade.setRoute('vmr2', { place: 'vm', via: 'direct' }, 'claude');
+    const removed = t.facade.setRoute('vmr1', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
+    const closed = t.facade.setRoute('vmr2', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
     const settled = Promise.allSettled([removed, closed]);
     await waitFor(() => t.gate.reads === 2);
     t.db.write([{ op: 'remove', key: { family: 'claude', id: 'vmr1' }, at: 5 }]);
@@ -3543,13 +3781,13 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     await closing;
     expect((await settled).map(x => x.status)).toEqual(['rejected', 'rejected']);
     expect(t.gate.writes).toBe(0);
-    expect(t.bindings.get('claude:vmr2')).toEqual({ place: 'vm', via: 'node', nodeId: 'old' });
+    expect(t.bindings.get('claude:vmr2')).toEqual({ place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'old' });
   });
 
   it('主会话补丁：提交因占用退回确认页时，并发确认拿到可重试错误，期间的取消不丢', async () => {
     const t = createGatedFacade('r4-main3');
     t.addAccount('dupm3', 'host', 'id-m3');
-    const f = t.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, label: 'M3' });
+    const f = t.facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, label: 'M3' });
     const d = await waitFor(() => t.driver.logins[0]);
     d.resolve({ dir: d.ctx.dir, identityHash: sha('id-m3'), commitAccount: makeCommitAccount(t.db, 'claude') });
     await waitFor(() => t.facade.getLogin(f.flowId)?.status === 'duplicate');
@@ -3604,39 +3842,39 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
     const vmDir = path.join(root, 'claude', 'vm', 'vm09');
     fs.mkdirSync(vmDir, { recursive: true });
     db.write([
-      { op: 'add', family: 'claude', place: 'vm', account: { id: 'vm09', dir: vmDir, label: 'VM9', createdAt: 1 } },
+      { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'vm09', dir: vmDir, label: 'VM9', createdAt: 1 } },
     ]);
-    bindings.set('claude:vm09', { place: 'vm', via: 'node', nodeId: 'n1' });
+    bindings.set('claude:vm09', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' });
 
     // 运行中也允许改出口，但并发第二次改出口和并发重登必须被拒绝
     runningMap.set('vm09', 2);
     let release1!: () => void;
     bindGate = { promise: new Promise<void>(r => { release1 = r; }), release: () => release1() };
     const pBoth = Promise.allSettled([
-      facade.setRoute('vm09', { place: 'vm', via: 'direct' }, 'claude'),
-      facade.setRoute('vm09', { place: 'vm', via: 'node', nodeId: 'n2' }, 'claude'),
+      facade.setRoute('vm09', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude'),
+      facade.setRoute('vm09', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n2' }, 'claude'),
     ]);
     await waitFor(() => bindEntered === 1);
-    expect(() => facade.startLogin({ kind: 'claude', accountId: 'vm09', route: { place: 'vm', via: 'direct' } })).toThrow(/切换网络出口|换位置/);
+    expect(() => facade.startLogin({ kind: 'claude', accountId: 'vm09', route: { place: 'vm', vmId: 'legacy', via: 'direct' } })).toThrow(/切换网络出口|换位置/);
     bindGate.release();
     bindGate = null;
 
     const both = await pBoth;
     expect(both[0].status).toBe('fulfilled');
     expect(both[1].status).toBe('rejected');
-    expect(bindings.get('claude:vm09')).toEqual({ place: 'vm', via: 'direct' });
+    expect(bindings.get('claude:vm09')).toEqual({ place: 'vm', vmId: 'legacy', via: 'direct' });
 
     // 改出口中途账号被软移除 → 必须回滚到原绑定 direct
     let release2!: () => void;
     bindEntered = 0;
     bindGate = { promise: new Promise<void>(r => { release2 = r; }), release: () => release2() };
-    const pRemoved = facade.setRoute('vm09', { place: 'vm', via: 'node', nodeId: 'n3' }, 'claude');
+    const pRemoved = facade.setRoute('vm09', { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n3' }, 'claude');
     await waitFor(() => bindEntered === 1);
     db.write([{ op: 'remove', key: { family: 'claude', id: 'vm09' }, at: 100 }]);
     bindGate.release();
     bindGate = null;
     await expect(pRemoved).rejects.toThrow(/已移除|已不存在|已变更|换走/);
-    expect(bindings.get('claude:vm09')).toEqual({ place: 'vm', via: 'direct' });
+    expect(bindings.get('claude:vm09')).toEqual({ place: 'vm', vmId: 'legacy', via: 'direct' });
   });
 
   it('第 10 项：能力表与七管理器真实约束核对（api 认证头与默认 baseUrl、kiro 方式与位置、claude 可选手动授权码）', async () => {
@@ -3733,12 +3971,12 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
       const idA = sha(`seed-${seed}-A`);
       const idB = sha(`seed-${seed}-B`);
       const hasOldBinding = rng() < 0.5;
-      const oldCandRoute: Route = { place: 'vm', via: 'node', nodeId: 'old-node' };
+      const oldCandRoute: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'old-node' };
       if (hasOldBinding) bindings.set('claude:cand0001', oldCandRoute);
 
       db.write([
         { op: 'add', family: 'claude', place: 'host', account: { id: 'orig0001', dir: originDir, label: 'O', createdAt: 1, identityHash: idA } },
-        { op: 'add', family: 'claude', place: 'vm', account: { id: 'cand0001', dir: candDir, label: 'C', createdAt: 2, identityHash: idA } },
+        { op: 'add', family: 'claude', place: 'vm', vmId: 'legacy', account: { id: 'cand0001', dir: candDir, label: 'C', createdAt: 2, identityHash: idA } },
         { op: 'remove', key: { family: 'claude', id: 'cand0001' }, at: 10 },
       ]);
 
@@ -3788,13 +4026,13 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
                 origWrite([{ op: 'patch', key: { family: 'claude', id: 'orig0001' }, patch: { identityHash: idB } }]);
               }
               if (mutateOriginPlace) {
-                db.setPlace({ family: 'claude', id: 'orig0001' }, 'vm');
+                db.setPlace({ family: 'claude', id: 'orig0001' }, 'vm', 'legacy');
               }
               if (setBusyDuringOp) {
                 runningMap.set('orig0001', 1);
               }
               if (restoreCandMidway) {
-                origWrite([{ op: 'restore', key: { family: 'claude', id: 'cand0001' }, place: 'vm' }]);
+                origWrite([{ op: 'restore', key: { family: 'claude', id: 'cand0001' }, place: 'vm', vmId: 'legacy' }]);
               }
               return { loggedIn: candValid, identityHash: idA };
             },
@@ -3802,7 +4040,7 @@ describe('AccountFacade 返工4（第 1–10 项与 2048 种子随机交错）',
         }),
       });
 
-      const routeP = facade.setRoute('orig0001', { place: 'vm', via: 'direct' }, 'claude');
+      const routeP = facade.setRoute('orig0001', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude');
       if (disposeMidway) {
         await Promise.resolve();
         await facade.dispose();
@@ -3974,7 +4212,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       db.write([{
         op: 'add', directoryPlace: place,
         family: 'claude',
-        place,
+        place, vmId: place === 'vm' ? 'legacy' : undefined,
         account: { id, dir, label: id, createdAt: 1, ...(identityHash ? { identityHash } : {}) },
       }]);
       return dir;
@@ -3998,8 +4236,8 @@ describe('返工 5：独立复核必修项与补测', () => {
     const r = createReviewRig();
     r.add('orig', 'host');
     r.add('other', 'vm');
-    const vmDirect: Route = { place: 'vm', via: 'direct' };
-    const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n-keep' };
+    const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
+    const vmNode: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-keep' };
 
     const g = r.ctrl.bind = makeGate();
     const a = r.facade.setRoute('orig', vmDirect, 'claude', { onDuplicate: 'use-existing' }).catch(e => e);
@@ -4038,7 +4276,7 @@ describe('返工 5：独立复核必修项与补测', () => {
   for (const pt of ['read', 'bind'] as const) {
     it(`第 2 项：dispose 等待提交超时（卡在 ${pt}）时立即置为唯一 failed 终态，醒来不写库且仅回滚绑定`, async () => {
       const r = createReviewRig({ cleanupTimeoutMs: 60 });
-      const vmDirect: Route = { place: 'vm', via: 'direct' };
+      const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
       const flowId = r.facade.startLogin({ kind: 'claude', route: vmDirect }).flowId;
       await tick();
       const g = r.ctrl[pt] = makeGate();
@@ -4073,7 +4311,7 @@ describe('返工 5：独立复核必修项与补测', () => {
   for (const pt of ['read', 'bind'] as const) {
     it(`第 3 项：关闭超时叠加提交中取消（卡在 ${pt}）时目录一律保留带标记`, async () => {
       const r = createReviewRig({ cleanupTimeoutMs: 60 });
-      const vmDirect: Route = { place: 'vm', via: 'direct' };
+      const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
       const flowId = r.facade.startLogin({ kind: 'claude', route: vmDirect }).flowId;
       await tick();
       const g = r.ctrl[pt] = makeGate();
@@ -4103,12 +4341,12 @@ describe('返工 5：独立复核必修项与补测', () => {
       r.ctrl.expired = true;
 
       const g = r.ctrl[pt] = makeGate();
-      const p = r.facade.setRoute('orig', { place: 'vm', via: 'direct' }, 'claude').then(
+      const p = r.facade.setRoute('orig', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude').then(
         z => z.status,
         () => 'rejected',
       );
       await tick();
-      r.db.write([{ op: 'restore', key: { family: 'claude', id: 'other' }, place: 'vm', identityHash: sha('changed') }]);
+      r.db.write([{ op: 'restore', key: { family: 'claude', id: 'other' }, place: 'vm', vmId: 'legacy', identityHash: sha('changed') }]);
       g.release();
 
       const res = await p;
@@ -4130,8 +4368,8 @@ describe('返工 5：独立复核必修项与补测', () => {
     for (const issue of ['读取登录结果抛错', '名称不是文字'] as const) {
       const r = createReviewRig();
       r.add('orig', 'vm');
-      const vmDirect: Route = { place: 'vm', via: 'direct' };
-      const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n1' };
+      const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
+      const vmNode: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' };
       const { flowId } = r.facade.startLogin({
         kind: 'claude',
         route: vmDirect,
@@ -4161,7 +4399,7 @@ describe('返工 5：独立复核必修项与补测', () => {
       fs.writeFileSync(path.join(target, 'auth.json'), 'old');
       fs.writeFileSync(path.join(fresh, 'auth.json'), 'new');
       const read = () => fs.readFileSync(path.join(target, 'auth.json'), 'utf8');
-      const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+      const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, accountId: 'orig' });
       await waitFor(() => r.driver.logins[0]);
       const d = r.driver.logins[0]!;
       let commits = 0;
@@ -4198,7 +4436,7 @@ describe('返工 5：独立复核必修项与补测', () => {
   it('重登换凭据期间服务关闭超时：不写库并恢复旧凭据', async () => {
     const r = createReviewRig({ cleanupTimeoutMs: 60 });
     r.add('orig', 'vm');
-    const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', via: 'direct' }, accountId: 'orig' });
+    const { flowId } = r.facade.startLogin({ kind: 'claude', route: { place: 'vm', vmId: 'legacy', via: 'direct' }, accountId: 'orig' });
     await waitFor(() => r.driver.logins[0]);
     const d = r.driver.logins[0]!;
     const gate = makeGate();
@@ -4225,8 +4463,8 @@ describe('返工 5：独立复核必修项与补测', () => {
   it('返工 6：账号被占用时改出口、移除、重登、换位置一律可稍后重试，登录占用带流程编号', async () => {
     const r = createReviewRig();
     r.add('other', 'vm');
-    const vmDirect: Route = { place: 'vm', via: 'direct' };
-    const vmNode: Route = { place: 'vm', via: 'node', nodeId: 'n1' };
+    const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
+    const vmNode: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n1' };
     const attempts = () => [
       () => r.facade.setRoute('other', vmNode, 'claude'),
       () => r.facade.setRoute('other', { place: 'host' }, 'claude'),
@@ -4338,7 +4576,7 @@ describe('返工 5：独立复核必修项与补测', () => {
     vi.spyOn(r.db, 'snapshot').mockImplementationOnce(() => {
       throw new Error('C:\\space (x),sub\\SENTINEL');
     });
-    const err = await r.facade.setRoute('orig', { place: 'vm', via: 'direct' }, 'claude').catch(e => e);
+    const err = await r.facade.setRoute('orig', { place: 'vm', vmId: 'legacy', via: 'direct' }, 'claude').catch(e => e);
     expect(err.message).toBe('切换运行位置或网络出口失败');
     expect(err.message).not.toContain('SENTINEL');
   });
@@ -4482,7 +4720,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: ['reset-probe', 'reset-probe-enabled'],
         loginMethods: [
-          { id: 'chatgpt', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'chatgpt', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           { id: 'deviceAuth', places: ['host', 'vm'], fields: [{ name: 'label', type: 'text', required: false }] },
           {
             id: 'apiKey',
@@ -4560,7 +4798,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         supportsModels: true,
         actions: [],
         loginMethods: [
-          { id: 'account', places: supportsVm('dsh') ? ['host', 'vm'] : ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
+          { id: 'account', places: ['host'], fields: [{ name: 'label', type: 'text', required: false }] },
           {
             id: 'apiKey',
             places: supportsVm('dsh') ? ['host', 'vm'] : ['host'],
@@ -4610,9 +4848,9 @@ describe('返工 5：独立复核必修项与补测', () => {
     const baseRoot = createTempDir();
     tempRoots.push(baseRoot);
     const SEEDS = 120;
-    const vmDirect: Route = { place: 'vm', via: 'direct' };
-    const vmNodeA: Route = { place: 'vm', via: 'node', nodeId: 'n-a' };
-    const vmNodeB: Route = { place: 'vm', via: 'node', nodeId: 'n-b' };
+    const vmDirect: Route = { place: 'vm', vmId: 'legacy', via: 'direct' };
+    const vmNodeA: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-a' };
+    const vmNodeB: Route = { place: 'vm', vmId: 'legacy', via: 'node', nodeId: 'n-b' };
 
     for (let seed = 1; seed <= SEEDS; seed += 1) {
       let x = (seed * 2654435761) >>> 0;
@@ -4682,7 +4920,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         origWrite([{
           op: 'add',
           family: 'claude',
-          place,
+          place, vmId: place === 'vm' ? 'legacy' : undefined,
           account: { id, dir: d, label: id, createdAt: 1, identityHash: hash },
         }]);
       };
@@ -4736,7 +4974,7 @@ describe('返工 5：独立复核必修项与补测', () => {
         addAcc('cand2', 'vm');
         origWrite([{ op: 'remove', key: { family: 'claude', id: 'cand2' }, at: 5 }]);
         const p = facade.setRoute('orig2', vmDirect, 'claude').then(z => z.status, () => 'rejected');
-        origWrite([{ op: 'restore', key: { family: 'claude', id: 'cand2' }, place: 'vm', identityHash: sha('mut') }]);
+        origWrite([{ op: 'restore', key: { family: 'claude', id: 'cand2' }, place: 'vm', vmId: 'legacy', identityHash: sha('mut') }]);
         await p;
         await facade.dispose();
         disposedDone = true;

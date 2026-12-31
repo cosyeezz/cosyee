@@ -210,7 +210,7 @@ it('提交后通知一次；重复待确认不占登录位；迁移按原账号�
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: s.facade.getLogin(first)!.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', provider: 'anthropic', authType: 'apiKey' });
-  s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
+  s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
   await s.wait(flow, 'duplicate');
   const another = s.start();
@@ -224,7 +224,7 @@ it('提交后通知一次；重复待确认不占登录位；迁移按原账号�
     replaces: [{ key }, { key: { family, id: second } }] });
   const before = s.db.snapshot();
   expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1, provider: 'anthropic', authType: 'apiKey' } }]);
+  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1, provider: 'anthropic', authType: 'apiKey' } }]);
   commit('other001');
   expect(s.db.get({ family, id })?.maxRuns).toBe(3);
 });
@@ -282,7 +282,7 @@ function guestAccounts() {
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, 'auth.json');
     fs.writeFileSync(file, JSON.stringify({ anthropic: { type: 'api_key', key: 'synthetic' } }));
-    s.db.write([{ op: 'add', family, place: 'vm', account: {
+    s.db.write([{ op: 'add', family, place: 'vm', vmId: 'legacy', directoryPlace: path.dirname(dir) === root ? 'vm' : 'host', account: {
       id, dir, label: '', provider: 'anthropic', authType: 'apiKey', createdAt: s.db.revision + 1,
     } }]);
     return { id, dir, file, key: { family, id } as const };
@@ -443,7 +443,7 @@ function guestSetup(timeout = 5000, missing = false) {
     expect(host.mock.calls.length).toBe(0);
   };
   const begin = (method: string, accountId?: string, models?: string[]) => h.start({ method, accountId,
-    route: { place: 'vm', via: 'direct' }, provider: 'anthropic', apiKey: accountId ? 'synthetic-next' : 'synthetic',
+    route: { place: 'vm', vmId: 'legacy', via: 'direct' }, provider: 'anthropic', apiKey: accountId ? 'synthetic-next' : 'synthetic',
     baseUrl: 'https://example.invalid/v1', extra: { models } });
   const start = async (method: string, accountId?: string, models?: string[]) => {
     const index = jobs.length;
@@ -506,7 +506,9 @@ it('客体重登取目标后只换位置，不换入凭据或修改账号行', a
   job.complete();
   await job.wait('failed');
   expect(old.equals(fs.readFileSync(file))).toBe(true);
-  expect(r.db.get(key)).toEqual({ ...before, place: 'host' });
+  expect(before.vmId).toBe('legacy');
+  expect(r.db.get(key)).toEqual({ ...before, place: 'host', vmId: undefined, directoryPlace: 'vm' });
+  expect(r.db.placeOf(key)).toBeNull();
 });
 
 it('客体重登写库失败，凭据回滚后仅门面按流程标记清理暂存目录', async () => {

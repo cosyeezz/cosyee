@@ -58,6 +58,53 @@ fn is_valid_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+const DIRECT: &str = "/api/tailnet/direct";
+const EXPERIENCE: &str = "/api/tailnet/direct/experience";
+
+fn valid_peer(peer: &str) -> bool {
+    peer.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|ip| matches!(ip.octets(), [100, 64..=127, _, _]))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+enum DirectAction {
+    Start { peer: String },
+    Cancel { peer: String, id: String },
+    Enable { id: String },
+    Disable { id: String },
+    Delete { id: String },
+    Clear {},
+}
+
+fn lower_hex(b: u8) -> bool {
+    b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+}
+
+fn valid_direct_body(path: &str, body: &str) -> bool {
+    use DirectAction::*;
+    if body.len() > 2048 {
+        return false;
+    }
+    match (path, serde_json::from_str::<DirectAction>(body)) {
+        (DIRECT, Ok(Start { peer })) => valid_peer(&peer),
+        (DIRECT, Ok(Cancel { peer, id })) => {
+            // directJob.ts 使用 randomUUID()，经验条目则是 64 位十六进制 ruleId。
+            valid_peer(&peer) && id.len() == 36 && id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                14 => b == b'4',
+                19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+                _ => lower_hex(b),
+            })
+        }
+        (EXPERIENCE, Ok(Enable { id } | Disable { id } | Delete { id })) => {
+            id.len() == 64 && id.bytes().all(lower_hex)
+        }
+        (EXPERIENCE, Ok(Clear {})) => true,
+        _ => false,
+    }
+}
+
 /// 校验方法、路径与请求体大小；返回规范化后的 (method, op)。
 pub(crate) fn validate_request(
     method: &str,
@@ -93,6 +140,12 @@ pub(crate) fn validate_request(
         };
     }
     match (m.as_str(), path) {
+        ("GET", EXPERIENCE) if body.is_none() => Ok(("GET", "tailnet_direct")),
+        ("GET", p) if body.is_none() && p.strip_prefix("/api/tailnet/direct?peer=")
+            .is_some_and(valid_peer) => Ok(("GET", "tailnet_direct")),
+        ("POST", DIRECT | EXPERIENCE) if body.is_some_and(|b| valid_direct_body(path, b)) => {
+            Ok(("POST", "tailnet_direct"))
+        }
         ("GET", "/api/evolve/network") => Ok(("GET", "evolve_network")),
         ("GET", "/api/transfer/targets") => Ok(("GET", "transfer_targets")),
         ("GET", p) if p.strip_prefix("/api/android/remote/avds?machine=")
@@ -168,10 +221,22 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
     if is_tailnet_host(page_url) {
         return Ok(());
     }
+    if registered_origin(page_url, servers_json) {
+        Ok(())
+    } else {
+        Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()))
+    }
+}
+
+fn registered_origin(page_url: &Url, servers_json: &str) -> bool {
+    if !matches!(page_url.scheme(), "http" | "https") {
+        return false;
+    }
+    let page_origin = page_url.origin();
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(servers_json) else {
-        return Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()));
+        return false;
     };
-    let matched = items.iter().any(|item| {
+    items.iter().any(|item| {
         let Some(raw) = item.get("url").and_then(Value::as_str) else {
             return false;
         };
@@ -179,12 +244,7 @@ pub(crate) fn validate_origin(page_url: &Url, servers_json: &str) -> Result<(), 
             return false;
         };
         matches!(u.scheme(), "http" | "https") && u.origin() == page_origin
-    });
-    if matched {
-        Ok(())
-    } else {
-        Err(format!("请先将 {} 添加到桌面客户端的服务器列表，再刷新投屏列表", page_origin.ascii_serialization()))
-    }
+    })
 }
 
 fn read_timeout_for(op: &str) -> Duration {
@@ -206,18 +266,19 @@ fn read_timeout_for(op: &str) -> Duration {
 }
 
 /// 构造发往本机 127.0.0.1:7878 的 HTTP 请求：固定 Host，不带 Origin，仅 POST 携带 JSON body。
-fn build_request(method: &str, path: &str, body: Option<&str>) -> Vec<u8> {
+fn build_request(method: &str, path: &str, body: Option<&str>, token: Option<&str>) -> Vec<u8> {
+    let cookie = token.map(|t| format!("Cookie: cosyee_token_{PORT}={t}\r\n")).unwrap_or_default();
     if method == "POST" {
         let payload = body.unwrap_or("");
         format!(
-            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nContent-Type: application/json\r\n\
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n{cookie}Content-Type: application/json\r\n\
              Accept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
         .into_bytes()
     } else {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\nAccept: application/json\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{PORT}\r\n{cookie}Accept: application/json\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
         )
         .into_bytes()
@@ -280,13 +341,42 @@ fn parse_response(raw: &[u8], ended: bool) -> Option<(u16, Vec<u8>)> {
     }
 }
 
-fn validate_caller<R: Runtime>(window: &WebviewWindow<R>, servers: &Servers) -> Result<(), String> {
+fn validate_caller<R: Runtime>(window: &WebviewWindow<R>, servers: &Servers, direct: bool) -> Result<(), String> {
     if window.label() != "main" {
         return Err("只能在主窗口调用本机远程连接转发".into());
     }
     let page_url = window.url().map_err(|e| format!("无法获取当前页面地址：{e}"))?;
     let servers_json = servers.snapshot();
-    validate_origin(&page_url, &servers_json)
+    if direct {
+        // 直连优化能修改本机网络，不能沿用未登记 tailnet 页面豁免。
+        if !registered_origin(&page_url, &servers_json) {
+            return Err("仅允许已登记的服务器页面调用本机直连优化".into());
+        }
+        Ok(())
+    } else {
+        validate_origin(&page_url, &servers_json)
+    }
+}
+
+fn valid_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 4096 && token.bytes().all(|b| {
+        b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\')
+    })
+}
+
+async fn local_token<R: Runtime>(window: WebviewWindow<R>) -> Result<Option<String>, String> {
+    // WebView Cookie 读取可能等待 UI 线程。只读 A 的会话，绝不从 B 或 IPC 参数取令牌。
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = Url::parse(&format!("http://127.0.0.1:{PORT}/")).unwrap();
+        let cookies = window.cookies_for_url(url).map_err(|_| "无法读取本机会话")?;
+        let name = format!("cosyee_token_{PORT}");
+        let mut matches = cookies.iter().filter(|c| c.name() == name);
+        let Some(cookie) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() || !valid_token(cookie.value()) {
+            return Err("本机会话无效".to_string());
+        }
+        Ok(Some(cookie.value().to_owned()))
+    }).await.map_err(|_| "无法读取本机会话")?
 }
 
 #[tauri::command]
@@ -297,8 +387,10 @@ pub async fn local_remote<R: Runtime>(
     path: String,
     body: Option<String>,
 ) -> Result<LocalRemoteReply, String> {
-    validate_caller(&window, &servers)?;
     let (method, op) = validate_request(&method, &path, body.as_deref())?;
+    let direct = op == "tailnet_direct";
+    validate_caller(&window, &servers, direct)?;
+    let token = if direct { local_token(window).await? } else { None };
 
     let addr = SocketAddr::from(([127, 0, 0, 1], PORT));
     let mut stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
@@ -306,7 +398,7 @@ pub async fn local_remote<R: Runtime>(
         .map_err(|_| format!("连接本机 Cosyee 服务超时（127.0.0.1:{PORT}）"))?
         .map_err(|e| format!("本机 Cosyee 服务未启动或无法连接（127.0.0.1:{PORT}）：{e}"))?;
 
-    let req_bytes = build_request(method, &path, body.as_deref());
+    let req_bytes = build_request(method, &path, body.as_deref(), token.as_deref());
     let read_timeout = read_timeout_for(op);
     let mut raw = Vec::new();
     let io = async {
@@ -374,7 +466,7 @@ pub async fn local_send_files<R: Runtime>(
     window: WebviewWindow<R>, servers: State<'_, Servers>, target: String, peer: String,
 ) -> Result<SendFilesReply, String> {
     use tauri_plugin_dialog::DialogExt;
-    validate_caller(&window, &servers)?;
+    validate_caller(&window, &servers, false)?;
     target.parse::<std::net::IpAddr>().map_err(|_| "target 必须是 IP 地址")?;
     if peer.chars().count() > 128 {
         return Err("peer 超过 128 个字符".into());
@@ -412,6 +504,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn direct_routes_require_exact_query_and_action_fields() {
+        let query = format!("{DIRECT}?peer=100.64.0.1");
+        for path in [query.as_str(), EXPERIENCE] {
+            assert_eq!(validate_request("GET", path, None).unwrap(), ("GET", "tailnet_direct"));
+            assert!(validate_request("GET", path, Some("{}")).is_err());
+            assert!(validate_request("DELETE", path, None).is_err());
+        }
+        for peer in ["", "100.63.0.1", "100.128.0.1", "100.64.0.256", "100.64.0.01",
+            "100.64.0.1&peer=100.64.0.2", "100.64.0.1#", "100%2e64.0.1", "100.64.0.1\r\n"] {
+            assert!(validate_request("GET", &format!("{DIRECT}?peer={peer}"), None).is_err());
+        }
+        let start = r#"{"action":"start","peer":"100.127.255.255"}"#;
+        let cancel = r#"{"action":"cancel","peer":"100.64.0.1","id":"01ab0000-abcd-4000-8000-000000000000"}"#;
+        for body in [start, cancel] {
+            assert_eq!(validate_request("POST", DIRECT, Some(body)).unwrap().1, "tailnet_direct");
+            assert!(validate_request("POST", EXPERIENCE, Some(body)).is_err());
+            assert!(validate_request("POST", &query, Some(body)).is_err());
+        }
+        for body in ["[]", "{}", r#"{"action":"cancel","peer":"100.64.0.1"}"#,
+            r#"{"action":"start","peer":"127.0.0.1"}"#,
+            r#"{"action":"start","peer":"100.64.0.1","id":null}"#,
+            r#"{"action":"start","peer":"100.64.0.1","peer":"100.64.0.2"}"#,
+            &cancel.replace("-4000-", "-xxx0-"), &format!("{start}{}", " ".repeat(2048))] {
+            assert!(validate_request("POST", DIRECT, Some(body)).is_err());
+        }
+        for action in ["enable", "disable", "delete"] {
+            let body = serde_json::json!({"action":action,"id":"a".repeat(64)}).to_string();
+            assert_eq!(validate_request("POST", EXPERIENCE, Some(&body)).unwrap().1, "tailnet_direct");
+            assert!(validate_request("POST", DIRECT, Some(&body)).is_err());
+        }
+        assert!(validate_request("POST", EXPERIENCE, Some(r#"{"action":"clear"}"#)).is_ok());
+        for body in [r#"{"action":"clear","peer":"100.64.0.1"}"#, r#"{"action":"clear","id":"x"}"#,
+            r#"{"action":"enable"}"#, r#"{"action":"delete","id":"../"}"#, r#"{"action":"reset"}"#] {
+            assert!(validate_request("POST", EXPERIENCE, Some(body)).is_err());
+        }
+        for suffix in ["/", "?id=x", "/../", "#x"] {
+            assert!(validate_request("GET", &format!("{EXPERIENCE}{suffix}"), None).is_err());
+        }
+    }
+
+    #[test]
+    fn direct_requires_registration_and_scopes_cookie_to_loopback() {
+        let servers = r#"[{"url":"http://100.64.0.1:7878/"}]"#;
+        let saved = Url::parse("http://100.64.0.1:7878/sessions").unwrap();
+        assert!(registered_origin(&saved, servers));
+        assert!(!registered_origin(&saved, "not-json"));
+        for page in ["https://100.64.0.1:7878", "http://100.64.0.1:7879", "https://box.ts.net",
+            "blob:http://100.64.0.1:7878/id", "http://127.0.0.1:7878"] {
+            assert!(!registered_origin(&Url::parse(page).unwrap(), servers));
+        }
+        for token in ["", "abc; other=x", "abc\r\nInjected: x", "a b"] {
+            assert!(!valid_token(token));
+        }
+        assert!(valid_token("test-_="));
+        for method in ["GET", "POST"] {
+            let raw = build_request(method, EXPERIENCE, None, Some("test-_="));
+            let req = String::from_utf8(raw).unwrap();
+            assert!(req.contains(&format!("Host: 127.0.0.1:{PORT}\r\nCookie: cosyee_token_{PORT}=test-_=\r\n")));
+            assert!(!req.contains("Origin:"));
+            assert!(!String::from_utf8(build_request(method, EXPERIENCE, None, None)).unwrap().contains("Cookie:"));
+        }
+    }
+
+    #[test]
     fn server_menu_routes_validate_names_and_preserve_query() {
         let machine = "M".repeat(63);
         let avd = "a".repeat(100);
@@ -427,7 +583,7 @@ mod tests {
         ] {
             assert_eq!(validate_request(method, path, payload).unwrap().1, op);
         }
-        assert!(build_request("GET", &query, None).starts_with(format!("GET {query} HTTP/1.1\r\n").as_bytes()));
+        assert!(build_request("GET", &query, None, None).starts_with(format!("GET {query} HTTP/1.1\r\n").as_bytes()));
         for bad in ["", "a/b", "a?b", "%23", "a&b", &"x".repeat(64)] {
             assert!(validate_request("GET", &format!("/api/android/remote/avds?machine={bad}"), None).is_err());
         }
@@ -554,13 +710,13 @@ mod tests {
 
     #[test]
     fn build_request_omits_origin_and_sets_local_host() {
-        let get = String::from_utf8(build_request("GET", "/api/remote/n1/check", Some("ignored"))).unwrap();
+        let get = String::from_utf8(build_request("GET", "/api/remote/n1/check", Some("ignored"), None)).unwrap();
         assert!(get.starts_with("GET /api/remote/n1/check HTTP/1.1\r\n"));
         assert!(get.contains(&format!("Host: 127.0.0.1:{PORT}\r\n")));
         assert!(!get.to_ascii_lowercase().contains("origin:"));
         assert!(get.ends_with("Content-Length: 0\r\nConnection: close\r\n\r\n"));
 
-        let post = String::from_utf8(build_request("POST", "/api/remote/n1/action", Some("{\"action\":\"install-client\"}"))).unwrap();
+        let post = String::from_utf8(build_request("POST", "/api/remote/n1/action", Some("{\"action\":\"install-client\"}"), None)).unwrap();
         assert!(post.starts_with("POST /api/remote/n1/action HTTP/1.1\r\n"));
         assert!(post.contains("Content-Type: application/json\r\n"));
         assert!(post.contains("Content-Length: 27\r\n"));

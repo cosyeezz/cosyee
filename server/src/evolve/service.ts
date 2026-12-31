@@ -45,6 +45,8 @@ import {
   listChanges as doListChanges,
   listForCli as doListForCli,
   mergeUpstream as doMergeUpstream,
+  previewUpstreamMerge as doPreviewUpstreamMerge,
+  type UpstreamMergeRequest,
   promote as doPromote,
   readFileInfo,
   recordRegression,
@@ -123,12 +125,12 @@ const RUN_IN_BG_RE = /\brun_in_background\b/i;
 
 /**
  * 是否为本来就长时间等待的工具调用（慢调用 / 卡住检测应排除，后续埋点也会复用）。
- * 排除：主会话 mcp__cosyee__delegate*、AskUserQuestion、等待权限确认、
+ * 排除：主会话代理工具（含旧委派记录）、AskUserQuestion、等待权限确认、
  * Monitor/TaskStop 等等待类工具、带 run_in_background 的 Bash。
  */
 export function isWaitTool(tool: string, summary = ''): boolean {
   if (!tool) return false;
-  if (tool.startsWith('mcp__cosyee__delegate')) return true;
+  if (/^(?:mcp__cosyee__)?Agent(?:Start|Append|Cancel|Result|List)$/.test(tool)) return true;
   if (WAIT_TOOLS.has(tool)) return true;
   if (PERMISSION_TOOL_RE.test(tool)) return true;
   if (summary && PERMISSION_SUMMARY_RE.test(summary)) return true;
@@ -136,11 +138,11 @@ export function isWaitTool(tool: string, summary = ''): boolean {
   return false;
 }
 
-const SKILL_DIR_RE = /claude-plugin[/\\]skills[/\\]([a-z0-9-]+)[/\\]/i;
-const SKILL_BIN_RE = /claude-plugin[/\\]bin[/\\]cosyee-([a-z0-9-]+?)(?:\.mjs)?(?=$|[\s"'`;&|)])/i;
-const SKILL_PACK_RE = /claude-plugin[/\\]packs[/\\]([a-z0-9-]+)[/\\]/i;
+const SKILL_DIR_RE = /(?:^|[/\\])(?:builtin|claude-plugin)[/\\]skills[/\\]([a-z0-9-]+)[/\\]/i;
+const SKILL_BIN_RE = /(?:^|[/\\])(?:builtin|claude-plugin)[/\\]bin[/\\]cosyee-([a-z0-9-]+?)(?:\.mjs)?(?=$|[\s"'`;&|)])/i;
+const SKILL_PACK_RE = /(?:^|[/\\])(?:builtin|claude-plugin)[/\\]packs[/\\]([a-z0-9-]+)[/\\]/i;
 
-/** 从主会话工具调用摘要里归因内置 skill（仅认 claude-plugin 下的 skills / bin / packs 路径） */
+/** 从主会话工具调用摘要里归因内置 skill（兼容新旧内置资源根的 skills / bin / packs 路径） */
 export function skillTargetFromSummary(summary: string): EvolveTarget | null {
   if (!summary) return null;
   for (const re of [SKILL_DIR_RE, SKILL_BIN_RE, SKILL_PACK_RE]) {
@@ -862,8 +864,12 @@ export class EvolveService {
     return doListChanges(this.changesDir);
   }
 
-  mergeUpstream(file: string, content: string): void {
-    doMergeUpstream(file, content);
+  previewUpstreamMerge(file: string) {
+    return doPreviewUpstreamMerge(file);
+  }
+
+  mergeUpstream(file: string, request: string | UpstreamMergeRequest): EvolveChange {
+    return doMergeUpstream(file, request, { changesDir: this.changesDir, now: this.now });
   }
 
   promote(file: string): void {

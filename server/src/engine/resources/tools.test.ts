@@ -1,6 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { testSessionSpec } from '../testing/specFixture.js';
-import { hostToolPolicy, toolAllowed, toolCategory } from './tools.js';
+import { agentToolInScope, hostToolPolicy, toolAllowed, toolCategory } from './tools.js';
+import { AGENT_HOST_TOOL_NAMES, agentRegistration } from '../shared/agentToolNames.js';
+
+it('驱动与主指引共享实际登记名，缺少引擎映射时旧快照也不可调用', () => {
+  const spec = testSessionSpec('codex', 'chat');
+  for (const name of AGENT_HOST_TOOL_NAMES) {
+    expect(agentRegistration('pi', name)).toBe(name);
+    expect(agentRegistration('agy', name)).toBe(`mcp_cosyee_${name}`);
+    expect(agentRegistration('claude', name)).toBe(`mcp__cosyee__${name}`);
+    expect(agentRegistration('unknown', name)).toBeUndefined();
+    expect(agentToolInScope(spec, name)).toBe(true);
+    const unknown = { ...spec, account: { ...spec.account, type: 'unknown' } } as typeof spec;
+    expect(agentToolInScope(unknown, name)).toBe(false);
+    expect(agentToolInScope(unknown, `mcp__cosyee__${name}`)).toBe(false);
+  }
+});
 
 describe('toolAllowed', () => {
   it('残余原生与宿主计划工具即使被锁定、列入白名单也拒绝', () => {
@@ -22,22 +37,28 @@ describe('toolAllowed', () => {
   });
 
   it('按名停用和类别停用不能关掉锁定项', () => {
-    // 默认锁定工具（Skill / Write / delegate_send）
+    // 默认锁定工具（Skill / Write）
     expect(toolAllowed({ disable: ['Skill'] }, 'Skill')).toBe(true);
     expect(toolAllowed({ disable: ['Write'], disableCategories: ['edit'] }, 'Write')).toBe(true);
-    expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_send')).toBe(true);
     // 显式 locked=true 时，即使在 disable 或 disableCategories 中仍放行
     expect(toolAllowed({ disable: ['NotebookEdit'], disableCategories: ['edit'] }, 'NotebookEdit', 'edit', true)).toBe(true);
   });
 
-  it('编辑类禁用拦住未锁定编辑工具，按名停用支持规范名与未锁定 delegate 联动', () => {
+  it('编辑类禁用拦住未锁定编辑工具，按名停用支持规范名与裸名', () => {
     expect(toolAllowed({ disableCategories: ['edit'] }, 'NotebookEdit')).toBe(false);
     expect(toolAllowed({ disableCategories: ['edit'] }, 'Write', 'edit', false)).toBe(false);
     expect(toolAllowed({ disableCategories: ['edit'] }, 'Read', 'read', false)).toBe(true);
 
     expect(toolAllowed({ disable: ['vault_save'] }, 'mcp__cosyee__vault_save')).toBe(false);
-    expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_send', 'agent', false)).toBe(false);
-    expect(toolAllowed({ disable: ['delegate'] }, 'mcp__cosyee__delegate_stop', 'agent', false)).toBe(false);
+    for (const name of ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']) {
+      const id = 'mcp__cosyee__' + name;
+      expect(toolCategory(id)).toBe('agent');
+      expect(toolCategory('mcp__other__' + name)).toBe('other');
+      expect(toolAllowed({ disable: [name] }, id)).toBe(false);
+      expect(toolAllowed({ only: [name] }, id)).toBe(true);
+      expect(toolAllowed({ only: [name], disable: [id] }, id)).toBe(false);
+      expect(toolAllowed({ disableCategories: ['agent'] }, id, 'other', true)).toBe(false);
+    }
   });
 
   it('桥接工具按裸名停用同样生效，锁定项除外', () => {

@@ -1,7 +1,7 @@
 import {
   canonicalCosyeeToolName, type EngineToolPermission, type ToolDriverCapabilities, type ToolPolicy,
 } from '@cosyee/shared';
-import { fault, type CosyeeToolSpec } from '../contract.js';
+import { fault, type CapabilityToolSpec } from '../contract.js';
 import { eagerBridgeTool } from '../kit/catalog.js';
 import { HOST_TOOLS } from './registry.js';
 import { EngineTools, type ToolDefinition, type ToolScope } from './session.js';
@@ -24,7 +24,7 @@ export function hostedName(name: string): string | undefined {
   return permissions.has(bare) ? bare : undefined;
 }
 
-export function hostedDefinition(spec: CosyeeToolSpec): ToolDefinition {
+export function hostedDefinition(spec: CapabilityToolSpec): ToolDefinition {
   const name = hostedName(spec.name);
   if (!name || (name !== spec.name && canonicalCosyeeToolName(name) !== spec.name)) {
     throw fault('INVALID_ARGUMENT', '未知宿主工具或非规范名称');

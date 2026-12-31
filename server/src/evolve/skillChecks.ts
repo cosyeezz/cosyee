@@ -118,7 +118,7 @@ function checkMcpNames(mdFiles: [string, string][]): SkillCheck {
       }
     }
 
-    // 2. 提到 MCP 工具的同一行里出现未带 mcp__ 前缀的下划线工具名（如 `delegate_send`、`create_issue`）
+    // 2. 提到 MCP 工具的同一行里出现未带 mcp__ 前缀的下划线工具名（如 `AgentAppend`、`create_issue`）
     for (const line of clean.split(/\r?\n/)) {
       if (!MCP_MENTION_LINE_RE.test(line)) continue;
       SHORT_TOOL_TICK_RE.lastIndex = 0;

@@ -42,6 +42,7 @@ import { NetworkTab } from './NetworkTab';
 import { ProxySection } from './ProxySection';
 import { PromptTab } from './PromptTab';
 import { SkillsTab } from './SkillsTab';
+import { UpstreamMerge } from './UpstreamMerge';
 import { bugCommand, bugIssues, byLastAt, changeTargets, EVOLVE_COMMAND, ISSUE_STATUS, ISSUE_STATUS_LABEL, isIssueList, NET_TAB, NET_TAB_LABEL, PROMPT_TAB, PROMPT_TAB_LABEL, promptSection, RUN_TAB, RUN_TAB_LABEL, STATUS_TAB, TAB_LABEL, tabForTarget, targetLabel, type EvolveTab, type IssueListStatus, type NetTab, type PromptTab as PromptSection, type RunTab } from './model';
 import { useLeavingList } from './useLeavingList';
 import './EvolvePanel.css';
@@ -654,10 +655,10 @@ export function EvolvePanel({
                     </div>
                   )}
                   {entry!.upstream.length > 0 && (
-                    <div className="cz-evolve-target__note">
-                      <Icon name="info" size={12} />
-                      出厂版本有更新：{entry!.upstream.join('、')}。合并交给 /evolve 流程处理。
-                    </div>
+                    <UpstreamMerge files={entry!.upstream} onMerged={() => {
+                      flash('已合并出厂更新');
+                      refreshAll();
+                    }} />
                   )}
                   {sourceMode && modifiedFiles.length > 0 && (
                     <div className="cz-evolve-promote">

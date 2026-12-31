@@ -78,6 +78,17 @@ afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 // 等 Radix FocusScope 卸载的下一轮任务，不能只等 React 提交。
 const afterMenuClose = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
+it('底部操作面板等点击完成才展开，避免抬手误触刚出现的操作', async () => {
+  draw();
+  const more = managerRows('Codex')[0].querySelector<HTMLButtonElement>('.cz-am-more')!;
+  vi.stubGlobal('matchMedia', () => ({ matches: true }));
+  await act(async () => { more.dispatchEvent(new MouseEvent('pointerdown', { button: 0, bubbles: true, cancelable: true })); });
+  expect(document.querySelector('[role="menu"]')).toBeNull();
+  await act(async () => { more.click(); });
+  expect(more.getAttribute('aria-expanded')).toBe('true');
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+});
+
 it('键盘打开行菜单和子菜单，Esc 逐层返回焦点，不关闭管理面板', async () => {
   draw();
   const row = managerRows('Codex')[0];

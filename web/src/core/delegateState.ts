@@ -1,6 +1,4 @@
-// 委派任务细化状态（running / resuming / paused / done / error / stopped）：
-// shared 的 SubagentRun.status 保持 'running' | 'done' | 'error'，所有「未结束」语义（计数、能否停止、丢失判定）
-// 仍按 status === 'running' 一致判断；展示层通过 delegateState 区分 resuming / paused / stopped。
+// unconfirmed 只用于视图：近期快照缺项不构成服务端任务状态。
 import type { DelegateJobInfo, DelegateJobState, SubagentRun } from '@cosyee/shared';
 
 declare module '@cosyee/shared' {
@@ -10,7 +8,10 @@ declare module '@cosyee/shared' {
   }
 }
 
-export const DELEGATE_STATE_LABEL: Record<DelegateJobState, string> = {
+export type DelegateDisplayState = DelegateJobState | 'unconfirmed';
+
+export const DELEGATE_STATE_LABEL: Record<DelegateDisplayState, string> = {
+  unconfirmed: '状态未确认',
   running: '执行中',
   resuming: '重启后续跑中',
   paused: '已暂停，重启后续跑',
@@ -20,12 +21,14 @@ export const DELEGATE_STATE_LABEL: Record<DelegateJobState, string> = {
 };
 
 /** 是否属于「未结束」状态（running / resuming / paused）：计数、停止按钮、后台等待语义一致 */
-export function isDelegateUnfinished(state: DelegateJobState): boolean {
+export function isDelegateUnfinished(state: DelegateDisplayState): boolean {
   return state === 'running' || state === 'resuming' || state === 'paused';
 }
 
 /** 推算一条子代理 / 委派运行的展示状态 */
-export function resolveDelegateState(run: SubagentRun, job?: DelegateJobInfo): DelegateJobState {
+export function resolveDelegateState(run: SubagentRun, job?: DelegateJobInfo): DelegateDisplayState {
+  if (run.status === 'unconfirmed') return 'unconfirmed';
+  if (run.taskId && job?.taskId && run.taskId !== job.taskId) job = undefined;
   if (run.status === 'running') {
     const s = run.delegateState ?? job?.state;
     if (s === 'resuming' || s === 'paused') return s;

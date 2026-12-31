@@ -11,7 +11,11 @@ import { EngineFault, fault, type AccountGate, type GuestInstall, type VmHost } 
 import { RuntimeGate } from '../runtime/gate.js';
 import type { RegistryOptions } from '../runtime/index.js';
 
-type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
+type Routing = Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & {
+  gate: AccountGate;
+  forAccount?(ref: AccountRef): Routing;
+  forVm?(id: string): Routing;
+};
 export const VM_SHUTDOWN_TIMEOUT_MS = 20_000;
 
 /**
@@ -98,6 +102,9 @@ export async function shutdownVmWithTimeout(
 export interface ProcessPlacement {
   /** 网络配置读不出时没有，界面不能查看 */
   topology?: TopologyService;
+  fleet?: import('./vmFleet.js').VmFleet;
+  forVm?(id: string): ProcessPlacement;
+  forAccount?(ref: AccountRef): ProcessPlacement;
   vm: VmHost;
   vmLifecycle: VmLifecycle;
   cliManager?: import('../../vm/cliManager.js').CliManager;
@@ -141,7 +148,7 @@ function denied(message = '执行环境与账号出口不匹配，已拒绝启�
 }
 
 /** 占位虚拟机：只说明原因。另一个 Cosyee 可能正在用真的那台，这里不能碰它。 */
-function blockedVm(reason: string): VmHost {
+export function blockedVm(reason: string): VmHost {
   const reject = () => { throw fault('ENGINE_UNAVAILABLE', reason); };
   return {
     status: async () => ({ kind: 'none', state: 'unsupported', reason }),
@@ -151,11 +158,14 @@ function blockedVm(reason: string): VmHost {
 }
 
 export interface AccountPlacesSource {
+  vmIdOf?(ref: AccountRef): string | undefined;
   placeOf(ref: AccountRef): AccountPlace | null | undefined;
   onPlaceChange?(cb: (refs: AccountRef[]) => void): () => void;
 }
 
-type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push'>> & { guestArch?: GuestArch };
+type TopologySources = Partial<Pick<TopologyOptions, 'accounts' | 'browsers' | 'push' | 'instanceName' | 'instanceId'>> & {
+  guestArch?: GuestArch; instanceHost?: VmHost; sharedGate?: RuntimeGate;
+};
 
 /** 按后端选客体镜像，不按运行服务的 Node 架构推断（可能经 Rosetta）。 */
 export function placementGuestArch(platform = process.platform): GuestArch {
@@ -163,12 +173,13 @@ export function placementGuestArch(platform = process.platform): GuestArch {
 }
 export type PlacementSources = TopologySources & {
   places: AccountPlacesSource;
+  directories?: () => import('@cosyee/shared').VmDirectory[];
 };
 
 export async function openProcessTopology(home: string, sources: TopologySources = {}, writable = false, store = new TopologyStore(home), blocked?: string) {
-  const gate = new RuntimeGate();
-  const { guestArch = placementGuestArch(), ...topologySources } = sources;
-  const vm = blocked === undefined ? placementVm(home, guestArch) : blockedVm(blocked);
+  const { guestArch = placementGuestArch(), instanceHost, sharedGate, ...topologySources } = sources;
+  const gate = sharedGate ?? new RuntimeGate();
+  const vm = blocked === undefined ? instanceHost ?? placementVm(home, guestArch) : blockedVm(blocked);
   const topology = await TopologyService.open({
     home, machine: 'local', gate, vm, readOnly: !writable, blocked, subscriptionFetch: fetch,
     accounts: async () => [],
@@ -202,11 +213,12 @@ export async function openProcessPlacement(homeDir: string, setting: string, sou
     const route = createRouteResolver({
       placeOf: sources.places.placeOf,
       onPlaceChange: sources.places.onPlaceChange,
+      vmIdOf: sources.places.vmIdOf,
       bindings: topology.bindings,
       nodeIdOfNamespace: nsId => topology.nodeIdOf(nsId),
     });
     const versions = choice.mode === 'wsl2' ? choice : VM_VERSIONS;
-    const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route, guestArch);
+    const placement = virtualPlacement(vm, topology, gate, versions, vmLifecycle, route, guestArch, sources.directories);
     const browser = { vm, vmUse: vmLifecycle, network: topology.network, sandbox: placement.routing.sandbox.host, browserEgress: topology.browserEgress };
     const { cliManager } = placement.routing;
     shutdown = async () => {
@@ -235,7 +247,12 @@ function problemOf(error: unknown, home: string, mode: PlacementMode): { problem
 /** 不抛错。打不开时返回一个不能运行的位置和原因，服务照常启动，发消息时再说明。 */
 export async function openPlacementOrBlocked(home: string, mode: PlacementMode, sources: PlacementSources): Promise<OpenedPlacement> {
   try {
-    return { mode, placement: await openProcessPlacement(home, mode === 'wsl2' ? VM_SETTING : 'direct', sources) };
+    const setting = mode === 'wsl2' ? VM_SETTING : 'direct';
+    if (sources.places.vmIdOf) {
+      const { openVmFleet } = await import('./vmFleet.js');
+      return { mode, placement: await openVmFleet(home, setting, sources) };
+    }
+    return { mode, placement: await openProcessPlacement(home, setting, sources) };
   } catch (error) {
     const { problem, need } = problemOf(error, home, mode);
     // 只供查看，配置读不出就没有。

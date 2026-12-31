@@ -8,8 +8,13 @@ export function cliError(raw: unknown, code = 'ENGINE_UNAVAILABLE'): EngineFault
   if (raw instanceof EngineFault) return raw;
   const data = (raw as Json)?.data;
   const message = [String((raw as Json)?.message ?? raw), data?.message, data?.code].join(' ');
+  if (/\b(?:your prompt was flagged as potentially violating our usage policy|content_policy_violation)\b/i.test(message))
+    return fault('PROMPT_POLICY_REJECTED', '模型服务因使用政策拒绝了本次请求，请调整请求内容后再发送');
   const retryAt = data?.retryAt ?? (raw as Json)?.retryAt;
   const retry = Number.isFinite(retryAt) && retryAt > 0 ? { retryAt } : {};
+  // 网关可能只返回英文错误，或同时带 HTTP 429；并发占满不等同于额度耗尽。
+  if (/\b(?:concurrency[ _-]limit[ _-](?:exceeded|reached)|too many concurrent requests|concurrency_limited)\b|并发(?:请求)?(?:数)?(?:已达上限|超限)/i.test(`${message} ${(raw as Json)?.code ?? ''}`))
+    return fault('CONCURRENCY_LIMITED', '当前账号并发请求已达上限，请稍后重试', { retryable: true, ...retry });
   if (/401|unauth|authentication|auth_required|not logged in|invalid.grant|invalid api key|no API key for provider route|sign in to deepseek|account_(?:sign_in_required|token_invalid|token_expired)|accessdeniedexception|(?:access.?token|api key).{0,10}expired|未登录|登录失效/i.test(message))
     return fault('AUTH_REQUIRED', '登录已失效，请重新登录');
   if (/quota|6004|14018|额度|billing|usage limit|insufficient.(?:credit|balance|funds)/i.test(message)) {

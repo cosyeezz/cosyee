@@ -26,7 +26,8 @@ const powershellExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System
 
 export function registeredBasePath(name: string): string {
   const quote = (value: string) => value.replaceAll("'", "''");
-  const query = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); Get-ChildItem HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss -ErrorAction SilentlyContinue | Get-ItemProperty | Where-Object DistributionName -eq '${quote(name)}' | ForEach-Object { if ($_.Version -ne 2) {exit 2}; $_.BasePath }`;
+  if (!TEST_DISTRO_RE.test(name)) throw new Error('只能查询测试发行版');
+  const query = `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $root='HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'; if (!(Test-Path $root)) {exit 0}; Get-ChildItem $root | Get-ItemProperty | Where-Object DistributionName -eq '${quote(name)}' | ForEach-Object { if ($_.Version -ne 2 -or !$_.BasePath) {exit 2}; $_.BasePath }`;
   return execFileSync(powershellExe, ['-NoProfile', '-NonInteractive', '-Command', query], {
     encoding: 'utf8', windowsHide: true,
   }).trim();
@@ -61,12 +62,17 @@ export function cleanupTestVm(target: WslTestTarget): void {
     throw new Error('拒绝清理非测试发行版路径');
   }
   const registered = registeredBasePath(target.name).replace(/^\\\\\?\\/, '');
+  if (!registered && !fs.existsSync(absDisk)) return;
+  if (!fs.lstatSync(absDisk).isDirectory() || fs.realpathSync(absDisk).toLowerCase() !== absDisk.toLowerCase()) {
+    throw new Error('测试磁盘不是独立目录');
+  }
+  const marker = path.join(absDisk, 'engine-owner');
+  if (!fs.lstatSync(marker).isFile() || fs.readFileSync(marker, 'utf8') !== target.name) throw new Error('测试磁盘归属不匹配');
+  if (!registered && fs.existsSync(path.join(absDisk, 'ext4.vhdx'))) throw new Error('拒绝清理未登记磁盘');
   if (registered) {
     if (path.resolve(registered).toLowerCase() !== absDisk.toLowerCase()) {
       throw new Error('注册表 BasePath 与测试磁盘不一致');
     }
-    const owner = fs.readFileSync(path.join(absDisk, 'engine-owner'), 'utf8');
-    if (owner !== target.name) throw new Error('engine-owner 与测试发行版不一致');
     execFileSync(wslExe, ['--terminate', target.name], { windowsHide: true });
     execFileSync(wslExe, ['--unregister', target.name], { windowsHide: true });
     if (registeredBasePath(target.name)) throw new Error('测试发行版注销失败');

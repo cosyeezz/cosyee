@@ -4,6 +4,8 @@ import { isDeepStrictEqual } from 'node:util';
 import type { EngineQueueItem } from '@cosyee/shared';
 import { DamagedRecord } from '../shared/persisted.js';
 import { inputItem } from './persisted.js';
+// 回执断电夹具用 Node 直接加载此模块，新增依赖需指向实际源码。
+import { DeliveryLifecycle } from './deliveryLifecycle.ts';
 
 export type DeliveryClaim = {
   sessionId: string;
@@ -106,6 +108,7 @@ function recoveryMember(item: EngineQueueItem) {
 
 // 与 Store 共用连接。初始化在旧库迁移事务内；驱动调用不得放在预留事务内。
 export class DeliveryReceipts {
+  readonly lifecycle: DeliveryLifecycle;
   private readonly connection = randomUUID();
   private readonly sql: Sql;
   private readonly transaction: Transaction;
@@ -165,6 +168,7 @@ export class DeliveryReceipts {
         WHEN EXISTS (SELECT 1 FROM delivery_receipts WHERE s=OLD.s AND id=OLD.id AND state='reserved')
         BEGIN SELECT RAISE(IGNORE); END`).run();
     }
+    this.lifecycle = new DeliveryLifecycle(sql, transaction, (s, attempt) => this.checkBinding(s, attempt));
   }
 
   private atomic<T>(work: () => T, reservation = false): T | false {
@@ -304,6 +308,7 @@ export class DeliveryReceipts {
         if (position === 0 && origin) this.reserveHead(sessionId, attempt, origin, id, body, ids.length, digest);
         else if (insert) changed(insert.run(attempt, kind, position, ids.length, sessionId, id, body, digest));
         else throw stale;
+        if (!this.lifecycle.reserve(sessionId, attempt, items[position]!)) throw stale;
       }
       return { sessionId, attempt, kind, ids };
     }, true);
@@ -339,6 +344,7 @@ export class DeliveryReceipts {
       for (const [position, id] of ids.entries()) {
         const row = cas.get(sessionId, id, attempt, kind, position, ids.length, sessionId, attempt);
         if (!row || (confirm && row.header === -1)) throw stale;
+        if (!confirm && !this.lifecycle.release(sessionId, id)) throw stale;
         if (position === 0) {
           origin = row.header !== null;
           detached = row.header === 2;
@@ -493,6 +499,7 @@ export class DeliveryReceipts {
       const result: EngineQueueItem[] = [];
       for (const { item } of entries) {
         const id = item.messageId;
+        if (action !== 'confirm' && !this.lifecycle.cancel(sessionId, id)) throw stale;
         const replacement = action === 'resend' ? randomUUID() : null;
         changed(this.sql(`UPDATE delivery_receipts SET state=?,replacement=?
           WHERE s=? AND id=? AND attempt=? AND state='reserved'`)
@@ -548,6 +555,7 @@ export class DeliveryReceipts {
 
   // Store.remove 的写事务内，在 inputs 之前清除。
   remove(sessionId: string): void {
+    this.lifecycle.remove(sessionId);
     this.sql('DELETE FROM delivery_unsent WHERE s=?').run(sessionId);
     this.sql('DELETE FROM delivery_bindings WHERE s=?').run(sessionId);
     this.sql('DELETE FROM delivery_steer_owners WHERE s=?').run(sessionId);

@@ -64,7 +64,7 @@ export interface SessionDeps {
   persistentOf?(id: string): number;
   /** 跨机协同来源（别的机器委派过来的会话）；本机会话返回 undefined / null */
   peerOf?(id: string): PeerOrigin | null | undefined;
-  /** 跨机经 session_send 新建会话的来源机器名；非跨机新建返回 undefined / null */
+  /** 跨机经 AgentStart 新建独立会话的来源机器名；非跨机新建返回 undefined / null */
   createdByOf?(id: string): string | null | undefined;
   /** 协同库里是否有该会话收到的会话间消息（local_turn）；供新会话占位摘要与大文件快速识别 */
   hasTalk?(id: string): boolean;

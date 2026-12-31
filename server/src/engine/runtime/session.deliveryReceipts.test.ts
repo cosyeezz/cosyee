@@ -170,11 +170,13 @@ it.each(['撤回后一条', '本实例撤尾', '用户新发', '改设置', '准
   const h = await open(file);
   try {
     const start = h.driver.start.bind(h.driver);
-    const starts = vi.spyOn(h.driver, 'start').mockImplementation(async (...args) => {
+    // spyOn 会在代理底层重定义 start，导致能力包装器重入。通过 setter 只装饰夹具入口。
+    const starts = vi.fn<typeof start>(async (...args) => {
       const live = await start(...args);
       if (change === '改设置') live.configure = async () => ({ model: { effective: 'next-start' } });
       return live;
     });
+    h.driver.start = starts;
     const withdraw = () => expect(h.store.receipts.withdraw('s', 'third')).toBe(true);
     if (change === '准备中撤尾') starts.mockImplementationOnce(async (...args) => {
       const live = await start(...args); withdraw(); return live;
@@ -315,6 +317,36 @@ it('已打开的空会话收到信箱预留后明确拒收：原件仍持久排�
   } finally { await h.dispose(); }
 });
 
+it('追溯只读且按句柄隔离：同号重试只更新真实驱动尝试，缺回执不算失败', async () => {
+  const h = await open(database(), []);
+  const other = await open(database(), []);
+  try {
+    const item = msg('first', 'secret-body');
+    h.s.renderInput = body => ({ body, driverPrefix: 'secret-prefix', committed() {} });
+    h.hooks.prompt = async () => {
+      expect(h.s.receiptTrace('first')).toMatchObject({ status: 'attempted', attempt: 1 });
+      throw fault('INVALID_ARGUMENT', 'secret-error');
+    };
+    await expect(h.s.send(item)).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+    const failed = h.s.receiptTrace('first');
+    expect(failed).toMatchObject({ status: 'failed', evidence: 'rejected', system: 'unknown' });
+    expect(JSON.stringify(failed)).not.toContain('secret');
+    expect(other.s.receiptTrace('first')).toBeUndefined();
+    h.hooks.prompt = async () => { throw fault('TRANSPORT_LOST', 'secret-error'); };
+    await expect(h.s.send(item)).rejects.toThrow();
+    const unknown = h.s.receiptTrace('first');
+    expect(unknown).toMatchObject({ status: 'unknown', attempt: 2 });
+    expect(JSON.stringify(unknown)).not.toContain('secret');
+    expect(h.prompts[1]!.messages[0]!.content).toEqual([{ type: 'text', text: 'secret-prefix' }, ...item.content]);
+    h.emit(startEvent(h.prompts[1]!));
+    expect(h.s.receiptTrace('first')).toMatchObject({ status: 'accepted', evidence: 'turn.start', attempt: 2 });
+    expect(await h.s.send(item)).toMatchObject({ state: 'duplicate' });
+    expect(h.prompts).toHaveLength(2);
+    expect(h.s.receiptTrace('first')?.attempt).toBe(2);
+    expect(item.content).toEqual([{ type: 'text', text: 'secret-body' }]);
+  } finally { await h.dispose(); await other.dispose(); }
+});
+
 it('驱动开轮后迟拒，不回滚已确认的消息，也不复投', async () => {
   const file = database();
   const h = await open(file, []);
@@ -325,9 +357,12 @@ it('驱动开轮后迟拒，不回滚已确认的消息，也不复投', async (
     };
     expect(await h.s.send(msg('first'))).toMatchObject({ state: 'started' });
     await expectDelivered(h, [msg('first')]);
+    expect(h.s.receiptTrace('first')).toMatchObject({ status: 'accepted', evidence: 'turn.start' });
   } finally { await h.dispose(); }
   const reopened = await open(file);
   try {
+    expect(reopened.s.receiptTrace('first')).toEqual({ status: 'accepted', evidence: 'history', position: 'prompt',
+      driverGeneration: null, attempt: null, system: 'unknown' });
     expect(await reopened.s.send(msg('first'))).toMatchObject({ state: 'duplicate' });
     await reopened.s.warm();
     await nextTurn();
@@ -554,6 +589,9 @@ it('中断整批受理未开轮，同库活跃占用拒绝重发，冷开冻结�
     expect(head).toBeTruthy();
     expect(['old', 'second', 'third', 'outside']).not.toContain(head);
     expect(request.messages).toMatchObject([msg(head, '续接'), msg('second', '同文'), msg('third', '同文')]);
+    for (const { messageId } of request.messages) expect(owner.s.receiptTrace(messageId)).toMatchObject({
+      position: 'prompt', status: 'accepted', evidence: 'prompt.resolve', system: 'unknown', attempt: 1,
+    });
     expect(owner.reservations).toMatchObject([batch()]);
     attempt = owner.s.store.receipts.blocked('s')[0]!.attempt;
     expect(attempt).toBeTruthy();
@@ -904,6 +942,10 @@ it('压缩暂扣只放行压缩自己的系统插话，普通通知在预留前�
     await expect(h.s.sendSteer({ ...msg('tidy'), source: 'system' }, 'compact'))
       .resolves.toMatchObject({ state: 'steered' });
     expect(live.steer).toHaveBeenCalledOnce();
+    expect(h.s.receiptTrace('notice')).toBeUndefined();
+    expect(h.s.receiptTrace('tidy')).toMatchObject({ position: 'steer', status: 'unknown' });
+    h.emit({ kind: 'steer.consumed', data: { messageId: 'tidy' } });
+    expect(h.s.receiptTrace('tidy')).toMatchObject({ status: 'accepted', evidence: 'steer.consumed', system: 'unknown' });
   } finally { await h.dispose(); }
 });
 

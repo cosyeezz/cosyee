@@ -16,7 +16,7 @@ import { type MigrateOptions, type MigrateResult, migrateSession } from './migra
 import type { DelegatePersistence } from './persistence.js';
 import { delegateQuota, type QuotaMemory, routePool } from './quota.js';
 import { type DelegateIdRecord, extractTranscriptSummary } from './record.js';
-import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
+import { accountCandidates, groupLabel, accountModelError, type RouteDeps } from './routes.js';
 
 type AccountKey = import('../accounts/database.js').AccountKey;
 type AccountUseLease = import('../accounts/account-purge.js').AccountUseLease;
@@ -132,9 +132,9 @@ export class DelegateRouting {
     return this.limiter.activeCount(accountLimiterKey(family, id));
   }
 
-  routeAccountIds(ctx: DelegateCtx, route: SubagentRoute): Set<string> {
+  routeAccountIds(ctx: DelegateCtx, route: SubagentRoute, routedAccount = 'default'): Set<string> {
     const deps = ctx.routeDeps ?? this.o.routeDeps;
-    const ids = deps?.accountsForGroup?.(route.group) ?? ['default'];
+    const ids = deps?.accountsForGroup?.(route.group) ?? [routedAccount];
     return new Set(ids.filter(id => id && (!route.pinAccount || id === route.pinAccount)));
   }
 
@@ -145,16 +145,17 @@ export class DelegateRouting {
     if (agent.remote || choice?.backend.id === 'remote') return { error: '远端委派不支持 account_id' };
     if (!choice?.route) return { error: '当前没有可用的本地委派路线' };
     const { route, backend } = choice;
-    if (!(ids ?? this.routeAccountIds(ctx, route)).has(id)) {
-      return { error: `该账号不在当前 ${groupLabel(route.group)} 路线内，请用 delegate_agents 查看可选账号` };
+    if (!(ids ?? this.routeAccountIds(ctx, route, choice.accountId)).has(id)) {
+      return { error: `该账号不在当前 ${groupLabel(route.group)} 路线内，请用 AgentList 查看可选账号` };
     }
     const availability = backend.accountAvailability?.(id) ?? backend.availability?.() ?? { ok: backend.available() };
     if (!availability.ok) return { error: availability.reason || '账号未登录或不可用' };
     const deps = this.effectiveRouteDeps(ctx, this.o.quota ?? delegateQuota);
     const selected = this.updateRoutedAccount(choice, agent.name, id, route, deps)!;
-    const accountDefaults = selected.defaults.agents?.[agent.name] ?? selected.defaults;
-    if (route.model && !accountDefaults.model) return { error: `账号不支持模型 ${route.model}` };
-    const model = runDefaults(agent, backend.id, selected.defaults, false).resolvedDefaults?.model ?? null;
+    const { resolvedDefaults, fallbackEffort } = runDefaults(agent, backend.id, selected.defaults, false);
+    const model = resolvedDefaults?.model ?? null;
+    const error = accountModelError({ ...route, model, effort: resolvedDefaults?.effort ?? fallbackEffort ?? null }, id, deps);
+    if (error) return { error };
     const ref = { backend: backend.id, accountId: id, model };
     const blocked = deps?.quota ? deps.quota(ref) : (this.o.quota ?? delegateQuota).check(ref);
     if (blocked) return { error: blocked.reason, quota: true };
@@ -208,13 +209,13 @@ export class DelegateRouting {
       candidates = [initialAccountId];
     } else if (routed0?.route?.pinAccount) {
       candidates = [routed0.route.pinAccount];
-    } else if (group && deps) {
-      const routeModel = currentRoute?.model ?? null;
-      const pool = routePool(backendId, routeModel);
-      candidates = accountCandidates(group, { pool, model: routeModel, deps }).filter((id) => {
-        if (currentRoute?.model && modelForAccount(currentRoute, id, deps) === null) return false;
-        return true;
-      });
+    } else if (group && deps?.accountsForGroup) {
+      const { resolvedDefaults, fallbackEffort } = runDefaults(job.agent, backendId, routed0?.defaults ?? ctx?.defaults, false);
+      const model = resolvedDefaults?.model ?? currentRoute?.model ?? null;
+      const effort = resolvedDefaults?.effort ?? fallbackEffort ?? currentRoute?.effort ?? null;
+      const pool = routePool(backendId, model);
+      const target = currentRoute && { ...currentRoute, model, effort };
+      candidates = accountCandidates(group, { pool, model, deps }).filter(id => !target || !accountModelError(target, id, deps));
     }
     if (!candidates.length) candidates = [initialAccountId];
     const keys: string[] = [];
@@ -234,6 +235,11 @@ export class DelegateRouting {
         : QUEUED_NOTE_ACCOUNT(label, running);
     }, slot => {
       const acquiredAccountId = accountByKey.get(slot.key) ?? initialAccountId;
+      // 排队期间授权池可能变化；自动调度也不能在池为空时回落到初选账号。
+      if (!isResume && !gen.requestedAccountId && ctx && routed0?.route &&
+          !this.routeAccountIds(ctx, routed0.route, routed0.accountId).has(acquiredAccountId)) {
+        throw new Error('账号已不在当前委派路线授权范围内');
+      }
       if (this.o.useAccount && backendId !== 'remote') {
         const actual = familyForBackend(backendId);
         if (!actual || actual !== family) throw new Error('委派账号类型不匹配');
@@ -307,7 +313,10 @@ export class DelegateRouting {
       if (nextAcc) cur.accountId = nextAcc;
       if (nextBackend) cur.backend = nextBackend;
       if (nextGroup) cur.group = nextGroup;
-      this.host.persistence.saveIdRecord(job.conversationId, cur);
+      const sending = job.gen.sending;
+      const bound = sending?.awaitingSession === true;
+      if (bound) delete sending.awaitingSession;
+      this.host.persistence.saveIdRecord(job.conversationId, cur, bound);
     }
   }
 
@@ -336,7 +345,7 @@ export class DelegateRouting {
     }
   }
 
-  private slotFamily(backendId: string, group?: DelegateAccountGroup): string {
+  slotFamily(backendId: string, group?: DelegateAccountGroup): string {
     if (group) return familyForGroup(group);
     return familyForBackend(backendId) ?? backendId;
   }
@@ -457,7 +466,10 @@ export class DelegateRouting {
       createdAt: cur?.createdAt ?? job.startedAt,
       ...((cur?.toolUseId ?? job.toolUseId) ? { toolUseId: cur?.toolUseId ?? job.toolUseId } : {}),
     };
-    this.host.persistence.saveIdRecord(job.conversationId, next);
+    // 旧账号已经收到的追加不能靠新账号续接。直到新会话登记前，重启都必须能重放它。
+    const sending = job.gen.sending;
+    if (sending?.handedOff) sending.awaitingSession = true;
+    this.host.persistence.saveIdRecord(job.conversationId, next, !!sending);
     return next;
   }
 
@@ -571,7 +583,7 @@ export class DelegateRouting {
     if (!routed) return null;
     const effectiveRoute = routed.route ?? route;
     if (!effectiveRoute) return { ...routed, accountId: nextAcc };
-    const nextModel = modelForAccount(effectiveRoute, nextAcc, deps);
+    const nextModel = effectiveRoute.model;
     const nextDefaults: BackendDefaults = routed.defaults.agents?.[agentName]
       ? {
           ...routed.defaults,

@@ -1,11 +1,13 @@
 import type { ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { VmStatus } from '../engine/contract.ts';
+import { assets } from './assets.ts';
 import { createVmLifecycle } from './lifecycle.ts';
 import { createVmHost, wslConf } from './vm.ts';
 
@@ -53,7 +55,7 @@ interface SpawnCall {
   args: readonly string[];
 }
 
-function createFakeHostEnv(disk: string, name: string) {
+function createFakeHostEnv(disk: string, name: string, guestVersion = '1-node24.24.0') {
   let registered = true;
   let registryBasePath = disk;
   let running = false;
@@ -175,7 +177,9 @@ function createFakeHostEnv(disk: string, name: string) {
     // 5. wsl --exec ...
     const execIdx = args.indexOf('--exec');
     if (execIdx >= 0) {
-      const cmd = args.slice(execIdx + 1);
+      expect(args.slice(execIdx + 1, execIdx + 6)).toEqual(['/usr/bin/env', '-i',
+        'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOME=/root', 'LANG=C.UTF-8']);
+      const cmd = args.slice(execIdx + 6);
       if (cmd[0] === 'cat' && cmd.length === 1) {
         // 保活进程：保持打开，等测试手动关闭或 stdin.end()
         holders.push(child);
@@ -205,8 +209,18 @@ function createFakeHostEnv(disk: string, name: string) {
       if (cmd[0] === 'cat' && cmd[1] === '/opt/engine/version') {
         runWithHooks(file, args, () => {
           if (child.killed) return;
-          child.finish(0, '1-node24.24.0\n');
+          child.finish(0, `${guestVersion}\n`);
         });
+        return child as unknown as ChildProcess;
+      }
+      if (cmd[0] === '/bin/bash' && cmd[1] === '-ec' && cmd[2]?.includes('apt-get')) {
+        child.finish(0);
+        return child as unknown as ChildProcess;
+      }
+      const upgrade = cmd[2]?.match(/echo (\S+) > \/opt\/engine\/version/);
+      if (cmd[0] === '/bin/bash' && cmd[1] === '-ec' && upgrade) {
+        guestVersion = upgrade[1]!;
+        child.finish(0);
         return child as unknown as ChildProcess;
       }
       if (cmd[0] === '/bin/bash' && cmd[1] === '-ec' && cmd[2]?.includes('mihomo -v')) {
@@ -349,9 +363,16 @@ describe('专用虚拟机宿主安全边界', () => {
     await expect(linux.stop()).resolves.toBeUndefined();
     const off = linux.onState(() => { throw new Error('不应收到状态'); });
     off();
+  });
+
+  it('Darwin 使用 macOS 路径，缺少原生 ARM64 能力不执行命令', async () => {
     const mac = createVmHost(base, 'darwin');
-    await expect(mac.status()).resolves.toMatchObject({ kind: 'macos', state: 'unsupported' });
-    expect((await mac.status()).reason).toContain('macOS');
+    expect(mac.paths.toGuest('/Users/example/work')).toBe('/Users/example/work');
+    if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+      await expect(mac.status()).resolves.toMatchObject({ kind: 'macos', state: 'unsupported' });
+      await expect(mac.ensure()).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+      expect((await mac.status()).reason).toContain('Apple Silicon');
+    }
   });
 
   it('wsl.conf 禁用自动挂载、互操作和 Windows 路径', () => {
@@ -442,6 +463,36 @@ describe('专用虚拟机宿主安全边界', () => {
     expect(seen.at(-1)).toMatchObject({ kind: 'wsl2', state: 'running' });
     await expect(vm.exec(['true'])).resolves.toMatchObject({ code: 0, stdout: 'ok' });
     await vm.stop();
+  });
+
+  it('ensure({ install: false }) 原地升级运行中的旧版，重复调用不重装', async () => {
+    const disk = await mkdtemp(path.join(tmpdir(), 'cosyee-vm-update-'));
+    dirs.push(disk);
+    const name = 'cosyee-engine-test-update';
+    const node = path.join(disk, 'node.tar.xz');
+    const ready = path.join(disk, 'engine-ready');
+    await writeFile(path.join(disk, 'engine-owner'), name);
+    await writeFile(ready, 'old');
+    await writeFile(node, 'mock-node');
+    const env = createFakeHostEnv(disk, name, 'old');
+    env.setRunning(true);
+    const vm = createVmHost({ name, disk, node, spawn: env.spawn, setTimeout: env.setTimeout, clearTimeout: env.clearTimeout }, 'win32');
+    const originalHash = assets.node.sha256;
+    try {
+      assets.node.sha256 = createHash('sha256').update('mock-node').digest('hex');
+      await vm.ensure({ install: false });
+      expect(await readFile(ready, 'utf8')).toBe('1-node24.24.0');
+      await vm.ensure({ install: false });
+      const scripts = env.calls.map(c => c.args.at(-1) ?? '');
+      expect(scripts.filter(s => s.includes('apt-get'))).toHaveLength(1);
+      expect(scripts.filter(s => s.includes('> /opt/engine/version'))).toEqual([
+        expect.stringContaining('test "$(node -v)" = v24.24.0\necho 1-node24.24.0 > /opt/engine/version'),
+      ]);
+      expect(env.calls.some(c => c.args.some(a => ['--import', '--unregister', '--terminate'].includes(a)))).toBe(false);
+    } finally {
+      assets.node.sha256 = originalHash;
+      await vm.drain();
+    }
   });
 
   it('评审修复 7：保活进程非主动退出时核实状态；已退出则清 owned 并发布 stopped 且可重启；仍在运行则退避重新保活', async () => {

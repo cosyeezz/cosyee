@@ -7,7 +7,7 @@ import { RESTART_RESUME_PROMPT, STEER_PREFIX } from './format.js';
 import { JobTable } from './job.js';
 import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import type { DelegateCtx } from './jobTypes.js';
-import { WorkspaceLimiter } from './limiter.js';
+import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
 import { toPersistedJob } from './persistence.js';
 import { QuotaMemory } from './quota.js';
 import type { PersistedJob } from './record.js';
@@ -19,7 +19,8 @@ const sid = 'follow-ups';
 const first = { text: '追加甲', steer: false, visible: true };
 const second = { text: '追加乙', steer: false, visible: true };
 const steers = [{ text: '插话一', steer: true, visible: true }, { text: '插话二', steer: true, visible: false }];
-const saved: PersistedJob = {
+const saved: PersistedJob & { taskId: string } = {
+  taskId: `task_${'c'.repeat(32)}`,
   conversationId: cid, toolUseId: 'task', agent: 'general-purpose', description: '任务', startedAt: 1,
   state: 'paused', background: true, prompt: '原始任务', followUps: [first, second],
 };
@@ -36,7 +37,7 @@ afterEach(async () => {
   }
 });
 
-function make(overrides: DelegateJobsOptions = {}, pj = saved) {
+function make(overrides: DelegateJobsOptions = {}, pj: PersistedJob = saved) {
   const calls: BackendRunOptions[] = [];
   const backend: DelegateBackend = {
     id: 'claude', label: 'fake', available: () => true, models: vi.fn(),
@@ -122,7 +123,7 @@ it.each(['暂停', '停止', '超时', '迁移抛错', '静默关闭'])('追加�
   s.backend.run = async o => { s.calls.push(o); return { ...done, accountId: 'a' }; };
   await vi.waitFor(() => expect(finish).toBeDefined(), { interval: 5 });
   if (mode === '暂停') await s.jobs.drain({ timeoutMs: 0 });
-  if (mode === '停止') s.jobs.stopByToolUse('task');
+  if (mode === '停止') s.jobs.stopByToolUse('task', saved.taskId);
   if (mode === '静默关闭') s.jobs.abortAll();
   if (mode === '超时') await s.wait('error');
   finish();
@@ -196,18 +197,65 @@ function disk() {
   return new DelegateRecorder(dir);
 }
 
+it.each([true, false])('终态追加的新工作在等名额时重启，先发本次指令且仅一次（已有会话=%s）', async hasSession => {
+  const rec = disk();
+  const limiter = new WorkspaceLimiter(1);
+  const a = make({ ...rec.ports(sid), limiter });
+  a.backend.run = async () => ({ ...done, sessionId: hasSession ? done.sessionId : '' });
+  const old = await a.jobs.callTool('AgentStart', { type: saved.agent, prompt: saved.prompt, description: saved.description },
+    a.ctx, 'task', new AbortController().signal);
+  const { session_id, task_id } = JSON.parse(old.content[0].text);
+  await a.wait();
+  const release = limiter.tryAcquire(accountLimiterKey('claude', 'default'))!;
+  const next = await a.jobs.callTool('AgentAppend', { session_id, message: '新工作原文' }, a.ctx, 'next', new AbortController().signal);
+  const accepted = JSON.parse(next.content[0].text);
+  expect(accepted.status).toBe('accepted');
+  expect(accepted.task_id).not.toBe(task_id);
+  await vi.waitFor(() => expect(a.jobs.list()[0]?.tail).toContain('排队中'), { interval: 5 });
+  expect(a.jobs.sendByToolUse('task', first.text, 'queue', accepted.task_id)).toBe(true);
+  await a.jobs.flushPersist(true);
+  a.jobs.abortAll();
+  release();
+
+  // 等恢复上下文时再次重启：中间的 resuming 快照也必须保留原指令。
+  const b = make({ ...rec.ports(sid), resolveResumeCtx: () => new Promise(() => {}) });
+  expect(rec.readJobs(sid)?.jobs[0]).toMatchObject({ state: 'resuming', taskId: accepted.task_id });
+  b.jobs.abortAll();
+  const visible: string[] = [];
+  const c = make({ ...rec.ports(sid), onEvents: events => {
+    for (const e of events) if (e.type === 'user') visible.push(e.message.content[0].text);
+  } });
+  c.backend.run = async o => {
+    c.calls.push(o);
+    o.onSession?.(done.sessionId, 'default');
+    return blocked(o);
+  };
+  await vi.waitFor(() => expect(c.calls).toHaveLength(1), { interval: 5 });
+  expect(c.calls[0]!.sessionId).toBe(hasSession ? done.sessionId : undefined);
+  expect(c.calls[0]!.prompt).toMatch(/新工作原文$/);
+  expect(visible).toEqual(['新工作原文']);
+  expect(rec.readJobs(sid)?.jobs[0]?.followUps).toEqual([first]);
+  c.jobs.abortAll();
+
+  const d = make({ ...rec.ports(sid) });
+  await d.wait();
+  expect(d.calls.map(o => o.prompt)).toEqual([RESTART_RESUME_PROMPT, first.text]);
+  expect(d.jobs.pendingNotifications().map(p => p.n.taskId)).toEqual([task_id, accepted.task_id]);
+});
+
 it('真实落盘重启，分别在暂停、发送一条后读盘，静默关闭不重发已取出的追加', async () => {
   const rec = disk();
   const a = make({ ...rec.ports(sid) });
   let report!: ReturnType<DelegateJobs['drain']>;
   a.backend.run = async o => {
     o.onSession?.('session', 'default');
-    a.jobs.sendByToolUse('task', first.text, 'queue');
-    a.jobs.sendByToolUse('task', second.text, 'queue');
+    a.jobs.sendByToolUse('task', first.text, 'queue', o.taskId!);
+    a.jobs.sendByToolUse('task', second.text, 'queue', o.taskId!);
     report = a.jobs.drain({ timeoutMs: 1000 });
     return done;
   };
-  await a.jobs.callTool('delegate', { agent: saved.agent, prompt: saved.prompt, run_in_background: false }, a.ctx, 'task', new AbortController().signal);
+  await a.jobs.callTool('AgentStart', { type: saved.agent, prompt: saved.prompt, description: saved.description }, a.ctx, 'task', new AbortController().signal);
+  await a.jobs['table'].all[0]!.gen.done;
   expect((await report).paused).toHaveLength(1);
   expect(a.jobs.list()[0]).toMatchObject({ pending: 2, state: 'paused' });
   expect(rec.readJobs(sid)?.jobs[0]?.followUps).toEqual([first, second]);
@@ -258,9 +306,9 @@ it('无会话先重跑原任务，连续两次排空后首条不重复，合并�
 it('等读记录与上下文期间分别追加，按启动时队列而非旧快照发送', async () => {
   let resume!: (ctx: DelegateCtx) => void;
   const s = make({ resolveResumeCtx: () => new Promise<DelegateCtx>(r => { resume = r; }) });
-  expect(s.jobs.sendByToolUse('task', '读记录时', 'queue')).toBe(true);
+  expect(s.jobs.sendByToolUse('task', '读记录时', 'queue', saved.taskId)).toBe(true);
   await vi.waitFor(() => expect(resume).toBeDefined(), { interval: 5 });
-  const out = await s.jobs.callTool('delegate_send', { conversation_id: cid, message: '等上下文时', mode: 'queue' }, s.ctx, 'send', new AbortController().signal);
+  const out = await s.jobs.callTool('AgentAppend', { session_id: cid, task_id: saved.taskId, message: '等上下文时', mode: 'queue' }, s.ctx, 'send', new AbortController().signal);
   expect(out.isError).toBeUndefined();
   resume(s.ctx);
   await s.wait();
@@ -269,7 +317,7 @@ it('等读记录与上下文期间分别追加，按启动时队列而非旧快�
 
 it.each(['直接中断', '等待后中断', '停止', '出错'])('%s：未送达只列一次，清空后不再发送', async mode => {
   const s = make(mode === '直接中断' ? { resolveResumeCtx: undefined } : mode === '等待后中断' ? { resolveResumeCtx: () => null } : {});
-  if (mode === '等待后中断') expect(s.jobs.sendByToolUse('task', '新追加', 'queue')).toBe(true);
+  if (mode === '等待后中断') expect(s.jobs.sendByToolUse('task', '新追加', 'queue', saved.taskId)).toBe(true);
   s.backend.run = async o => {
     s.calls.push(o);
     if (mode === '停止') return blocked(o);
@@ -277,7 +325,7 @@ it.each(['直接中断', '等待后中断', '停止', '出错'])('%s：未送达
   };
   if (mode === '停止') {
     await vi.waitFor(() => expect(s.calls).toHaveLength(1), { interval: 5 });
-    expect(s.jobs.stopByToolUse('task')).toBe(true);
+    expect(s.jobs.stopByToolUse('task', saved.taskId)).toBe(true);
   }
   await s.wait(mode === '停止' ? 'stopped' : 'error');
   const notices = s.jobs.pendingNotifications();
@@ -290,9 +338,9 @@ it.each(['直接中断', '等待后中断', '停止', '出错'])('%s：未送达
   expect(s.calls).toHaveLength(mode.endsWith('中断') ? 0 : 1);
 });
 
-it('前台任务恢复等待中被用户停止，原前台已返回，通知交还全部追加', async () => {
-  const s = make({}, { ...saved, background: false });
-  expect(s.jobs.stopByToolUse('task')).toBe(true);
+it('任务恢复等待中被用户停止，通知交还全部追加', async () => {
+  const s = make({}, saved);
+  expect(s.jobs.stopByToolUse('task', saved.taskId)).toBe(true);
   await s.jobs.flushPersist();
   expect(s.calls).toHaveLength(0);
   expect(s.jobs.pendingNotifications().map(p => p.n.result)).toEqual([expect.stringContaining('"追加甲" | "追加乙"')]);
@@ -300,8 +348,8 @@ it('前台任务恢复等待中被用户停止，原前台已返回，通知交�
 
 it('远端只首轮接回，后续追加照常续接', async () => {
   const s = make({ getPendingRemoteTask: () => ({ peer: 'peer', sessionId: 'session' }),
-    ids: { readId: async () => ({ backend: 'remote', sessionId: 'session', accountId: 'peer', agent: 'remote-peer', cwd: '/work', createdAt: 1 }), saveId: async () => {} },
-  }, { ...saved, agent: 'remote-peer' });
+    ids: { readId: async () => ({ backend: 'remote', sessionId: 'session', accountId: 'peer', agent: 'implement', cwd: '/work', createdAt: 1 }), saveId: async () => {} },
+  }, { ...saved, agent: 'implement' });
   const remote = { ...s.backend, id: 'remote' };
   s.ctx.backendFor = id => id === 'remote' ? remote : null;
   await s.wait();
@@ -362,4 +410,44 @@ it('启动和压缩条目不落盘；旧记录、坏字段及坏项不影响其�
   expect(parse('bad').followUps).toBeUndefined();
   expect(parse([null, first, { text: 1, steer: false }, { text: 'bad', steer: 1 }, { ...first, visible: 1 }, ...steers, { text: 'ok', steer: false }]).followUps)
     .toEqual([first, ...steers, { text: 'ok', steer: false }]);
+});
+
+it.each([false, true])('源会话已收到追加后换号迁移失败，重试中冷重建（已登记新会话=%s）', async established => {
+  const rec = disk();
+  const visible: string[] = [];
+  const onEvents: NonNullable<DelegateJobsOptions['onEvents']> = events => {
+    for (const e of events) if (e.type === 'user') visible.push(e.message.content[0].text);
+  };
+  const migrate = vi.fn(async () => ({ ok: false as const, reason: '源文件不存在' }));
+  const a = make({ ...rec.ports(sid), migrate, onEvents });
+  a.ctx.routeDeps = { backendFor: () => a.backend, accountsForGroup: () => ['a', 'b'] };
+  a.backend.run = async o => {
+    a.calls.push(o);
+    if (a.calls.length === 1) {
+      o.onSession?.('source', 'a');
+      a.jobs.sendByToolUse('task', first.text, 'queue', o.taskId!);
+      a.jobs.sendByToolUse('task', second.text, 'queue', o.taskId!);
+      return { ...done, sessionId: 'source', accountId: 'a' };
+    }
+    if (a.calls.length === 2) throw new Error('insufficient_quota');
+    if (established) o.onSession?.('new', 'b');
+    return blocked(o);
+  };
+  await a.jobs.callTool('AgentStart', { type: saved.agent, prompt: saved.prompt, description: saved.description },
+    a.ctx, 'task', new AbortController().signal);
+  await vi.waitFor(() => expect(a.calls).toHaveLength(3), { interval: 5 });
+  expect(a.calls[1]).toMatchObject({ sessionId: 'source', prompt: first.text });
+  expect(migrate).toHaveBeenCalledTimes(1);
+  expect(a.calls[2]!.sessionId).toBeUndefined();
+  expect(visible).toEqual([first.text]);
+  await a.jobs.flushPersist(true);
+  a.jobs.abortAll();
+
+  const b = make({ ...rec.ports(sid), onEvents });
+  await b.wait();
+  expect.soft(b.calls.map(o => o.prompt)).toEqual(established
+    ? [RESTART_RESUME_PROMPT, second.text]
+    : [expect.stringMatching(/原始任务$/), first.text, second.text]);
+  expect(b.calls[0]!.sessionId).toBe(established ? 'new' : undefined);
+  expect(visible).toEqual([first.text, second.text]);
 });

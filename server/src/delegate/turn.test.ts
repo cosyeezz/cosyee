@@ -29,9 +29,13 @@ function realTurns(script: (opts: BackendRunOptions, n: number) => Promise<Backe
       for (const e of events) if (isDelegateCompactEvent(e)) phases.push(e.phase);
     },
   });
-  const start = () => jobs.callTool('delegate', { agent: 'general-purpose', prompt: '完整任务：核对两个版本', run_in_background: false },
-    ctx, 'first', new AbortController().signal);
-  const send = () => jobs.callTool('delegate_send', { conversation_id: jobs.list()[0]!.conversationId, message: '追加核对', mode: 'queue' },
+  const start = async () => {
+    const receipt = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '完整任务：核对两个版本', description: '核对' }, ctx, 'first', new AbortController().signal);
+    expect(receipt.isError).toBeUndefined();
+    return jobs['table'].all[0]!.gen.done;
+  };
+  const send = () => jobs.callTool('AgentAppend', { session_id: jobs.list()[0]!.conversationId, message: '追加核对', mode: 'queue',
+    ...(jobs.list()[0]!.state === 'running' && { task_id: jobs['table'].all[0]!.taskId }) },
     ctx, 'extra', new AbortController().signal);
   return { jobs, ctx, backend, calls, phases, start, send };
 }
@@ -63,7 +67,7 @@ async function queuedTurn(mode: string) {
       s.jobs.cancelDrain();
       await vi.waitFor(() => expect(s.jobs.list()[0]?.state).toBe('done'));
     }
-    return { report, cid, before, calls: s.calls, text: out.content[0].text };
+    return { report, cid, before, calls: s.calls, text: s.jobs.pendingNotifications()[0]?.n.result ?? out.response };
   } finally { s.jobs.abortAll(); }
 }
 
@@ -74,7 +78,7 @@ it('排空已取消工具轮但后端正常结束：保留回答并归入 finish
   expect(text).toContain('已核对');
 });
 
-it('同任务追加一轮，前台结果报告两轮令牌之和', async () => {
+it('同任务追加一轮，终态结果报告两轮令牌之和', async () => {
   const { calls, text } = await queuedTurn('追加');
   expect(calls).toHaveLength(2);
   expect(calls[1]!.prompt).toBe('追加核对');
@@ -96,7 +100,7 @@ it('同账号续接重试后跨类型回退，新会话收到完整首轮提示'
   s.ctx.route = () => ({ backend: s.backend, accountId: 'a', defaults: { model: 'x', effort: null } });
   s.ctx.fallbackRoute = () => ({ backend: { ...s.backend, id: 'claude', run: fallback }, accountId: 'b', defaults: { model: 'y', effort: null } });
   try {
-    expect((await s.start()).isError).toBeUndefined();
+    expect((await s.start()).state).toBe('done');
     const first = s.calls[0]!.prompt;
     expect(first).toContain('完整任务：核对两个版本');
     expect(s.calls[1]!.sessionId).toBe('saved');
@@ -117,7 +121,7 @@ it('交接失败后同任务续发，用量回落再越阈值也不再次压缩'
   });
   s.backend.compact = async () => ({ ok: true });
   try {
-    expect((await s.start()).isError).toBe(true);
+    expect((await s.start()).state).toBe('error');
     expect(s.phases).toEqual(['triggered', 'failed']);
     await s.send();
     await vi.waitFor(() => expect(s.jobs.list()[0]?.state).toBe('done'));
@@ -156,7 +160,8 @@ function setup() {
     live: () => !closing() && job.gen === gen && job.state === 'running', disposed: () => false, draining: vi.fn(() => false),
     pause: vi.fn(), stopSilently: vi.fn(), endGen: vi.fn(), changed: vi.fn(), markRunning: vi.fn(),
     recordBackendSession: vi.fn(), sleepAbortable: vi.fn(async () => true),
-    persistence: { getId: vi.fn(() => rec), resolveIdRecord: vi.fn(async (): Promise<DelegateIdRecord | null> => rec), schedulePersist: vi.fn() },
+    persistence: { getId: vi.fn(() => rec), resolveIdRecord: vi.fn(async (): Promise<DelegateIdRecord | null> => rec),
+      schedulePersist: vi.fn(), flushPersist: vi.fn(async () => {}) },
     routing: {
       checkUse, switchAccount, inferGroup: () => 'claude' as const, checkResumeAccount: vi.fn(),
       effectiveRouteDeps: () => deps, switchFallback: vi.fn(), updateRoutedAccount: vi.fn(),

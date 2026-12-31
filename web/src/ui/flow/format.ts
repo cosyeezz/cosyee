@@ -1,6 +1,7 @@
 // 会话流用到的纯函数（无 React 依赖，便于单测）。
 import type { Attachment, StopInfo, SubagentConfig, SubagentRun, ToolStep, Turn } from '@cosyee/shared';
 import { agyFilePath, modelLabel } from '@cosyee/shared';
+import { DELEGATE_STATE_LABEL } from '../../core/delegateState';
 import { effortLabel } from '../../core/effort';
 import { toolLabel } from '../../core/reducer/util';
 
@@ -60,8 +61,8 @@ export function formatDoneText(turn: Pick<Turn, 'startedAt' | 'endedAt'>, now: n
 }
 
 export interface StatusLine {
-  /** 对应图标 / 文字特效：active 为进行中（understanding / running 合并），其余为结束态 */
-  kind: 'active' | 'done' | 'interrupted' | 'error';
+  /** 对应图标 / 文字特效：active 为进行中（understanding / running 合并），unconfirmed 为静态非终态 */
+  kind: 'active' | 'unconfirmed' | 'done' | 'interrupted' | 'error';
   /**
    * 仅 active：understanding = 模型还没有任何文本（星轨 + 正在理解问题）；
    * text = 已有文本（神经脉冲 + 最近一段文本）；
@@ -177,6 +178,8 @@ export function shortReason(reason: string | undefined, max = 60): string {
 export function getStatusLine(turn: Turn, now: number = Date.now()): StatusLine {
   const stamp = turn.endedAt != null ? formatStamp(turn.endedAt, now) : '';
   switch (turn.status) {
+    case 'unconfirmed':
+      return { kind: 'unconfirmed', text: DELEGATE_STATE_LABEL.unconfirmed, meta: '' };
     case 'understanding':
     case 'running': {
       const parts = [`本轮 ${formatDuration(now - turn.startedAt)}`];
@@ -406,7 +409,7 @@ export function subagentProgress(subagents: Pick<SubagentRun, 'status'>[]): {
   allDone: boolean;
 } {
   const total = subagents.length;
-  const finished = subagents.filter((s) => s.status !== 'running').length;
+  const finished = subagents.filter((s) => s.status === 'done' || s.status === 'error').length;
   return { total, finished, allDone: total > 0 && finished === total };
 }
 

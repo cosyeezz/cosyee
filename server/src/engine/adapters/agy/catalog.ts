@@ -57,7 +57,7 @@ export const agyCatalog = {
 
 export const agyPrompt = {
   prefix: 'mcp_cosyee_',
-  agentRestriction: '不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。委派请用 mcp_cosyee_delegate。',
+  agentRestriction: '不要使用原生子代理，invoke_subagent 和 define_subagent 会被拒绝。',
   delegatePreview: (text: string) => ({
     id: 'sub:backend', title: '后端前置（Antigravity）', text,
     source: { kind: 'backend', ref: 'server/src/accounts/agy-prompt.ts:AGY_DELEGATE_SYSTEM_PROMPT' },

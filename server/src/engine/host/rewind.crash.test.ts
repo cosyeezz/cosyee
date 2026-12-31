@@ -161,7 +161,7 @@ it('回退期间不接受第二次回退、换号、交接和永久删除', asyn
   const first = rewind(h, 2);
   await expect(rewind(h, 1)).rejects.toThrow('会话正在回退');
   expect(await h.manager.switchSessionAccount(SID, 'b')).toMatchObject({ ok: false, code: 409, error: '会话正在回退' });
-  expect(await h.manager.handoffSession(SID, { organize: { account: 'a' }, target: { account: 'a' } } as never))
+  expect(await h.manager.handoffSession(SID, { target: { account: 'a' } } as never))
     .toMatchObject({ ok: false, code: 409, error: '会话正在回退' });
   await expect(h.manager.preparePurge([SID])).rejects.toThrow('无法永久删除');
   expect(await first).toMatchObject({ rewound: true });

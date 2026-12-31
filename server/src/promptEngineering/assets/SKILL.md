@@ -7,7 +7,7 @@ description: 在本应用源码仓库新增或修改能力涉及模型行为时�
 
 ## 先定位依据
 
-若不是本应用源码仓库，说明适用范围后停止。从当前工作树根目录读取 `docs/architecture/prompt-authoring-standard.md` 的职责边界、填写模板和评审清单，以及 `docs/architecture/prompt-engineering.md` 的能力开发契约、注册与注入契约。按能力读取相关专题，例如委派读 `docs/architecture/delegation.md`。用项目知识定位实际定义、授权与装配入口。
+若不是本应用源码仓库，说明适用范围后停止。从当前工作树根目录读取 `docs/architecture/prompt-authoring-standard.md` 的职责边界、填写模板和评审清单，以及 `docs/architecture/prompt-engineering.md` 的能力开发契约、注册与注入契约。注册或迁移时核对 `docs/architecture/prompt-service-v1.md` 的适用范围和版本，查 `docs/architecture/prompt-migration.md` 区分旧出口与已接入项；契约不是自动写入用户副本的授权。按能力读取相关专题，例如委派读 `docs/architecture/delegation.md`。用项目知识定位实际定义、授权与装配入口。
 
 先分清本轮目标、已定约束、示例或建议值、待决项。沿用已定决策，除非用户要求重议；遇到冲突列出依据和影响。旧实现不是新政策，示例不是默认值，未定细节不得写成验收要求。缺少标准或专题时列出缺项：只审查就报告能核实的事实与局限；需要文案才给标明假设的草案。
 

@@ -217,7 +217,7 @@ it('摘要保留扫描出的互动，配置覆盖推断模型，详情保留切�
   const switching = { to: 'other', since: 10 };
   const peerMsgIdsOf = vi.fn(() => ['q']);
   write('a', 0, [question('q'), { type: 'assistant', uuid: 'a', parentUuid: 'q', message: {
-    role: 'assistant', model: 'synthetic', content: [{ type: 'tool_use', name: 'mcp__cosyee__session_send', id: 'send', input: {} }],
+    role: 'assistant', model: 'synthetic', content: [{ type: 'tool_use', name: 'mcp__cosyee__AgentAppend', id: 'send', input: { session_id: 'other', message: 'hi' } }],
   } }]);
   const { sessions } = open({ configOf: () => config, accountSwitchingOf: () => switching, peerMsgIdsOf });
   expect((await open().sessions.get('a', cwd))?.lastModel).toBe('synthetic');

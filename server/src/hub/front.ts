@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { HubError, type Operation } from './contract.js';
 
 export interface FrontRequest { id: string; text: string; at: number }
-export interface FrontReply { id: string; kind: 'answer' | 'clarify'; text: string }
+export interface FrontReply { id: string; kind: 'answer' | 'clarify'; text: string; intent?: 'new' | 'supplement' }
 export type FrontResult = FrontReply | 'accepted' | 'unknown' | 'absent';
 /** 本次 CAS 的效果，不推测并发写入后的最新状态。 */
 export type FrontEffect = 'unchanged' | 'updated' | 'retry' | 'blocked';

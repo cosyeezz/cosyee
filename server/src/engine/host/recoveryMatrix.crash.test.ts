@@ -17,7 +17,7 @@ const intents = {
   switch: { from: 'a', target: 'b' }, fork: { from: SID, nativeId: 'n', cwd: 'work' },
   rewind: { messageId: 'm', dropTurns: 1 }, handoff: { cwd: 'work', writer: 'writer' },
 };
-const notice = { conversationId: 'c', toolUseId: 'u', resultId: 'r' };
+const notice = { conversationId: 'dlg_' + 'c'.repeat(24), taskId: 'task_' + 'a'.repeat(32), toolUseId: 'u', resultId: 'res_' + 'b'.repeat(32) };
 const config = { ...CONFIG, engine: 'claude', ultracode: false, permissionMode: 'auto' } satisfies Record<InputConfigField, unknown>;
 const legacy = { cwd: 'work', engine: 'claude', accountId: 'a', isNew: true, args: ['legacy', config, 'm', 'next', 'continue', 'peer', true] };
 const parts = [...item.content, { type: 'file', path: 'note' }, { type: 'image', path: 'picture', data: 'AA==' }];
@@ -460,7 +460,7 @@ it.each(['登记', '确认', '创建通知', '目录'] as const)('已受理后%s
     read.mockRestore();
     db.exec('DROP TRIGGER IF EXISTS refuse');
     if (point === '登记') {
-      expect(await h.manager.startHandoff(source, { organize: target, target })).toMatchObject({ ok: true });
+      expect(await h.manager.startHandoff(source, { target })).toMatchObject({ ok: true });
     } else h.manager.handoffs.recoverSaved();
     await until(() => !handoffs.unfinished().length);
   }
@@ -935,7 +935,7 @@ it.each(['delivered', 'prepared', 'delivered 记账中', 'prepared 记账中', '
   if (ignored) flow.clearLostHandoff(source);
   const next = mode === '改选' ? { ...target, effort: 'high' } : target;
   try {
-    await h.manager.startHandoff(source, { organize: target, target: next });
+    await h.manager.startHandoff(source, { target: next });
     await until(() => !flow.active.size);
     expect.soft(events).toEqual(['clear', 'preparing', 'failed']);
   } finally { release(); }
@@ -970,7 +970,7 @@ it('配置逐字段：旧发送与信箱原件同样拒绝损坏，缺省可选�
     for (const value of [undefined, null, 0, {}, 'wrong', true, 'plan', 'auto', 'claude']) {
       const data = { ...config, [field]: value };
       const valid = field === 'model' || field === 'effort' ? typeof value === 'string' : value === undefined ||
-        (field === 'engine' ? value === 'claude' : field === 'ultracode' ? typeof value === 'boolean' : value === 'plan' || value === 'auto');
+        (field === 'engine' ? value === 'claude' : field === 'ultracode' ? typeof value === 'boolean' : value === 'auto');
       const id = randomUUID(), raw = randomUUID(), label = `${field}:${JSON.stringify(value)}`;
       db.prepare("INSERT INTO inputs VALUES(?,'writer',?)").run(raw, JSON.stringify({ ...item, meta: { config: data } }));
       h.store.intent(id, 'send', 'waiting', { ...legacy, args: ['legacy', data, 'm', null, null, null, null] }, 'm');

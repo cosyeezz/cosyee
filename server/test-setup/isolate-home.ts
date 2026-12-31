@@ -9,6 +9,9 @@ import { afterAll } from 'vitest';
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-test-home-'));
 process.env.COSYEE_HOME = home;
+// Claude 的两个目录默认跟随系统主目录，不随 COSYEE_HOME 改变。
+process.env.COSYEE_ACCOUNTS_DIR = path.join(home, '.claude-accounts');
+process.env.COSYEE_SUBAGENT_ACCOUNTS_DIR = path.join(home, '.claude-subagents');
 
 afterAll(() => {
   try {

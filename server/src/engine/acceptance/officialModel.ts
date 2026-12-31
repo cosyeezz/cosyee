@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import http from 'node:http';
+import { parseDelegateNotification } from '@cosyee/shared';
 import type { Json } from '../shared/jsonLines.js';
 
 export async function listen(server: http.Server) {
@@ -23,8 +24,64 @@ export function denyProxy() {
   return { server, blocked };
 }
 
+function receipt(value: any): Json | undefined {
+  if (typeof value === 'string') {
+    try { return receipt(JSON.parse(value)); } catch { return; }
+  }
+  if (Array.isArray(value)) return value.map(receipt).find(Boolean);
+  if (!value || typeof value !== 'object') return;
+  if (value.status === 'accepted' && value.session_id && value.task_id) return value;
+  return receipt(value.text ?? value.content ?? value.output);
+}
+
+export function modelStep(body: Json, pi: boolean) {
+  const messages: Json[] = pi ? body.messages : body.input;
+  let result: Json | undefined, tag = '';
+  let notice: ReturnType<typeof parseDelegateNotification> = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'tool' || m.type === 'function_call_output') result ??= m;
+    if (m.role !== 'user') continue;
+    const text = typeof m.content === 'string' ? m.content : m.content.map((p: Json) => p.text).join('\n');
+    const wire = text.match(/<delegate-notification>[\s\S]*?<\/delegate-notification>/)?.[0];
+    if (wire) {
+      notice = parseDelegateNotification(wire);
+      if (!notice || wire.includes('reply-child')) throw Error('无效终态通知');
+      tag = notice.description;
+      break;
+    }
+    tag = text.match(/ACCEPT:([a-z-]+)/)?.[1] ?? '';
+    if (tag) break;
+  }
+  if (!tag) throw Error('没有用户标记');
+  const key = `${pi ? 'pi' : 'codex'}:${tag}`;
+  if (notice) return { key: key + ':notice', text: 'notice-' + tag, notice };
+  if (tag !== 'dispatch' && tag !== 'busy') return { key, text: 'reply-' + tag };
+  if (result) {
+    const accepted = receipt(result);
+    if (!accepted || JSON.stringify(result).includes('reply-child')) throw Error('无效 AgentStart 受理回执');
+    return { key: key + ':result', text: 'reply-' + tag, accepted };
+  }
+  // 独立核对实际下发的工具，不推测其他引擎的前缀，也不在重复登记时任选一个。
+  const candidates: { name: string; namespace?: string }[] = [];
+  for (const tool of body.tools ?? []) {
+    if (pi) {
+      if (tool.function?.name === 'AgentStart') candidates.push({ name: 'AgentStart' });
+    } else if (tool.name === 'mcp__cosyee') {
+      for (const child of tool.tools ?? []) {
+        if (child.name === 'AgentStart') candidates.push({ name: child.name, namespace: tool.name });
+      }
+    } else if (tool.name === 'mcp__cosyee__AgentStart') candidates.push({ name: tool.name });
+  }
+  if (candidates.length !== 1) throw Error('AgentStart 登记缺失或重复');
+  const { name, namespace } = candidates[0]!;
+  const args = JSON.stringify({ type: 'implement', description: tag, prompt: 'ACCEPT:' + (tag === 'busy' ? 'hold-child' : 'child') });
+  return { key, name, namespace, args };
+}
+
 export function modelService() {
   const requests: string[] = [], cancelled: string[] = [];
+  const receipts = new Map<string, Json>(), notices = new Map<string, Json>();
   const server = http.createServer(async (req, res) => {
     try {
       const pi = req.url === '/pi/chat/completions';
@@ -33,27 +90,17 @@ export function modelService() {
       let raw = '';
       for await (const chunk of req.setEncoding('utf8')) raw += chunk;
       const body = JSON.parse(raw);
-      const messages: Json[] = pi ? body.messages : body.input;
-      let user = messages.length - 1;
-      while (user >= 0 && !(messages[user].role === 'user' && JSON.stringify(messages[user].content).includes('ACCEPT:'))) user--;
-      const tag = JSON.stringify(messages[user]?.content ?? '').match(/ACCEPT:([a-z-]+)/)?.[1];
-      if (!tag) throw Error('没有用户标记');
-      const result = messages.slice(user + 1).find(m => m.role === 'tool' || m.type === 'function_call_output');
-      const key = `${pi ? 'pi' : 'codex'}:${tag}${result ? ':result' : ''}`;
+      const { key, name, namespace, args, text, accepted, notice } = modelStep(body, pi);
+      if (accepted) receipts.set(key, accepted);
+      if (notice) notices.set(key, notice);
       requests.push(key); console.log('request', key);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
       res.flushHeaders();
-      if (tag.startsWith('hold-')) {
+      if (key.includes(':hold-')) {
         res.on('close', () => cancelled.push(key));
         return;
       }
-      const dispatch = !result && (tag === 'dispatch' || tag === 'busy');
-      const namespace = body.tools?.find((t: Json) => t.name === 'mcp__cosyee' && t.tools?.some((n: Json) => n.name === 'delegate'))?.name;
-      const name = namespace ? 'delegate' : body.tools?.map((t: Json) => t.function?.name ?? t.name).find((n: string) => /(^|__)delegate$/.test(n));
-      if (dispatch && !name) throw Error('没有 delegate 工具');
-      const args = JSON.stringify({ agent: 'general-purpose', description: tag, run_in_background: false,
-        prompt: 'ACCEPT:' + (tag === 'busy' ? 'hold-child' : 'child') });
-      const text = result && tag === 'dispatch' && !JSON.stringify(result).includes('reply-child') ? 'missing-child' : 'reply-' + tag;
+      const dispatch = !!name;
       const call = 'call_' + randomUUID(), id = 'resp_' + randomUUID();
       const data = (value: Json) => res.write('data: ' + JSON.stringify(value) + '\n\n');
       if (pi) {
@@ -77,5 +124,5 @@ export function modelService() {
       res.destroy();
     }
   });
-  return { server, requests, cancelled };
+  return { server, requests, cancelled, receipts, notices };
 }

@@ -200,12 +200,15 @@ export function shapeInput(name: string, args: Json, result: unknown, error: unk
 
 export const delegateTools = ['read_file', 'write_file', 'edit_file', 'run_command', 'search_web'];
 
-export function permit(bridge: Bridge, delegate: boolean, name: string, args: Json, allow = delegateTools) {
+export function permit(bridge: Pick<Bridge, 'externalId' | 'permits'>, delegate: boolean, name: string, args: Json, allow = delegateTools) {
   if (!name || retiredTool(name) || isHostBlockedTool(name, 'agy')) return false;
   if (name === 'call_mcp_tool' && (args.ServerName ?? args.serverName ?? args.server_name) === 'cosyee') {
     name = 'mcp_cosyee_' + (args.ToolName ?? args.toolName ?? args.tool_name);
   }
   const bare = bareToolName(name);
-  if (bare !== name) return bridge.permits(bare);
+  if (bare !== name) {
+    const id = bridge.externalId(bare);
+    return (!delegate || id === undefined || allow.includes(id)) && bridge.permits(bare);
+  }
   return !delegate || allow.includes(name);
 }

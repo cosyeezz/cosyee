@@ -223,7 +223,8 @@ describe('injectSkills', () => {
     ];
     const out = injectSkills('do /a now', skills);
     expect(out.startsWith('do /a now\n\n<skill-content>\n')).toBe(true);
-    expect(out).toContain('Skill: a\nBase directory for this skill: C:/s/a\n\nrun C:/s/a/x.sh\n\n---\n\nSkill: b\nBase directory for this skill: /s/b\n\nsecond\n</skill-content>');
+    expect(out).toContain('Skill: a\n\nrun C:/s/a/x.sh\n\n---\n\nSkill: b\n\nsecond\n</skill-content>');
+    expect(out).not.toContain('/s/b');
     expect(out.match(/<skill-content>/g)).toHaveLength(1);
     expect(stripSkillBlock(out)).toBe('do /a now');
     expect(injectSkills('plain', [])).toBe('plain');

@@ -29,6 +29,7 @@ export async function bindLocalDelegates(registry: RuntimeRegistry, table: Table
     table[type] = backend;
   }
   const instances = new Map<string, {check(): void}>();
+  const ready = new Map<string, Map<string, number | undefined>>();
   let closed = false;
 
   async function refresh(type: typeof types[number]) {
@@ -43,7 +44,22 @@ export async function bindLocalDelegates(registry: RuntimeRegistry, table: Table
     const { label, icon, capabilities } = engine.adapter;
     const descriptor = { type, label, icon, capabilities: [...capabilities],
       machine: registry.machine, contractVersion: ENGINE_CONTRACT_VERSION, available: true };
-    current.get(type)!.update(descriptor, accounts);
+    const backend = current.get(type)!;
+    backend.update(descriptor, accounts);
+    const previous = ready.get(type);
+    if (!options.catalog) return;
+    const ids = new Map<string, number | undefined>();
+    for (const { state, ref } of accounts) {
+      if (state === 'ready') ids.set(ref.accountId, options.catalog.generation(type, ref.accountId));
+    }
+    ready.set(type, ids);
+    // 旧账号按需初始化；首次就绪或配置换代后只在账号自己的位置探测一次。
+    if (previous) for (const [accountId, version] of ids) {
+      if (version === undefined || previous.get(accountId) === version) continue;
+      void backend.models({ cwd: process.cwd(), accountId }).catch(e => {
+        if (!closed) console.warn('[账号模型] 目录初始化失败', type, accountId, e instanceof Error ? e.message : '账号不可用');
+      });
+    }
   }
 
   const unwatch = registry.watch(change => {

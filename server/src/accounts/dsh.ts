@@ -129,7 +129,7 @@ interface LoginJob {
 
 export interface DshAccountsDeps {
   vmLogin?: DshVmLogin;
-  vmRunning?(): boolean;
+  vmRunning?(id: string): boolean;
   vmFetch?(id: string, url: string, init: RequestInit): Promise<Response>;
   store: StateStore;
   activeStagingDirs?(): ReadonlySet<string>;
@@ -345,7 +345,7 @@ export class DshAccounts {
 
   /** 本地只能确认登录方式，无法据此把旧余额归给当前身份。仅为空白观测补种。 */
   public async observeLocalLogin(id: string, generation: number, signal: AbortSignal): Promise<void> {
-    if (id === 'default' || !ACCOUNT_ID_RE.test(id) || (this.place(id) === 'vm' && !this.deps.vmRunning?.())) return;
+    if (id === 'default' || !ACCOUNT_ID_RE.test(id) || (this.place(id) === 'vm' && !this.deps.vmRunning?.(id))) return;
     const key = { family: 'dsh' as const, id };
     const currentDir = () => {
       if (this.disposed || signal.aborted || this.isLoggingIn(id)) return;
@@ -583,7 +583,7 @@ export class DshAccounts {
     if (!row?.dir || row.generation !== generation || row.disabled || row.hiddenIdentity || row.removedAt !== null) return false;
     const dir = row.dir;
     const vm = row.place === 'vm';
-    if (vm && (!this.deps.vmRunning?.() || !this.deps.vmFetch || !ownsVmDirectory('dsh', dir))) return false;
+    if (vm && (!this.deps.vmRunning?.(id) || !this.deps.vmFetch || !ownsVmDirectory('dsh', dir))) return false;
     const creds = readDshCredentials(dir);
     const meta = readDshAccountMeta(dir);
     const credKey = this.credKey(dir, creds, meta);
@@ -602,7 +602,7 @@ export class DshAccounts {
     if (!use) return false;
     const result = (async () => {
       const res = await this.probeDir(dir, signal, at, credKey, vm ? id : undefined);
-      if (vm && !this.deps.vmRunning?.()) return false;
+      if (vm && !this.deps.vmRunning?.(id)) return false;
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);
@@ -928,6 +928,7 @@ export class DshAccounts {
     const guest = ctx.route.place === 'vm';
     const registered = ctx.vmLogin?.dir;
     if (guest) {
+      if (ctx.method !== 'apiKey') throw new HttpError(409, '虚拟机不支持 DeepSeek 本机浏览器回调，请选择 API Key');
       if (!this.deps.vmLogin) throw new HttpError(409, '虚拟机登录不可用');
       if (!registered || !ownsVmDirectory('dsh', registered) || !verifyStagingMarker(registered, 'dsh', ctx.flowId).ok ||
           (ctx.mode === 'relogin' ? pathKey(ctx.dir) === pathKey(registered) : registered !== ctx.dir)) {
@@ -959,23 +960,6 @@ export class DshAccounts {
     const done = (async () => {
       if (guest) ensureDshHome(registered!);
       if (ctx.method === 'apiKey') return this.apiKeyLogin(target, label, ctx.apiKey, ctx.baseUrl, ctx, abort.signal);
-      if (guest) {
-        const result = await guestLogin(this.deps.vmLogin!, ctx.accountId, abort.signal, {
-          method: 'account', platform: this.platform, headers: platformClientHeaders(null), timeout: this.requestTimeoutMs,
-        }, raw => {
-          const url = platformBrowserUrl(raw, this.platform, '/dsh/authorize');
-          if (!url) throw new Error('登录地址无效');
-          ctx.onWaiting({ authCode: 'none', url, method: 'account' });
-        });
-        abort.signal.throwIfAborted();
-        const profile = parseAccountProfile(result.profile);
-        const hash = profile && computeDshIdentityHash({ authMode: 'account', userId: profile.userId, contact: profile.contact });
-        try {
-          fs.writeFileSync(path.join(registered!, DSH_CRED_FILE), renderAccountCredentials(result.token!, result.deviceId, this.platform), { mode: 0o600, flag: 'wx' });
-          writeDshAccountMeta(registered!, { method: 'account', baseUrl: null });
-          return this.prepareLogin(registered!, target, label, hash, 'account', cleanText(profile?.contact ?? null, CONTACT_MAX), null, ctx);
-        } catch { throw new HttpError(500, '保存登录失败'); }
-      }
       return new Promise<AdapterLoginOutcome>((resolve, reject) => {
         job = this.startAccountLogin(target, label, { ctx, resolve, reject });
       });

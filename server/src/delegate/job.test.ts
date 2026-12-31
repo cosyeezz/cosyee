@@ -21,17 +21,13 @@ it('任务集合独立，恢复不带上下文或进度，保留指定账号和�
   expect(b).toMatchObject({ state: 'done', ctx: null, progress: null, toolCalls: 3, skillNames: ['hello'], compactNote: 'note', gen: { requestedAccountId: 'second' } });
 });
 
-it.each([
-  ['活跃前台任务', false, undefined, true, true],
-  ['活跃后台任务', true, undefined, true, false],
-  ['曾是前台、已转后台', true, true, true, true],
-  ['已结束的前台任务', false, undefined, false, false],
-] as const)('恢复时记住原来是否前台：%s', (_name, background, wasForeground, wasActive, expected) => {
+it.each([true, false])('恢复保留原任务编号：活跃=%s', wasActive => {
+  const taskId = `task_${'f'.repeat(32)}`;
   const job = new JobTable(vi.fn()).restore({
-    toolUseId: 'f', conversationId: 'dlg_f', description: '任务', agent: 'agent', background, startedAt: 2,
-    state: wasActive ? 'paused' : 'done', ...(wasForeground ? { wasForeground } : {}),
+    toolUseId: 'f', conversationId: `dlg_${'f'.repeat(24)}`, taskId, description: '任务', agent: 'agent', background: true, startedAt: 2,
+    state: wasActive ? 'paused' : 'done',
   }, wasActive, false, 4);
-  expect(job.wasForeground).toBe(expected);
+  expect(job.taskId).toBe(taskId);
 });
 
 it('恢复换代只保留追加，不继承上一代的首条和压缩轮', () => {
@@ -61,11 +57,12 @@ it('换代重置输出、统计和队列，结束清空打断与排空标记', (
   addUsage(job, { id: 'old', turn: 1, input: 3, read: 2, create: 1, output: 4, rate: 0 });
   Object.assign(job, { endedAt: 3, error: 'error', tail: 'old', turnText: 'old', responses: ['old'], toolCalls: 4, totalTokens: 7 });
   job.filesChanged.add('file');
+  job.aliasToolUseIds.push('previous-append');
   const gen = newGen('a', 'test', 'next');
   resetRun(job, gen, ctx, () => 5, { background: true, userVisible: true });
   expect(job.gen).toBe(gen);
   expect(job).toMatchObject({ state: 'running', background: true, startedAt: 5, runningSince: 5, tail: '', turnText: '',
-    responses: [], toolCalls: 4, totalTokens: undefined, queue: [{ text: 'next', steer: false, initial: true, visible: true }] });
+    responses: [], toolCalls: 0, aliasToolUseIds: [], totalTokens: undefined, queue: [{ text: 'next', steer: false, initial: true, visible: true }] });
   expect(job.error).toBeUndefined();
   expect(job.endedAt).toBeUndefined();
   expect(job.filesChanged.size).toBe(0);
@@ -106,17 +103,22 @@ it('淘汰时登记索引抛错：错误照常抛出，任务表不会越来越�
   }
 });
 
-it('主编号优先于别名，只保留最近 20 个不同别名', () => {
+it('主编号与另一任务的别名冲突时按任务号隔离，只保留最近 20 个不同别名', () => {
   const table = new JobTable(vi.fn());
   const a = create(table), b = create(table, '20');
   a.state = b.state = 'running';
   for (let i = 0; i <= 20; i++) table.addAlias(a, String(i));
   table.addAlias(a, '20');
   expect(a.aliasToolUseIds).toHaveLength(20);
-  expect(table.runningByToolUse('0')).toBeUndefined();
-  expect(table.runningByToolUse('20')).toBe(b);
+  a.taskId = `task_${'a'.repeat(32)}`;
+  b.taskId = `task_${'b'.repeat(32)}`;
+  expect(table.runningByToolUse('0', a.taskId)).toBeUndefined();
+  expect(table.runningByToolUse('20', b.taskId)).toBe(b);
+  expect(table.runningByToolUse('20', a.taskId)).toBe(a);
+  expect(table.runningByToolUse('20', '')).toBeUndefined();
   b.state = 'done';
-  expect(table.runningByToolUse('20')).toBe(a);
+  expect(table.runningByToolUse('20', b.taskId)).toBeUndefined();
+  expect(table.runningByToolUse('20', a.taskId)).toBe(a);
 });
 
 it('同编号用量覆盖，输出只增不减', () => {

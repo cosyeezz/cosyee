@@ -59,11 +59,14 @@ export function routeBindings(
 }
 
 export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> | undefined,
-    placement: () => Pick<LocalDualRuntime['registry']['placement'], 'vmFetch' | 'vmProbe'>) {
-  const vmRunning = () => lifecycle?.status().state === 'running';
-  const ref = (type: 'pi' | 'dsh' | 'codebuddy', accountId: string): AccountRef => ({ machine: 'local', type, accountId });
-  const requests = (type: Parameters<typeof ref>[0]) => ({
-    vmRunning,
+    placement: () => Pick<LocalDualRuntime['registry']['placement'], 'vmFetch' | 'vmProbe'>,
+    lifecycleFor?: (ref: AccountRef) => VmLifecycle | undefined) {
+  // 多机模式下未绑定或实例不可用时，不能借用默认机的运行状态。
+  const vmRunning = (account: AccountRef) => (lifecycleFor ? lifecycleFor(account) : lifecycle)?.status().state === 'running';
+  const ref = (type: 'pi' | 'dsh' | 'codebuddy' | 'codex', accountId: string): AccountRef => ({ machine: 'local', type, accountId });
+  const runningFor = (type: Parameters<typeof ref>[0]) => (id: string) => vmRunning(ref(type, id));
+  const requests = (type: 'pi' | 'dsh' | 'codebuddy') => ({
+    vmRunning: runningFor(type),
     vmFetch: (id: string, url: string, init?: RequestInit) => placement().vmFetch(ref(type, id), url, init),
   });
   return {
@@ -74,10 +77,11 @@ export function accountVmIO(lifecycle: Pick<VmLifecycle, 'status' | 'onStatus'> 
         type, id: o.account.id, startVm: true, signal: o.signal, timeoutMs: TEST_TIMEOUT_MS, prompt: TEST_PROMPT, pickModel,
       });
     },
+    codex: { vmRunning: runningFor('codex') },
     pi: requests('pi'),
     dsh: requests('dsh'),
     codebuddy: {
-      vmRunning,
+      vmRunning: runningFor('codebuddy'),
       vmProbe: (id: string, signal?: AbortSignal) => placement().vmProbe(ref('codebuddy', id), 'codebuddy', ['--acp'], signal),
     },
     checkin: { ...requests('codebuddy'), onVmChange: (cb: () => void) => lifecycle?.onStatus(cb) },
@@ -146,7 +150,8 @@ export function guestInstalls(guestArch: GuestArch, versions: { codex: string; p
 }
 
 export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: AccountGate,
-  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver, guestArch: GuestArch = 'x64') {
+  versions: { codex: string; pi: string }, vmLifecycle: VmLifecycle, route: RouteResolver, guestArch: GuestArch = 'x64',
+  directories?: () => import('@cosyee/shared').VmDirectory[]) {
   const { pi, ...guests } = guestInstalls(guestArch, versions);
   const installs = new Map<string, GuestInstall>();
   for (const spec of [pi, ...Object.values(guests)]) {
@@ -154,15 +159,16 @@ export function virtualPlacement(vm: VmHost, topology: TopologyService, gate: Ac
     installs.set(spec.bin, spec);
   }
   const bindings = routeBindings(route, topology);
+  async function guestInstall(type: string) {
+    const cli = cliFor(type);
+    const install = cli && installs.get(cli.bin);
+    if (install) return install;
+    throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
+  }
   const routing = vmRuntimeBridge({ machine: 'local', gate, bindings, route, network: topology.network }, vm, {
-    vmUse: vmLifecycle,
-    async guestInstall(type) {
-      const cli = cliFor(type);
-      const install = cli && installs.get(cli.bin);
-      if (install) return install;
-      throw fault('UNSUPPORTED', '引擎没有已授权的客体安装配置');
-    },
+    vmUse: vmLifecycle, guestInstall, directories,
     report: message => console.warn('[engine-v2]', message),
   });
+  routing.sandbox.guestInstall = guestInstall;
   return { routing, ...guests, piGuest: async () => pi };
 }

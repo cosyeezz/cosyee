@@ -484,7 +484,8 @@ describe('createScheduledAgent：新旧执行器分派', () => {
     const f = setup({ directoryReady });
     const result = f.agent({ ...f.payload, account: 'c1' }, runOf());
     try {
-      expect(directoryReady).toHaveBeenCalledWith('claude', 'c1', undefined);
+      // 共享运行先登记等待者，下一微任务才进入账号核验；此时仍不释放核验屏障。
+      await vi.waitFor(() => expect(directoryReady).toHaveBeenCalledWith('claude', 'c1', undefined));
       expect(f.counts.prompt).toBe(0);
     } finally { release(); }
     expect(await result).toMatchObject({ status: 'ok', accountId: 'c1' });

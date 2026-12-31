@@ -161,12 +161,13 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
 
     const jobs = mkJobs();
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'check', prompt: 'run checks', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'check', prompt: 'run checks' },
       makeCtx(backend),
       'tu-1',
       new AbortController().signal,
     );
+    await jobs['table'].all[0]!.gen.done;
     expect(res.isError).toBeUndefined();
 
     const entries = readJsonl(monDir, 'sess-1');
@@ -272,12 +273,13 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
 
     const jobs = mkJobs({ monitor: mon });
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'range and daemon', prompt: 'read and daemon', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'range and daemon', prompt: 'read and daemon' },
       makeCtx(backend),
       'tu-range',
       new AbortController().signal,
     );
+    await jobs['table'].all[0]!.gen.done;
     expect(res.isError).toBeUndefined();
 
     const calls = readJsonl(monDir, 'sess-1').filter((e): e is ToolCallRecord => e.kind === 'call');
@@ -307,20 +309,21 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
 
     const ok = mkJobs({ onJobResult });
     await ok.callTool(
-      'delegate',
-      { agent: 'research', description: 'look', prompt: 'find it', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'look', prompt: 'find it' },
       makeCtx(makeBackend(async () => ({ stopReason: 'end_turn', response: '结论\n## 问题反馈\n- 说明不对', sessionId: 'bs', toolCalls: 0 }))),
       'tu-ok',
       new AbortController().signal,
     );
+    await ok['table'].all[0]!.gen.done;
     expect(results).toHaveLength(1);
     expect(results[0]).toMatchObject({ agent: 'research', info: { state: 'done', readOnly: true, jobId: 'tu-ok', cwd: '/work' } });
     expect(results[0]!.info.response).toContain('## 问题反馈');
 
     const bad = mkJobs({ onJobResult });
     await bad.callTool(
-      'delegate',
-      { agent: 'implement', description: 'fix', prompt: 'fix it', run_in_background: false },
+      'AgentStart',
+      { type: 'implement', description: 'fix', prompt: 'fix it' },
       makeCtx(
         makeBackend(async () => {
           throw new Error('invalid_request_error: prompt is malformed');
@@ -329,15 +332,16 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       'tu-bad',
       new AbortController().signal,
     );
+    await bad['table'].all[0]!.gen.done;
     expect(results).toHaveLength(2);
     expect(results[1]).toMatchObject({ agent: 'implement', info: { state: 'error', readOnly: false } });
     expect(results[1]!.info.error).toContain('malformed');
 
     let release!: () => void;
     const hang = mkJobs({ onJobResult });
-    await hang.callTool(
-      'delegate',
-      { agent: 'research', description: 'slow', prompt: 'wait', run_in_background: true },
+    const receipt = await hang.callTool(
+      'AgentStart',
+      { type: 'research', description: 'slow', prompt: 'wait' },
       makeCtx(
         makeBackend(async () => {
           await new Promise<void>((r) => (release = r));
@@ -348,7 +352,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       new AbortController().signal,
     );
     await new Promise((r) => setTimeout(r, 10));
-    expect(hang.stopByToolUse('tu-user')).toBe(true);
+    expect(hang.stopByToolUse('tu-user', JSON.parse(receipt.content[0].text).task_id)).toBe(true);
     release?.();
     await new Promise((r) => setTimeout(r, 20));
     expect(results).toHaveLength(2);
@@ -374,8 +378,8 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
 
     const jobs = mkJobs();
     const bgRes = await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'slow', prompt: 'run slow cmd', run_in_background: true },
+      'AgentStart',
+      { type: 'research', description: 'slow', prompt: 'run slow cmd' },
       makeCtx(backend),
       'tu-stop',
       new AbortController().signal,
@@ -385,9 +389,10 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     expect(monitor.runningFor('tu-stop')?.summary).toBe('sleep 999');
 
     now += 3000;
-    expect(jobs.stopByToolUse('tu-stop')).toBe(true);
+    const { task_id } = JSON.parse(bgRes.content[0].text);
+    expect(jobs.stopByToolUse('tu-stop', task_id)).toBe(true);
     // 再次停止应为 no-op，不能多写 JobRecord
-    expect(jobs.stopByToolUse('tu-stop')).toBe(false);
+    expect(jobs.stopByToolUse('tu-stop', task_id)).toBe(false);
 
     // 后端迟到返回
     releaseRun();
@@ -414,7 +419,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
   });
 
-  it('新委派调用 noteDelegateStart（触发 redelegated），delegate_send 续聊不算新任务', async () => {
+  it('新委派调用 noteDelegateStart（触发 redelegated），AgentAppend 续聊不算新建会话', async () => {
     const spy = vi.spyOn(monitor, 'noteDelegateStart');
     const backend = makeBackend(async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 'bs-3', toolCalls: 0 }));
     const jobs = mkJobs();
@@ -423,8 +428,8 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
 
     // 第一次新任务
     const r1 = await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'first', prompt, run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'first', prompt },
       ctx,
       'tu-a',
       new AbortController().signal,
@@ -432,30 +437,17 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenCalledWith('sess-1', 'tu-a', prompt, 'research', expect.stringMatching(/^dlg_/));
 
-    const cidMatch = /conversation_id: (dlg_[0-9a-f]+)/.exec(r1.content[0].text);
-    expect(cidMatch).not.toBeNull();
-    const cid = cidMatch![1]!;
-
-    // 用 delegate_send 续聊：不应再调用 noteDelegateStart
-    const sendDone = new Promise<void>((r) => setTimeout(r, 20));
-    await jobs.callTool('delegate_send', { conversation_id: cid, message: prompt }, ctx, 'tu-send', new AbortController().signal);
-    await sendDone;
-    expect(spy).toHaveBeenCalledTimes(1);
-
-    // 用 delegate(conversation_id) 续聊：也不算新任务
-    await jobs.callTool(
-      'delegate',
-      { conversation_id: cid, description: 'cont', prompt, run_in_background: false },
-      ctx,
-      'tu-cont',
-      new AbortController().signal,
-    );
+    const { session_id } = JSON.parse(r1.content[0].text);
+    await jobs['table'].all[0]!.gen.done;
+    const next = await jobs.callTool('AgentAppend', { session_id, message: prompt }, ctx, 'tu-send', new AbortController().signal);
+    expect(next.isError).toBeUndefined();
+    await jobs['table'].all[0]!.gen.done;
     expect(spy).toHaveBeenCalledTimes(1);
 
     // 第二次新任务（相似 prompt）→ 调用 noteDelegateStart 并发出 redelegated 信号
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'second', prompt, run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'second', prompt },
       ctx,
       'tu-b',
       new AbortController().signal,
@@ -491,8 +483,8 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
 
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'grep', prompt: 'search', run_in_background: true },
+      'AgentStart',
+      { type: 'research', description: 'grep', prompt: 'search' },
       makeCtx(backend),
       'tu-warn',
       new AbortController().signal,
@@ -559,16 +551,16 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       onOrphans: (o, agent) => reported.push({ o, agent }),
     });
 
-    await jobs.callTool(
-      'delegate',
-      { agent: 'implement', description: 'bg', prompt: 'start server', run_in_background: true },
+    const receipt = await jobs.callTool(
+      'AgentStart',
+      { type: 'implement', description: 'bg', prompt: 'start server' },
       makeCtx(backend),
       'tu-orp',
       new AbortController().signal,
     );
     await toolStarted;
 
-    jobs.stopByToolUse('tu-orp');
+    jobs.stopByToolUse('tu-orp', JSON.parse(receipt.content[0].text).task_id);
     // 让第一次快照完成并注册 10s 定时器
     await vi.advanceTimersByTimeAsync(1);
     expect(reported).toHaveLength(0);
@@ -615,9 +607,9 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
         listProcesses: async () => (snapCall++ === 0 ? snap1 : snap2),
         onOrphans: (o) => reported.push(o),
       });
-      await jobs.callTool('delegate', { agent: 'verify', description: 'bg', prompt: 'p', run_in_background: true }, makeCtx(backend), tu, new AbortController().signal);
+      const receipt = await jobs.callTool('AgentStart', { type: 'verify', description: 'bg', prompt: 'p' }, makeCtx(backend), tu, new AbortController().signal);
       await toolStarted;
-      jobs.stopByToolUse(tu);
+      jobs.stopByToolUse(tu, JSON.parse(receipt.content[0].text).task_id);
       await vi.advanceTimersByTimeAsync(1);
       now += 10_000;
       await vi.advanceTimersByTimeAsync(10_000);
@@ -654,8 +646,8 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
     const jobs = mkJobs({ orphanCheckDelayMs: 10_000, listProcesses: listProcs, onOrphans });
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'ok', prompt: 'ok', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'ok', prompt: 'ok' },
       makeCtx(okBackend),
       'tu-ok',
       new AbortController().signal,
@@ -677,15 +669,15 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
         processFor: () => ({ pid: 500, activeSessions: 2, exclusive: false }),
       },
     );
-    await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'shared', prompt: 'shared', run_in_background: true },
+    const receipt = await jobs.callTool(
+      'AgentStart',
+      { type: 'research', description: 'shared', prompt: 'shared' },
       makeCtx(sharedBackend),
       'tu-shared',
       new AbortController().signal,
     );
     await p;
-    jobs.stopByToolUse('tu-shared');
+    jobs.stopByToolUse('tu-shared', JSON.parse(receipt.content[0].text).task_id);
     await vi.advanceTimersByTimeAsync(15_000);
     expect(listProcs).not.toHaveBeenCalled();
     expect(onOrphans).not.toHaveBeenCalled();
@@ -705,12 +697,13 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
           { processFor: () => info },
         );
         await jobs.callTool(
-          'delegate',
-          { agent: 'research', description: tu, prompt: tu, run_in_background: false },
+          'AgentStart',
+          { type: 'research', description: tu, prompt: tu },
           makeCtx(backend),
           tu,
           new AbortController().signal,
         );
+        await jobs['table'].all.find(j => j.toolUseId === tu)!.loopP;
       };
       await runOnce({ pid: 1, activeSessions: 2, exclusive: false, browserCaller: 'pshared0001' }, 'tu-bc-shared');
       expect(released).not.toContain('pshared0001');
@@ -750,8 +743,8 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
 
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: '分析大型仓库', prompt: '请排查全部模块', run_in_background: true },
+      'AgentStart',
+      { type: 'research', description: '分析大型仓库', prompt: '请排查全部模块' },
       makeCtx(backend),
       'tu-long',
       new AbortController().signal,
@@ -824,7 +817,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     });
     const jobs = mkJobs({ longJobMs: 3_600_000, silentJobMs: 300_000, onLongRun: (info, agent) => longRuns.push({ info, agent }) });
 
-    await jobs.callTool('delegate', { agent: 'verify', description: 'silent', prompt: 'run tests', run_in_background: true }, makeCtx(backend), 'tu-silent', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'verify', description: 'silent', prompt: 'run tests' }, makeCtx(backend), 'tu-silent', new AbortController().signal);
     await vi.advanceTimersByTimeAsync(10);
     now += 300_000;
     await vi.advanceTimersByTimeAsync(300_000);
@@ -832,7 +825,7 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
     releases.shift()?.();
     await vi.advanceTimersByTimeAsync(10);
 
-    await jobs.callTool('delegate', { agent: 'verify', description: 'talky', prompt: 'run other tests', run_in_background: true }, makeCtx(backend), 'tu-talky', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'verify', description: 'talky', prompt: 'run other tests' }, makeCtx(backend), 'tu-talky', new AbortController().signal);
     await vi.advanceTimersByTimeAsync(10);
     emit!(50);
     now += 300_000;
@@ -858,12 +851,13 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       onLongRun: (info, agent) => longRuns.push({ info, agent }),
     });
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'quick', prompt: 'fast lookup', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'quick', prompt: 'fast lookup' },
       makeCtx(quickBackend),
       'tu-quick',
       new AbortController().signal,
     );
+    await jobs['table'].all[0]!.gen.done;
     now += 1_200_000;
     await vi.advanceTimersByTimeAsync(1_200_000);
     expect(longRuns).toHaveLength(0);
@@ -874,12 +868,13 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       return { stopReason: 'end_turn', response: 'ok', sessionId: 'bs-k', toolCalls: 0 };
     });
     await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'kiro', prompt: 'kiro task', run_in_background: false },
+      'AgentStart',
+      { type: 'research', description: 'kiro', prompt: 'kiro task' },
       makeCtx(kiroBackend),
       'tu-kiro',
       new AbortController().signal,
     );
+    await jobs['table'].all[1]!.gen.done;
     expect(longRuns).toHaveLength(1);
     expect(longRuns[0]!.info).toMatchObject({ kind: 'long_context', jobId: 'tu-kiro', contextTokens: 350_000 });
 
@@ -891,15 +886,15 @@ describe('DelegateJobs 监控埋点与孤儿检测', () => {
       await new Promise<void>((_, rej) => o.signal.addEventListener('abort', () => rej(new Error('已取消')), { once: true }));
       return { stopReason: 'end_turn', response: '', sessionId: 'bs-s', toolCalls: 0 };
     });
-    await jobs.callTool(
-      'delegate',
-      { agent: 'research', description: 'stopped', prompt: 'stop early', run_in_background: true },
+    const receipt = await jobs.callTool(
+      'AgentStart',
+      { type: 'research', description: 'stopped', prompt: 'stop early' },
       makeCtx(slowBackend),
       'tu-stop-timer',
       new AbortController().signal,
     );
     await ready;
-    expect(jobs.stopByToolUse('tu-stop-timer')).toBe(true);
+    expect(jobs.stopByToolUse('tu-stop-timer', JSON.parse(receipt.content[0].text).task_id)).toBe(true);
     now += 1_200_000;
     await vi.advanceTimersByTimeAsync(1_200_000);
     expect(longRuns).toHaveLength(1);

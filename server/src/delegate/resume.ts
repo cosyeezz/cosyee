@@ -1,7 +1,9 @@
-import { resolveRecordedAgent, resolveSkills, type SkillOptions } from './agentResolution.js';
+import { isUnfinishedDelegate } from '@cosyee/shared';
+import { resolveSkills, type SkillOptions } from './agentResolution.js';
+import { listAgents, permittedAgent } from './agents.js';
 import type { DelegateDrain } from './drain.js';
 import type { DelegateExecution } from './execute.js';
-import { RESTART_ERROR, RESTART_RESUME_PROMPT, RESTART_SKILL_ERROR } from './format.js';
+import { DLG_RE, TASK_RE, RESTART_ERROR, RESTART_RESUME_PROMPT, RESTART_SKILL_ERROR } from './format.js';
 import type { JobTable } from './job.js';
 import type { DelegateJobsOptions } from './jobs.js';
 import type { DelegateCtx, DelegateRouteChoice, Gen, Job } from './jobTypes.js';
@@ -73,7 +75,7 @@ export class DelegateResume {
     job.endedAt = this.h.now();
     job.error = reason ?? RESTART_ERROR;
     const current = { ...pj, followUps: job.queue.length ? job.queue : undefined };
-    this.h.notifications.restartInterrupted(current, job.wasForeground, reason);
+    this.h.notifications.restartInterrupted(current, reason);
     job.queue = [];
   }
 
@@ -98,7 +100,14 @@ export class DelegateResume {
     if (this.h.closed() || job.state !== 'resuming') return;
     const token = Symbol();
     this.attempts.set(job, token);
-    const rec = await this.h.persistence.resolveIdRecord(pj.conversationId);
+    let rec;
+    try {
+      rec = await this.h.persistence.resolveIdRecord(pj.conversationId);
+    } catch {
+      // 读失败不等于没有原生会话，不能据此重跑原任务。
+      if (this.canResume(job, token)) this.interrupt(job, pj);
+      return;
+    }
     if (!this.canResume(job, token)) return;
     // resolveResumeCtx 会读取父会话配置、账号和路由；先根据持久记录查证原实例。
     const before = this.o.authority?.();
@@ -112,11 +121,23 @@ export class DelegateResume {
         return;
       }
     }
-    const pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
-    if (rec?.backend === 'remote' && !pendingRemote) {
+    let pendingRemote;
+    try {
+      pendingRemote = this.o.getPendingRemoteTask?.(pj.conversationId) ?? null;
+    } catch {
+      if (this.canResume(job, token)) this.interrupt(job, pj);
+      return;
+    }
+    if (!this.canResume(job, token)) return;
+    // 信箱按 conversationId 串联多轮。上一轮有结果不代表新工作已经发送。
+    const remote = !!pendingRemote || rec?.backend === 'remote';
+    const pendingMail = pj.pendingInitial?.mailId ?? pj.followUps?.[0]?.mailId;
+    const attach = !!pendingRemote && !pj.pendingInitial && !pendingMail;
+    const peer = pendingRemote?.peer ?? rec?.accountId;
+    if ((remote && (!peer || (!pendingRemote && (!pj.pendingInitial || rec?.sessionId)))) || (pendingMail && !remote)) {
       return this.interrupt(job, pj);
     }
-    const needsSkills = !pendingRemote && !rec?.sessionId && !!pj.skills?.length;
+    const needsSkills = !attach && !rec?.sessionId && !!pj.skills?.length;
     const fallbackCtx = needsSkills && this.o.authorizeSkill ? null : job.ctx;
     let ctx: DelegateCtx | null = null;
     try {
@@ -128,42 +149,22 @@ export class DelegateResume {
     const authority = this.o.authority?.();
     if (authority !== before) return this.interrupt(job, pj);
     if (this.o.controlled || authority || ctx?.assignment) {
-      const restored = !pendingRemote && ctx && rec?.sessionId && rec.backend && pj.agent && authority?.restore(job.conversationId, ctx,
+      const restored = !remote && ctx && rec?.sessionId && rec.backend && pj.agent && authority?.restore(job.conversationId, ctx,
         pj.cwdExplicit ? pj.cwd ?? '' : ctx.cwd, rec.backend, rec.accountId, pj.agent, rec.sessionId);
       if (!restored) return this.interrupt(job, pj);
       ctx = restored;
     }
-    if (pendingRemote) {
-      if (!ctx) {
-        return this.interrupt(job, pj);
-      }
-      const baseAgent = resolveRecordedAgent(ctx, pj.agent);
-      job.agent = baseAgent.remote ? baseAgent : { ...baseAgent, remote: { machine: pendingRemote.peer } };
-      job.restored = false;
-      job.cwd = pj.cwd || ctx.cwd;
-      job.cwdExplicit = pj.cwdExplicit === true;
-      job.originalPrompt = pj.prompt ?? '';
-      job.persistedRoute = pj.route ?? null;
-      job.skillNames = pj.skills ?? [];
-      job.progress = this.h.mkProgress(job.toolUseId, '');
-      const wasForeground = !pj.background || pj.wasForeground === true;
-      this.h.execution.start(job, pj.prompt ?? '', ctx, {
-        background: true,
-        fromRestart: true,
-        wasForeground,
-        originalPrompt: pj.prompt ?? '',
-        initialState: 'running',
-        attach: true,
-      });
-      return;
-    }
     const hasSession = !!rec?.sessionId;
-    const origPrompt = pj.prompt?.trim() ?? '';
-    if (!ctx || (!hasSession && !origPrompt)) {
+    if (!ctx || (!attach && !hasSession && !pj.prompt?.trim()) || (pj.pendingInitial && !pj.prompt?.trim())) {
       return this.interrupt(job, pj, !ctx && needsSkills ? RESTART_SKILL_ERROR : undefined);
     }
-    job.agent = resolveRecordedAgent(ctx, pj.agent);
-    if (job.agent.remote) {
+    // 快照里的角色只用于定位。已撤权、已删除或当前只读范围不允许时，不得靠占位定义继续执行。
+    const role = listAgents(ctx.agents).find(a => a.name === pj.agent);
+    if (!role || !permittedAgent(role, ctx.readOnly)) return this.interrupt(job, pj);
+    job.agent = role;
+    if (remote) {
+      job.agent = { ...job.agent, remote: { machine: peer! } };
+    } else if (job.agent.remote) {
       return this.interrupt(job, pj);
     }
     job.restored = false;
@@ -173,7 +174,7 @@ export class DelegateResume {
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
     job.skills = [];
-    if (!hasSession && job.skillNames.length) {
+    if (needsSkills) {
       // 排空后也可能复用同一 Job；只用本次重读并授权的正文。
       try {
         const sk = resolveSkills(this.o, { ...ctx, cwd: job.cwd }, job.agent, job.skillNames, true);
@@ -184,10 +185,22 @@ export class DelegateResume {
       }
     }
     job.progress = this.h.mkProgress(job.toolUseId, '');
-    const promptToSend = hasSession ? RESTART_RESUME_PROMPT : pj.prompt!;
-    const wasForeground = !pj.background || pj.wasForeground === true;
+    if (attach) {
+      this.h.execution.start(job, pj.prompt ?? '', ctx, {
+        background: true, fromRestart: true, originalPrompt: pj.prompt ?? '', initialState: 'running', attach: true,
+      });
+      return;
+    }
+    // 原生会话可能只完成了上一项工作，尚未收到这次 AgentAppend 的首条指令。
+    const promptToSend = hasSession && !pj.pendingInitial ? RESTART_RESUME_PROMPT : pj.prompt!;
     let routed: DelegateRouteChoice | undefined;
-    if (pj.requestedAccountId) {
+    if (remote) {
+      const backend = ctx.backend.id === 'remote' ? ctx.backend : ctx.backendFor?.('remote');
+      if (!backend?.available() || backend.id !== 'remote' || (rec && rec.backend !== 'remote') || pj.requestedAccountId) {
+        return this.interrupt(job, pj);
+      }
+      routed = { backend, accountId: peer!, defaults: { model: null, effort: null } };
+    } else if (pj.requestedAccountId) {
       const choice = ctx.route?.(job.agent.name) ?? null;
       if (!choice?.route || choice.route.group !== pj.route?.group ||
           (hasSession && (rec?.accountId !== pj.requestedAccountId || rec.backend !== choice.backend.id))) {
@@ -200,7 +213,6 @@ export class DelegateResume {
       requestedAccountId: pj.requestedAccountId,
       routed,
       fromRestart: true,
-      wasForeground,
       originalPrompt: pj.prompt ?? '',
       initialState: 'resuming',
     });
@@ -217,7 +229,8 @@ export class DelegateResume {
     let dirty = false;
     const toResume: Array<{ job: Job; pj: PersistedJob }> = [];
     for (const pj of saved.jobs) {
-      const wasActive = pj.state === 'running' || pj.state === 'resuming' || pj.state === 'paused';
+      if (!DLG_RE.test(pj.conversationId) || !TASK_RE.test(pj.taskId ?? '') || pj.background !== true || 'wasForeground' in pj) continue;
+      const wasActive = isUnfinishedDelegate(pj.state);
       const canTryResume = wasActive && (!!this.o.controlled || !!this.o.resolveResumeCtx);
       const endedAt = wasActive && !canTryResume ? this.h.now() : pj.endedAt;
       const job = this.h.table.restore(pj, wasActive, canTryResume, endedAt);

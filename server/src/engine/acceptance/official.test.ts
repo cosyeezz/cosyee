@@ -23,12 +23,17 @@ function isolate() {
     const rel = path.relative(root, fs.realpathSync(process.env[key]!));
     expect(!path.isAbsolute(rel) && !rel.startsWith('..'), key).toBe(true);
   }
+  const isolated = new Map([['COSYEE_ACCOUNTS_DIR', '.claude-accounts'], ['COSYEE_SUBAGENT_ACCOUNTS_DIR', '.claude-subagents']]);
   for (const key of Object.keys(process.env)) {
     if (/(_API_KEY|_TOKEN)$/i.test(key)) vi.stubEnv(key, undefined);
-    if (/^COSYEE_.*ACCOUNTS_DIR$/i.test(key)) throw Error(key);
+    if (/^COSYEE_.*ACCOUNTS_DIR$/i.test(key)) {
+      const leaf = isolated.get(key);
+      if (!leaf || process.env[key] !== path.join(process.env.COSYEE_HOME!, leaf)) throw Error(key);
+    }
   }
   const dir = fs.mkdtempSync(path.join(root, 'cosyee-case-'));
   vi.stubEnv('COSYEE_HOME', dir);
+  for (const [key, leaf] of isolated) vi.stubEnv(key, path.join(dir, leaf));
   vi.stubEnv('CLAUDE_CONFIG_DIR', path.join(dir, 'claude'));
   vi.stubEnv('COSYEE_CLAUDE', path.join(dir, 'absent'));
   return dir;
@@ -111,18 +116,20 @@ for (const parent of engines) for (const child of engines) {
         await once(socket, 'open');
       }
       async function api(url: string, body?: unknown) {
-        const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? {} : {
-          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        const headers = { 'content-type': 'application/json', 'x-cosyee-ui-client': 'official-test-controlled' };
+        const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? { headers } : {
+          method: 'POST', headers, body: JSON.stringify(body) });
         const data = await response.json() as Json;
         expect(response.ok, url + ': ' + data.error).toBe(true);
         return data;
       }
       async function login(engine: Engine) {
-        const url = engine + '-accounts/login';
-        let state = await api(url, { apiKey: 'synthetic-' + randomUUID(), ...engine === 'pi' ?
-          { method: 'custom', baseUrl: base + '/pi', models: ['gpt-5'] } : { method: 'apiKey' } });
+        const url = 'manage/logins';
+        const { flowId } = await api(url, { kind: engine, route: { place: 'host' }, apiKey: 'synthetic-' + randomUUID(), ...engine === 'pi' ?
+          { method: 'custom', baseUrl: base + '/pi', extra: { models: ['gpt-5'] } } : { method: 'apiKey' } });
+        let state: Json = {};
         await vi.waitUntil(async () => {
-          if (!['done','failed'].includes(state.status)) state = await api(url + '/' + state.loginId);
+          state = await api(url + '/' + flowId);
           return ['done','failed'].includes(state.status);
         }, 15000);
         expect(state.status, state.error).toBe('done');
@@ -147,37 +154,52 @@ for (const parent of engines) for (const child of engines) {
           if (events().some(f => f.t === 'error' || f.t === 'status' && f.error)) throw Error('引擎报错：' + tag);
           return fn();
         }, 20000);
-        ws({ t: 'send', cwd, id: randomUUID(), text: 'ACCEPT:' + tag, isNew, account: isNew ? account : undefined,
-          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: parent === 'pi' ? 'none' : 'low', permissionMode: 'auto' } });
-        expected.push(`${parent}:${tag}`);
-        if (tag === 'dispatch') expected.push(`${child}:child`, `${parent}:dispatch:result`);
+        ws({ t: 'send', cwd, id: randomUUID(), text: 'ACCEPT:' + tag, isNew, ...(isNew && { account,
+          config: { engine: parent, model: parent === 'pi' ? 'cosyee-custom/gpt-5' : 'gpt-5', effort: parent === 'pi' ? 'none' : 'low', permissionMode: 'auto' } }) });
+        const key = `${parent}:${tag}`;
+        expected.push(key);
         if (tag === 'hold-main') {
           await wait(() => model.requests.includes(`${parent}:hold-main`) && events().some(f => f.status === 'running'));
           ws({ t: 'interrupt' });
           await wait(() => model.cancelled.includes(`${parent}:hold-main`));
         }
-        if (tag === 'busy') {
-          expected.push(`${child}:hold-child`, `${parent}:busy:result`);
-          await wait(() => model.requests.includes(`${child}:hold-child`) && jobs().some(j => j.state === 'running'));
-          const { toolUseId } = jobs().find(j => j.state === 'running');
-          ws({ t: 'delegate.stop', toolUseId });
-          await wait(() => jobs().some(j => j.toolUseId === toolUseId && j.state === 'stopped' && j.stopEvidence === 'interrupted') &&
-            model.cancelled.includes(`${child}:hold-child`));
+        const reply = (f: Json, text: string) => f.t === 'event' && JSON.stringify(f.e).includes(text);
+        const delegated = tag === 'dispatch' || tag === 'busy';
+        if (delegated) {
+          const busy = tag === 'busy', childKey = `${child}:${busy ? 'hold-child' : 'child'}`;
+          expected.push(childKey, key + ':result', key + ':notice');
+          await wait(() => model.receipts.has(key + ':result') && events().some(f => reply(f, 'reply-' + tag)));
+          const { session_id, task_id } = model.receipts.get(key + ':result')!;
+          const task = (state: string) => jobs().find(j => j.conversationId === session_id && j.taskId === task_id &&
+            j.description === tag && j.state === state);
+          if (busy) {
+            // 子任务仍挂起时主会话已收到受理回执，不靠停止操作解除工具调用。
+            await wait(() => model.requests.includes(childKey) && !!task('running'));
+            ws({ t: 'delegate.stop', toolUseId: task('running').toolUseId, taskId: task_id });
+            await wait(() => task('stopped')?.stopEvidence === 'interrupted' && model.cancelled.includes(childKey));
+          } else {
+            await wait(() => !!task('done'));
+            expect(task('done').tail).toContain('reply-child');
+          }
+          await wait(() => model.notices.has(key + ':notice'));
+          expect(model.notices.get(key + ':notice')).toMatchObject({ conversationId: session_id, taskId: task_id,
+            status: busy ? 'stopped' : 'done', resultId: expect.any(String) });
         }
         await wait(() => {
           const list = events(), running = list.findIndex(f => f.t === 'status' && f.status === 'running');
-          return running >= 0 && list.slice(running).some(f => f.t === 'status' && f.status === 'idle');
+          const last = delegated ? list.findIndex(f => reply(f, 'notice-' + tag)) : running;
+          return running >= 0 && last >= running && list.slice(last + 1).some(f => f.t === 'status' && f.status === 'idle');
         });
         expect(events().filter(f => f.t === 'error' || f.t === 'status' && f.error)).toEqual([]);
         if (tag !== 'hold-main') expect(events().some(f => f.t === 'event' && JSON.stringify(f.e).includes('reply-' + tag))).toBe(true);
-        if (tag === 'dispatch') expect(jobs().some(j => j.state === 'done' && j.description === tag && j.tail.includes('reply-child'))).toBe(true);
-        expect(model.requests).toEqual(expected);
+        // 子请求与受理回执可并发到达，仍逐轮核对次数，拒绝重复派单。
+        expect([...model.requests].sort()).toEqual([...expected].sort());
         console.log('PASS', tag);
       }
       await turn('first'); await turn('dispatch'); await turn('follow');
       await stop(); await start(); await turn('restart');
       await turn('hold-main'); await turn('resend'); await turn('busy');
-      await stop(); expect(model.requests).toEqual(expected);
+      await stop(); expect([...model.requests].sort()).toEqual([...expected].sort());
     } catch (e) {
       console.error(frames.filter(f => ['status','error','stop'].includes(f.t)).slice(-5), model.requests, model.cancelled);
       throw e;

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type {
   CapabilityMode, CapabilityOverview, CapabilityPreferences, CapabilitySettingsInput, SkillMode,
 } from '@cosyee/shared';
-import { digest } from './access.js';
+import { digest, scopedCapabilityId } from './access.js';
 import { cleanKeywords, type KeywordRow, type WordGrants } from './discovery.js';
 import { readState, requireSafe, saveState } from './files.js';
 

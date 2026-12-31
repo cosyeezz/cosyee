@@ -1,5 +1,5 @@
 // 回查工具：按编号在全文里查找或取行，限量返回。
-import type { CosyeeToolCall, CosyeeToolResult, CosyeeToolSpec } from '../engine/contract.js';
+import type { CosyeeToolCall, CosyeeToolResult, CapabilityToolSpec } from '../engine/contract.js';
 import { maskQuery } from './mask.js';
 import { tokensOf } from './rows.js';
 import type { SearchResult } from './search.js';
@@ -10,7 +10,7 @@ import type { ParentOf, TextStore } from './store.js';
 
 export const SEARCH_TOOL = 'tool_result_search';
 
-export const SEARCH_TOOL_SPEC: CosyeeToolSpec = {
+export const SEARCH_TOOL_SPEC: CapabilityToolSpec = {
   name: SEARCH_TOOL,
   description: '在被截短的工具结果全文里查找。find、exclude、lines 至少给一个，可以组合；返回命中总数和带行号的原文，一次只返回一小部分，命中太多时请收窄条件。',
   category: 'other',

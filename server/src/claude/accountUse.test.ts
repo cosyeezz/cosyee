@@ -420,7 +420,7 @@ it('恢复通知受理失败保留，受理后由信箱持有，启动后占用�
   const jobs = manager['jobsFor']('session');
   const n = {
     conversationId: 'conversation', toolUseId: 'task', status: 'done' as const,
-    description: 'test', resultId: 'result', result: 'ok',
+    description: 'test', taskId: 'task_' + '1'.repeat(32), resultId: 'res_' + '2'.repeat(32), result: 'ok',
   };
   jobs['notifications'].enqueue(n, true);
   const notify = () => manager['entries']['delegate']('session', n, { allowSpawn: true });

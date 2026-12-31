@@ -16,12 +16,13 @@ import {
 import type {
   CosyeeToolCall,
   CosyeeToolResult,
-  CosyeeToolSpec,
+  CapabilityToolSpec,
   DriverContext,
   DriverProcess,
   DriverStart,
   ResolvedResources,
 } from '../contract.js';
+import { AGENT_HOST_TOOL_NAMES } from '../tools/registry.js';
 import { toolAllowed } from '../resources/tools.js';
 import { testDriverStart, type LegacyDriverStartInput, testResourceRequest } from '../testing/specFixture.js';
 import { createResourceResolver } from '../resources/application.js';
@@ -90,13 +91,11 @@ export interface CapabilityLimit {
   description: string;
 }
 
-export const SAMPLE_BRIDGE_TOOLS: readonly CosyeeToolSpec[] = [
+export const SAMPLE_BRIDGE_TOOLS: readonly CapabilityToolSpec[] = [
   { name: 'Skill', category: 'other', description: 'Skill', inputSchema: { type: 'object' } },
   { name: 'AskUserQuestion', category: 'ask', description: 'Ask', inputSchema: { type: 'object' } },
-  { name: 'delegate', category: 'agent', description: 'Delegate', inputSchema: { type: 'object' } },
-  { name: 'delegate_send', category: 'agent', description: 'DelegateSend', inputSchema: { type: 'object' } },
+  ...AGENT_HOST_TOOL_NAMES.map((name): CapabilityToolSpec => ({ name, category: 'agent', description: name, inputSchema: { type: 'object' } })),
   { name: 'request_compaction', category: 'other', description: 'Compact', inputSchema: { type: 'object' } },
-  { name: 'confirm_intent', category: 'ask', description: 'Confirm', inputSchema: { type: 'object' } },
   { name: 'vault_search', category: 'read', description: 'VaultSearch', inputSchema: { type: 'object' } },
   { name: 'vault_save', category: 'edit', description: 'VaultSave', inputSchema: { type: 'object' } },
   { name: 'run_host_shell', category: 'shell', description: 'HostShell', inputSchema: { type: 'object' } },
@@ -194,7 +193,7 @@ export interface HostResolveOptions {
   capabilities?: AppToolContext['init']['capabilities'];
 }
 
-export const EDIT_BRIDGE_PROBE_SPEC: CosyeeToolSpec = {
+export const EDIT_BRIDGE_PROBE_SPEC: CapabilityToolSpec = {
   name: 'matrix_edit_probe',
   category: 'edit',
   description: 'ReadOnly edit bridge probe',
@@ -267,7 +266,6 @@ export async function withHostSession<T>(
       accountId,
       onNativeId() {},
       deny: opts.deny ? () => opts.deny! : undefined,
-      intent: async () => ({ approved: true } as unknown as Awaited<ReturnType<NonNullable<AppToolContext['intent']>>>),
       requestCompaction: () => undefined,
       init: {
         sessionId,
@@ -416,7 +414,7 @@ export async function resolveWithEditBridge(
   }));
 }
 
-export function probesFromCosyeeTools(tools: readonly CosyeeToolSpec[]): ToolProbe[] {
+export function probesFromCosyeeTools(tools: readonly CapabilityToolSpec[]): ToolProbe[] {
   return tools.map(t => ({
     id: 'mcp__cosyee__' + t.name,
     category: t.category,
@@ -454,6 +452,7 @@ export function publicAllowedFor(
   tool: ToolProbe,
   opts: { readOnly?: boolean } = {},
 ): boolean {
+  if (_session === 'delegate' && tool.bridge && tool.category === 'agent') return false;
   if (tool.bridge && opts.readOnly && tool.category === 'edit') {
     return false;
   }

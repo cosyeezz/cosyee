@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { DriverEvent } from '../contract.js';
+import type { DriverEvent, EngineDriver } from '../contract.js';
 import { fixture } from './fake-adapter.js';
 import { currentStartSignal } from './startAttempt.js';
 
@@ -48,7 +48,10 @@ async function cold() {
 async function held() {
   const h = await cold();
   // 先等本地站点建好，有限微任务检查不包含工作目录的文件 I/O。
-  const { driver } = await h.f.registry.placement.driver(h.account);
+  // 挂起实际适配器而非工具租约包装器，使失败和取消都走生产清理路径。
+  const create = vi.spyOn(h.f.adapter, 'createDriver');
+  await h.f.registry.placement.driver(h.account);
+  const driver: EngineDriver = await create.mock.results[0]!.value;
   const release = vi.spyOn(driver, 'release');
   const dispose = vi.spyOn(driver, 'dispose');
   const hold = barrier();
@@ -57,7 +60,7 @@ async function held() {
     id: string; signal: ReturnType<typeof currentStartSignal>; emit(event: DriverEvent): void; closes: number;
   }[] = [];
   const start = driver.start.bind(driver);
-  vi.spyOn(driver, 'start').mockImplementation(async (spec, emit) => {
+  const heldStart: EngineDriver['start'] = async (spec, emit) => {
     const signal = currentStartSignal();
     const live = await start(spec, emit);
     const item = { id: spec.sessionId, signal, emit, closes: 0 };
@@ -68,7 +71,8 @@ async function held() {
       if (hooks.fail) throw new Error('未受理');
     }
     return { ...live, async close(options) { item.closes++; await live.close(options); } };
-  });
+  };
+  vi.spyOn(driver, 'start').mockImplementation(heldStart);
   return { ...h, hold, hooks, sessions, release, dispose };
 }
 

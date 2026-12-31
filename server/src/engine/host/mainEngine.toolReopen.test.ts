@@ -9,7 +9,7 @@ import { CONFIG, crashFixture, SID, until, untilTurn } from './crashFixture.js';
 
 // 主会话启动时停用一个自带工具，之后经 Manager 的正式入口重新打开。
 // 真 Manager、真 DualApplication、真适配器，只有命令行是假的。
-const TOOL = 'mcp__cosyee__session_send';
+const TOOL = 'mcp__cosyee__AgentAppend';
 
 const piSource = String.raw`
 import fs from 'node:fs';

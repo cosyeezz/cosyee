@@ -3,7 +3,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateAccountGroup, DelegateBackendId, DelegateNotification } from '@cosyee/shared';
 import type { BackendResult, BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import { DelegateJobs } from './delegate/jobs.js';
@@ -36,7 +36,7 @@ const until = async (fn: () => boolean, timeoutMs = 3000): Promise<void> => {
     await new Promise((r) => setTimeout(r, 10));
   }
 };
-const convIdOf = (r: Json): string => /conversation_id: (dlg_[0-9a-f]{24})/.exec(textOf(r))![1]!;
+const convIdOf = (r: Json): string => JSON.parse(textOf(r)).session_id;
 
 function fakeBackend(
   id: BackendId,
@@ -110,19 +110,16 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
         routeUnavailableReason: () => '对应账号未登录或没有可用账号',
       });
       const res = await jobs.callTool(
-        'delegate',
-        { agent: 'general-purpose', description: 'd', prompt: 'p', run_in_background: false },
+        'AgentStart',
+        { type: 'general-purpose', description: 'd', prompt: 'p' },
         ctx,
         `tu-${id}`,
         sig(),
       );
       expect(res.isError, id).toBe(true);
-      const text = textOf(res);
-      expect(text, id).toContain('general-purpose');
-      expect(text, id).toContain('没有可用的委派路线');
-      expect(text, id).toContain('对应账号未登录或没有可用账号');
-      expect(text, id).toContain('子代理设置');
-      expect(text, id).toContain('delegate_agents');
+      expect(textOf(res), id).toContain('请重新发现可用资源');
+      const list = await jobs.callTool('AgentList', {}, ctx, `list-${id}`, sig());
+      expect(JSON.parse(textOf(list)).roles, id).toEqual([]);
       expect(fake.calls, id).toHaveLength(0);
       expect(jobs.list(), id).toHaveLength(0);
     }
@@ -134,17 +131,14 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
     const jobs = new DelegateJobs({ git: noGit, retryDelaysMs: [0, 0, 0] });
     const ctx = baseCtx(fake.backend, cwd, { defaults: null, route: () => null });
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'd', prompt: 'p' },
+      'AgentStart',
+      { type: 'general-purpose', description: 'd', prompt: 'p' },
       ctx,
       'tu-noroute',
       sig(),
     );
     expect(res.isError).toBe(true);
-    const text = textOf(res);
-    expect(text).toContain('未配置该角色的单独路线，且默认路线未选择或当前不可用');
-    expect(text).toContain('请在子代理设置中');
-    expect(text).toContain('delegate_agents');
+    expect(textOf(res)).toContain('角色、路线或所选账号不可用');
     expect(fake.calls).toHaveLength(0);
     expect(jobs.list()).toHaveLength(0);
   });
@@ -153,7 +147,8 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
     const cwd = mkTmp();
     const fallback = fakeBackend('claude');
     const role = fakeBackend('agy');
-    const jobs = new DelegateJobs({ git: noGit, retryDelaysMs: [1, 1, 1] });
+    const notes: DelegateNotification[] = [];
+    const jobs = new DelegateJobs({ git: noGit, retryDelaysMs: [1, 1, 1], onFinish: n => notes.push(n) });
     const ctx = baseCtx(fallback.backend, cwd, {
       backendFor: (id) => (id === role.backend.id ? role.backend : id === fallback.backend.id ? fallback.backend : null),
       route: (name) =>
@@ -164,33 +159,35 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
 
     // 有效角色路线（带备选链信息）
     const rRole = await jobs.callTool(
-      'delegate',
-      { agent: 'Explore', description: 'role', prompt: 'p1', run_in_background: false },
+      'AgentStart',
+      { type: 'Explore', description: 'role', prompt: 'p1' },
       ctx,
       'tu-role',
       sig(),
     );
     expect(rRole.isError).toBeUndefined();
+    await until(() => notes.length === 1);
     expect(role.calls).toHaveLength(1);
     expect(role.calls[0]!.routeAccountId).toBe('agy-1');
     expect(fallback.calls).toHaveLength(0);
-    expect(textOf(rRole)).toContain('agy:agy-1');
+    expect(notes[0]!.result).toContain('agy:agy-1');
 
     // 默认授权路线（own = false）正常派发
     const rDefault = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'default', prompt: 'p2', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: 'default', prompt: 'p2' },
       ctx,
       'tu-default',
       sig(),
     );
     expect(rDefault.isError).toBeUndefined();
+    await until(() => notes.length === 2);
     expect(fallback.calls).toHaveLength(1);
     expect(fallback.calls[0]!.routeAccountId).toBe('default');
-    expect(textOf(rDefault)).toContain('claude:default');
+    expect(notes[1]!.result).toContain('claude:default');
   });
 
-  it('非新建操作不受 route=null 影响：查看角色、读结果、续聊、对运行中任务追加都可用', async () => {
+  it('route=null 后隐藏不可启动角色，但仍可读结果并在原会话续聊', async () => {
     const cwd = mkTmp();
     const fake = fakeBackend('claude');
     const savedIds = new Map<string, DelegateIdRecord>();
@@ -212,8 +209,8 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
 
     // 先用有效路线派发一个后台任务
     const first = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'first', prompt: 'p', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'first', prompt: 'p' },
       ctx(),
       'tu-first',
       sig(),
@@ -228,27 +225,29 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
     // 此后所有新派发都会因 route=null 被拒绝，但非新建操作必须继续可用
     routeAvailable = false;
 
-    const agentsRes = await jobs.callTool('delegate_agents', { query: 'general-purpose' }, ctx(), 'tu-agents', sig());
+    const agentsRes = await jobs.callTool('AgentList', {}, ctx(), 'tu-agents', sig());
     expect(agentsRes.isError).toBeUndefined();
-    expect(textOf(agentsRes)).toContain('general-purpose');
+    expect(JSON.parse(textOf(agentsRes)).roles).toEqual([]);
 
-    const resultRes = await jobs.callTool('delegate_result', { result_id: resultId }, ctx(), 'tu-result', sig());
+    const resultRes = await jobs.callTool('AgentResult', { result_id: resultId }, ctx(), 'tu-result', sig());
     expect(resultRes.isError).toBeUndefined();
     expect(textOf(resultRes)).toContain('claude:acc1');
 
     const contRes = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', conversation_id: cid, prompt: 'continue', run_in_background: false },
+      'AgentAppend',
+      { session_id: cid, message: 'continue' },
       ctx(),
       'tu-cont',
       sig(),
     );
     expect(contRes.isError).toBeUndefined();
+    await until(() => notes.length === 2);
+    expect(notes[1]!.taskId).not.toBe(notes[0]!.taskId);
     expect(fake.calls).toHaveLength(2);
 
     const sendRes = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: 'again' },
+      'AgentAppend',
+      { session_id: cid, message: 'again' },
       ctx(),
       'tu-send',
       sig(),
@@ -259,8 +258,8 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
 
     // 确认新派发仍被拦截（不是把 route 检查删掉）
     const blocked = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'new', prompt: 'p', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: 'new', prompt: 'p' },
       ctx(),
       'tu-blocked',
       sig(),
@@ -269,7 +268,7 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
     expect(fake.calls).toHaveLength(3);
   });
 
-  it('运行中的任务：route 变为 null 后 delegate_send 仍能追加，不被新建路由校验影响', async () => {
+  it('运行中的任务：route 变为 null 后 AgentAppend 仍能追加，不被新建路由校验影响', async () => {
     const cwd = mkTmp();
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
@@ -294,8 +293,8 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
         route: routeAvailable ? () => routeChoice(fake.backend) : () => null,
       });
     const first = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'running', prompt: 'p', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'running', prompt: 'p' },
       ctx(),
       'tu-running',
       sig(),
@@ -306,14 +305,14 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
 
     routeAvailable = false;
     const send = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: '追加' },
+      'AgentAppend',
+      { session_id: cid, task_id: JSON.parse(textOf(first)).task_id, message: '追加', mode: 'queue' },
       ctx(),
       'tu-running-send',
       sig(),
     );
     expect(send.isError).toBeUndefined();
-    expect(textOf(send)).not.toContain('没有可用的委派路线');
+    expect(JSON.parse(textOf(send))).toMatchObject({ status: 'queued', session_id: cid });
 
     release();
     await until(() => notes.length === 1 || jobs.list()[0]?.state === 'done');
@@ -325,13 +324,14 @@ describe('新建派发：有 route 解析器但角色无可用路线', () => {
     const jobs = new DelegateJobs({ git: noGit, retryDelaysMs: [0, 0, 0] });
     const ctx = baseCtx(fake.backend, cwd, { defaults: { model: 'sonnet', effort: 'medium' } });
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'legacy', prompt: 'p', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: 'legacy', prompt: 'p' },
       ctx,
       'tu-legacy',
       sig(),
     );
     expect(res.isError).toBeUndefined();
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
     expect(fake.calls).toHaveLength(1);
     expect(fake.calls[0]!.defaults).toEqual({ model: 'sonnet', effort: 'medium' });
   });

@@ -117,7 +117,7 @@ describe('buildModelMenu', () => {
     const items = buildModelMenu(config, vi.fn(), true, { list });
     expect(find(items, 'm:vendor/m').label).toBe('M');
     expect(find(items, 'm:vendor/m').note).toBeUndefined();
-    expect(find(items, 'm:vendor/m').tooltip).toBe('模型描述');
+    expect(find(items, 'm:vendor/m').tooltip).toBe('vendor/m\n模型描述');
     expect(find(items, 'm:vendor/m').checked).toBe(true);
     const sub = find(items, 'effort').submenu!.filter((e): e is MenuItem => e.kind === undefined);
     expect(sub.map((e) => e.key)).toEqual(['e:high', 'e:none', 'e:ultra', 'e:persistent']);
@@ -289,10 +289,10 @@ describe('CLI 列表驱动的菜单', () => {
     expect(onChange).toHaveBeenCalledWith({ model: 'haiku', effort: 'medium' });
   });
 
-  it('第三方 Base URL：displayName 只有「Opus」时从 description 取带版本的名字', () => {
+  it('第三方 Base URL：旧菜单可解析版本，但摘要优先保留账号展示名', () => {
     const list: CliModel[] = [{ value: 'opus', displayName: 'Opus', description: 'Opus 5.5 · Best for complex work · $4/$20 per Mtok', efforts: [...ALL5] }];
     expect(menuModels(list, null).primary[0]!.label).toBe('Opus 5.5');
-    expect(modelSummary({ model: 'opus', effort: 'low' }, { list })).toBe('Opus 5.5 · 低');
+    expect(modelSummary({ model: 'opus', effort: 'low' }, { list })).toBe('Opus · 低');
   });
 
   it('会话里的全名 / 去掉日期的 id 也能勾到对应项', () => {

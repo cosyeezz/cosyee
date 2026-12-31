@@ -3,7 +3,6 @@ import { mkdirSync, mkdtempSync, rmdirSync, rmSync, symlinkSync, unlinkSync, wri
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { DELEGATE_BG_MARKER } from '@cosyee/shared';
 import { DecisionStore } from '../../claude/decisionStore.js';
 import { VaultCardStore } from '../../vault/cards.js';
 import { abortSessionSecretWaiters, resolveSecretRequest } from '../../vault/mcp.js';
@@ -12,6 +11,7 @@ import { fault, type CosyeeToolResult, type ResourceRequest } from '../contract.
 import { createAppTools, type AppToolContext, type AppToolOptions } from './appTools.js';
 import { createDecisionHost } from './decisions.js';
 import { testResourceRequest } from '../testing/specFixture.js';
+import { AGENT_HOST_TOOL_NAMES } from '../tools/registry.js';
 
 const SID = 'synthetic';
 type Init = AppToolContext['init'];
@@ -75,7 +75,7 @@ it('Skill 使用沙箱内的目录，项目外的软链接读不到', async () =
     const toGuest = (host: string) => '/shared/' + path.relative(f.root, host).replaceAll('\\', '/');
     await f.resources.resolve({ ...f.r, paths: { toGuest, toHost: () => null } });
     const reply = await f.call('Skill', { skill: 'inside' });
-    expect(reply).toEqual(ok(`Base directory for this skill: ${toGuest(inside)}\n\n目录 ${toGuest(inside)}`));
+    expect(reply).toEqual(ok(`目录 ${toGuest(inside)}`));
     expect(textOf(reply)).not.toContain(f.root.replaceAll('\\', '/'));
     expect(await f.call('Skill', { skill: 'linked' })).toEqual(failed('技能不存在或未启用'));
   } finally {
@@ -102,11 +102,11 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 的五个委派工具原�
   const f = fixture(engine, { delegateJobs });
   await f.resources.resolve(f.r);
   for (const [name, args, reply] of [
-    ['delegate', { description: '调研', prompt: '看代码', agent: 'research' }, DELEGATE_BG_MARKER + '\nconversation_id: c1'],
-    ['delegate_send', { conversation_id: 'c1', message: '继续', mode: 'queue' }, '已追加'],
-    ['delegate_stop', { conversation_id: 'c1' }, '已停止'],
-    ['delegate_result', { result_id: 'r1', offset: 10 }, '结果正文'],
-    ['delegate_agents', { query: 'research' }, '可用智能体'],
+    ['AgentStart', { description: '调研', prompt: '看代码', type: 'research' }, JSON.stringify({ session_id: 'dlg_c1', task_id: 'task_1', status: 'accepted' })],
+    ['AgentAppend', { session_id: 'dlg_c1', message: '继续', mode: 'queue', task_id: 't1' }, '已追加'],
+    ['AgentCancel', { session_id: 'dlg_c1', task_id: 't1' }, '已停止'],
+    ['AgentResult', { result_id: 'r1', offset: 10 }, '结果正文'],
+    ['AgentList', {}, '可用智能体'],
   ] as const) {
     const ac = new AbortController();
     callTool.mockImplementationOnce(async (...a) => {
@@ -121,6 +121,25 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 的五个委派工具原�
     callTool.mockResolvedValueOnce(failed('错误-' + name));
     expect(await f.call(name, args, 'bad-' + name)).toEqual(failed('错误-' + name));
   }
+});
+
+it('仅接入会话发送时只允许独立启动和普通追加', async () => {
+  const sessionSend = vi.fn(async () => ({ ok: false as const, error: 'offline' }));
+  const f = fixture('codex', { sessionSend });
+  const { cosyeeTools } = (await f.resources.resolve(f.r)).resources;
+  expect(cosyeeTools.map(t => t.name).filter(name => AGENT_HOST_TOOL_NAMES.some(n => n === name)).sort())
+    .toEqual(['AgentAppend', 'AgentStart']);
+  const target = { cwd: f.cwd, account_id: 'a' };
+  await f.call('AgentStart', { ...target, mode: 'independent', description: '调研', prompt: '看代码' });
+  expect(sessionSend).toHaveBeenCalledWith(SID, { ...target, message: '看代码' });
+  const append = { session_id: 'other', message: '继续' };
+  await f.call('AgentAppend', append);
+  expect(sessionSend).toHaveBeenLastCalledWith(SID, append);
+  const start = { description: '调研', prompt: '看代码', type: 'research' };
+  for (const args of [start, { ...start, mode: 'delegate' }]) {
+    await expect(f.call('AgentStart', args)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  }
+  expect(sessionSend).toHaveBeenCalledTimes(2);
 });
 
 it('隐私库查找、读取和补填：参数、错误文字与返回内容', async () => {
@@ -152,11 +171,10 @@ it('隐私库查找、读取和补填：参数、错误文字与返回内容', a
 it('没有接入隐私库和委派服务时不提供对应工具，直接调用也被拒绝', async () => {
   const f = fixture();
   const names = (await f.resources.resolve(f.r)).resources.cosyeeTools.map(t => t.name);
-  for (const name of ['vault_search', 'vault_get', 'vault_save', 'vault_request_secret']) {
+  for (const name of [...AGENT_HOST_TOOL_NAMES, 'vault_search', 'vault_get', 'vault_save', 'vault_request_secret']) {
     expect(names).not.toContain(name);
     await expect(f.call(name)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   }
-  await expect(f.call('delegate', { prompt: 'x' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
 });
 
 // 这三个由各引擎适配器自己处理成公开请求，不经过宿主处理器
@@ -167,15 +185,16 @@ it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s 清单里的每个工具�
   const f = fixture(engine, { ...delegates(), vaultDeps: v.vaultDeps,
     sessionSend: async () => ({ ok: false, error: '测试' }),
     decisions: createDecisionHost({ store: new DecisionStore(mkTemp()) }) as Init['decisions'] },
-  { recall: async () => ok('回查') }, { intent: async () => ({ outcome: 'confirmed' }), requestCompaction: vi.fn() });
+  { recall: async () => ok('回查') }, { requestCompaction: vi.fn() });
   const names = (await f.resources.resolve(f.r)).resources.cosyeeTools.map(t => t.name);
-  for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents', 'session_send',
-    'confirm_intent', 'record_decision', 'organize_decision', 'request_compaction', 'vault_save', 'vault_search', 'vault_get', 'vault_request_secret',
+  for (const name of [...AGENT_HOST_TOOL_NAMES,
+    'record_decision', 'organize_decision', 'request_compaction', 'vault_save', 'vault_search', 'vault_get', 'vault_request_secret',
     'tool_result_search', ...(engine === 'claude' ? [] : ['Skill'])]) {
     expect(names).toContain(name);
   }
   for (const name of names) {
-    const outcome = await f.call(name, {}, 'each-' + name).then(() => 'handled', (e: Error) => e.message);
+    const args = name === 'AgentAppend' ? { session_id: 'other', message: '继续' } : {};
+    const outcome = await f.call(name, args, 'each-' + name).then(() => 'handled', (e: Error) => e.message);
     if (driverOwned.includes(name)) expect(outcome, name).toBe('未提供此宿主工具');
     else expect(outcome, `缺少 ${name} 的处理器`).not.toMatch(/未提供此宿主工具|工具未启用/);
   }
@@ -194,13 +213,14 @@ it('处理器意外出错时日志只记工具名和原因，正常拒绝和取�
   const f = fixture('codex', { delegateJobs });
   await f.resources.resolve(f.r);
   callTool.mockRejectedValueOnce(new Error('连接断开'));
-  await expect(f.call('delegate', { prompt: '私密内容' })).rejects.toThrow('连接断开');
-  expect(warn.mock.calls).toEqual([['[engine] 宿主工具执行出错', 'delegate', '连接断开']]);
+  const args = { type: 'research', description: '调研', prompt: '私密内容' };
+  await expect(f.call('AgentStart', args)).rejects.toThrow('连接断开');
+  expect(warn.mock.calls).toEqual([['[engine] 宿主工具执行出错', 'AgentStart', '连接断开']]);
 
   callTool.mockRejectedValueOnce(fault('UNSUPPORTED', '不支持'));
-  await expect(f.call('delegate', {})).rejects.toThrow('不支持');
+  await expect(f.call('AgentStart', args)).rejects.toThrow('不支持');
   const ac = new AbortController();
   callTool.mockImplementationOnce(async () => { ac.abort(); throw new Error('aborted'); });
-  await expect(f.call('delegate', {}, 'tu', ac.signal)).rejects.toThrow();
+  await expect(f.call('AgentStart', args, 'tu', ac.signal)).rejects.toThrow();
   expect(warn).toHaveBeenCalledTimes(1);
 });

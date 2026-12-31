@@ -26,6 +26,8 @@ paths:
 - 整会话分支调用 clone，指定消息则按用户消息顺序对齐 `get_fork_messages` 的 entryId 后 fork；回退也用分叉文件（engine/adapters/pi/driver.ts）。
 
 ## 踩坑
+- 网关 `Concurrency limit exceeded for user` 可能不带 429。`cliError` 在普通限流之前识别 `CONCURRENCY_LIMITED`；主会话走短退避，委派沿用同账号限流重试，不当作 CLI 故障。
+- `cliError` 将明确的 usage policy 提示词拒绝和 `content_policy_violation` 映射为 `PROMPT_POLICY_REJECTED`，不自动重试；不要仅凭出现 usage policy 就判定拦截。
 
 - 开启快速取消的委派正常结束时同时关闭 RPC 输入与工具扩展管道，避免扩展连接保活导致回退强杀；最多等 150ms 确认退出；未退出仍由进程管理器停止。取消中的 abort、挂起超时和账号释放边界不变。
 - **Pi 1.12.0 实测限制**：原生压缩只报告 `compaction_start` 和 `compaction_end`，不输出摘要正文增量。开始后满 600 秒仍未收到结束事件，即使引擎仍在压缩，也可能超时。普通回复和重复的 `running` 状态都不续期。

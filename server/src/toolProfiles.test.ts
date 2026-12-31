@@ -11,7 +11,6 @@ import {
   type ToolProfile,
 } from '@cosyee/shared';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from './engine/kit/catalog.js';
-import { DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME } from './delegate/mcp.js';
 import { applyToolPatch, sameProfile, ToolProfiles, type ToolProfileState } from './toolProfiles.js';
 
 function makeProfile(over: Partial<ToolProfile> = {}): ToolProfile {
@@ -75,20 +74,13 @@ describe('applyToolPatch', () => {
     expect(nativeOnly.disabledAgents).toEqual(['Plan']);
   });
 
-  it('忽略单独停用委派辅助工具；重新启用 delegate 时顺带清除残留的辅助工具停用项', () => {
-    const aux0 = DELEGATE_AUX_TOOL_NAMES[0];
-    const aux1 = DELEGATE_AUX_TOOL_NAMES[1];
-    const base = makeProfile({ disabledTools: ['WebFetch', DELEGATE_TOOL_NAME, aux0, aux1] });
-
-    // 单独停用辅助工具被忽略
-    const r1 = applyToolPatch(makeProfile({ disabledTools: ['WebFetch'] }), {
-      tools: { [aux0]: false, [aux1]: false, Bash: false },
-    });
-    expect(r1.disabledTools).toEqual(['WebFetch', 'Bash']);
-
-    // 启用 delegate 时一并清掉残留的辅助工具
-    const r2 = applyToolPatch(base, { tools: { [DELEGATE_TOOL_NAME]: true } });
-    expect(r2.disabledTools).toEqual(['WebFetch']);
+  it('代理工具分别启停，同一工具的裸名与规范名去重', () => {
+    const base = makeProfile({ disabledTools: ['WebFetch', 'AgentAppend', 'mcp__cosyee__AgentAppend', 'AgentResult'] });
+    const r1 = applyToolPatch(base, { tools: { AgentStart: true, AgentCancel: false } });
+    expect(r1.disabledTools).toEqual(['WebFetch', 'mcp__cosyee__AgentAppend', 'mcp__cosyee__AgentResult', 'mcp__cosyee__AgentCancel']);
+    const all = ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'];
+    const r2 = applyToolPatch(makeProfile({ disabledTools: all }), { tools: { AgentStart: true } });
+    expect(r2.disabledTools).toEqual(['AgentList','AgentAppend','AgentCancel','AgentResult'].map(canonicalCosyeeToolName));
   });
 });
 
@@ -227,7 +219,7 @@ describe('ToolProfiles', () => {
     expect(save).toHaveBeenCalledTimes(1);
   });
 
-  it('migrate 兼容旧版平铺字段与快照里的旧名单（只保留 delegate），并清理 existing 中指向未知快照的引用', () => {
+  it('migrate 丢弃平铺字段与快照里的分组名单，并清理 existing 中指向未知快照的引用', () => {
     const fromLegacy = ToolProfiles.migrate({ disabledTools: ['WebFetch'], disabledAgents: ['Explore'] });
     expect(fromLegacy.currentProfile).toBe('p0');
     expect(fromLegacy.legacyProfile).toBeNull();
@@ -241,7 +233,7 @@ describe('ToolProfiles', () => {
     const legacyObj = ToolProfiles.migrate({
       disabledAgents: { native: ['Explore'], delegate: ['Plan'] } as unknown as ToolProfile['disabledAgents'],
     });
-    expect(legacyObj.toolProfiles.p0.disabledAgents).toEqual(['Plan']);
+    expect(legacyObj.toolProfiles.p0.disabledAgents).toEqual([]);
 
     const partial: Partial<ToolProfileState> = {
       toolProfiles: {
@@ -259,7 +251,7 @@ describe('ToolProfiles', () => {
     expect(migrated.currentProfile).toBe('p1');
     expect(migrated.legacyProfile).toBeNull();
     expect(migrated.sessionProfiles).toEqual({ s1: 'p1' });
-    expect(migrated.toolProfiles.p1.disabledAgents).toEqual(['Plan']);
+    expect(migrated.toolProfiles.p1.disabledAgents).toEqual([]);
 
     // existing 的 currentProfile 找不到时回退到 legacy 迁移
     const fallback = ToolProfiles.migrate({ disabledTools: ['Read'] }, {
@@ -285,8 +277,9 @@ describe('lockedTools 与 catalog', () => {
     expect(canonicalCosyeeToolName('mcp__github__search')).toBe('mcp__github__search');
     expect(canonicalCosyeeToolName('read_file')).toBe('read_file');
 
-    // 通用宿主桥锁定（含三种前缀与委派从属项）
-    for (const n of ['Skill', 'mcp_cosyee_Skill', 'delegate', 'mcp_cosyee_delegate', 'delegate_send', 'request_compaction']) {
+    // 通用宿主桥锁定，不包含可单独停用的代理工具
+    expect(isLockedTool('AgentAppend')).toBe(false);
+    for (const n of ['Skill', 'mcp_cosyee_Skill', 'request_compaction']) {
       expect(isLockedTool(n)).toBe(true);
       expect(isLockedTool(n, 'agy')).toBe(true);
       expect(isLockedTool(n, 'pi')).toBe(true);
@@ -325,20 +318,22 @@ describe('lockedTools 与 catalog', () => {
       'Bash',
       'read_file',
       'invoke_subagent',
-      'mcp__cosyee__delegate_send',
+      'AgentAppend',
       'mcp__github__search',
     ];
-    expect(filterDisabledToolsForEngine(dirty, 'agy')).toEqual(['mcp__cosyee__record_decision']);
-    expect(filterDisabledToolsForEngine(dirty, 'pi')).toEqual(['ls', 'AskUserQuestion', 'mcp__cosyee__record_decision']);
+    expect(filterDisabledToolsForEngine(dirty, 'agy')).toEqual(['mcp__cosyee__record_decision', 'mcp__cosyee__AgentAppend']);
+    expect(filterDisabledToolsForEngine(dirty, 'pi')).toEqual(['ls', 'AskUserQuestion', 'mcp__cosyee__record_decision', 'mcp__cosyee__AgentAppend']);
     expect(filterDisabledToolsForEngine(dirty, 'codex')).toEqual([
       'AskUserQuestion',
       'mcp__cosyee__record_decision',
+      'mcp__cosyee__AgentAppend',
       'mcp__github__search',
     ]);
     expect(filterDisabledToolsForEngine(dirty, 'claude')).toEqual([
       'NotebookEdit',
       'AskUserQuestion',
       'mcp__cosyee__record_decision',
+      'mcp__cosyee__AgentAppend',
       'mcp__github__search',
     ]);
     // 传入 knownTools 时外部 MCP 按会话已知集合过滤

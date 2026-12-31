@@ -17,19 +17,15 @@ describe('toolIconName', () => {
     ['ToolSearch', 'tool-search'],
     ['WebFetch', 'tool-web'],
     ['WebSearch', 'tool-web'],
-    ['Agent', 'tool-agent'],
-    ['Task', 'tool-agent'],
-    ['SendMessage', 'tool-agent'],
-    ['ListAgents', 'tool-agent'],
     ['TaskStop', 'tool-agent'],
     ['TaskOutput', 'tool-agent'],
     ['mcp__github__create_issue', 'tool-mcp'],
     ['mcp__x', 'tool-mcp'],
-    ['mcp__cosyee__delegate', 'tool-agent'],
-    ['mcp__cosyee__delegate_send', 'tool-agent'],
-    ['mcp__cosyee__delegate_stop', 'tool-agent'],
-    ['mcp__cosyee__delegate_result', 'tool-agent'],
-    ['mcp__cosyee__delegate_status', 'tool-agent'],
+    ['mcp__cosyee__AgentStart', 'tool-agent'],
+    ['mcp__cosyee__AgentAppend', 'tool-agent'],
+    ['mcp__cosyee__AgentCancel', 'tool-agent'],
+    ['mcp__cosyee__AgentResult', 'tool-agent'],
+    ['mcp__cosyee__AgentList', 'tool-agent'],
     ['mcp__cosyee__other', 'tool-agent'],
     ['TodoWrite', 'tool-todo'],
     ['TaskCreate', 'tool-todo'],
@@ -48,8 +44,8 @@ describe('toolIconName', () => {
     expect(toolIconName(name)).toBe(icon);
   });
 
-  it('Task 是子代理，不是任务清单', () => {
-    expect(toolIconName('Task')).toBe('tool-agent');
+  it('不为原生派发工具分配委派图标', () => {
+    expect(toolIconName('Task')).toBe('tool-generic');
     expect(toolIconName('TaskCreate')).toBe('tool-todo');
   });
 

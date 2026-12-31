@@ -129,22 +129,21 @@ describe('useToolDraft', () => {
     expect(h.get().dirty).toBe(false);
   });
 
-  it('委派辅助工具不能单独停用；启用 delegate 时顺手清掉残留辅助工具停用项', () => {
+  it('五工具独立启停；启用 AgentStart 不解除AgentAppend 禁止项', () => {
     const base: ToolDraftBase = {
       subagents: mkState(),
-      disabledTools: ['mcp__cosyee__delegate', 'mcp__cosyee__delegate_send'],
+      disabledTools: ['mcp__cosyee__AgentStart', 'AgentAppend'],
       disabledAgents: [],
     };
     const h = mountDraft(base);
 
-    act(() => h.get().setTool('mcp__cosyee__delegate_stop', false));
-    expect(h.get().dirty).toBe(false);
-    expect(h.get().patch).toEqual({});
+    act(() => h.get().setTool('mcp__cosyee__AgentCancel', false));
+    expect(h.get().patch).toEqual({ tools: { mcp__cosyee__AgentCancel: false } });
 
-    act(() => h.get().setTool('mcp__cosyee__delegate', true));
+    act(() => h.get().setTool('mcp__cosyee__AgentStart', true));
     expect(h.get().dirty).toBe(true);
     const overlaid = h.get().overlayContext(mkUsage({ disabledTools: base.disabledTools }))!;
-    expect(overlaid.disabledTools).toEqual([]);
+    expect(overlaid.disabledTools).toEqual(['mcp__cosyee__AgentAppend', 'mcp__cosyee__AgentCancel']);
   });
 
   it('cancel 清空草稿；commit 调用 api.applyToolProfile 并在成功后清空草稿并回调 onApplied', async () => {
@@ -254,11 +253,11 @@ describe('useToolDraft', () => {
       percent: expect.closeTo(80.3, 5),
     });
 
-    // 2. 停用 delegate 工具：原生 Agent 工具仍关闭，Custom agents 不恢复
-    act(() => h.get().setTool('mcp__cosyee__delegate', false));
+    // 2. 停用 AgentStart 工具：原生 Agent 工具仍关闭，Custom agents 不恢复
+    act(() => h.get().setTool('mcp__cosyee__AgentStart', false));
     const toolOff = h.get().overlayContext(usage)!;
     expect(toolOff.usedTokens).toBe(19700);
-    expect(toolOff.disabledTools).toEqual(['mcp__cosyee__delegate']);
+    expect(toolOff.disabledTools).toEqual(['mcp__cosyee__AgentStart']);
     expect(toolOff.categories.find((c) => c.name === 'Custom agents')).toBeUndefined();
 
     // 3. 取消草稿后关闭单个代理 alpha：DisabledAgents 叠加进上下文，Custom agents 仍为 0

@@ -30,7 +30,7 @@ const TOOLS: Tool[] = [
   { name: 'WebFetch', group: 'lazy', cat: 'web', icon: 'tool-web', loaded: true },
   { name: 'Monitor', group: 'lazy', cat: 'exec', icon: 'chart', loaded: true },
   { name: 'WebSearch', group: 'lazy', cat: 'web', icon: 'globe' },
-  { name: 'SendMessage', group: 'lazy', cat: 'collab', icon: 'send' },
+  { name: 'mcp__cosyee__AgentAppend', group: 'lazy', cat: 'collab', icon: 'send' },
   { name: 'CustomProbe', group: 'unknown', cat: 'misc', icon: 'tool-generic' },
 ];
 

@@ -8,6 +8,7 @@ import {
 import { adapterPolicy } from '../engine/adapters/declarations.js';
 import { buildToolCatalog, eagerBridgeTool, hostBridgeTools } from '../engine/kit/catalog.js';
 import { hostedName, hostedPermission } from '../engine/tools/hosted.js';
+import { resolveSkillSource } from '../engine/shared/skillSource.js';
 import { builtinSkills } from '../skillsDisk.js';
 import { splitFrontmatter, frontmatterDescription } from './frontmatter.js';
 import { capabilityId, compatibilityMode, digest, type Binding, type AccessRule } from './access.js';
@@ -54,7 +55,7 @@ const categoryRules: Array<[RegExp, string]> = [
   [/邮件|信箱|mail/i, '邮件'], [/表格|excel|office|文档|pdf|合同|幻灯/i, '办公文档'],
   [/read|grep|glob|^ls$|write|edit|file|目录|文件/i, '文件'],
   [/browser|web|浏览|网页/i, '浏览器'], [/vault|凭据|隐私/i, '隐私库'],
-  [/delegate|session_send|委派/i, '协作'], [/intent|decision|compaction|提问/i, '会话'],
+  [/^Agent(?:List|Start|Append|Cancel|Result)$|委派/i, '协作'], [/intent|decision|compaction|提问/i, '会话'],
   [/toolkit|tool_search|capabilitysearch|工具/i, '工具'], [/video|多媒体|视频|image/i, '多媒体'],
   [/bash|shell|command|终端/i, '终端'], [/design|设计/i, '设计'],
 ];
@@ -123,7 +124,7 @@ function builtin(dir: string, name: string) {
   const {head, body} = splitFrontmatter(raw);
   const root = dir.replaceAll('\\', '/');
   const value = {name, root, version: digest(raw), description: frontmatterDescription(head) ?? '',
-    body: body.replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g, () => root)};
+    body: resolveSkillSource(body, root)};
   if (builtinCache.size >= BUILTIN_CACHE_MAX) builtinCache.clear();
   builtinCache.set(key, {mtimeNs: stat.mtimeNs, ctimeNs: stat.ctimeNs, size: stat.size, ino: stat.ino, value});
   return value;

@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sanitize, StateStore } from '../workspaces.js';
 import { stateForDisk, subscribeAccounts } from './account-state.js';
+import { AccountModelCatalog } from './modelCatalog.js';
 import { AccountDatabase, mergeAccountRollback, type AccountCommit, type AccountDatabaseOptions, type AccountLegacy } from './database.js';
 
 let root: string, file: string;
@@ -60,6 +61,43 @@ beforeEach(() => {
 afterEach(() => {
   for (const db of connections.splice(0)) db.close();
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('账号模型持久目录', () => {
+  it('合并同账号并发刷新，空结果不更新时间，普通读取不重复探测', async () => {
+    const db = open({ file, legacy: sample() });
+    const changed = vi.fn();
+    const catalog = new AccountModelCatalog(db, changed);
+    const probe = vi.fn(async () => ({ at: 99, current: null, models: [{ value: 'p/a', displayName: 'a', efforts: [] }] }));
+    const load = (fresh: boolean) => catalog.load(key.family, key.id, fresh, probe);
+    const [one, two] = await Promise.all([load(true), load(true)]);
+    expect(two).toEqual(one);
+    await expect(catalog.load(key.family, key.id, true, async () => ({ at: 101, current: null, models: [] }))).rejects.toThrow('未获取到模型');
+    expect(await load(false)).toEqual(one);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(probe).toHaveBeenCalledTimes(1);
+  });
+  it('隔离引擎、事务回滚、清空别名和下架重现后重启', () => {
+    const db = open({ file, legacy: sample() });
+    const generation = db.get(key)!.generation;
+    const list = { at: 42, current: null, models: ['p/a','p/b'].map(value => ({ value, displayName: '原始名', efforts: [] })) };
+    expect(db.saveModelCatalog(key, list, generation).models.map(m => m.displayName)).toEqual(['a','b']);
+    db.saveModelCatalog(key, list, generation, 'kirocli');
+    db.setModelAlias(key,'p/a','');
+    db.setModelAlias(key,'p/b','常用');
+    expect(db.modelAliases(key,'kirocli')['p/a']).toBe('a');
+    expect(db.modelCatalog(other)).toBeNull();
+    expect(() => db.saveModelCatalog(key, list, generation+1)).toThrow();
+    expect(() => db.saveModelCatalog(key, { ...list, models: [] }, generation)).toThrow();
+    expect(db.modelCatalog(key)?.models).toHaveLength(2);
+    db.saveModelCatalog(key, { ...list, models: list.models.slice(1) }, generation);
+    expect(db.modelCatalog(key)?.models).toHaveLength(1);
+    db.saveModelCatalog(key, list, generation);
+    db.close();
+    const reopened = open();
+    expect(reopened.modelAliases(key)).toEqual({ 'p/a': '', 'p/b': '常用' });
+    expect(reopened.modelCatalog(key)?.models.map(m => m.displayName)).toEqual(['p/a','常用']);
+  });
 });
 
 describe('AccountDatabase migration', () => {
@@ -165,7 +203,8 @@ describe('AccountDatabase migration', () => {
           if (mode === 'kind') expect(store.state.subagents.delegate.default?.group).toBe('claude');
           const disk = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
           expect(disk.migrationId).toBe(store.accountDb.migrationId);
-          expect(disk.accounts.sessions).toEqual({ ...bindings, rawOnly: 'invalid!' });
+          expect(disk.accounts.sessions).toEqual(bindings);
+          expect(store.accountDb.prepareRollback(disk).state.accounts.sessions).toEqual(bindings);
           const bytes = fs.readFileSync(`${file}.legacy-v1.json`);
           expect(JSON.parse(bytes.toString())).toEqual(store.accountDb.exportRollback());
           expect(bytes.toString()).not.toMatch(/sessions|pins|ghost99|rawOnly|accountId/);
@@ -1391,7 +1430,10 @@ describe('AccountDatabase keyed transactions', () => {
     const events: AccountCommit[] = [];
     db.subscribe(e => events.push(e));
 
-    const c1 = db.setPlace(key, 'vm');
+    expect(() => db.setPlace(key, 'vm')).toThrow();
+    expect(() => db.setPlace(key, 'vm', '   ')).toThrow();
+    expect(() => db.setPlace(key, 'host', 'vm-a')).toThrow();
+    const c1 = db.setPlace(key, 'vm', 'vm-a');
     expect(c1?.places).toEqual([key]);
     expect(db.selectedPlace(key)).toBe('vm');
     expect(db.get(key)?.place).toBe('vm');
@@ -1399,7 +1441,7 @@ describe('AccountDatabase keyed transactions', () => {
     expect(events[0].places).toEqual([key]);
 
     // 写相同值不产生新版本和通知
-    expect(db.setPlace(key, 'vm')).toBeNull();
+    expect(db.setPlace(key, 'vm', 'vm-a')).toBeNull();
     expect(events).toHaveLength(1);
 
     // seedPlaces 只补 NULL，不覆盖已有值，再次执行幂等
@@ -1412,27 +1454,35 @@ describe('AccountDatabase keyed transactions', () => {
     expect(db.selectedPlace(key)).toBe('vm');
     expect(db.selectedPlace(other)).toBe('host');
     expect(db.placeOf(def)).toBe('host');
-    expect(db.seedPlaces([{ key: other, place: 'vm' }, { key: def, place: 'vm' }])).toBeNull();
+    expect(db.seedPlaces([{ key: other, place: 'vm', vmId: 'vm-a' }, { key: def, place: 'vm', vmId: 'vm-a' }])).toBeNull();
 
     // 非法值被拒绝
     expect(() => db.setPlace(key, 'cloud' as never)).toThrow();
     expect(() => db.seedPlaces([{ key: other, place: '' as never }])).toThrow();
 
     // patch.place 也能改位并触发 places 通知
-    const c3 = db.write([{ op: 'patch', key: other, patch: { place: 'vm' } }]);
+    const c3 = db.write([{ op: 'patch', key: other, patch: { place: 'vm', vmId: 'vm-a' } }]);
     expect(c3?.places).toEqual([other]);
     expect(db.selectedPlace(other)).toBe('vm');
+    expect(db.vmIdOf(other)).toBe('vm-a');
+    expect(db.setPlace(other, 'vm', 'vm-b')?.places).toEqual([other]);
+    expect(db.get(other)?.vmId).toBe('vm-b');
+    db.setPlace(key, 'host');
+    expect(db.get(key)?.vmId).toBeUndefined();
 
     // 不存在或移除后 placeOf 返回 undefined（与存在但未填位置的 null 区分）
     expect(db.placeOf({ family: 'claude', id: 'nonexistent' })).toBeUndefined();
     db.write([{ op: 'remove', key: other, at: 99 }]);
     expect(db.placeOf(other)).toBeUndefined();
+    expect(db.vmIdOf(other)).toBeUndefined();
+    db.write([{ op: 'restore', key: other, place: 'vm', vmId: 'vm-c', directoryPlace: 'vm' }]);
+    expect(db.vmIdOf(other)).toBe('vm-c');
   });
 
   it('keeps v1 schema compatible with old open-check and repairs missing place column once', () => {
     const legacy = sample();
     const db = open({ file, legacy });
-    db.setPlace(key, 'vm');
+    db.setPlace(key, 'vm', 'vm-a');
     db.setPlace({ family: 'claude', id: 'default' }, 'host');
     const expectedMigrationId = db.migrationId;
     db.close();
@@ -1456,7 +1506,7 @@ describe('AccountDatabase keyed transactions', () => {
     sql.prepare("DELETE FROM accounts WHERE family='claude' AND id='oldins'").run();
 
     // 模拟旧版尚未加列的 v1 库（删除 place 列）
-    sql.exec('ALTER TABLE accounts DROP COLUMN place');
+    sql.exec('ALTER TABLE accounts DROP COLUMN place; ALTER TABLE accounts DROP COLUMN vm_id');
     const hasPlace = () => (sql.prepare('PRAGMA table_info(accounts)').all() as Array<{ name: string }>).some(c => c.name === 'place');
     expect(hasPlace()).toBe(false);
     // 无 expectedMigrationId 时拒绝升级写库
@@ -1466,7 +1516,7 @@ describe('AccountDatabase keyed transactions', () => {
     const repaired = open({ file, requireMigrated: true, expectedMigrationId });
     expect(hasPlace()).toBe(true);
     expect(repaired.placeOf(key)).toBeNull();
-    repaired.setPlace(key, 'vm');
+    repaired.setPlace(key, 'vm', 'vm-a');
     expect(repaired.selectedPlace(key)).toBe('vm');
     repaired.close();
     // 再次重开不再改动 schema_version
@@ -1474,6 +1524,7 @@ describe('AccountDatabase keyed transactions', () => {
     const again = open({ file, requireMigrated: true, expectedMigrationId });
     expect(Number(sql.prepare('PRAGMA schema_version').get()?.schema_version)).toBe(beforeSchema);
     expect(again.selectedPlace(key)).toBe('vm');
+    expect(again.vmIdOf(key)).toBe('vm-a');
   });
 
   it('includes places in backup/restore only when present and leaves old backups unset', () => {
@@ -1484,7 +1535,7 @@ describe('AccountDatabase keyed transactions', () => {
     expect(db1.exportRollback().places).toBeUndefined();
 
     // 写入 place 后 exportRollback 携带 places，并可作为备份恢复到新库
-    db1.setPlace(key, 'vm');
+    db1.setPlace(key, 'vm', 'vm-west');
     db1.setPlace({ family: 'claude', id: 'default' }, 'host');
     const exported = db1.exportRollback();
     expect(exported.places).toEqual({ 'claude:default': 'host', 'claude:same': 'vm' });
@@ -1496,9 +1547,11 @@ describe('AccountDatabase keyed transactions', () => {
       legacy: {
         ...legacy,
         places: exported.places,
+        vmIds: exported.vmIds,
       },
     });
     expect(db2.selectedPlace(key)).toBe('vm');
+    expect(db2.vmIdOf(key)).toBe('vm-west');
     expect(db2.placeOf({ family: 'claude', id: 'default' })).toBe('host');
     expect(db2.placeOf({ family: 'claude', id: 'norm' })).toBeNull();
     expect(db2.exportRollback().places).toEqual({ 'claude:default': 'host', 'claude:same': 'vm' });

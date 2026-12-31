@@ -8,7 +8,7 @@ import type { RunAttempt } from './attempt.js';
 import type { BackendRunOptions } from './backend.js';
 import type { DelegateJobsOptions, DelegateProgressNotice } from './jobs.js';
 import { formatProgressText, FILE_CHANGE_KINDS, TAIL_MAX, TURN_TEXT_MAX } from './format.js';
-import { type DelegateLongRunInfo, type DelegateWarnKind, isActiveState, type Gen, type Job, type QItem } from './jobTypes.js';
+import { appendSummary, type DelegateLongRunInfo, type DelegateWarnKind, isActiveState, type Gen, type Job, type QItem } from './jobTypes.js';
 import { agentParamsEvent, delegateRouteEvent, delegateWarnEvent } from './mcp.js';
 import type { DelegatePersistence } from './persistence.js';
 import type { TurnRecovery } from './recovery.js';
@@ -60,15 +60,17 @@ export class RunUpdates {
   append(job: Job, text: string, mode: DelegateSendMode): DelegateSendMode {
     // 控制器已被停止或后端会话尚未建立时，只能排队。
     const canSteer = mode === 'steer' && !job.compacting && !!job.cur && !job.cur.signal.aborted && !!this.host.persistence.getId(job.conversationId)?.sessionId;
+    job.latestAppend = appendSummary(text, canSteer ? 'steer' : 'queue');
     if (!canSteer) {
       job.queue.push({ text, steer: false, visible: true });
-      this.host.persistence.schedulePersist(false);
+      this.host.persistence.schedulePersist(true);
       this.host.changed();
       return 'queue';
     }
     let i = job.queue[0]?.initial ? 1 : 0;
     while (job.queue[i]?.steer) i++;
     job.queue.splice(i, 0, { text, steer: true, visible: true });
+    this.host.persistence.schedulePersist(true);
     if (job.inProgressTools.size === 0) {
       this.fireSteer(job);
     } else if (!job.pendingSteer) {
@@ -76,7 +78,6 @@ export class RunUpdates {
       job.steerTimer = setTimeout(() => this.fireSteer(job), this.host.steerWaitMs);
       job.steerTimer.unref?.();
     }
-    this.host.persistence.schedulePersist(false);
     this.host.changed();
     return 'steer';
   }
@@ -319,13 +320,14 @@ export class RunNotices {
     silentJobMs: number;
   }) {}
 
-  /** 超过阈值：后台任务给主代理推一次进度提醒。前台调用期间主代理在等工具结果，提醒送到了也没法处理，不发 */
+  /** 超过阈值时向主代理推一次进度提醒。 */
   warn(job: Job, kind: DelegateWarnKind): void {
-    if (!this.o.onProgress || this.h.closed() || !job.background || job.warned.has(kind)) return;
+    if (!this.o.onProgress || this.h.closed() || job.warned.has(kind)) return;
     job.warned.add(kind);
     const now = this.h.now();
     const contextTokens = job.lastContextTokens;
     const n: Omit<DelegateProgressNotice, 'text'> = {
+      ...(job.taskId && { taskId: job.taskId }),
       conversationId: job.conversationId,
       toolUseId: job.toolUseId,
       description: job.description,

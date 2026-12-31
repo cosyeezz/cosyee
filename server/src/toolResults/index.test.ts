@@ -93,7 +93,7 @@ describe('截短入口', () => {
 
   it('开关关闭、引擎已存全文、不处理的工具：原样返回且不落盘', async () => {
     expect((await run(big(), { storedPath: '/x' })).out).toBeNull();
-    for (const toolName of ['Skill', 'Task', 'AgentResult', 'delegate_result', 'mcp__cosyee__vault_get']) expect((await run(big(), { toolName })).out).toBeNull();
+    for (const toolName of ['Skill', 'Task', 'AgentResult', 'mcp__cosyee__vault_get']) expect((await run(big(), { toolName })).out).toBeNull();
     results.setSettings({ enabled: false });
     expect((await run()).out).toBeNull();
     expect(files()).toEqual([]);

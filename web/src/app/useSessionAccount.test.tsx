@@ -365,7 +365,61 @@ describe('额度卡压缩模型', () => {
     expect(opened.mock.calls[0][0].detail).toEqual({ initialTab: 'accounts', initialKind: 'codex', initialAccount: 'other' });
   });
 
+  it('交接预览未返回或失败不执行；重试后按服务端的 B 执行，旧会话迟到不覆盖', async () => {
+    let release!: (value: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    const target = { account: 'other', model: 'sonnet' };
+    vi.mocked(fetch).mockImplementation(async url => {
+      if (String(url).endsWith('/s1/handoff-prefs')) return pending;
+      if (String(url).endsWith('/s2/handoff-prefs')) return Response.json({ main: { target } });
+      return Response.json({});
+    });
+    render(props);
+    const run = () => latestApi!.stopHandoff!.onRunNow!();
+    expect(latestApi!.stopHandoff!.handoffLoading).toBe(true);
+    await act(async () => { await expect(run()).rejects.toThrow('还没读到'); });
+    vi.spyOn(api, 'handoffPrefs').mockRejectedValueOnce(new Error('离线'));
+    render({ ...props, current: sampleSession({ id: 's2', account: 'main' }), view: { ...props.view!, id: 's2' } });
+    await flush();
+    await expect(run()).rejects.toThrow('还没读到');
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/handoff'))).toBe(false);
+    act(() => latestApi!.stopHandoff!.onRetryPrefs!());
+    await flush();
+    release(Response.json({ main: { target: { ...target, account: 'main' } } }));
+    await flush();
+    expect(latestApi!.stopHandoff!.summary).toContain('备用');
+    await run();
+    expect(fetch).toHaveBeenCalledWith('/api/sessions/s2/handoff', expect.objectContaining({ body: JSON.stringify({ target, reset: true }) }));
+  });
+
+  it.each(['取消', '强制停止并切换'])('换号等待条%s请求失败后可以重试', async action => {
+    const fetcher = vi.fn(async (url: string) => url.includes('/account') ? Response.json({ error: '网络异常' }, { status: 409 }) : Response.json({}));
+    vi.stubGlobal('fetch', fetcher);
+    render({ ...props, current: sampleSession({ account: 'main', accountSwitching: { to: 'other', since: 1 } }) });
+    const button = () => [...host!.querySelectorAll('button')].find(b => b.textContent?.trim() === action)!;
+    await act(async () => button().click());
+    expect(host!.textContent).toContain('网络异常');
+    fetcher.mockResolvedValueOnce(Response.json({ ok: true, forced: true, cancelled: true }));
+    await act(async () => button().click());
+    expect(host!.textContent).not.toContain('网络异常');
+    expect(fetcher.mock.calls.filter(([url]) => url.includes('/sessions/s1/account'))).toHaveLength(2);
+  });
+
+  it('设置读取失败不开默认框，重新打开可重试', async () => {
+    const flash = vi.fn();
+    render({ ...props, flash });
+    vi.spyOn(api, 'handoffPrefs').mockRejectedValueOnce(new Error('离线'));
+    act(() => latestApi!.stopHandoff!.onOpen());
+    await flush();
+    expect(latestApi!.handoffDialog).toBeNull();
+    expect(flash).toHaveBeenCalledWith(expect.stringContaining('读取失败'));
+    act(() => latestApi!.stopHandoff!.onOpen());
+    await flush();
+    expect(latestApi!.handoffDialog).not.toBeNull();
+  });
+
   it('Pi 额度等待按同账号记忆交接，不借用同名 Claude 的模型，不预取', async () => {
+    vi.spyOn(api, 'handoffPrefs').mockResolvedValue({ 'pi:main': { target: { account: 'main', model: 'p/saved', effort: 'none' } } });
     render({
       ...props, engine: 'pi', current: sampleSession({ engine: 'pi', account: 'main' }),
       config: { model: 'p/live', effort: 'custom' },
@@ -373,13 +427,17 @@ describe('额度卡压缩模型', () => {
       accountConfigs: { main: { model: 'sonnet', effort: 'medium' } },
     });
     await flush();
+    const handoff = vi.spyOn(api, 'handoffSession');
     await act(async () => { await latestApi!.stopHandoff!.onRunNow!(); });
+    expect(handoff).toHaveBeenCalledWith('s1', {
+      target: expect.objectContaining({ account: 'main', model: 'p/saved', effort: 'none' }),
+    }, true);
     const calls = vi.mocked(fetch).mock.calls;
     expect(calls.some(([url]) => String(url).includes('/api/engines'))).toBe(false);
     const request = calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
-    expect(JSON.parse(String(request?.[1]?.body))).toMatchObject({
-      organize: { account: 'main', model: 'p/live', effort: 'custom' },
-      target: { account: 'main', model: 'p/saved', effort: 'none' },
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+      reset: true,
+      target: expect.objectContaining({ account: 'main', model: 'p/saved', effort: 'none' }),
     });
   });
 
@@ -859,9 +917,8 @@ describe('交接只等待主会话安全点', () => {
     const requests = vi.mocked(fetch).mock.calls.filter(([url]) => String(url).endsWith('/sessions/s1/handoff'));
     expect(requests).toHaveLength(1);
     expect(requests[0][1]?.method).toBe('POST');
-    expect(JSON.parse(String(requests[0][1]?.body))).toMatchObject({
-      organize: { account: 'a', model: 'astra', effort: 'persistent' },
-      target: { account: 'a', engine: 'codex' },
+    expect(JSON.parse(String(requests[0][1]?.body))).toEqual({
+      target: expect.objectContaining({ account: 'a', engine: 'codex' }),
     });
   });
 
@@ -959,8 +1016,8 @@ describe('交接只等待主会话安全点', () => {
     expect(fetch).toHaveBeenCalledWith('/api/sessions/s1/handoff?dismiss=1', expect.objectContaining({ method: 'DELETE' }));
     failed('投递失败');
     expect(host!.querySelector('.is-handoff')).toBeNull();
-    failed('整理账号不可用');
-    expect(host!.textContent).toContain('整理账号不可用');
+    failed('目标账号不可用');
+    expect(host!.textContent).toContain('目标账号不可用');
   });
 
   it('知道了立即隐藏，服务端清理失败可再点', async () => {
@@ -982,7 +1039,10 @@ describe('交接只等待主会话安全点', () => {
     const save = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === '保存')!;
     expect(hint()).toBeUndefined();
     await act(async () => save.click());
-    expect(fetch).toHaveBeenCalledWith('/api/handoff-prefs/a', expect.objectContaining({ method: 'PUT' }));
+    const saveRequest = vi.mocked(fetch).mock.calls.find(([url, init]) => url === '/api/handoff-prefs/a' && init?.method === 'PUT');
+    expect(JSON.parse(String(saveRequest?.[1]?.body))).toEqual({
+      engine: 'codex', target: expect.objectContaining({ account: 'a', engine: 'codex' }),
+    });
     expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).endsWith('/handoff'))).toBe(false);
   });
 
@@ -1065,7 +1125,9 @@ describe('侧栏按会话引擎解析账号', () => {
     await click('交给新会话');
     expect(urls()).toEqual(mode === '默认' ? [] : ['/api/engines?account=other&engine=agy']);
     const request = vi.mocked(fetch).mock.calls.find(([url]) => String(url).endsWith('/sessions/s1/handoff'));
-    expect(JSON.parse(String(request?.[1]?.body)).target).toMatchObject({ engine: 'agy', account: 'other', model: mode === '默认' ? 'm' : 'alt' });
+    expect(JSON.parse(String(request?.[1]?.body))).toEqual({
+      target: expect.objectContaining({ engine: 'agy', account: 'other', model: mode === '默认' ? 'm' : 'alt' }),
+    });
   });
 
   it.each([false, true])('Claude 单账号=%s 时 Agy 多账号可换号且同 ID 不串名', async (single) => {
@@ -1079,14 +1141,15 @@ describe('侧栏按会话引擎解析账号', () => {
     expect(document.body.textContent).not.toContain('已移除的账号');
   });
 
-  it('单账号隐藏副标题和换号，悬浮卡与交接仍显示 Agy 名称', async () => {
+  it('单账号隐藏副标题和换号，交接只读显示会话标题，目标仍显示 Agy 账号名', async () => {
     const menu = setup({ ...pool, list: pool.list.slice(0, 1) });
     expect(rowAccountText(agy, menu)).toBeNull();
     expect(menu?.onSwitch).toBeUndefined();
     expect(menu?.labelOf('shared')).toBe('Agy Main');
     act(() => menu!.onHandoff!(agy));
     await flush();
-    expect(document.querySelector('.cz-handoff__from-name')?.textContent).toBe('Agy Main');
+    expect(document.querySelector('.cz-handoff__from-name')?.textContent).toBe(agy.title);
+    expect(document.querySelector('[aria-label="新会话用账号"]')?.textContent).toContain('Agy Main');
     expect(document.body.textContent).not.toContain('已移除的账号');
   });
 

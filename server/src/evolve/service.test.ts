@@ -41,7 +41,7 @@ beforeEach(() => {
   write(factoryFile('video', 'SKILL.md'), '# Video\nInspect video.\n');
   write(factoryFile('twofa', 'SKILL.md'), '# 2FA\nGet TOTP.\n');
   write(factoryFile('delegate', 'prompts/agents/research.md'), 'You investigate and report back.\n');
-  write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__delegate.\n');
+  write(factoryFile('delegate', 'prompts/guidance.md'), '<!-- section: main -->\nUse mcp__cosyee__AgentStart.\n');
   write(factoryFile('delegate', 'prompts/system-notes.md'), 'Notes.\n');
   write(factoryFile('delegate', 'prompts/progress.md'), 'Progress.\n');
   write(factoryFile('delegate', 'tools.json'), '{}\n');
@@ -81,8 +81,8 @@ const execReport = (svc: { reportIssue: EvolveService['reportIssue'] }, target: 
 
 describe('isWaitTool 与 skillTargetFromSummary', () => {
   it('排除主会话前台委派、交互等待、权限等待与后台 Bash', () => {
-    expect(isWaitTool('mcp__cosyee__delegate', 'research something')).toBe(true);
-    expect(isWaitTool('mcp__cosyee__delegate_send')).toBe(true);
+    expect(isWaitTool('mcp__cosyee__AgentStart', 'research something')).toBe(true);
+    expect(isWaitTool('mcp__cosyee__AgentAppend')).toBe(true);
     expect(isWaitTool('AskUserQuestion')).toBe(true);
     expect(isWaitTool('Monitor')).toBe(true);
     expect(isWaitTool('TaskStop')).toBe(true);
@@ -98,7 +98,10 @@ describe('isWaitTool 与 skillTargetFromSummary', () => {
     expect(isWaitTool('mcp__cosyee__report_issue')).toBe(false);
   });
 
-  it('仅把 claude-plugin 下的内置 skill / 包装脚本归因到对应 skill，排除 evolve', () => {
+  it('识别新旧内置资源根下的技能和包装脚本，排除 evolve', () => {
+    expect(skillTargetFromSummary('/home/u/.cosyee/builtin/bin/cosyee-browser open')).toBe('skill:cosyee:browser');
+    expect(skillTargetFromSummary('node C:\\data\\builtin\\skills\\video\\scripts\\extract.js')).toBe('skill:cosyee:video');
+    expect(skillTargetFromSummary('/tmp/not-builtin/bin/cosyee-browser open')).toBeNull();
     expect(skillTargetFromSummary('/home/u/.cosyee/claude-plugin/bin/cosyee-browser open https://a.com')).toBe('skill:cosyee:browser');
     expect(skillTargetFromSummary('node "C:/a b/claude-plugin/bin/cosyee-browser.mjs" profiles')).toBe('skill:cosyee:browser');
     expect(skillTargetFromSummary('node C:\\Users\\u\\.cosyee\\claude-plugin\\bin\\cosyee-2fa.mjs code')).toBe('skill:cosyee:2fa');
@@ -557,7 +560,8 @@ describe('HTTP 路由与鉴权', () => {
       webDist: null,
       workspaces: {} as HttpDeps['workspaces'],
       sessions: {} as HttpDeps['sessions'],
-      manager: {} as HttpDeps['manager'],
+      manager: { promptReceipt: (sid: string, mid: string) => sid === 's1' && mid === 'm1'
+        ? { status: 'attempted', system: 'unknown' } : null } as unknown as HttpDeps['manager'],
       store: { state: {} } as HttpDeps['store'],
       previews: {} as HttpDeps['previews'],
       pins: {} as HttpDeps['pins'],
@@ -592,6 +596,90 @@ describe('HTTP 路由与鉴权', () => {
     });
     return { status: res.status, json: await res.json() };
   };
+
+  it('目录与消息回执仅对普通用户开放，跨会话不推断受理', async () => {
+    const catalog = '/api/evolve/prompt-catalog';
+    const receipt = '/api/evolve/prompt-receipt?sessionId=s1&messageId=m1';
+    for (const url of [catalog, receipt]) {
+      expect((await api('GET', url, { auth: 'agent' })).status).toBe(403);
+      expect((await api('GET', url)).status).toBe(403);
+    }
+    const get = (url: string) => api('GET', url, { auth: 'user' });
+    const { json } = await get(catalog);
+    expect(json.units.find((u: { id: string }) => u.id === 'execution').entries[0]).toMatchObject({
+      key: 'ultra', mode: 'ultra', editable: false,
+    });
+    expect((await get(receipt)).json).toEqual({ receipt: { status: 'attempted', system: 'unknown' } });
+    expect((await get(receipt.replace('s1', 's2'))).json).toEqual({ receipt: null });
+    expect((await get(receipt.replace('m1', ''))).status).toBe(400);
+  });
+
+  describe('出厂合并预览与提交', () => {
+    const file = 'browser/SKILL.md';
+    const preview = `/api/evolve/merge-preview?file=${encodeURIComponent(file)}`;
+    const merge = '/api/evolve/merge';
+    const userFile = () => path.join(dataHome, 'assets', file);
+    const mine = '# Mine\nInspect pages.\n';
+    const next = '# Browser\nUpgrade.\n';
+
+    beforeEach(() => {
+      write(userFile(), mine);
+      write(factoryFile('browser', 'SKILL.md'), next);
+      syncUserAssets('browser');
+    });
+
+    it('预览只读且不扩展代理白名单，显式提交后写历史并消除待合并状态', async () => {
+      expect((await api('GET', preview)).status).toBe(403);
+      expect((await api('GET', preview, { auth: 'agent' })).status).toBe(403);
+      const res = await api('GET', preview, { auth: 'user' });
+      const after = '# Mine\nUpgrade.\n';
+      expect(res).toEqual({ status: 200, json: {
+        revision: expect.any(String), base: '# Browser\nInspect pages.\n', user: mine, next,
+        suggestion: { kind: 'merged', text: after },
+      } });
+      const body = { file, mode: 'auto', revision: res.json.revision };
+      expect((await api('POST', merge, { body })).status).toBe(403);
+      expect(fs.readFileSync(userFile(), 'utf8')).toBe(mine);
+      expect(service.listChanges()).toEqual([]);
+      expect(await api('POST', merge, { auth: 'user', body })).toEqual({ status: 200, json: { ok: true } });
+      expect(fs.readFileSync(userFile(), 'utf8')).toBe(after);
+      expect(service.listChanges()).toMatchObject([{ at: now, files: [{ file, before: mine, after }] }]);
+      expect((await api('GET', preview, { auth: 'user' })).status).toBe(409);
+      expect((await api('POST', merge, { auth: 'user', body })).status).toBe(409);
+    });
+
+    it('陈旧版本和冲突均返回 409，保留用户稿，可用新版本显式手动提交', async () => {
+      const old = await api('GET', preview, { auth: 'user' });
+      const user = '# Browser\nChanged.\n';
+      write(userFile(), user);
+      const manual = { file, mode: 'manual', content: 'resolved', revision: old.json.revision };
+      expect((await api('POST', merge, { auth: 'user', body: manual })).status).toBe(409);
+      const current = await api('GET', preview, { auth: 'user' });
+      expect(current.json.suggestion).toEqual({ kind: 'pending', reason: 'conflict' });
+      const revision = current.json.revision;
+      expect((await api('POST', merge, { auth: 'agent', body: { file, mode: 'auto', revision } })).status).toBe(409);
+      expect(await api('GET', preview, { auth: 'user' })).toEqual(current);
+      expect(service.listChanges()).toEqual([]);
+      expect((await api('POST', merge, { auth: 'agent', body: { ...manual, revision } })).status).toBe(200);
+      expect(fs.readFileSync(userFile(), 'utf8')).toBe('resolved');
+    });
+
+    it('拒绝缺参、白名单外文件和混合请求，不能降级到旧正文提交', async () => {
+      const auth = 'user';
+      expect((await api('GET', '/api/evolve/merge-preview', { auth })).status).toBe(400);
+      expect((await api('GET', '/api/evolve/merge-preview?file=evolve/SKILL.md', { auth })).status).toBe(400);
+      const { revision } = service.previewUpstreamMerge(file);
+      for (const body of [
+        { file }, { file, mode: 'auto' }, { file, mode: 'manual', content: 'x' },
+        { file, revision, content: 'x' }, { file, mode: 'other', revision, content: 'x' },
+        { file, mode: 'auto', revision, content: 'x' }, { file, mode: 'manual', revision },
+      ]) {
+        expect((await api('POST', merge, { auth, body })).status).toBe(400);
+      }
+      expect(service.previewUpstreamMerge(file).revision).toBe(revision);
+      expect(service.listChanges()).toEqual([]);
+    });
+  });
 
   it('agent token 可访问 report/list/apply/merge/revert，但不能访问 promote/kill/issues/changes/stats', async () => {
     // 1. report（agent token 允许；非内置对象返回 400）
@@ -1063,16 +1151,16 @@ describe('reportIssue 定位点与 trace', () => {
       sessionId: 's1',
       scope: 'main',
       tool: 'Bash',
-      summary: 'cosyee-evolve report --point exec_issue --target tool:delegate --what "文档说明与实际不符" --evidence 证据',
+      summary: 'cosyee-evolve report --point exec_issue --target tool:request_compaction --what "文档说明与实际不符" --evidence 证据',
       startedAt: now,
     });
-    const issue = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:delegate', what: '文档说明与实际不符', evidence: '证据' }, sessionId: 's1' })!;
+    const issue = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:request_compaction', what: '文档说明与实际不符', evidence: '证据' }, sessionId: 's1' })!;
     expect(issue.anchor).toEqual({ sessionId: 's1', toolUseId: 'toolu_rep', source: 'monitor' });
     service.monitor.end('toolu_rep', 'ok');
     const t = service.traceIssue(issue.id)!;
     expect(t.anchored).toBe(true);
     expect(t.sections[0]!.lines.some((l) => l.anchor && l.text.includes('report --point exec_issue'))).toBe(true);
-    const bare = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:delegate', what: '另一个没有命令记录的问题', evidence: '证据' }, sessionId: 's1' })!;
+    const bare = service.reportIssue({ point: 'exec_issue', fields: { target: 'tool:request_compaction', what: '另一个没有命令记录的问题', evidence: '证据' }, sessionId: 's1' })!;
     expect(bare.anchor).toEqual({ sessionId: 's1' });
     expect(service.traceIssue(bare.id)!.anchored).toBe(false);
     expect(service.traceIssue('nope')).toBeNull();

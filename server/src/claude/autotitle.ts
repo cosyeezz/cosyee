@@ -1,4 +1,4 @@
-import { parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE, SESSION_MSG_HANDOFF_NOTE_LEGACY } from '@cosyee/shared';
+import { parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE } from '@cosyee/shared';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pastesDir, projectPasteRoot, sniffImage, PASTE_LIMIT, PASTE_NAME_RE } from '../pastes.js';
@@ -135,7 +135,7 @@ export function titleSeedText(text: string, handoff?: boolean): string {
   if (/^(?:<delegate-notification>|⟦会话间消息｜|【自动重试】)/.test(text)) return '';
   if (!footer) return text;
   const note = text.trimEnd().split('\n').at(-1);
-  return note === SESSION_MSG_HANDOFF_NOTE || note === SESSION_MSG_HANDOFF_NOTE_LEGACY ? footer.body : '';
+  return note === SESSION_MSG_HANDOFF_NOTE ? footer.body : '';
 }
 
 export class AutoTitle {

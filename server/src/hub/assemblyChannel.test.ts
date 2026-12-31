@@ -176,8 +176,9 @@ it.each(['submit', 'accept'])('决定改变但授权号和版次未变时，运�
   const merge = { type: 'deliver', op: 'merge', key: current().deliveryKey };
   expect(hub.handle('POST', '/api/hub/action', { clientId: 'stale', action: merge }).status).toBe(503);
   authorize(fresh);
-  await action(merge);
-  expect(current().phase).toBe('merging');
+  const pending = current();
+  expect(hub.handle('POST', '/api/hub/action', { clientId: 'fresh', action: merge }).status).toBe(503);
+  expect(current()).toEqual(pending);
 });
 
 it('总装主通道只读上下文不结信，按原回合与原信提交，换版和关闭均撤销已发授权', async () => {

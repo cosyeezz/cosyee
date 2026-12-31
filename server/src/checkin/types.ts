@@ -69,7 +69,7 @@ export interface CheckinServiceDeps {
   hostBlocked?(id: string): string | undefined;
   /** 按 ID 复核请求发起时的位置，避免重新枚举全部账号。 */
   placeOf?(id: string): CheckinAccountSource['place'] | null;
-  vmRunning?(): boolean;
+  vmRunning?(id: string): boolean;
   vmFetch?(id: string, url: string, init?: RequestInit): Promise<Response>;
   onVmChange?(cb: () => void): (() => void) | undefined;
   /** 当前可用账号的代次；返回 undefined 时不读写余额。未注入时保持独立模式。 */

@@ -31,6 +31,10 @@ function emptyResources(extra?: Partial<ResolvedResources>): ResolvedResources {
 }
 
 const stores = new TestStores();
+function createStore(file: string) {
+  fs.writeFileSync(file, '{}', { flag: 'wx' });
+  return stores.track(new StateStore(file, { groupsFile: null }));
+}
 afterEach(() => setDelegateTuning(undefined));
 
 describe('sanitizeDelegateTuning', () => {
@@ -168,7 +172,7 @@ describe('持久化与视图', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-tuning-state-'));
     try {
       const file = path.join(dir, 'state.json');
-      const store = stores.track(new StateStore(file));
+      const store = createStore(file);
       expect(store.getDelegateTuning()).toEqual({ extraDenied: {}, allowed: {} });
       store.setDelegateTuning({ extraDenied: { kirocli: ['web_fetch'] }, allowed: {} });
       await store.idle();
@@ -275,7 +279,7 @@ describe('探测版本记录（P2）', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-probe-state-'));
     try {
       const file = path.join(dir, 'state.json');
-      const store = stores.track(new StateStore(file));
+      const store = createStore(file);
       expect(store.delegateProbeStale({ codex: '0.172.0', agy: null }, 1)).toEqual([]);
       expect(store.delegateProbeStale({ codex: '0.173.0' }, 2)).toEqual([{ backend: 'codex', from: '0.172.0', to: '0.173.0' }]);
       store.recordDelegateProbe('codex', '0.173.0', 3);
@@ -298,7 +302,7 @@ describe('agent 接口 /api/delegate/agent/*', () => {
       await stores.close();
       fs.rmSync(dir, { recursive: true, force: true });
     });
-    const store = stores.track(new StateStore(path.join(dir, 'state.json')));
+    const store = createStore(path.join(dir, 'state.json'));
     let codexVersion = '0.172.0';
     let notified = 0;
     const AGENT = 'agent-token';

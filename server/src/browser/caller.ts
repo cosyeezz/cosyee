@@ -43,7 +43,7 @@ export function isSessionCaller(caller: string): boolean {
   return SESSION_CALLER_RE.test(caller);
 }
 
-/** 委派任务 id（conversation_id）→ 只含 [A-Za-z0-9_-]、≤24 字符的调用方标识；同一任务续聊得到同一个 */
+/** 委派任务 id（task_id）→ 只含 [A-Za-z0-9_-]、≤24 字符的调用方标识；同一任务续聊得到同一个 */
 export function browserCallerOf(taskId: string): string {
   if (/^[A-Za-z0-9_-]{1,24}$/.test(taskId)) return taskId;
   return `t${crypto.createHash('sha1').update(taskId).digest('hex').slice(0, 14)}`;
@@ -139,7 +139,7 @@ export function browserCallerInfo(caller: string): BrowserCallerInfo | null {
   return null;
 }
 
-/** 反查：由主会话 sessionId 或委派 conversation_id 找到当前对应的 caller（供移交命令用） */
+/** 反查：由主会话 sessionId 或受管子会话 session_id 找到当前对应的 caller（供移交命令用） */
 export function findBrowserCaller(id: string): string | null {
   if (!id) return null;
   // 1. 委派 conversationId 匹配：同一任务有进程级 caller 覆盖登记时，取最新登记的那个

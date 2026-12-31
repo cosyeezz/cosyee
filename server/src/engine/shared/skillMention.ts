@@ -3,6 +3,8 @@
 // 且 CLI 判断「用户本轮是否输入过 /名字」时不看执行中的插话（queued_command 附件），会直接拒绝调用（2.1.326 / 2.1.332 实测）。
 // 附加内容只给模型看：界面、排队列表用原文，读会话记录时由 stripSkillBlock 去掉。
 
+import { needsSkillDirectory, resolveMentionSource } from './skillSource.js';
+
 /** 标记对：第一对用于生成，其余是旧版本写进会话记录的，只用来剥离 */
 const TAGS = [
   ['<skill-content>', '</skill-content>'],
@@ -14,9 +16,10 @@ const NOTE =
 /** 委派时随任务附上的 skill 用这句说明 */
 export const TASK_SKILL_NOTE =
   'The skill(s) below were provided for this task. The full instructions are included: follow them directly when relevant.';
-const NOTES = [NOTE, TASK_SKILL_NOTE];
-/** 正文超过这个字数就不附全文，只让模型去读文件 */
-const BODY_MAX = 100_000;
+const PARTIAL_NOTE = 'Follow only the instructions included below. Skills marked unavailable were not loaded.';
+const NOTES = [NOTE, TASK_SKILL_NOTE, PARTIAL_NOTE];
+/** 超限不交付正文，也不提供物理路径作为回退。 */
+export const SKILL_BODY_MAX = 100_000;
 
 export interface MentionedSkill {
   /** Opaque local version, never serialized with the prompt. */
@@ -45,19 +48,21 @@ export function appendSkills(text: string, resolve: (name: string) => MentionedS
   return skills.length ? `${text}\n\n${renderSkillBlock(skills, NOTE)}` : text;
 }
 
-/** 生成 <skill-content> 段（含说明、各 skill 的目录与正文） */
+/** 只有实际附上正文才生成 Skill: 行。 */
+export function renderSkillBody(name: string, body: string, dir: string): string {
+  const root = dir.replace(/\\/g, '/');
+  const resolved = body.length > SKILL_BODY_MAX ? null : resolveMentionSource(body, root);
+  if (resolved === null || resolved.length > SKILL_BODY_MAX) {
+    return `Skill unavailable: ${name} (instructions too long; not loaded).`.replaceAll(CLOSE, '<\\/skill-content>');
+  }
+  const base = root && needsSkillDirectory(resolved) ? `\nBase directory for this skill: ${root}` : '';
+  return `Skill: ${name}${base}\n\n${resolved.trim()}`.replaceAll(CLOSE, '<\\/skill-content>');
+}
+
+/** 生成 <skill-content> 段（含说明和各 skill 的正文） */
 export function renderSkillBlock(skills: MentionedSkill[], note: string): string {
-  const parts = skills.map((s) => {
-    const dir = s.dir.replace(/\\/g, '/');
-    const body =
-      s.body.length > BODY_MAX
-        ? `(Too long to include: read ${dir}/SKILL.md before continuing.)`
-        : s.body
-            .replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g, () => dir)
-            .replaceAll(CLOSE, '<\\/skill-content>') // 正文里不能出现结束标签，否则剥离不干净
-            .trim();
-    return `Skill: ${s.name}\nBase directory for this skill: ${dir}\n\n${body}`;
-  });
+  const parts = skills.map(s => renderSkillBody(s.name, s.body, s.dir));
+  if (parts.some(part => part.startsWith('Skill unavailable:'))) note = PARTIAL_NOTE;
   return `${OPEN}\n${note}\n\n${parts.join('\n\n---\n\n')}\n${CLOSE}`;
 }
 

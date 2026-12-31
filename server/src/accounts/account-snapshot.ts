@@ -43,7 +43,8 @@ function identity(a: AccountRecord) {
   const place = accountSource(a.family).perPlace ? `:${a.place === 'vm' ? 'vm' : 'host'}` : '';
   return ref ? `${a.family}:${a.api?.kind ?? 'native'}:${ref}${place}` : keyOf(a);
 }
-function present(a: AccountRecord) {
+/** 列表中的账号必须实际存在，数据库预留的本机槽位本身不代表账号。 */
+export function present(a: AccountRecord) {
   if (a.removedAt !== null) return false;
   if (a.id !== 'default') return true;
   if (!accountSource(a.family).localDefault || a.observation?.login.status !== 'loggedIn') return false;

@@ -497,6 +497,10 @@ export class NetworkService {
     return this.status(nodes);
   }
 
+  directNetworkKey() { return this.networkProbe.networkKey(); }
+
+  serializeDirect<T>(work: () => Promise<T>) { return this.networkProbe.serialize(work); }
+
   /** 后台一轮巡检 */
   async tick(): Promise<void> {
     if (this.ticking) return;

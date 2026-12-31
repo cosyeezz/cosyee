@@ -89,6 +89,7 @@ export interface AdapterLoginOutcome {
     id: string;
     dir: string;
     place: AccountPlace;
+    vmId?: string;
     directoryPlace?: import('./isolated.js').DirectoryPlace;
     label: string;
     identityHash: string | null;

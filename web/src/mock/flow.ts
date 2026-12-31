@@ -187,6 +187,7 @@ const subTurn = (over: Partial<Turn> & Pick<Turn, 'id' | 'userText'>): Turn => b
 const subagents: SubagentRun[] = [
   {
     toolUseId: 'tu_agent_1',
+    delegate: true,
     title: '调研 reducer 的现有实现',
     subagentType: 'Explore',
     model: 'claude-sonnet-4-6',
@@ -293,14 +294,6 @@ export const subagentTurn: Turn = base({
   startedAt: NOW - min(3),
   steps: [
     { kind: 'text', text: '我把这个任务拆成三个独立的调研，并行交给子代理。' },
-    ...subagents.map<Step>((s) => ({
-      kind: 'tool',
-      id: s.toolUseId,
-      name: 'Agent',
-      input: { description: s.title, subagent_type: s.subagentType, prompt: s.turn.userText },
-      summary: `Agent: ${s.title}`,
-      result: s.status === 'running' ? undefined : { content: s.turn.answer || s.turn.reason || '', isError: s.status === 'error' },
-    })),
   ],
   subagents,
 });
@@ -308,7 +301,7 @@ export const subagentTurn: Turn = base({
 // 6b. 44 个子代理（折叠演示）：3 个未结束（running / resuming / paused）始终置顶，
 // 41 个已结束（done 35 / error 4 / stopped 2）折叠成一行汇总，默认收起
 const MANY_CONFIGS: Array<Partial<SubagentRun>> = [
-  { model: 'claude-sonnet-4-6' },
+  { delegate: true, subagentType: 'research', model: 'claude-sonnet-4-6' },
   {
     delegate: true,
     subagentType: 'research',

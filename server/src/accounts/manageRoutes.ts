@@ -38,15 +38,17 @@ function place(v: unknown) { return v === 'host' || v === 'vm' ? v : bad(); }
 function route(v: unknown): Route {
   const r = object(v);
   if (place(r.place) === 'host') { fields(r, 'place'); return { place: 'host' }; }
+  const vmId = text(r.vmId);
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(vmId)) bad();
   if (r.via === 'node') {
-    fields(r, 'place', 'via', 'nodeId');
+    fields(r, 'place', 'vmId', 'via', 'nodeId');
     const nodeId = text(r.nodeId);
     if (!/^[a-zA-Z0-9._-]{1,128}$/.test(nodeId)) bad();
-    return { place: 'vm', via: 'node', nodeId };
+    return { place: 'vm', vmId, via: 'node', nodeId };
   }
-  fields(r, 'place', 'via');
-  if (r.via !== 'direct' && r.via !== 'unset') bad();
-  return { place: 'vm', via: r.via };
+  fields(r, 'place', 'vmId', 'via');
+  if (r.via !== 'direct') bad();
+  return { place: 'vm', vmId, via: 'direct' };
 }
 function tag(v: unknown) { return normalizeApiTag(v) || bad(); }
 function modelMap(v: unknown): ApiModelMap | null {
@@ -70,7 +72,14 @@ function modelMap(v: unknown): ApiModelMap | null {
     if (!Array.isArray(m.extra)) bad();
     m.extra.forEach(target);
   }
-  return normalizeModelMap(m) ?? bad();
+  // 存量读取可以容错，但交互式保存不能静默丢弃部分条目。
+  const normalized = normalizeModelMap(m);
+  if (('fallback' in m && !normalized?.fallback)
+    || ('alias' in m && Object.keys(object(m.alias)).length !== Object.keys(normalized?.alias ?? {}).length)
+    || (Array.isArray(m.extra) && m.extra.length !== (normalized?.extra?.length ?? 0))) {
+    throw new AccountRefusal('请检查模型 ID：不能含空格或无效字符，最长 120 个字符；自定义模型最多 30 个，不能重复');
+  }
+  return normalized ?? bad();
 }
 function models(v: unknown): string[] {
   if (!Array.isArray(v) || !v.length) bad();
@@ -93,7 +102,8 @@ function payload(name: AccountActionName, b: Body): AccountActionPayloadMap[Acco
 function loginOptions(f: AccountFacade, kind: AccountKind, r: Route, b: Body, mode: LoginFlowView['mode']) {
   const methods = f.capabilities(kind).loginMethods;
   const method = b.method === undefined ? methods.find(m => m.places.includes(r.place)) : methods.find(m => m.id === b.method);
-  if (!method || !method.places.includes(r.place) || method.disabledReason?.[mode]) bad();
+  if (!method || method.disabledReason?.[mode]) bad();
+  if (!method.places.includes(r.place)) throw new HttpError(400, '当前位置不支持该登录方式，请重新选择');
   const specs = method.fields.filter(s => !s.places || s.places.includes(r.place));
   const top = ['provider', 'baseUrl', 'apiKey', 'label'];
   allow(b, 'method', 'extra', ...specs.filter(s => top.includes(s.name) && (mode !== 'relocate' || s.name !== 'label')).map(s => s.name));
@@ -103,7 +113,7 @@ function loginOptions(f: AccountFacade, kind: AccountKind, r: Route, b: Body, mo
     const obj = top.includes(s.name) ? b : extra;
     const v = obj[s.name];
     if (v === undefined) {
-      if (s.required && !(mode === 'relogin' && kind === 'api' && s.name === 'apiKey')) bad();
+      if (s.required && !(mode === 'relogin' && kind === 'api' && r.place === 'host' && s.name === 'apiKey')) bad();
     } else if (s.type === 'json') {
       let value = v;
       if (typeof v === 'string') { try { value = JSON.parse(v); } catch { bad(); } }
@@ -218,7 +228,8 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
           const own = mine(key, hash);
           if (!own && id !== 'cancel') json(res, 403, { error: '其他界面发起的登录', code: 'login-owned-elsewhere' });
           else if (get && id === 'open') {
-            if (!openLogin || view.route.place !== 'vm') throw new HttpError(404, '登录页不存在');
+            if (!openLogin || view.route.place !== 'vm' || view.stopping || view.status !== 'waiting' || !view.waiting?.openIn)
+              throw new HttpError(404, '登录页不存在');
             send(await openLogin(key));
           } else if (get) send(view);
           else switch (id) {
@@ -262,13 +273,19 @@ export function createManageRoutes({ facade: f, beginAccountMutation, openLogin 
             if (b.onDuplicate !== undefined && b.onDuplicate !== 'use-existing') bad();
             const current = f.get(id, kind);
             if (!current) throw new HttpError(404, '账号不存在');
-            const hash = (current.place ?? 'host') === target.place ? null : client(req);
+            const hash = current.place === target.place && (target.place === 'host' ||
+              (current.route?.place === 'vm' && current.route.vmId === target.vmId)) ? null : client(req);
             const login = b.login === undefined ? undefined : loginOptions(f, kind, target, object(b.login), 'relocate');
             const result = await f.setRoute(id, target, kind, { login, onDuplicate: b.onDuplicate });
             if (result.status === 'login-started') { if (!hash) bad(); remember(result.flow, hash); }
             send(result); break;
           }
-          case 'remove': fields(b); await write(() => f.remove(id, kind)); break;
+          case 'remove': {
+            allow(b, 'force');
+            const force = 'force' in b && bool(b.force);
+            await write(() => force ? f.remove(id, kind, true) : f.remove(id, kind));
+            break;
+          }
           case 'purge': fields(b, 'confirm'); if (b.confirm !== 'purge') bad();
             await write(() => f.purge({ family: familyOfKind(kind), id, confirm: 'purge' }, kind)); break;
           case 'test': fields(b); send(testOutput(await f.test(id, { kind, signal }))); break;

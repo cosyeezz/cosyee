@@ -149,6 +149,14 @@ describe('video 设置校验与持久化', () => {
     expect(store.sessionOriginOf('new-2000')).toEqual({ sessionId: 'handoff', kind: 'handoff' });
   });
 
+  it('恢复并发限流排期与已用次数，不把旧引擎错误改为可重试', () => {
+    const stops = {
+      active: { kind: 'concurrency', reason: '并发超限', attempts: 2, state: 'waiting', at: 100, retryAt: 20100 },
+      old: { kind: 'fatal', reason: '[ENGINE_UNAVAILABLE]', attempts: 0, state: 'stopped', at: 100 },
+    };
+    expect(sanitize({ stops }).stops).toEqual(stops);
+  });
+
   it.each(['__proto__', 'constructor', 'toString', 'valueOf', 'live'])('%s 会话删除标记往返 JSON', id => {
     const state = sanitize({});
     expect(state.deleted[id]).toBeUndefined();
@@ -672,11 +680,11 @@ describe('Pi 动态思考强度状态清洗与恢复', () => {
       expect(store.state.sessionConfigs[sid2]).toBeUndefined();
       expect(store.state.sessionConfigs['33333333-3333-4333-8333-333333333333']).toMatchObject({ engine: 'codex', effort: 'none' });
       expect(store.state.sessionConfigs['44444444-4444-4444-8444-444444444444']).toBeUndefined();
-      expect(store.state.handoffPrefs['pi:default']?.organize.effort).toBe('custom-2');
+      expect(store.state.handoffPrefs['pi:default']).not.toHaveProperty('organize');
       expect(store.state.handoffPrefs['pi:default']?.target.effort).toBe('none');
-      expect(store.state.handoffPrefs['codex:default']?.organize.effort).toBe('persistent');
+      expect(store.state.handoffPrefs['codex:default']).not.toHaveProperty('organize');
       expect(store.state.handoffPrefs['codex:default']?.target.effort).toBe('none');
-      expect(store.state.handoffPrefs.default?.organize.effort).toBe('max');
+      expect(store.state.handoffPrefs.default).not.toHaveProperty('organize');
       expect(store.state.handoffPrefs.default?.target.effort).toBeUndefined();
       expect(store.state.stops[sid]?.quotaCompact?.originalConfig.effort).toBe('custom-3');
       await store.idle();

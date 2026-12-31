@@ -85,6 +85,21 @@ describe('倒计时', () => {
 });
 
 describe('交付', () => {
+  it('未接入合并器时保留交付内容和放弃确认，禁用两种合并', () => {
+    const onAction = vi.fn();
+    show(<DeliverPanel allowPush entry={{ ...deliver, mergeAvailable: false }} onOpen={() => {}} onAction={onAction} />);
+    expect(host.textContent).toContain(deliver.summary);
+    expect(host.textContent).toContain('未接入合并器');
+    for (const name of ['合并', '合并并提交']) {
+      expect(button(name).disabled).toBe(true);
+      click(name);
+    }
+    click('放弃');
+    expect(onAction).not.toHaveBeenCalled();
+    click('确认放弃');
+    expect(onAction).toHaveBeenCalledWith(expect.objectContaining({ op: 'abandon', key: deliver.key }));
+  });
+
   it('放弃要再确认一次，且可以反悔', () => {
     const onAction = vi.fn();
     show(<DeliverPanel entry={deliver} onOpen={() => {}} onAction={onAction} />);
@@ -147,7 +162,40 @@ describe('真实管家入口', () => {
     ]);
   });
 
-  it('新建失败保留原文和工作空间，受理后才回问答', async () => {
+  it('路由仅展示授权交集，服务端回选后手动确认，冻结不可改选', () => {
+    const onAction = vi.fn();
+    const route = { kind: 'route', key: 'v1', text: '修正库存', signal: 'supplement', taskIds: [1, 2, 3], workspaceIds: ['shop', 'old'] } as const;
+    const selected = { kind: 'task', itemId: 2 } as const;
+    const renderRoute = (key: string, frozen = false, revoked = false) => show(<HubShell live showModeSwitch={false}
+      items={items.map(i => ({ ...i, canReply: i.id !== 3 && !revoked }))} workspaces={workspaces} onAction={onAction}
+      flow={[{ ...route, key, taskIds: [...route.taskIds], workspaceIds: [...route.workspaceIds], frozen, selected: key === 'v1' ? undefined : selected }]} />);
+    renderRoute('v1');
+    expect(document.body.textContent).not.toMatch(/任务[134]|旧商城/);
+    button('新建任务 · 商城');
+    click('补充 #2 任务2');
+    tick(60000);
+    expect(document.body.textContent).not.toContain('确认补充');
+    expect(onAction.mock.calls).toEqual([[{ type: 'route', key: 'v1', op: 'pick', target: selected }]]);
+    renderRoute('v2');
+    tick(60000);
+    expect(onAction).toHaveBeenCalledTimes(1);
+    click('确认补充');
+    expect(onAction).toHaveBeenLastCalledWith({ type: 'route', key: 'v2', op: 'confirm' });
+    renderRoute('v3', true);
+    expect(document.body.textContent).not.toContain('商城');
+    click('重试确认');
+    expect(onAction).toHaveBeenLastCalledWith({ type: 'route', key: 'v3', op: 'confirm' });
+    renderRoute('v3', true, true);
+    expect(button('重试确认').disabled).toBe(true);
+    expect(document.body.textContent).not.toContain('任务2');
+  });
+
+  it('没有可用工作空间时保留独立问答', () => {
+    show(<HubShell live showModeSwitch={false} workspaces={[workspaces[1]]} onSend={vi.fn()} />);
+    expect(button('发给谁').textContent).toContain('问答');
+  });
+
+  it('新建失败保留原文和工作空间，受理后才回自动识别', async () => {
     const onSend = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     show(<HubShell live showModeSwitch={false} workspaces={workspaces} onSend={onSend} />);
     click('发给谁');
@@ -160,7 +208,7 @@ describe('真实管家入口', () => {
     await act(async () => { button('发送').click(); });
     expect(onSend.mock.calls[1]).toEqual([' 原文 ', { kind: 'new', workspaceId: 'shop' }]);
     expect(host.querySelector('textarea')!.value).toBe('');
-    expect(button('发给谁').textContent).toContain('问答');
+    expect(button('发给谁').textContent).toContain('自动识别');
   });
 
   it('已选工作空间被禁用时明确标记不可用，保留原文且不改投问答', () => {
@@ -335,9 +383,9 @@ describe('真实管家入口', () => {
     expect(onReply).not.toHaveBeenCalled();
   });
 
-  it('卡内返工失败不丢原文', async () => {
+  it.each([undefined, false] as const)('卡内返工失败不丢原文，mergeAvailable=%s', async mergeAvailable => {
     const onAction = vi.fn().mockResolvedValue(false);
-    show(<HubShell live showModeSwitch={false} flow={[deliver]} onAction={onAction} />);
+    show(<HubShell live showModeSwitch={false} flow={[{ ...deliver, mergeAvailable }]} onAction={onAction} />);
     click('继续修改');
     const field = host.querySelector('input')!;
     act(() => {

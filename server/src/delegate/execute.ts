@@ -47,17 +47,18 @@ export class DelegateExecution {
     ctx: DelegateCtx,
     o: {
       background: boolean;
+      taskId?: string;
       fromRestart?: boolean;
-      wasForeground?: boolean;
       originalPrompt?: string;
       initialState?: 'running' | 'resuming';
       attach?: boolean;
       routed?: DelegateRouteChoice | null;
       requestedAccountId?: string;
-      /** 续接消息（delegate_send）：首条也作为用户消息显示 */
+      /** 续接消息（AgentAppend）：首条也作为用户消息显示 */
       userVisible?: boolean;
     },
   ): Gen {
+    if (!o.fromRestart) job.taskId = o.taskId;
     const jobId = job.toolUseId || job.conversationId;
     const rec = this.persistence.getId(job.conversationId);
     const isNewSession = !o.attach && !rec?.sessionId;
@@ -285,11 +286,13 @@ export class DelegateExecution {
       this.host.reportLongRun(job, gen, 'long_job');
     }, this.o.longJobMs);
     job.longJobTimer.unref?.();
+    // 同任务恢复保留累计用量，但静默提醒只看本次尝试的增量。
+    const initialToolCalls = job.toolCalls;
     job.silentTimer = setTimeout(() => {
       if (!this.host.live(job, gen)) return;
       job.silentTimer = null;
       // 一直没有工具调用、没有输出 token、也没有文字：多半卡在后端或启动阶段
-      const silent = job.toolCalls === 0 && !(job.usageSum?.output ?? 0) && !job.turnText.trim() && !job.responses.some((r) => r.trim());
+      const silent = job.toolCalls === initialToolCalls && !(job.usageSum?.output ?? 0) && !job.turnText.trim() && !job.responses.some((r) => r.trim());
       if (silent) this.host.reportLongRun(job, gen, 'silent');
     }, this.o.silentJobMs);
     job.silentTimer.unref?.();

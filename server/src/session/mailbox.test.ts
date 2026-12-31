@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { EngineQueueItem } from '@cosyee/shared';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { savePaste } from '../pastes.js';
 import { mailboxVmEnv } from '../engine/host/assemble.js';
 import type { VmStatus } from '../engine/contract.js';
 import type { EnginePort } from '../engine/runtime/deliveryLane.js';
@@ -86,6 +87,56 @@ afterEach(() => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }
+});
+
+describe('普通本机发送去重', () => {
+  let now = 10000;
+  function boot(db: string) {
+    const store = openStore(db);
+    const box = new RealMailbox({ store, now: () => now, delivery: {
+      async prepare() { return { status: 'busy' }; }, async deliver() { throw Error(); },
+    } });
+    const send = (messageId: string, text = '原文', sessionId = 's', mode: IncomingMessage['mode'] = 'next') =>
+      box.accept({ sessionId, messageId, text, mode, opening }, 'message', []).then(r => r.duplicate);
+    return { store, box, send };
+  }
+
+  it('同毫秒、跨会话、模式、原文空白、重启、闭区间与不滑窗；旧编号永久作废', async () => {
+    const db = path.join(createTempDir(), 'inputs.sqlite');
+    const first = boot(db);
+    expect(await first.send('a')).toBe(false);
+    expect(await first.send('b')).toBe(true);
+    expect(await first.send('b', '原文', 'other')).toBe(false);
+    expect(await first.send('c', '原文', 's', 'later')).toBe(false);
+    expect(await first.send('d', '原文 ')).toBe(false);
+    await first.box.whenIdle('s'); await first.box.whenIdle('other');
+    first.box.dispose(); first.store.close();
+    const { box, send, store } = boot(db);
+    now += 1000;
+    expect(await send('e')).toBe(true);
+    now++;
+    expect(await send('f')).toBe(false);
+    expect(await send('b', '其他')).toBe(true);
+    expect(box.merged('s', 'b')).toBe(true);
+    expect(store.pending('s').map(i => i.messageId)).toEqual(['a', 'c', 'd', 'f']);
+    await box.whenIdle('s'); box.dispose();
+  });
+
+  it('失败回滚；附件按内容与顺序比较，不读未知路径', async () => {
+    const dir = createTempDir();
+    const { box, send, store } = boot(path.join(dir, 'inputs.sqlite'));
+    const image = (n: number) => savePaste(Buffer.from([137,80,78,71,13,10,26,10,0,0,0,n]), 'image/png', dir);
+    const a = await image(1), b = await image(2), copy = await image(1);
+    const pair = (l: string, r: string) => `看@"${l}"@"${r}"`;
+    vi.spyOn(store, 'enqueue').mockImplementationOnce(() => { throw Error('回滚'); });
+    await expect(send('failed', pair(a, b))).rejects.toThrow('回滚');
+    expect(await send('1', pair(a, b))).toBe(false);
+    expect(await send('2', pair(copy, b))).toBe(true);
+    expect(await send('3', pair(b, a))).toBe(false);
+    expect(await send('4', pair('unknown', a))).toBe(false);
+    expect(await send('5', pair('unknown', a))).toBe(false);
+    await box.whenIdle('s'); box.dispose();
+  });
 });
 
 describe('端口代次与队首复查', () => {
@@ -259,9 +310,27 @@ describe('从暂扣队列迁移：受理事务替代票据', () => {
     expect(store.pending('s')).toStrictEqual([{ messageId: 'a', mode: 'steer', source: 'peer', state: 'held', heldReason: 'compact',
       at: expect.any(Number), content: [{ type: 'text', text: '原文' }], meta: { holdReasons: ['compact'] } }]);
     expect(publish).toHaveBeenCalledTimes(1);
-    expect(await box.cancel('s', 'a')).toStrictEqual({ ok: true, text: '原文' });
+    expect(await box.cancel('s', 'a')).toMatchObject({ ok: false, code: 404 });
+    expect(await box.cancel('s', 'a', 'stop')).toStrictEqual({ ok: true, text: '原文' });
     expect(store.pending('s')).toEqual([]);
     await expect(box.accept(message(''))).rejects.toThrow('messageId');
+  });
+
+  it('旧原件按来源和内部标记隔离，用户仍能操作同文插话，内部停止仍能撤销定时任务', async () => {
+    const { store, box } = heldFixture();
+    const item = { content: [{ type: 'text' as const, text: '同文' }], at: 1, mode: 'steer' as const };
+    const inputs: EngineQueueItem[] = [
+      { ...item, messageId: 'old' }, { ...item, messageId: 'explicit', source: 'user' },
+      { ...item, messageId: 'system', source: 'system' }, { ...item, messageId: 'peer', source: 'peer' },
+      { ...item, messageId: 'timer', meta: { auto: true } }, { ...item, messageId: 'remote', meta: { machine: 'other' } },
+      { ...item, messageId: 'external', meta: { external: true } }, { ...item, messageId: 'continue', meta: { origin: 'continue' } },
+    ];
+    for (const q of inputs) store.enqueue('s', q);
+    expect(box.queue('s', 'user').map(q => q.id)).toEqual(['old', 'explicit']);
+    for (const q of inputs.slice(2)) expect(await box.cancel('s', q.messageId)).toMatchObject({ ok: false, code: 404 });
+    expect(box.queue('s').map(q => q.id)).toEqual(inputs.map(q => q.messageId));
+    expect(await box.cancel('s', 'timer', 'stop')).toMatchObject({ ok: true });
+    expect(await box.cancel('s', 'explicit')).toEqual({ ok: true, text: '同文' });
   });
 
   it('按原因保序放行 pending，compact 不改普通、restart、started、未知及无原因条目', async () => {
@@ -400,7 +469,7 @@ describe('SessionMailbox', () => {
     box.wakeHead('s'); await box.whenIdle('s');
     expect(sent).toEqual(['a', 'b', 'b']);
     expect(box.queue('other').map(q => q.held)).toEqual(['switch', 'switch']);
-    expect(await box.cancel('other', 'a')).toEqual({ ok: true, text: 'a' });
+    expect(await box.cancel('other', 'a', 'stop')).toEqual({ ok: true, text: 'a' });
     await box.release('other', 'switch');
     expect(sent).toEqual(['a', 'b', 'b']);
     expect(box.allowSession('other', 'staggered')).toBe(true);
@@ -446,6 +515,7 @@ describe('SessionMailbox', () => {
     phase = 1;
     box.wakeHead('s'); await box.whenIdle('s');
     expect(box.messageState('s', 'a')).toBe('unknown');
+    expect(box.queue('s', 'user')).toMatchObject([{ id: 'a', text: '首' }]);
     expect(await box.resolve('s', 'a', 'discard')).toEqual({ ok: true });
     expect(box.messageState('s', 'a')).toBe('discarded');
     phase = 2;
@@ -457,6 +527,8 @@ describe('SessionMailbox', () => {
     expect(store.receipts.reserve('r', 'attempt', [{ messageId: 'h', source: 'system', at: 1, mode: 'queue', content: [] }],
       'prompt', { origin: { kind: 'system' } })).toBeTruthy();
     expect(box.pendingSessions().slice().sort()).toEqual(['only', 'r', 's']);
+    expect(box.queue('r')).toMatchObject([{ id: 'h' }]);
+    expect(box.queue('r', 'user')).toEqual([]);
     for (const id of ['only', 'r', 's']) expect(box.hasOutstanding(id)).toBe(true);
     const batch = box.directoryPending();
     for (const id of ['only', 'r', 's']) {
@@ -914,6 +986,7 @@ describe('SessionMailbox', () => {
       ({ store, box } = boot());
       await box.pump('s');
       expect(box.queue('s').map(q => q.held)).toEqual([undefined, 'restart']);
+      expect(box.queue('s', 'user')).toEqual([]);
       expect(box.entries('s').map(q => q.heldReasons)).toEqual([['imported'], ['restart']]);
       expect(store.pending('s')).toMatchObject([{ source: 'peer', meta: { auto: true } }, { source: 'system' }]);
     }
@@ -928,6 +1001,39 @@ describe('SessionMailbox', () => {
     else box.continueSession('s');
     await box.whenIdle('s');
     expect(sent).toEqual(['old', 'restart', 'system', 'peer', 'auto', ...(action === '用户' ? ['user'] : [])]);
+  });
+
+  it('续接标记随解扣事务落到首条可用消息，重启后仍只有一条，命令及用户原文不变', async () => {
+    const file = path.join(createTempDir(), 'engine.db');
+    const store = openStore(file);
+    saveSessionRecord(store, 's');
+    const box = new SessionMailbox({ store, delivery: { prepare: defaultPrepare(store),
+      async deliver() { throw Error('重启扣未解除，不应投递'); } } });
+    await box.hold('s', 'compact');
+    await box.hold('s', 'restart');
+    const texts = [' /model', '进度怎么样？', '暂停原任务'];
+    await box.accept({ sessionId: 's', messageId: 'notice', text: '回执', source: 'system', mode: 'later' });
+    for (const [i, text] of texts.entries()) {
+      await box.accept({ sessionId: 's', messageId: `m${i}`, text, mode: 'later' });
+    }
+    const update = store.updatePending.bind(store);
+    const fail = vi.spyOn(store, 'updatePending').mockImplementationOnce(update).mockImplementationOnce(update).mockReturnValueOnce(false);
+    expect(() => box.finishCompact('s', true)).toThrow('队列已变更');
+    fail.mockRestore();
+    expect(store.pending('s').some(q => q.meta?.resumeAfterCompact)).toBe(false);
+    box.finishCompact('s', true);
+    box.finishCompact('s', true);
+    const reopened = openStore(file);
+    const [notice, ...pending] = reopened.pending('s');
+    expect(notice?.meta?.resumeAfterCompact).toBeUndefined();
+    expect(pending.map(q => q.meta?.resumeAfterCompact)).toEqual([undefined, true, undefined]);
+    expect(pending.map(q => q.content)).toEqual(texts.map(text => [{ type: 'text', text }]));
+    expect(pending.every(q => q.heldReason === 'restart')).toBe(true);
+    await box.accept({ sessionId: 's', messageId: 'later', text: '新任务', mode: 'later' });
+    expect((await box.cancel('s', 'm1')).ok).toBe(true);
+    expect(store.pending('s').filter(q => q.meta?.resumeAfterCompact).map(q => q.messageId)).toEqual(['m2']);
+    expect((await box.cancel('s', 'm2')).ok).toBe(true);
+    expect(store.pending('s').some(q => q.meta?.resumeAfterCompact)).toBe(false);
   });
 
   it('排空与压缩叠加，第二项解扣失败整批回滚，重试一次发布且不越过排空', async () => {
@@ -986,6 +1092,50 @@ describe('SessionMailbox', () => {
     await box.whenIdle('s');
     expect(sent).toEqual(['old', 'new']);
   });
+  it('按当前绑定或首信隔离动态机器，删除及退出解除监听，不唤醒其他机器', () => {
+    function machine(state: VmStatus['state']) {
+      const off = vi.fn();
+      let emit!: (status: VmStatus) => void;
+      return { off, status: vi.fn((): VmStatus => ({ kind: 'wsl2', state })),
+        onStatus: vi.fn((cb: typeof emit) => { emit = cb; return off; }),
+        push(next: VmStatus['state']) { state = next; emit({ kind: 'wsl2', state }); } };
+    }
+    const legacy = machine('starting'), second = machine('running');
+    const machines = new Map([['legacy', legacy]]);
+    const bindings = new Map([['a', 'legacy'], ['b', 'second']]);
+    let changed!: () => void;
+    const unsubscribe = vi.fn(), ready = vi.fn(), waiting = vi.fn();
+    const env = mailboxVmEnv({ vmIdOf: (id, lookup) => bindings.get(id) ?? lookup(id)?.accountId,
+      lifecycle: key => machines.get(key), onChange(cb) { changed = cb; return unsubscribe; } });
+    const off = env.onReady!(ready, waiting);
+    expect(env.needsWait('local', noOpening)).toBe(false);
+    expect(legacy.onStatus).not.toHaveBeenCalled();
+    expect(env.needsWait('a', noOpening)).toBe(true);
+    expect(env.needsWait('b', noOpening)).toBe(false);
+    machines.set('second', second);
+    expect(env.needsWait('b', noOpening)).toBe(false);
+    second.push('installing');
+    second.push('starting');
+    expect(waiting).toHaveBeenCalledTimes(1);
+    expect(env.needsWait('b', noOpening)).toBe(true);
+    expect(env.needsWait('first', () => ({ ...opening, accountId: 'second', at: 1 }))).toBe(true);
+    expect(second.onStatus).toHaveBeenCalledTimes(1);
+    legacy.push('running');
+    expect(ready.mock.calls).toEqual([['a']]);
+    bindings.set('b', 'legacy');
+    expect(env.needsWait('b', noOpening)).toBe(false);
+    machines.delete('second');
+    changed();
+    expect(second.off).toHaveBeenCalledTimes(1);
+    expect(ready.mock.calls).toEqual([['a'], ['first']]);
+    off();
+    second.push('fault');
+    legacy.push('starting');
+    expect(waiting).toHaveBeenCalledTimes(1);
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(legacy.off).toHaveBeenCalledTimes(1);
+  });
+
   it.each([false, true])('首次遇到虚拟机会话才探测一次，迟到的结果不覆盖推送（有推送=%s）', async pushed => {
     const probe = deferred<VmStatus>();
     const status = vi.fn(() => probe.promise);

@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { LocalArtifactRegistry, type ArtifactGrant, type Measurement } from './artifactRegistry.js';
+import { LocalArtifactRegistry, readRoleArtifact, type ArtifactGrant, type Measurement } from './artifactRegistry.js';
 import { artifactSemantics } from './artifactSemantics.js';
 import { artifactTransition } from './artifacts.js';
 import { HubError, type Delivery, type HubTask } from './contract.js';
@@ -207,6 +207,25 @@ it('简单路径不换 grantId，新增和回答决定均使旧快照、旧回�
     expect(() => submit(stale)).toThrow(HubError);
   }
   expect(submit(registry.register(issue({ ...run('after'), ...grant }))).task.phase).toBe('acceptance');
+});
+
+it('交回前仅架构师可取精确实测项；验收仅可查交付所引记录，日志和授权不外传', () => {
+  const log = registry.register(issue({ ...run('log'), bytes: Buffer.from('private-log') }));
+  const other = registry.register(issue(run('other')));
+  const read = (role: 'architect' | 'analyst', ref = log) => readRoleArtifact(registry.reader, task!, role, ref);
+  expect(() => read('analyst')).toThrow(HubError);
+  const result = read('architect');
+  expect(result).toEqual({ kind: 'run', version: 1, requirement: 1, contract: 0, commit: 'tip', base: 'base',
+    entryObserved: true, covers: [], evidence: submission(log).evidence[0] });
+  if (result.kind !== 'run') throw new Error();
+  const { version, requirement, contract, commit, base, evidence } = result;
+  task = artifactTransition(registry.reader)(task!, { role: 'architect', sessionId: 'b' }, { type: 'submit',
+    delivery: { version, requirement, contract, commit, base, evidence: [evidence], summary: '已排序', risks: [], choices: [] } }, 2).task;
+  expect(read('analyst')).toEqual(result);
+  expect(() => read('analyst', other)).toThrow(HubError);
+  expect(() => read('architect', other)).toThrow(HubError);
+  grant = { ...target, environment: 'changed' };
+  expect(() => read('analyst')).toThrow(HubError);
 });
 
 it('接到宿主核验后能提交，环境改变则不能再验收', () => {

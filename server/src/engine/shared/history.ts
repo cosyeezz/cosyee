@@ -1,3 +1,4 @@
+import { canonicalCosyeeToolName } from '@cosyee/shared';
 // 会话记录 jsonl 的纯函数：行解析、标题 / 活动时间提取、历史过滤。
 // 规则来自 spike/FINDINGS2.md（B2）。这里不做 IO，方便单测。
 import { parseLine, type Json } from './jsonLines.js';
@@ -32,7 +33,7 @@ export interface Scan {
   lastTs?: number;
   /** 主线程最后一条 assistant 消息的模型（message.model，原始 id；<synthetic> 不算） */
   model?: string;
-  /** 是否调用过 mcp__cosyee__session_send 工具或收到过会话间消息（⟦会话间消息｜） */
+  /** 是否调用过 AgentStart / AgentAppend 工具或收到过会话间消息（⟦会话间消息｜） */
   talk?: boolean;
 }
 
@@ -42,7 +43,7 @@ export function newScan(): Scan {
 
 const SKIP_PREFIXES = [
   '<bash-', '<local-command-', '<task-notification', '<system-reminder', '<tick', '<teammate-message',
-  '<cross-session-message', '<delegate-notification', '<cosyee-delegate-notification', '[Request interrupted',
+  '<cross-session-message', '<delegate-notification', '[Request interrupted',
 ];
 
 export const TITLE_MAX = 200;
@@ -82,9 +83,9 @@ export function realUserText(e: Json): { text: string; command: boolean } | null
 }
 
 const TS_TYPES = new Set(['user', 'assistant', 'system', 'attachment']);
-const SESSION_SEND_TOOL = 'mcp__cosyee__session_send';
 
-/** 判断单条 jsonl 记录是否包含会话间互动（调用 session_send 工具，或用户/排队消息含会话间消息来源行） */
+
+/** 判断单条 jsonl 记录是否包含会话间互动（调用 普通会话工具，或用户/排队消息含会话间消息来源行） */
 export function hasTalkInEntry(e: Json): boolean {
   if (e.isSidechain) return false;
   const type = e.type;
@@ -92,7 +93,12 @@ export function hasTalkInEntry(e: Json): boolean {
     const content = e.message?.content;
     if (!Array.isArray(content)) return false;
     for (const b of content) {
-      if (b && typeof b === 'object' && b.type === 'tool_use' && b.name === SESSION_SEND_TOOL) return true;
+      if (b && typeof b === 'object' && b.type === 'tool_use' && typeof b.name === 'string') {
+        const name = canonicalCosyeeToolName(b.name);
+        if (name === 'mcp__cosyee__AgentStart' && b.input?.mode === 'independent') return true;
+        const target = b.input?.session_id;
+        if (name === 'mcp__cosyee__AgentAppend' && typeof target === 'string' && target.trim() && !target.trim().startsWith('dlg_')) return true;
+      }
     }
     return false;
   }

@@ -38,7 +38,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
      {{W}} list --json
      ```
      若需要对照未出现在待处理列表中的目标文件（如 `global:injection`、涉及去重的 `skill:cosyee:<name>`、目标 `hello:<wsKey>`），补调 `{{W}} list --target <对象> --json`。
-   - **指定了对象**（如 `skill:cosyee:browser`、`agent:research`、`delegate:guidance`、`tool:delegate`、`config:delegate`、`global:injection`、`hello:<wsKey>`、`memory:<wsKey>`）：
+   - **指定了对象**（如 `skill:cosyee:browser`、`agent:research`、`delegate:guidance`、`tool:request_compaction`、`config:delegate`、`global:injection`、`hello:<wsKey>`、`memory:<wsKey>`）：
      ```bash
      {{W}} list --target <对象> --json
      ```
@@ -95,7 +95,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 
 ## 三、在会话中给出方案并等待审批
 
-收集并归类完毕后，先给出问题归类、拟定方向和待定点；方向定了再用 `confirm_intent` 复述结论（没有这个工具时等用户在回复里确认）。通过后在回复里给出优化方案，线稿图放在方案第 6 节。
+收集并归类完毕后，先给出问题归类、拟定方向和待定点；有影响实施的待定点时再向用户提问。通过后在回复里给出优化方案，线稿图放在方案第 6 节。
 
 意图确认不等于批准写入。用户可在会话里整体或按条目编号部分批准，批准后按第五节执行。未经用户批准，不得执行写入。
 
@@ -249,7 +249,7 @@ description: 人工发起的内置能力优化、记忆整理与代码问题修�
 - **用户自装 skill 只在人工发起的结构评估里改**：须经用户在本会话里确认后再 `apply`；第三方插件 skill 不改。
 - **优化模式下不得修改代码与协议契约**：只改 Schema 提示部分和收紧约束；代码/契约问题记在「不改的问题及去向」中。
 - **不得写入敏感信息**：严禁把验证码、密码、API 密钥、Token、Cookie、个人隐私或私有内网地址写入任何技能、提示词或知识文件。
-- **模型可见文本不写品牌名**：正文中统一使用「本应用」「本工具」等中性表述；`cosyee:`、`cosyee-evolve`、`mcp__cosyee__delegate` 等机器标识可保留。
+- **模型可见文本不写品牌名**：正文中统一使用「本应用」「本工具」等中性表述；`cosyee:`、`cosyee-evolve`、`mcp__cosyee__AgentStart` 等机器标识可保留。
 
 ---
 

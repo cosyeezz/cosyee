@@ -198,10 +198,7 @@ describe('REST', () => {
     expect(r.state.config).toEqual(next);
     expect((await get()).config).toEqual(next);
     expect((await post({ ...next, mode: 'bad' })).status).toBe(400);
-    // 旧 mode='delegate' 请求兼容：native 字段忽略，有效 delegate 配置照常接受
-    const legacyDelegate = await post({ ...next, mode: 'delegate', native: { model: 'x', effort: 'high' } });
-    expect(legacyDelegate.status).toBe(200);
-    expect(((await legacyDelegate.json()) as any).state.config).toEqual(next);
+    expect((await post({ ...next, mode: 'delegate' })).status).toBe(400);
     expect((await get()).config).toEqual(next);
     // 旧 mode='native' 写请求（旧全量表单）不得重置现有 delegate 配置或隐藏名单
     const legacyNative = await post({
@@ -260,9 +257,9 @@ describe('REST', () => {
     expect((await post({ patch: {}, apply: 'session', sessionId: '../evil' })).status).toBe(400);
     expect((await post({ patch: { tools: { mcp__other__x: false } }, apply: 'live' })).status).toBe(200);
     expect((await post({ patch: { tools: { mcp__other__: false } }, apply: 'live' })).status).toBe(400);
-    expect((await post({ patch: { tools: { mcp__cosyee__delegate_result: false } }, apply: 'live' })).status).toBe(400);
+    expect((await post({ patch: { tools: { mcp__cosyee__AgentResult: false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { tools: { Bash: false } }, apply: 'live' })).status).toBe(400);
-    expect((await post({ patch: { tools: { mcp__cosyee__delegate: false } }, apply: 'new' })).status).toBe(400);
+    expect((await post({ patch: { tools: { mcp__cosyee__AgentStart: false } }, apply: 'new' })).status).toBe(400);
     expect((await post({ patch: { agents: { 'bad(name)': false } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { agents: { badmode: { Explore: false } } }, apply: 'live' })).status).toBe(400);
     expect((await post({ patch: { subagents: { mode: 'bad' } }, apply: 'live' })).status).toBe(400);
@@ -295,7 +292,7 @@ describe('REST', () => {
     const rLive = await post({ patch: { tools: { NotebookEdit: true }, agents: { Explore: true } }, apply: 'live' });
     expect(rLive.status).toBe(200);
   });
-  it('subagents 端到端：老 state.json 自动迁移 + 并发快速切换保持磁盘与内存一致', async () => {
+  it('subagents 端到端：忽略旧配置、拒绝旧请求，并发快速切换保持磁盘与内存一致', async () => {
     // accounts.sqlite 与 state.json 同目录，独立服务不能只换状态文件名。
     const sf = path.join(tmp, 'subagents-e2e', 'state.json');
     fs.mkdirSync(path.dirname(sf));
@@ -315,19 +312,18 @@ describe('REST', () => {
     try {
       const url = `http://127.0.0.1:${s.port}/api/subagents`;
       const init = (await (await fetch(url)).json()) as any;
-      expect(init.config).toEqual({
-        delegate: {
-          default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' },
-          agents: DEFAULT_SUBAGENTS.delegate.agents,
-        },
+      expect(init.config).toEqual(DEFAULT_SUBAGENTS);
+      const rejected = await fetch(`http://127.0.0.1:${s.port}/api/tool-profile`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ apply: 'live', patch: { subagents: { ...init.config, mode: 'delegate' } } }),
       });
+      expect(rejected.status).toBe(400);
       // 并发连续切换，验证不损坏 state.json 且 GET 与磁盘一致
-      const mk = (backend: 'claude' | 'agy' = 'claude', legacyDelegate = false) => ({
+      const mk = (backend: 'claude' | 'agy') => ({
         ...init.config,
-        ...(legacyDelegate ? { mode: 'delegate', native: { model: 'sonnet', effort: 'medium' } } : {}),
         delegate: { ...init.config.delegate, default: { backend, group: backend, model: null, effort: null } },
       });
-      const resps = await Promise.all([mk('claude', true), mk('agy'), mk('agy', true), mk('claude')].map(subagents =>
+      const resps = await Promise.all([mk('claude'), mk('agy'), mk('agy'), mk('claude')].map(subagents =>
         fetch(`http://127.0.0.1:${s.port}/api/tool-profile`, {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ apply: 'live', patch: { subagents } }),

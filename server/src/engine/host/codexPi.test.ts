@@ -36,14 +36,34 @@ async function setup(parent: Driver, child: Driver) {
       ...DEFAULT_SUBAGENTS.delegate, default: { backend: child, group: child, model: null, effort: null },
     } }),
   };
-  const args = { agent: 'general-purpose', prompt: 'local receipt', description: 'check', run_in_background: false };
-  const controller = new AbortController();
+  const args = { type: 'general-purpose', prompt: 'local receipt', description: 'check' };
   const toolUseId = 'dispatch-' + sessionId;
   const host = createAppTools();
   const off = host.register({ engine: parent, init, accountId: 'parent', onNativeId: vi.fn() });
   await host.resources.resolve(testResourceRequest({ type: parent, accountId: 'parent', sessionId, cwd, kind: 'chat', ephemeral: false, unattended: false }));
-  return { run, init, off, cancel: () => controller.abort(),
-    send: () => host.callTool({ name: 'delegate', args, sessionId, toolUseId }, { signal: controller.signal }) };
+  const send = () => host.callTool({ name: 'AgentStart', args, sessionId, toolUseId }, { signal: new AbortController().signal });
+  async function start() {
+    const reply = await send();
+    expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+    const block = reply.content[0];
+    if (block?.type !== 'text') throw Error('missing AgentStart receipt');
+    const receipt = JSON.parse(block.text);
+    expect(receipt).toMatchObject({ status: 'accepted', session_id: expect.any(String), task_id: expect.any(String) });
+    expect(block.text).not.toContain('receipt-');
+    const { session_id, task_id } = receipt;
+    const identity = { conversationId: session_id, taskId: task_id, toolUseId };
+    expect(jobs.list()).toMatchObject([identity]);
+    return {
+      taskId: task_id,
+      cancel: () => host.callTool({ name: 'AgentCancel', args: { session_id, task_id }, sessionId, toolUseId: 'cancel-' + sessionId },
+        { signal: new AbortController().signal }),
+      async result() {
+        await vi.waitFor(() => expect(jobs.pendingNotifications()).toMatchObject([{ n: { ...identity, status: 'done' } }]));
+        return jobs.pendingNotifications()[0]!.n.result;
+      },
+    };
+  }
+  return { run, init, off, send, start };
 }
 
 // Process environment only. No network request or change to the user's proxy.
@@ -68,9 +88,9 @@ for (const parent of engines) {
     it(parent + ' dispatches to ' + child + ' once and returns the child response', async () => {
       const f = await setup(parent, child);
       try {
-        const reply = await f.send();
-        expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
-        expect(JSON.stringify(reply)).toContain('receipt-' + f.init.sessionId);
+        const task = await f.start();
+        expect(await task.result()).toContain('receipt-' + f.init.sessionId);
+        expect(f.run.mock.calls[0][0].taskId).toBe(task.taskId);
         expect(f.run).toHaveBeenCalledTimes(1);
         expect(f.run.mock.calls[0][0].routeAccountId).toBe('selected');
       } finally { f.off(); }
@@ -89,15 +109,16 @@ for (const parent of engines) {
         stopped();
         throw Error('child stopped');
       });
-      const done = f.send().then(value => JSON.stringify(value), error => String(error));
+      const task = await f.start();
       await active;
-      f.cancel();
-      const other = JSON.stringify(await peer.send());
+      const cancellation = await task.cancel();
+      expect(cancellation.isError).not.toBe(true);
+      expect(JSON.stringify(cancellation)).toContain('cancel_requested');
+      const other = await (await peer.start()).result();
       expect(other).toContain('receipt-' + peer.init.sessionId);
       expect(other).not.toContain(f.init.sessionId);
-      const outcome = await done;
-      expect(outcome).not.toContain('receipt-');
-      expect(outcome).toMatch(/cancel|abort|interrupt|stopped|取消|中止|中断|停止/i);
+      await vi.waitFor(() => expect(f.init.delegateJobs!.list()[0]).toMatchObject({ taskId: task.taskId, state: 'stopped' }));
+      expect(JSON.stringify(f.init.delegateJobs!.pendingNotifications())).not.toContain('receipt-');
       await vi.waitFor(() => expect(stopped).toHaveBeenCalledTimes(1));
       expect(f.run).toHaveBeenCalledTimes(1);
     } finally { f.off(); peer.off(); }
@@ -132,11 +153,10 @@ it.each(engines)('%s 取消后委派立即返回，迟到的停止确认仍更�
     throw Error('已取消');
   });
   try {
-    const done = f.send().catch(() => undefined);
+    const task = await f.start();
     await vi.waitFor(() => expect(reports).toHaveLength(1));
-    expect(jobs.stopByToolUse(jobs.list()[0].toolUseId)).toBe(true);
-    await done;
-    expect(jobs.list()[0]).toMatchObject({ state: 'stopped', stopEvidence: 'pending' });
+    expect(jobs.stopByToolUse(jobs.list()[0].toolUseId, task.taskId)).toBe(true);
+    await vi.waitFor(() => expect(jobs.list()[0]).toMatchObject({ state: 'stopped', stopEvidence: 'pending' }));
     reports[0]!('interrupted');
     expect(jobs.list()[0].stopEvidence).toBe('interrupted');
     reports[0]!('failed');
@@ -161,13 +181,12 @@ for (const parent of engines) {
         throw Error('child stopped');
       });
       try {
-        const done = f.send().catch(() => undefined);
+        const task = await f.start();
         await active;
         const [job] = jobs.list();
         report?.('completed');
         expect(jobs.list()[0].stopEvidence).toBeUndefined();
-        expect(jobs.stopByToolUse(job.toolUseId)).toBe(true);
-        await done;
+        expect(jobs.stopByToolUse(job.toolUseId, task.taskId)).toBe(true);
         await vi.waitFor(() => expect(jobs.list()[0]).toMatchObject({ state: 'stopped', stopEvidence: outcome }));
         report?.('pending');
         expect(jobs.list()[0].stopEvidence).toBe(outcome);

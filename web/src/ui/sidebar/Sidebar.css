@@ -1201,7 +1201,8 @@ html.cz-browser-docked .ui-dialog__scrim { right: var(--cz-browser-w, 0px); }
 .cz-qb-pct[data-tone="warn"] { color: var(--acct-warn-text, var(--warn)); }
 .cz-qb-pct[data-tone="danger"] { color: var(--danger); }
 .cz-qb-pct.is-fail { color: var(--text-3); font-weight: 500; }
-.cz-qb-pct.is-money { width: 64px; font-size: var(--fs-lg); letter-spacing: -.01em; }
+.cz-qb-wallets { display: grid; gap: var(--sp-1); max-width: 55%; min-width: 0; }
+.cz-qb-pct.is-money { width: auto; font-size: var(--fs-lg); letter-spacing: -.01em; line-height: 1.3; overflow-wrap: anywhere; }
 .cz-qb-skel { display: inline-block; width: 34px; height: 14px; border-radius: var(--r-pill); background: var(--qb-track); }
 
 /* 空状态 */

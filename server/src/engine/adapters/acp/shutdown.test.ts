@@ -229,7 +229,11 @@ it.each(['sync', 'async'] as const)('dsh 第一次换进程 %s 失败，不能�
   expect(await compact).toBe(error);
   await tick();
   expect(stop, '不允许自动重复 stop').toHaveBeenCalledTimes(1);
-  expect(f.children.length, '未确认退出不能重建').toBe(1);
+  // 启动前已有一次独立的 Node 版本探测；不能再产生第三个进程或替换旧写入者。
+  expect(f.children[0].args).toEqual(['--version']);
+  expect(f.children[0].ended).toBe(true);
+  expect(f.children, '未确认退出不能重建').toHaveLength(2);
+  expect(f.children[1]).toBe(old);
   expect(existsSync(s.dir), '首次切换失败仍归旧进程').toBe(true);
   expect(exits()).toHaveLength(0);
   expect(f.events.filter(e => e.kind === 'compaction').map(e => [e.operationId, e.data.phase]))

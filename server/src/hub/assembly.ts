@@ -7,8 +7,10 @@ import { ProposalCollector, type ProposalPort } from './proposalCollector.js';
 import { RunCollector, type RunPort } from './runCollector.js';
 import { artifactTransition } from './artifacts.js';
 import { HubError, type Artifact, type TaskStore } from './contract.js';
-import { HubDispatch, type OwnerPort } from './dispatch.js';
+import { HubDispatch, type OwnerPort, type PrepareTask } from './dispatch.js';
 import { FrontInbox, type FrontPort } from './front.js';
+import { createRouteCards } from './routeCards.js';
+import { createFileTools, type FileAuthority } from './fileTools.js';
 import { FrontRecovery } from './frontRecovery.js';
 import { createVerifiedLetter } from './letterProof.js';
 import { attachedRegistry, type HubChannelRegistry } from './channelRegistry.js';
@@ -29,7 +31,17 @@ export interface HubHost extends Pick<HubRoleDeps, 'artifacts' | 'verifiedLetter
   databasePath: string;
   authority: WorkspaceAuthority;
   gate: OwnerGate | ManagerOwnerSource;
-  front: FrontPort & { stop?(): Promise<unknown> };
+  /** 按原任务和双负责人幂等准备工作树与身份；不得启动会话或发送消息。 */
+  prepareTask?: PrepareTask;
+  /** 仅恢复既有登记，绝不为已受理或结果未知的原信新建资源。 */
+  restoreTask?: PrepareTask;
+  /** 持久的受信授权代次，不能使用工作空间 id 或页面参数替代。 */
+  routeGeneration?(workspaceId: string): string | undefined;
+  fileAuthority?: FileAuthority;
+  /** 所有投递及恢复均退出后，释放宿主持有的登记连接。 */
+  closeResources?(): void;
+  runnerBridge?: Pick<ReturnType<typeof import('./runnerBridge.js').createRunnerBridge>, 'bind' | 'changed' | 'close'>;
+  front: FrontPort & { stop?(): Promise<unknown>; available?(): boolean };
   /** 撤销绑定、取消外部等待并让在途调用返回；不撤销已受理消息。 */
   attach(tools: ReturnType<typeof createHubRoleTools>): () => void;
   report(problem: 'dispatch' | 'front' | 'merge' | 'close'): void;
@@ -38,6 +50,8 @@ export interface HubHost extends Pick<HubRoleDeps, 'artifacts' | 'verifiedLetter
 type ChannelSource = Pick<RoleChannelDeps, 'original' | 'current' | 'registration' | 'run'>;
 /** 服务器只接收按真实运行实例绑定的通道，不向引擎暴露裸业务工具或可替换的原信核验。 */
 export interface HubRuntimeHost extends Omit<HubHost, 'attach' | 'verifiedLetter' | 'artifacts'> {
+  project?: import('./projectTools.js').ProjectTool;
+  bindFront?(resolve: () => import('./frontText.js').FrontTextDeps | undefined): void;
   artifacts?: never;
   runs: RunPort;
   proposals: ProposalPort;
@@ -52,6 +66,8 @@ export interface HubRuntimeHost extends Omit<HubHost, 'attach' | 'verifiedLetter
     context: { store: Pick<TaskStore, 'get'>; workspaces: Pick<HubWorkspaces, 'registeredTree'> }): () => void;
   /** 仅等待已撤销的宿主采集退出。 */
   drainEvidence?(): Promise<void>;
+  captureFor?(request: import('./hostProducers.js').EvidenceRequest, signal: AbortSignal,
+    current: () => boolean): Promise<{ kind: 'proposal' | 'run'; artifact: unknown }>;
 }
 
 interface Environment {
@@ -82,11 +98,13 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
   let assignments: ReturnType<typeof createAssignmentRuntime> | undefined;
   let registry: LocalArtifactRegistry | undefined;
   let inbox: FrontInbox | undefined;
+  let routes: ReturnType<typeof createRouteCards> | undefined;
   let detach: (() => void) | undefined;
   let closing: Promise<void> | undefined;
   let ready = false;
   let factory: Parameters<HubRuntimeHost['attachChannel']>[0] | undefined;
   let resumeOwners: (() => Promise<void>) | undefined;
+  let restoring: Promise<void> | undefined;
   let managerOwners: ReturnType<typeof openManagerOwnerGate> | undefined;
   function report(problem: Parameters<HubHost['report']>[0]) {
     try { host.report(problem); } catch { /* 诊断不能影响已提交的操作。 */ }
@@ -114,7 +132,7 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
     });
   }
   function release() {
-    for (const resource of [managerOwners, registry, inbox, assignments, workspaces, store]) {
+    for (const resource of [managerOwners, registry, inbox, routes, assignments, workspaces, store, { close: () => host.closeResources?.() }]) {
       try { resource?.close(); } catch { report('close'); }
     }
   }
@@ -129,6 +147,7 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
       authorize: () => undefined,
       ready: () => ready,
       onRecovery(resume) { resumeOwners = resume; },
+      bindRunners(checks) { host.runnerBridge?.bind({ ...checks, letter: id => ready ? store.letterById(id) : undefined }); },
       letter(grant, id) {
         if (!ready || grant.action !== 'resume') return;
         const letter = store.letterById(id);
@@ -141,22 +160,68 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
         return managerOwners;
       },
     };
-    const dispatch = new HubDispatch(store, env.owners(store, gate));
-    const front = inbox = new FrontInbox(host.databasePath, host.front, () => {});
+    // 已受理信不会再进入派发；先恢复原树和原身份，未知信也只恢复以供查证。
+    async function restoreOpen() {
+      if (!host.restoreTask) return;
+      const seen = new Set<number>();
+      for (const letter of store.unsettled()) {
+        if (!ready) return;
+        if (letter.state === 'pending' || seen.has(letter.taskId)) continue;
+        const task = store.get(letter.taskId);
+        if (!task || task.owners[letter.to] !== letter.sessionId || ['merged', 'abandoned'].includes(task.phase)) continue;
+        const grant = workspaceGrant(task.workspaceId);
+        if (!grant) continue;
+        seen.add(task.id);
+        try {
+          if (await host.restoreTask(task) !== true || !ready || workspaceGrant(task.workspaceId) !== grant ||
+              store.get(task.id)?.revision !== task.revision) report('dispatch');
+        } catch { report('dispatch'); }
+      }
+    }
+    const prepare = host.prepareTask;
+    const dispatch = new HubDispatch(store, env.owners(store, gate), prepare === undefined ? undefined : async task => {
+      const grant = workspaceGrant(task.workspaceId);
+      if (grant === false) return false;
+      // 后续 pending 不能使已开工任务在丢失登记后按新任务重建，哪怕原信已 handled。
+      const prior = host.restoreTask && store.letters(task.id).some(l =>
+        l.state === 'accepted' || l.state === 'handled' || l.state === 'unknown');
+      const activate = prior ? host.restoreTask! : prepare;
+      return await activate.call(host, task) === true && workspaceGrant(task.workspaceId) === grant;
+    });
+    if (host.routeGeneration) {
+      routes = createRouteCards(host.databasePath, {
+        api: { handle: (...args) => api.handle(...args), sendReviewed: (body, rev) => api.sendReviewed(body, rev) }, store,
+        scope() {
+          const grants = workspaces.list().flatMap(({ id }) => {
+            const generation = workspaceAllowed(id) && host.routeGeneration?.(id);
+            return generation ? [{ workspaceId: id, generation }] : [];
+          });
+          const ids = new Set(grants.map(g => g.workspaceId));
+          const taskIds = store.snapshot().tasks.filter(t => ids.has(t.workspaceId) && !['merged', 'abandoned'].includes(t.phase))
+            .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 100).map(t => t.id);
+          return { workspaces: grants, taskIds };
+        },
+      }, host.front);
+    }
+    const front = inbox = new FrontInbox(host.databasePath, routes?.port ?? host.front, () => {});
     const recovery = new FrontRecovery(front, () => report('front'));
     const merges = 'attachChannel' in host && host.mergeGit
       ? new MergeRecovery(host.databasePath, host.mergeGit, workspaceGrant,
         () => report('merge')) : undefined;
+    // 离线裸工具只验证批准转换；运行通道必须实际装有合并恢复器。
+    const mergeAvailable = !runtime || !!merges;
     const reconcile = () => merges?.wake().catch(() => report('merge'));
     const readSnapshot = () => {
       const log = store.snapshot();
       const questions = front.snapshot();
       const visible = workspaces.list();
       const allowed = new Set(visible.map(w => w.id));
-      const fingerprint = createHash('sha256').update(JSON.stringify(visible)).digest('hex');
+      const cards = routes?.entries() ?? [];
+      const fingerprint = createHash('sha256').update(JSON.stringify([visible, cards, mergeAvailable])).digest('hex');
       const revision = store.checkedSnapshotRevision(log.revision, questions.revision, fingerprint);
-      return buildHubSnapshot({ revision, tasks: log.tasks.filter(t => allowed.has(t.workspaceId)),
-        entries: log.entries.filter(e => allowed.has(e.task.workspaceId)) }, visible, Date.now(), questions.records);
+      const snapshot = buildHubSnapshot({ revision, tasks: log.tasks.filter(t => allowed.has(t.workspaceId)),
+        entries: log.entries.filter(e => allowed.has(e.task.workspaceId)) }, visible, Date.now(), questions.records, mergeAvailable);
+      return cards.length ? { ...snapshot, flow: [...snapshot.flow, ...cards] } : snapshot;
     };
     const flush = () => dispatch.flush().catch(() => report('dispatch'));
     // 运行通道与网页使用同一只读端。离线裸工具夹具才可替换登记库。
@@ -186,11 +251,15 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
       artifacts = host.artifacts;
     }
     const deps: Omit<HubRoleDeps, 'verifiedLetter'> = {
-      store, readSnapshot, now: Date.now, artifacts, workspaceAllowed,
-      notify: () => { void flush(); },
-      routeAuto(op, text) { front.routeAuto(op, text); void recovery.wake(); },
+      store, readSnapshot, now: Date.now, artifacts, artifactReader: runtime ? artifacts : undefined, workspaceAllowed,
+      files: runtime && host.fileAuthority ? createFileTools(store, workspaces, host.fileAuthority) : undefined,
+      notify: task => { host.runnerBridge?.changed(task); void flush(); },
+      routeAuto(op, text) {
+        if (host.front.available && !host.front.available()) throw new HubError(503, '没有可用的前台账号');
+        front.routeAuto(op, text); void recovery.wake();
+      },
     };
-    const api = new HubApi({ ...deps, transition: artifactTransition(artifacts),
+    const api: HubApi = new HubApi({ ...deps, mergeAvailable, routeAction: routes?.action, transition: artifactTransition(artifacts),
       notify(saved) {
         deps.notify(saved);
         // 这只是唤醒信号；实际许可来自不可变的验收与用户批准日志。
@@ -227,7 +296,10 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
         const { sessionId, taskId, revision, role } = source.original;
         const assignment = role === 'architect' && source.run
           ? assignments?.attach(sessionId, taskId, revision, source.run) : undefined;
-        return createRoleChannel({ assignment, store, workspaces: { workspaceAllowed, workspaceGrant }, tools, original: source.original,
+        const capture = host.captureFor;
+        return createRoleChannel({ assignment, project: role === 'architect' ? host.project : undefined, store, workspaces: { workspaceAllowed, workspaceGrant }, tools, original: source.original,
+          evidence: role === 'architect' && capture ? (kind, operationId, signal, valid) =>
+            capture({ taskId, revision, sessionId, operationId, kind }, signal, valid) : undefined,
           current, registration: ref => ready ? source.registration(ref) : undefined, withLetter: scope.withLetter });
       }, collect!, { store: { get: id => store.get(id) }, workspaces });
     } else {
@@ -266,12 +338,17 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
       /** 仅对账持久信件、前台请求和已明确批准的合并，不按业务阶段启动开发。 */
       async recover() {
         if (!ready) return;
+        try { routes?.recover(); } catch { report('front'); }
         // 已受理的原信不会再次进入 dispatch，先检查本机遗留队首。
         const dispatchReady = async () => {
-          await resumeOwners?.();
+          if (host.restoreTask) {
+            restoring ??= Promise.resolve().then(restoreOpen).finally(() => { restoring = undefined; });
+            await restoring;
+          }
+          if (ready) await resumeOwners?.();
           if (ready) await flush();
         };
-        await Promise.all([dispatchReady(), recovery.wake(), reconcile()]);
+        await Promise.all([dispatchReady(), !host.front.available || host.front.available() ? recovery.wake() : undefined, reconcile()]);
       },
       /** 仅供可信宿主按前台原号查证；不作为 HTTP 或角色工具。 */
       reconcileExhaustedFront(id: string): Promise<void> {
@@ -280,10 +357,11 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
       close(): Promise<void> {
         if (closing) return closing;
         ready = false;
+        host.runnerBridge?.close();
         // 先禁止新调用，再撤销绑定。在途真实回执仍须落盘，所有端口退出后才关库。
         // 只在总装关闭时停止前台；单个角色通道换版不触碰其他问答。
         const stopFront = Promise.resolve().then(() => host.front.stop?.());
-        closing = Promise.allSettled([dispatch.stop(), recovery.stop(), merges?.stop(), stopFront,
+        closing = Promise.allSettled([dispatch.stop(), recovery.stop(), merges?.stop(), stopFront, restoring,
           waitForCollectors()]).then(results => {
           if (results.some(result => result.status === 'rejected')) report('close');
           release();
@@ -293,6 +371,7 @@ export function assembleHub(host: HubHost | HubRuntimeHost, env: Environment, ru
       },
     };
   } catch (error) {
+    host.runnerBridge?.close();
     release();
     throw error;
   }

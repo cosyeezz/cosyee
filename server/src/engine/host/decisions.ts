@@ -1,7 +1,8 @@
 import type { OrganizationBoundary } from '../../notes/store.js';
 import type { Decision } from '@cosyee/shared';
 import type { DecisionStore } from '../../claude/decisionStore.js';
-import { APPEND_ONLY_ERROR, notesLocation, RECORDED_REPLY } from '../../notes/prompts.js';
+import { APPEND_ONLY_ERROR, notesLocation, RECORDED_REPLY, TIDY_START } from '../../notes/prompts.js';
+import { eventText } from '../../promptEngineering/catalog.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../contract.js';
 
 type DecisionToolHandler = (call: CosyeeToolCall) => CosyeeToolResult;
@@ -38,26 +39,30 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
   const reads = new Map<string, { turnId?: string; boundary: OrganizationBoundary }>();
 
   const record_decision: RecordDecisionHandler = (call, ownerSessionId) => {
-    if (!ownerSessionId || call.sessionId !== ownerSessionId) return text('纪要会话归属不符', true);
+    if (!ownerSessionId || call.sessionId !== ownerSessionId) {
+      return text(eventText('notes/owner-mismatch', 'result', call.subagent ? 'child' : 'main'), true);
+    }
     if (call.subagent) {
-      return text('record_decision 只能在主会话调用，不能在子代理中调用。', true);
+      return text(eventText('notes/record-denied', 'result', 'child'), true);
     }
     const args = call.args ?? {};
     if (Object.keys(args).some(key => key !== 'text')) return text(APPEND_ONLY_ERROR, true);
-    if (typeof args.text !== 'string') return text('text 必须是字符串', true);
+    if (typeof args.text !== 'string') return text(eventText('notes/invalid-text', 'result', 'main'), true);
     if (/[\r\n\u2028\u2029]|[。！？!?]\s*[^。！？!?\s」』”’）)\]]|\.\s+\S/.test(args.text)) {
-      return text('每次只能追加一句纪要。', true);
+      return text(eventText('notes/single-sentence', 'result', 'main'), true);
     }
     const res = store.append(ownerSessionId, args.text, now());
     if (!res.ok) return text(res.error, true);
     const remind = store.notes.takeTidyReminder(ownerSessionId, res.items);
     onChange?.(ownerSessionId, res.items, store.archivedCount(ownerSessionId));
-    return text(remind ? `${RECORDED_REPLY}\n纪要已超过 2000 字，请使用 organize_decision 工具读取并整理纪要。` : RECORDED_REPLY);
+    return text(remind ? `${RECORDED_REPLY}\n${eventText('notes/tidy', 'result', 'main', { 'fact:threshold': TIDY_START })}` : RECORDED_REPLY);
   };
 
   const organize_decision: RecordDecisionHandler = (call, ownerSessionId) => {
-    if (!ownerSessionId || call.sessionId !== ownerSessionId) return text('纪要会话归属不符', true);
-    if (call.subagent) return text('organize_decision 只能在主会话调用，不能在子代理中调用。', true);
+    if (!ownerSessionId || call.sessionId !== ownerSessionId) {
+      return text(eventText('notes/owner-mismatch', 'result', call.subagent ? 'child' : 'main'), true);
+    }
+    if (call.subagent) return text(eventText('notes/organize-denied', 'result', 'child'), true);
     const args = call.args ?? {};
     const { turnId } = call;
     if (args.action === 'read' && Object.keys(args).every(key => key === 'action')) {
@@ -69,27 +74,27 @@ export function createDecisionHost(options: DecisionHostOptions): DecisionHost {
         reads.set(ownerSessionId, { turnId, boundary: snapshot.boundary });
         return text(snapshot.text);
       } catch {
-        return text('纪要已变化或读取失败，请核对原件后重新读取。', true);
+        return text(eventText('notes/read-failed', 'result', 'main'), true);
       }
     }
     if (args.action !== 'organize' || Object.keys(args).some(key => key !== 'action' && key !== 'text') ||
-        typeof args.text !== 'string' || !args.text.trim()) return text('请用 action: read 读取，或用 action: organize 和 text 提交完整简短纪要。', true);
+        typeof args.text !== 'string' || !args.text.trim()) return text(eventText('notes/organize-args', 'result', 'main'), true);
     const snapshot = reads.get(ownerSessionId);
-    if (!snapshot || snapshot.turnId !== turnId) return text('请先用 action: read 读取本轮纪要。', true);
+    if (!snapshot || snapshot.turnId !== turnId) return text(eventText('notes/read-first', 'result', 'main'), true);
     reads.delete(ownerSessionId);
     const result = store.notes.organize(ownerSessionId, snapshot.boundary, args.text, now());
     if (!result.ok) return text(result.error, true);
     onChange?.(ownerSessionId, result.items, store.archivedCount(ownerSessionId));
-    return text('已整理，继续');
+    return text(eventText('notes/organized', 'result', 'main'));
   };
 
   const request_compaction: DecisionToolHandler = (call) => {
     if (call.subagent) {
-      return text('request_compaction can only be called from the main conversation, not from a subagent.', true);
+      return text(eventText('notes/compact-denied', 'result', 'child'), true);
     }
-    if (Object.keys(call.args ?? {}).length) return text('request_compaction 不接受参数。', true);
+    if (Object.keys(call.args ?? {}).length) return text(eventText('notes/compact-args', 'result', 'main'), true);
     compactRequests.add(call.sessionId);
-    return text('压缩请求已受理，将在安全点压缩。请结束本轮。');
+    return text(eventText('notes/compact-accepted', 'result', 'main'));
   };
 
   return {

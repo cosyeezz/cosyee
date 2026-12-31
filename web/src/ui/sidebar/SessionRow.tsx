@@ -44,7 +44,7 @@ export const SessionRow = memo(function SessionRow({
   const running = !!s.running;
   // 旧会话没有 engine 字段时按现有有效引擎回退
   const engine = s.engine ?? s.config?.engine ?? 'claude';
-  // 标题下方的小字：来源机器（跨机委派或跨机 session_send 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
+  // 标题下方的小字：来源机器（跨机委派或跨机 AgentAppend 新建，列表与置顶区都显示）或工作空间（置顶区）· 账号名（会话所用账号，切换中显示目标）
   const remoteMachine = s.peer?.machine ?? s.createdBy;
   const isRemote = Boolean(remoteMachine);
   const localMachine = useLocalMachine(isRemote);

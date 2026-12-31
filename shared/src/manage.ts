@@ -21,9 +21,9 @@ export type AccountPlace = 'host' | 'vm';
 /** 账号现在的运行位置和出口。unset 表示还没选网络，不能当成直连 */
 export type Route =
   | { place: 'host' }
-  | { place: 'vm'; via: 'direct' }
-  | { place: 'vm'; via: 'node'; nodeId: string }
-  | { place: 'vm'; via: 'unset' };
+  | { place: 'vm'; vmId?: string; via: 'direct' }
+  | { place: 'vm'; vmId?: string; via: 'node'; nodeId: string }
+  | { place: 'vm'; vmId?: string; via: 'unset' };
 
 /** 账号对外类型。api 与 kiro 对外独立，内部同属 claude 存储族 */
 export type AccountKind =

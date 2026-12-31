@@ -256,6 +256,40 @@ describe('createVmLifecycle', () => {
     }
   });
 
+  it('两机重启后只有休眠机可按需并发唤醒，手动停止优先于后台常驻', async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'vm-power-'));
+    dirs.push(dir);
+    async function open(name: string) {
+      const store = new TopologyStore(path.join(dir, name));
+      const fake = createFakeVm();
+      const lc = createVmLifecycle({ vm: fake.vm, initialPolicy: { resident: true, idleMinutes: 10 },
+        wake: { name: () => name, allowed: await store.readWakeAllowed(), save: value => store.writeVmOn(value) } });
+      return { lc, fake };
+    }
+    const a = await open('甲');
+    const b = await open('乙');
+    await Promise.all([a.lc.start(), b.lc.start()]);
+    await Promise.all([a.lc.sleep(), b.lc.stop()]);
+    await Promise.all([a.lc.shutdown(), b.lc.shutdown()]);
+    const sleeping = await open('甲');
+    const stopped = await open('乙');
+    const use = { kind: 'session' as const, id: 'job' };
+    for (const { lc, fake } of [sleeping, stopped]) {
+      await expect(lc.acquire(use, { start: false })).rejects.toMatchObject({ code: 'vm_not_running' });
+      expect(fake.ensureCalls).toBe(0);
+    }
+    await expect(stopped.lc.acquire(use, { start: true })).rejects.toThrow('乙');
+    expect(stopped.fake.ensureCalls).toBe(0);
+    const leases = await Promise.all([1, 2].map(() => sleeping.lc.acquire(use, { start: true })));
+    expect(sleeping.fake.ensureCalls).toBe(1);
+    await expect(sleeping.lc.sleep()).rejects.toMatchObject({ code: 'CONFLICT' });
+    leases.forEach(l => l.release());
+    await stopped.lc.start();
+    expect(stopped.lc.manuallyStopped()).toBe(false);
+    expect(await new TopologyStore(path.join(dir, '乙')).readWakeAllowed()).toBe(true);
+    await Promise.all([sleeping.lc.shutdown(), stopped.lc.shutdown()]);
+  });
+
   it('规则 1：同 kind+id 可多次占用各自释放，重复 release 只算一次', async () => {
     const fake = createFakeVm();
     const { clock, advance } = createFakeClock();

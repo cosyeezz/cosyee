@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CodexAccounts } from '../../accounts/codex.js';
-import { connectSandbox } from '../runtime/sandbox.js';
+import { connectSandbox, type SandboxOptions } from '../runtime/sandbox.js';
 import { piIdentity, readPiCredential } from '../../accounts/pi-status.js';
 import { PiAccounts } from '../../accounts/pi.js';
 import { supportsVm } from '@cosyee/shared';
@@ -58,6 +58,13 @@ function bindQuotaRunner(acc: CodexAccounts) {
   acc.bindQuotaRunner((_id, _generation, _manual, run) => run(new AbortController().signal));
 }
 
+const guestPlace = { place: 'vm', vmId: 'vm-test', directoryPlace: 'vm' } as const;
+const hostPlace = { place: 'host', directoryPlace: 'host' } as const;
+
+function sandboxForVm(sandbox: SandboxOptions) {
+  return (id: string) => id === guestPlace.vmId ? { sandbox } : {};
+}
+
 function makeTempStore(prefix: string) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const savedHome = process.env.COSYEE_HOME;
@@ -82,8 +89,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
     writeCodexChatgptAuth(local, 'same@invalid.test', 'one');
     store.accountDb.write([
-      { op: 'add', family: key.family, place: 'host', account: { id: 'host0001', dir: local, label: 'host', createdAt: 1 } },
-      { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
+      { op: 'add', family: key.family, ...hostPlace, account: { id: 'host0001', dir: local, label: 'host', createdAt: 1 } },
+      { op: 'add', family: key.family, ...guestPlace, account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
     await store.accountDb.directoriesReady();
@@ -152,7 +159,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const dir = path.join(vmAccountRoot('codex'), key.id);
     writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
     store.accountDb.write([
-      { op: 'add', family: key.family, place: 'vm', account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
+      { op: 'add', family: key.family, ...guestPlace, account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
     await store.accountDb.directoriesReady();
@@ -242,8 +249,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const vm = (id: string) => id === 'guest001';
     const key = (guest: boolean) => ({ machine: 'local', type: 'codex', accountId: guest ? 'guest001' : 'local001' });
     store.accountDb.write([
-      { op: 'add', family: 'codex', place: 'host', account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
-      { op: 'add', family: 'codex', place: 'vm', account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
+      { op: 'add', family: 'codex', ...hostPlace, account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
+      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
     ]);
     await store.accountDb.directoriesReady();
     const info = { execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' } as const;
@@ -260,13 +267,15 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     let hold = false;
     const waiting: AbortSignal[] = [];
     const spawn = vi.fn(guest.spawn);
+    const codexGuest = { kind: 'npm', package: '@openai/codex', bin: 'codex', version: '0.177.1' } as const;
     const runtime = createLocalDualRuntime({ database: path.join(tmp, 'test.db'), accounts: {} as never, codexAccounts: acc,
       createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
-      codexGuest: { kind: 'npm', package: '@openai/codex', bin: 'codex', version: '0.177.1' },
+      codexGuest,
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
-        route: createRouteResolver({ placeOf: r => vm(r.accountId) ? 'vm' : 'host', bindings }),
-        sandbox: { paths: { toGuest: () => '/project', toHost: () => tmp },
+        route: createRouteResolver({ placeOf: r => vm(r.accountId) ? 'vm' : 'host',
+          vmIdOf: r => store.accountDb.vmIdOf({ family: 'codex', id: r.accountId }), bindings }),
+        forVm: sandboxForVm({ guestInstall: async () => codexGuest, paths: { toGuest: () => '/project', toHost: () => tmp },
           vmUse: { async acquire(_, o) {
             if (!running && !o.start) throw fault('vm_not_running', '已停止');
             running = true;
@@ -293,7 +302,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
             b.handle('driver.dispose', dispose);
             return { link: a, mount: async () => {}, close: async () => a.close() };
           } },
-        },
+        }),
       },
     });
     runtime.registry.options.spawnFor = () => host.spawn;
@@ -378,6 +387,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       accountsRoot: () => root,
       hostBlocked: () => '这个账号在虚拟机里运行，不能从本机联网',
       isVmAccount: (id) => id === 'abcd2001' || id === 'abcd2002',
+      vmRunning: () => true,
       readRateLimits,
       runTest,
     });
@@ -391,8 +401,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writeCodexChatgptAuth(subDir, 'vm@example.com', 'acct-vm');
     writeCodexApiKeyAuth(apiDir);
     store.accountDb.write([
-      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
-      { op: 'add', family: 'codex', place: 'vm', account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
+      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
+      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
     ]);
 
     await store.accountDb.directoriesReady();
@@ -437,8 +447,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', place: 'vm', account: { id: 'abcd3001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
-      { op: 'add', family: 'pi', account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
+      { op: 'add', family: 'pi', ...guestPlace, account: { id: 'abcd3001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
+      { op: 'add', family: 'pi', ...hostPlace, account: { id: 'abcd3002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
     await store.accountDb.directoriesReady();
@@ -471,8 +481,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     writePiAuth(vmDir);
     writePiAuth(hostDir);
     store.accountDb.write([
-      { op: 'add', family: 'pi', place: 'vm', account: { id: 'abcd4001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
-      { op: 'add', family: 'pi', account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
+      { op: 'add', family: 'pi', ...guestPlace, account: { id: 'abcd4001', dir: vmDir, label: 'VM Pi', provider: 'openai', authType: 'apiKey', createdAt: 1 } },
+      { op: 'add', family: 'pi', ...hostPlace, account: { id: 'abcd4002', dir: hostDir, label: 'Host Pi', provider: 'openai', authType: 'apiKey', createdAt: 2 } },
     ]);
 
     await store.accountDb.directoriesReady();
@@ -509,7 +519,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     for (const remote of [false, true]) {
       const home = remote ? dir : local;
       writePiAuth(home, 'test');
-      store.accountDb.write([{ op: 'add', family: 'pi', place: remote ? 'vm' : 'host', account: {
+      store.accountDb.write([{ op: 'add', family: 'pi', ...(remote ? guestPlace : hostPlace), account: {
         id: ref(remote).accountId, dir: home, label: 'test', provider: 'test', authType: 'apiKey', createdAt: remote ? 2 : 1,
         identityHash: piIdentity('test', readPiCredential(home, 'test')).identity!,
       } }]);
@@ -527,8 +537,9 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       createAppTools: o => ({ ...createAppTools(o), resources: createResourceResolver(() => ({ configDir: tmp, policy: {}, definitions: [], prompt: () => '' })) }),
       installed: () => ({ available: true }),
       routing: { machine: 'local', gate: new RuntimeGate(), bindings,
-        route: createRouteResolver({ placeOf: r => !moved && vm(r.accountId) ? 'vm' : 'host', bindings }),
-        sandbox: { paths: { toGuest: () => '/project', toHost: () => tmp },
+        route: createRouteResolver({ placeOf: r => !moved && vm(r.accountId) ? 'vm' : 'host',
+          vmIdOf: r => store.accountDb.vmIdOf({ family: 'pi', id: r.accountId }), bindings }),
+        forVm: sandboxForVm({ guestInstall: installed, paths: { toGuest: () => '/project', toHost: () => tmp },
           vmUse: { async acquire(_, o) {
             if (moveOnAcquire) moved = true;
             if (!running && !o.start) throw fault('vm_not_running', '已停止');
@@ -575,7 +586,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
             b.handle('driver.dispose', dispose);
             return { link: a, mount: async () => {}, close: async () => a.close() };
           } },
-        },
+        }),
       },
     });
     runtime.registry.options.spawnFor = () => host.ctx.spawn;
@@ -583,7 +594,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       const engine = await runtime.registry.get('pi');
       const account = ref(true);
       if (mismatch) {
-        await expect(engine.models({ account })).rejects.toThrow();
+        await expect(engine.models({ account })).rejects.toThrow('安装信息不一致');
         expect(guest.children).toHaveLength(0);
         expect(host.children).toHaveLength(0);
         return;

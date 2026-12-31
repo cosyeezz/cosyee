@@ -45,9 +45,17 @@ describe('appendSkills / stripSkillBlock', () => {
     expect(stripSkillBlock('聊聊\n\n<cosyee-skill>\n标签</cosyee-skill>')).toBe('聊聊\n\n<cosyee-skill>\n标签</cosyee-skill>');
   });
 
-  it('正文过长只给路径', () => {
+  it('纯文本点名不披露目录', () => {
+    const s = appendSkills('用 /demo', name => ({ name, body: 'plain', dir: '/private/demo' }));
+    expect(s).toContain('Skill: demo\n\nplain');
+    expect(s).not.toMatch(/Base directory|private/);
+  });
+
+  it('正文过长明确不可用，不指引读文件或声称已附上全文', () => {
     const s = appendSkills('用 /big', (name) => ({ name, body: 'x'.repeat(100_001), dir: '/s/big' }));
-    expect(s).toContain('read /s/big/SKILL.md');
+    expect(s).toContain('Skill unavailable: big');
+    expect(s).not.toMatch(/Skill: big|\/s\/big|SKILL\.md|full instructions are included/i);
+    expect(stripSkillBlock(s)).toBe('用 /big');
     expect(s.length).toBeLessThan(1000);
   });
 

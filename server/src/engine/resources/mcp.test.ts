@@ -1,8 +1,8 @@
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
-import type { CosyeeToolSpec, HostServices } from '../contract.js';
+import type { CapabilityToolSpec, HostServices } from '../contract.js';
 import { createCosyeeMcp, listenCosyeeMcp } from './mcp.js';
 
-const spec: CosyeeToolSpec = {
+const spec: CapabilityToolSpec = {
   name: 'lookup', description: 'lookup', category: 'read', inputSchema: { type: 'object' },
 };
 const list = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
@@ -67,7 +67,7 @@ describe('Cosyee MCP 入口', () => {
     input.inputSchema.type = 'string';
     const response = await mcp.handle(list);
     if (!response || !('result' in response)) throw new Error('缺少工具清单');
-    (response.result.tools as Pick<CosyeeToolSpec, 'inputSchema'>[])[0].inputSchema.type = 'number';
+    (response.result.tools as Pick<CapabilityToolSpec, 'inputSchema'>[])[0].inputSchema.type = 'number';
     expect(await mcp.handle(list)).toMatchObject({ result: { tools: [{ inputSchema: { type: 'object' } }] } });
     mcp.update([]);
     expect(await mcp.handle(call)).toMatchObject({ result: { isError: true } });
@@ -90,12 +90,25 @@ describe('Cosyee MCP 入口', () => {
   it('调用权限实时收紧，新增项直到重启前不开放，拒绝未知工具和畸形调用', async () => {
     const { mcp, callTool } = fixture();
     mcp.update([{ ...spec, name: 'other' }]);
-    expect(await mcp.handle(list)).toMatchObject({ result: { tools: [{ name: 'lookup' }] } });
+    expect(await mcp.handle(list)).toMatchObject({ result: { tools: [] } });
     expect(await mcp.handle(call)).toMatchObject({ result: { isError: true } });
     expect(await mcp.handle({ ...call, params: { name: 'other' } })).toMatchObject({ result: { isError: true } });
     expect(await mcp.handle({ ...call, params: { name: 'lookup', arguments: [] } })).toMatchObject({ error: { code: -32602 } });
     expect(await mcp.handle({ ...call, id: undefined })).toBeUndefined();
     expect(callTool).not.toHaveBeenCalled();
+  });
+
+  it('拒绝重名和同名更换定义，恢复原定义后仅调用一次', async () => {
+    const { mcp, callTool } = fixture();
+    for (const next of [[spec,spec], [{...spec, description:'changed'}], [{...spec,inputSchema:{ type:'string' }}]]) {
+      mcp.update(next);
+      expect(await mcp.handle(list)).toMatchObject({result:{tools:[]}});
+      expect(await mcp.handle(call)).toMatchObject({result:{isError:true}});
+    }
+    expect(callTool).not.toHaveBeenCalled();
+    mcp.update([spec]);
+    await mcp.handle(call);
+    expect(callTool).toHaveBeenCalledTimes(1);
   });
 
   it.each(['cancel', 'close', 'signal'])('%s 中止在途调用，拒绝并发重复 id', async kind => {
@@ -173,10 +186,10 @@ describe('Cosyee MCP 入口', () => {
     expect(callTool).toHaveBeenCalledTimes(1);
   });
 
-  it('HTTP 热禁用保持清单稳定，拒绝新工具并向宿主隐藏客户端伪造的归属', async () => {
+  it('HTTP 热禁用即时收窄清单，拒绝新工具并向宿主隐藏客户端伪造的归属', async () => {
     const { mcp, callTool, post } = await httpFixture();
     mcp.update([{ ...spec, name: 'new' }]);
-    expect(await (await post(list)).json()).toMatchObject({ result: { tools: [{ name: 'lookup' }] } });
+    expect(await (await post(list)).json()).toMatchObject({ result: { tools: [] } });
     for (const name of ['lookup', 'new']) {
       expect(await (await post({ ...call, params: { name } })).json()).toMatchObject({ result: { isError: true } });
     }

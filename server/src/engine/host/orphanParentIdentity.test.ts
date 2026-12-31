@@ -22,7 +22,7 @@ import { executeAgent } from '../consumers/automation.js';
 import { fault, type DriverEvent, type DriverProcess, type DriverSession, type DriverSpawnOptions, type DriverStart, type EngineAdapter } from '../contract.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { testSessionSpec } from '../testing/specFixture.js';
-import { createDelegateBackends, legacyDelegate } from './delegateBackend.js';
+import { createDelegateBackends } from './delegateBackend.js';
 import { createLegacySessionPort, type LegacySessionDeps } from './legacySession.js';
 import { piEnvironment } from './piLaunch.js';
 import { acpEnvironment } from './localProcess.js';
@@ -79,17 +79,6 @@ function makeFakeRegistry(types: readonly DelegateBackendId[], cwd: string, data
       async defaultAccount() { return 'acc-1'; },
       async site() { return { home: cwd, env: {}, mounts: [] }; },
       async guestInstall() { throw fault('UNSUPPORTED', '测试不安装'); },
-      async adopt(id) {
-        const row = legacyDelegate(type, id);
-        if (!row) return null;
-        return {
-          native: { kind: type === 'codex' ? 'thread' : type === 'agy' ? 'session' : type === 'pi' ? 'uuid' : 'acp', id: row.nativeId },
-          accountId: row.accountId,
-          cwd: row.cwd,
-          kind: row.kind,
-          model: 'm1',
-        };
-      },
       async createDriver() {
         return {
           async probe() { return { available: true }; },
@@ -395,10 +384,6 @@ rl.on('line', line => {
       accounts: async () => [{ id: 'cb-1', label: 'CB', home, state: 'ready', isDefault: true }],
       locate: async () => ({ command: process.execPath, args: [fakeCli] }),
       install: async () => ({ kind: 'npm', package: 'fake', version: '0.0.0', bin: 'fake' }),
-      legacy: async id => {
-        const row = legacyDelegate('codebuddy', id);
-        return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate', model: 'cb-m1' } : null;
-      },
     });
     const spawned: { cp: ReturnType<typeof nodeSpawn>; exited: Promise<unknown> }[] = [];
     const realSpawn = (command: string, args: readonly string[], options?: DriverSpawnOptions): DriverProcess => {
@@ -448,7 +433,10 @@ rl.on('line', line => {
       backendFor: id => backends.byId(id),
       pollMs: 5,
     });
-    const legacySid = 'cb-legacy-' + randomUUID().slice(0, 8);
+    const init = await backends.byId('codebuddy')!.run({
+      cwd: dir, prompt: '新建定时任务会话', signal: new AbortController().signal, routeAccountId: 'cb-1',
+    });
+    const legacySid = init.sessionId!;
     const res = await port.run(makeLegacyRequest({
       engine: 'codebuddy', sessionId: legacySid, cwd: dir, runId: 'run_real_1', accountId: 'cb-1',
     }));
@@ -582,7 +570,7 @@ rl.on('line', line => {
     }
   });
 
-  it('已有父会话号的正常委派不被定时复用覆盖；无父会话的旧记录走通用代码也不得拿到会话级标识；分支续接保持委派级标识', async () => {
+  it('已有父会话号的正常委派不被定时复用覆盖；缺失会话时定时任务不认领旧委派；分支续接保持委派级标识', async () => {
     const cwd = await makeTempDir('cosyee-b1-reuse-');
     const { reg, starts, manager } = makeFakeRegistry(['codex'], cwd);
     const dir = createDelegateBackends(reg);
@@ -637,18 +625,13 @@ rl.on('line', line => {
     expect(orphanEnv.COSYEE_TASK_ID).toBeUndefined();
     expect(orphanEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(orphan.sessionId!));
     expect(isSessionCaller(orphanEnv.COSYEE_BROWSER_CALLER!)).toBe(false);
-    // 5) 未写旧记录专用分支时，旧记录经通用代码（adopt 不带 parent）同样不得拿到会话级标识
+    // 5) 只有定时任务绑定、没有引擎记录时，不启动会话。
+    const before = starts.length;
     const oldSid = 'old-generic-' + randomUUID().slice(0, 8);
     const oldRes = await port.run(makeLegacyRequest({ engine: 'codex', sessionId: oldSid, cwd, runId: 'run_old_1', accountId: 'acc-1' }));
-    expect(oldRes.state).toBe('done');
-    const oldEnv = starts.at(-1)!.env;
-    expect(oldEnv.COSYEE_SESSION_ID).toBeUndefined();
-    expect(oldEnv.COSYEE_TASK_ID).toBe('run_old_1');
-    expect(oldEnv.COSYEE_BROWSER_CALLER).toBe(browserCallerOf('run_old_1'));
-    expect(isSessionCaller(oldEnv.COSYEE_BROWSER_CALLER!)).toBe(false);
-    expect(checkTabPermission({
-      action: 'take', actor: callerInfoLikeManager(oldEnv.COSYEE_BROWSER_CALLER!), tabOwner: userTab, paused: false, targetId: 'tab-u4',
-    }).allowed).toBe(false);
+    expect(oldRes).toMatchObject({ state: 'unavailable', cause: 'not-found' });
+    expect(starts).toHaveLength(before);
+    expect(reg.store.get(oldSid)).toBeFalsy();
   });
 
   it('列表与筛选能处理缺失父会话号的记录；普通委派身份不变；Pi 主会话剥离旧身份仍成立', async () => {
@@ -662,8 +645,10 @@ rl.on('line', line => {
       store: reg.store, manager, backendFor: id => dir.byId(id), pollMs: 5,
     });
 
-    // 无父会话号的旧定时接管记录
-    const sidNoParent = 'list-no-parent-' + randomUUID().slice(0, 8);
+    // 定时复用没有父会话号的引擎记录
+    const sidNoParent = (await backend.run({
+      cwd, prompt: '无父会话委派', signal: new AbortController().signal,
+    })).sessionId!;
     await port.run(makeLegacyRequest({ engine: 'codex', sessionId: sidNoParent, cwd, runId: 'run_list_1', accountId: 'acc-1' }));
 
     // 普通委派（带父会话号和任务号）

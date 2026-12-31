@@ -185,6 +185,7 @@ describe('loopback 宿主机回环转发', () => {
 describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
   async function fixture(options: {
     isolate?: SandboxOptions['isolate'];
+    directories?: SandboxOptions['directories'];
     networkState?: 'ok' | 'blocked';
     mountCode?: number;
     marker?: string;
@@ -347,7 +348,7 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       network, machine: 'local', bundle, connect,
       guestInstall: async type => { installTypes.push(type); return installSpec; },
       report: message => { reports.push(message); },
-      isolate: options.isolate,
+      isolate: options.isolate, directories: options.directories,
     }) as SandboxHost & { openBrowser: NonNullable<SandboxHost['openBrowser']> };
     async function open(overrides: Partial<Parameters<typeof host.open>[0]> = {}) {
       const spec: Parameters<typeof host.open>[0] = {
@@ -490,6 +491,36 @@ describe.runIf(isWindows)('沙箱挂载校验与生命周期', () => {
       await expect(fsLstat(a)).rejects.toMatchObject({ code: 'ENOENT' });
       await expect(fsLstat(b)).rejects.toMatchObject({ code: 'ENOENT' });
     } finally { await f.cleanup(); }
+  });
+
+  it('按机附加只读目录，保留工作区补挂，撤销阻断旧驱动并在重开时移除', async () => {
+    const dirs: ReturnType<NonNullable<SandboxOptions['directories']>> = [];
+    const a = await fixture({ directories: () => dirs });
+    const b = await fixture({ directories: () => [] });
+    const handles: SandboxHandle[] = [];
+    try {
+      const host = join(a.root.path, 'extra');
+      await mkdir(host);
+      dirs.push({ host, guest: '/mnt/extra', readOnly: true });
+      const first = await a.open();
+      handles.push(first.handle);
+      const other = await b.open();
+      handles.push(other.handle);
+      expect(first.input.mounts).toContainEqual({ host, guest: '/mnt/extra', mode: 'ro', file: false });
+      expect(other.input.mounts).toHaveLength(1);
+      await first.handle.mount([{ host: a.project, guest: drvfs.toGuest(a.project), mode: 'rw' }]);
+      await expect(first.handle.mount([{ host, guest: drvfs.toGuest(host), mode: 'rw' }])).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' });
+      dirs.length = 0;
+      await expect(first.handle.link.call('driver.start', {})).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(first.handle.mount([])).rejects.toMatchObject({ code: 'CONFLICT' });
+      expect(first.handle.link.state).toBe('closed');
+      const next = await a.open();
+      handles.push(next.handle);
+      expect(next.input.mounts).toHaveLength(1);
+    } finally {
+      await Promise.all(handles.map(handle => handle.close()));
+      await a.cleanup(); await b.cleanup();
+    }
   });
 
   it('无 isolate 时报告回退，启动参数、挂载、补挂和关闭清理正确', async () => {

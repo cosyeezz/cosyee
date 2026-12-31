@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef } from '@cosyee/shared';
+import type { AccountRef, McpServerSpec } from '@cosyee/shared';
 import {
   EngineFault, fault, type DriverContext, type DriverEvent, type DriverSession, type EngineDriver, type EngineToolOutput,
   type GuestInstall, type HostServices, type Link, type NamespaceNetwork, type PathMap, type SandboxHandle, type SandboxHost,
   type VmUseKind, type VmUseLease, type VmUseTracker,
 } from '../contract.js';
+import { guestMcpRestriction } from '../resources/external.js';
 import { currentStartSignal, StartAttempt } from './startAttempt.js';
 
 // SandboxHandle 只公开 Link。H 组可注入自己的方法映射，避免把传输层或驱动包引入运行时。
@@ -16,6 +17,8 @@ export interface SandboxClient {
 }
 
 export interface SandboxOptions {
+  /** 与宿主 CLI 管理器共用本实例架构的安装描述。 */
+  guestInstall?(type: string): Promise<GuestInstall>;
   host: SandboxHost;
   paths: PathMap;
   network?: Pick<NamespaceNetwork, 'ensure'>;
@@ -59,6 +62,13 @@ export function skillPort(raw?: string) {
   if (!raw) return;
   const url = URL.parse(raw);
   if (url?.protocol === 'http:' && url.hostname === '127.0.0.1' && !url.username && !url.password) return Number(url.port || 80) || undefined;
+}
+
+function checkGuestMcp(servers: McpServerSpec[]) {
+  for (const server of servers) {
+    const restriction = guestMcpRestriction(server);
+    if (restriction) throw fault('UNSUPPORTED', restriction);
+  }
 }
 
 export async function connectSandbox(
@@ -141,7 +151,7 @@ export async function connectSandbox(
     models: (account, options) => call('models', account, options),
     quota: (account, options) => link.call('driver.quota', { args: [account] }, { signal: options?.signal }),
     inspect: (account, op, signal) => link.call('driver.inspect', { args: [account, op] }, { signal }),
-    inventory: (account, options) => call('inventory', account, options),
+    inventory: (account, { cwd, resources }) => call('inventory', account, { cwd, resources: { ...resources, mcp: [] } }),
     release: async (accountId) => { if (link.state !== 'closed') await call('release', accountId); },
     dispose: async () => {
       disposed = true;
@@ -176,6 +186,7 @@ export async function connectSandbox(
               : fault('TRANSPORT_LOST', '沙箱连接中断');
           }
           leases.set(id, { lease, sessionId: spec.sessionId });
+          checkGuestMcp(spec.resources.mcp);
           sessions.set(id, forward);
           if (spec.spec.persistence === 'durable' && spec.resources.skills.length) {
             if (skills.has(spec.sessionId)) throw fault('CONFLICT', '技能会话已启动');
@@ -190,7 +201,11 @@ export async function connectSandbox(
           return {
             native, prompt: (turn) => send('prompt', turn), steer: (message) => send('steer', message),
             retract: (messageId) => send('retract', messageId), interrupt: (o) => send('interrupt', o),
-            configure: (patch) => send('configure', patch), reply: (requestId, reply) => send('reply', requestId, reply),
+            async configure(patch) {
+              if (patch.resources) checkGuestMcp(patch.resources.mcp);
+              return send('configure', patch);
+            },
+            reply: (requestId, reply) => send('reply', requestId, reply),
             inventory: () => send('inventory'), context: () => send('context'), rewind: (to) => send('rewind', to),
             fork: (at) => send('fork', at), compact: (o) => send('compact', o),
             stopBackground: (taskId) => send('stopBackground', taskId),

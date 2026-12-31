@@ -6,7 +6,7 @@ import type { CachePoint } from '@cosyee/shared';
 import { BackendError } from '../../delegate/backend.js';
 import { classifyFailure } from '../../delegate/failure.js';
 import type { SyncedMcp } from '../../delegate/mcpSync.js';
-import { fault, type EngineAdapter } from '../contract.js';
+import { fault, type EngineAdapter, type EngineSession } from '../contract.js';
 import type { ConformanceFixture, ScriptStep } from '../conformance/fixture.js';
 import { FakeCli } from '../adapters/acp/fake.js';
 import { createKiroCliAdapter } from '../adapters/kirocli/index.js';
@@ -85,7 +85,7 @@ function makeUnseenAdapter(type: string, label = '新引擎') {
 }
 
 function unseenEngine(f: ConformanceFixture, type: string) {
-  return f.registry.get(type) as unknown as Promise<{ scripts: ScriptStep[][] }>;
+  return f.registry.get(type) as unknown as Promise<{ scripts: ScriptStep[][]; sessions: Map<string, EngineSession> }>;
 }
 
 describe('D1 目录', () => {
@@ -108,8 +108,8 @@ describe('D1 目录', () => {
 
     const models = await backend!.models({ cwd: f.cwd });
     expect(models.models).toEqual([
-      { value: 'small', displayName: 'small', efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true },
-      { value: 'large', displayName: 'large', efforts: ['low', 'high'], defaultEffort: 'low' },
+      { value: 'small', displayName: 'small', images: true, efforts: ['low', 'high'], defaultEffort: 'low', isDefault: true },
+      { value: 'large', displayName: 'large', images: true, efforts: ['low', 'high'], defaultEffort: 'low' },
     ]);
     expect(models.current).toEqual({ model: 'small', effort: 'low' });
     expect(typeof models.at).toBe('number');
@@ -334,7 +334,7 @@ describe('D3 续接', () => {
       // 首轮还停在 gate，后到者必须立即失败，不能入队等首轮结束。
       const error = await Promise.race([second.catch((e) => e), tick(0)]);
       expect(error).toBeInstanceOf(BackendError);
-      expect(error).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId: 'first' });
+      expect(error).toMatchObject({ message: '该子会话正在执行中', sessionId, accountId: 'first' });
       expect(classifyFailure({ backend: f.type, message: error.message, now: Date.now() }).kind).toBe('fatal');
       expect(close).not.toHaveBeenCalled();
       expect(session.state().queue).toHaveLength(0);
@@ -363,11 +363,11 @@ describe('D3 续接', () => {
     try {
       const second = backend.run({ ...options, prompt: '同时续接' }).catch((e) => e);
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(await second).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      expect(await second).toMatchObject({ message: '该子会话正在执行中', sessionId, accountId });
       await held.entered;
       const third = backend.run({ ...options, prompt: '关闭中续接' }).catch((e) => e);
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(await third).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      expect(await third).toMatchObject({ message: '该子会话正在执行中', sessionId, accountId });
     } finally {
       await held.release();
       await first;
@@ -692,6 +692,7 @@ describe('D6 故障码', () => {
     }[] = [
       { code: 'QUOTA_EXCEEDED', retryAt, kind: 'quota', resetsAt: retryAt },
       { code: 'RATE_LIMITED', retryAt, kind: 'rate_limit', resetsAt: retryAt },
+      { code: 'CONCURRENCY_LIMITED', retryAt, kind: 'rate_limit', resetsAt: retryAt },
       { code: 'AUTH_REQUIRED', kind: 'auth', resetsAt: null },
       { code: 'ACCOUNT_UNAVAILABLE', kind: 'auth', resetsAt: null },
       { code: 'ACCOUNT_NOT_FOUND', kind: 'auth', resetsAt: null },
@@ -761,7 +762,26 @@ describe('D6 故障码', () => {
 
 describe('委派停滞看门狗', () => {
   afterEach(() => { vi.useRealTimers(); });
-  it('Pi 以最后活动为准，15 分钟后沿用旧错误', async () => {
+  it.each(['发送尚未确认', '发送已受理，未观察到开轮'])('Pi 超时区分%s，且不重复发送', async stage => {
+    const f = setup();
+    const unregister = f.registry.register(makeUnseenAdapter('pi'));
+    cleanups.push(() => unregister());
+    const backend = await createDelegateBackend(f.registry, 'pi');
+    const engine = await unseenEngine(f, 'pi');
+    vi.useFakeTimers();
+    const send = vi.fn<EngineSession['send']>(async () => {
+      if (stage === '发送尚未确认') return new Promise<never>(() => {});
+      return { state: 'queued' as const };
+    });
+    const result = captureError(backend.run({ cwd: f.cwd, prompt: '不能泄漏的正文', signal: signal(),
+      onSession(id) { engine.sessions.get(id)!.send = send; } }));
+    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+    expect(send).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await result).toMatchObject({ message: `Pi 超过 15 分钟没有输出，已停止（本次尝试：${stage}）` });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+  it.each([false, true])('Pi 以最后活动为准，超时只报告本次尝试的阶段，收到文本=%s', async received => {
     const f = setup();
     const unregister = f.registry.register(makeUnseenAdapter('pi'));
     cleanups.push(() => unregister());
@@ -773,11 +793,12 @@ describe('委派停滞看门狗', () => {
     const result = captureError(backend.run({ cwd: f.cwd, prompt: '执行', signal: signal(), onSession(id) { sid = id; } }));
     await vi.advanceTimersByTimeAsync(14 * 60_000);
     const session = await f.registry.session(sid) as unknown as { emit(kind: string, data: unknown): void; live: boolean };
-    session.emit('message', { type: 'assistant', message: { content: [{ type: 'text', text: '开始' }] } });
-    await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+    if (received) session.emit('message', { type: 'assistant', message: { content: [{ type: 'text', text: '开始' }] } });
+    await vi.advanceTimersByTimeAsync((received ? 15 : 1) * 60_000 - 1);
     expect(session.live).toBe(true);
     await vi.advanceTimersByTimeAsync(1);
-    expect(await result).toMatchObject({ message: 'Pi 超过 15 分钟没有输出，已停止', sessionId: sid, accountId: 'first' });
+    const stage = received ? '最近输出：文本' : '已观察到开轮，未收到输出';
+    expect(await result).toMatchObject({ message: `Pi 超过 15 分钟没有输出，已停止（本次尝试：${stage}）`, sessionId: sid, accountId: 'first' });
     expect(vi.getTimerCount()).toBe(0);
   });
   it.each(['首包', '输出', '工具', '取消', '正常结束', '问答', '压缩'])('%s', async mode => {

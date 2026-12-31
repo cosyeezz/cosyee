@@ -86,12 +86,11 @@ it('定位：脚本用 Node 启动，.cmd 交给宿主包装，指定的文件�
   expect(locateCodeBuddy({ COSYEE_CODEBUDDY: path.join(dir, 'none.exe') })).toBeUndefined();
 });
 
-it('旧会话、账号变化和沙箱安装由宿主注入', async () => {
+it('账号变化和沙箱安装由宿主注入', async () => {
   const off = () => {};
   const watch = vi.fn(() => off);
-  const { host } = setup([entry('a')], { watch, legacy: id => id === 's' ? { accountId: 'a', cwd: dir, nativeId: 's' } : null });
+  const { host } = setup([entry('a')], { watch });
   const engine = createCodeBuddyAdapter(host);
-  expect(await engine.adopt!('s')).toEqual({ native: { kind: 'acp', id: 's' }, accountId: 'a', cwd: dir, kind: 'delegate' });
   expect(await engine.adopt!('x')).toBeNull();
   const cb = () => {};
   expect(engine.watchAccounts!(cb)).toBe(off);

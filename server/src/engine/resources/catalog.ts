@@ -3,16 +3,16 @@ import {
   canonicalCosyeeToolName, engineTools, isFixedBuiltinTool, isHostBlockedTool, isLockedTool, isMainEngineId,
   type EngineToolInfo, type ToolPolicy,
 } from '@cosyee/shared';
-import type { CosyeeToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
+import type { CapabilityToolSpec, DriverInventory, ResourceRequest } from '../contract.js';
 import { adapterPolicy } from '../adapters/declarations.js';
 import { buildToolCatalog, hostBridgeTools, staticEngineTools } from '../kit/catalog.js';
 import { ORGANIZE_NOTE_TOOL, RECORD_NOTE_TOOL } from '../../notes/prompts.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/recall.js';
-import { retiredTool, toolAllowed, toolCategory } from './tools.js';
+import { agentTools } from '../../delegate/mcp.js';
+import { agentToolInScope, retiredTool, toolAllowed, toolCategory } from './tools.js';
 
 const string = { type: 'string', minLength: 1 };
 const boolean = { type: 'boolean' };
-const mode = { type: 'string', enum: ['steer', 'queue'] };
 const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
   type: 'object', properties, ...(required.length && { required }),
 });
@@ -32,32 +32,23 @@ const schemas: Record<string, Record<string, unknown>> = {
       }, ['question', 'header', 'options', 'multiSelect']),
     },
   }, ['questions']),
-  delegate: schema({
-    description: string, prompt: string, agent: string, account_id: string, conversation_id: string,
-    run_in_background: boolean, cwd: string, skills: { type: 'array', items: string }, no_auto_skills: boolean,
-  }, ['description', 'prompt']),
-  delegate_send: schema({ conversation_id: string, message: string, mode }, ['conversation_id', 'message']),
-  delegate_stop: schema({ conversation_id: string }, ['conversation_id']),
-  delegate_result: schema({ result_id: string, offset: { type: 'number' } }, ['result_id']),
-  delegate_agents: schema({ query: string }),
   request_compaction: { type: 'object', properties: {}, additionalProperties: false },
   record_decision: RECORD_NOTE_TOOL.inputSchema,
   organize_decision: ORGANIZE_NOTE_TOOL.inputSchema,
-  confirm_intent: schema({ understanding: string }, ['understanding']),
   tool_result_search: SEARCH_TOOL_SPEC.inputSchema,
-  session_send: schema({ session_id: string, machine: string, cwd: string, account_id: string, engine: { type: 'string', enum: ['pi'] }, model: string, message: string, mode }, ['message']),
+  ...Object.fromEntries(agentTools([]).map(t => [t.name, t.inputSchema])),
 };
 
 function legacyEngine(type: string) {
   return isMainEngineId(type) ? type : undefined;
 }
 
-export function defaultCosyeeTools(r: ResourceRequest): CosyeeToolSpec[] {
+export function defaultCosyeeTools(r: ResourceRequest): CapabilityToolSpec[] {
   // 按属性决定是否带宿主自带工具。Claude 已有原生 Skill 和提问工具，Agy 自带提问。
   if (!r.spec.policy.hostTools) return [];
   const engine = legacyEngine(r.type) ?? 'pi';
   const tools = hostBridgeTools(engine, { vaultEnabled: false })
-    .filter(id => engineTools(r.type).route !== 'sdk' || id.startsWith('mcp__'));
+    .filter(id => agentToolInScope(r.spec, id) && (engineTools(r.type).route !== 'sdk' || id.startsWith('mcp__')));
   const meta = buildToolCatalog({ engine, tools });
   return tools.map(id => {
     const name = id.replace(/^mcp__cosyee__/, '');
@@ -92,7 +83,7 @@ function lock(type: string, id: string) {
 }
 
 export function toolCatalog(
-  type: string, policy: ToolPolicy, bridge: readonly CosyeeToolSpec[], seen: DriverInventory | null,
+  type: string, policy: ToolPolicy, bridge: readonly CapabilityToolSpec[], seen: DriverInventory | null,
   removed: ReadonlySet<string>,
 ): EngineToolInfo[] {
   const tools = new Map<string, Omit<EngineToolInfo, 'enabled'>>();

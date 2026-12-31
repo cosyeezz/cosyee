@@ -52,6 +52,8 @@ export interface VmClock {
 export interface VmLifecycleDeps {
   vm: VmHost;
   policyStore?: VmPolicyStore;
+  /** 每台实例独立的用户停机意图；未配置时兼容无持久化的测试宿主。 */
+  wake?: { name(): string; allowed: boolean; save(allowed: boolean): Promise<void> };
   initialPolicy?: VmPolicy;
   onSessionsChanged?(): void;
   /** 首次同步前的初始状态；默认 { kind: 'wsl2', state: 'stopped' } */
@@ -110,13 +112,21 @@ function sameStatus(a: VmStatus, b: VmStatus): boolean {
  * - 之后通过 `vm.onState`、启动前/后的 `vm.status()` 检查以及 `stop()` 刷新缓存状态，
  *   `status()` 本身始终同步返回缓存，不调用 `vm.status()`。
  */
-export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { activeSessions(): number } {
+export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & {
+  activeSessions(): number;
+  sleep(): Promise<void>;
+  manuallyStopped(): boolean;
+  occupants(): { kind: VmUseKind; id: string }[];
+} {
   const { vm, policyStore, beforeStop, beforeShutdown } = deps;
   const clock = deps.clock ?? defaultClock;
   const onError = deps.onError ?? ((err: unknown) => {
     console.error('[vm-lifecycle] 空闲关闭虚拟机失败:', err);
   });
 
+  const wake = deps.wake;
+  let blocked = wake?.allowed === false;
+  let changingPower = false;
   const knownStatus = vm.knownStatus?.() ?? null;
   let currentStatus: VmStatus = { ...(deps.initialStatus ?? knownStatus ?? { kind: 'wsl2', state: 'stopped' }) };
   let currentPolicy: VmPolicy = normalizeVmPolicy(deps.initialPolicy ?? DEFAULT_VM_POLICY);
@@ -508,8 +518,43 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { active
     op.waiters.clear();
   }
 
+  function assertWakeAllowed() {
+    if (blocked || changingPower) {
+      throw fault('vm_not_running', changingPower ? '虚拟机正在切换电源状态，请稍后重试' :
+        `虚拟机「${wake?.name()}」已手动停止，请启动并继续`);
+    }
+  }
+
+  async function power(allow: boolean, operation: () => Promise<void>) {
+    if (!wake) return operation();
+    if (changingPower) throw fault('CONFLICT', '正在切换虚拟机电源状态');
+    changingPower = true;
+    try {
+      // 停机前先落盘，启动成功后才解除禁止唤醒。关机失败也不能让后台自动重试启动。
+      if (!allow) {
+        await wake.save(false);
+        blocked = true;
+      }
+      await operation();
+      if (allow && blocked) {
+        await wake.save(true);
+        blocked = false;
+      }
+    } finally {
+      changingPower = false;
+      deps.onSessionsChanged?.();
+    }
+  }
+
   return {
+    manuallyStopped: () => blocked,
+    occupants: () => [...leases].map(({ kind, id }) => ({ kind, id })),
+    async sleep() {
+      if (blocked || changingPower || leases.size || startOp || shuttingDown) throw fault('CONFLICT', '当前状态不允许休眠');
+      await runStop(false);
+    },
     async acquire(use, o) {
+      assertWakeAllowed();
       if (shuttingDown) {
         throw fault('ENGINE_UNAVAILABLE', '服务正在退出，无法使用虚拟机');
       }
@@ -527,6 +572,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { active
       const entryStopEpoch = manualStopEpoch;
 
       while (true) {
+        assertWakeAllowed();
         if (shuttingDown) {
           throw fault('ENGINE_UNAVAILABLE', '服务正在退出，无法使用虚拟机');
         }
@@ -549,6 +595,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { active
         }
 
         await joinStart(false, o.signal);
+        assertWakeAllowed();
 
         if (shuttingDown) {
           throw fault('ENGINE_UNAVAILABLE', '服务正在退出，无法使用虚拟机');
@@ -634,7 +681,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { active
       return run;
     },
 
-    async start() {
+    start: () => power(true, async () => {
       if (shuttingDown) {
         throw fault('ENGINE_UNAVAILABLE', '服务正在退出，无法启动虚拟机');
       }
@@ -676,14 +723,11 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle & { active
       if (manualStopEpoch !== entryStopEpoch) {
         throw fault('CANCELLED', '虚拟机已手动关闭');
       }
-    },
+    }),
 
     async stop() {
-      if (shuttingDown && shutdownPromise) {
-        await shutdownPromise;
-        return;
-      }
-      await runStop(true);
+      if (shuttingDown && shutdownPromise) return shutdownPromise;
+      await power(false, () => runStop(true));
     },
 
     beginShutdown,

@@ -438,6 +438,12 @@ describe('thinkingPreview', () => {
 });
 
 describe('subagentProgress', () => {
+  it('未确认不计已结束，状态行不显示时间或错误，已有正文仍可读', () => {
+    const turn: Turn = { ...baseTurn, status: 'unconfirmed', endedAt: 4000, answer: '已有内容' };
+    expect(getStatusLine(turn, 8000)).toEqual({ kind: 'unconfirmed', text: '状态未确认', meta: '' });
+    expect(getLiveText(turn, false)).toBe('已有内容');
+    expect(subagentProgress([{ status: 'unconfirmed' }, { status: 'done' }])).toEqual({ total: 2, finished: 1, allDone: false });
+  });
   it('error 计入已完成', () => {
     expect(subagentProgress([{ status: 'done' }, { status: 'running' }, { status: 'error' }])).toEqual({
       total: 3,
@@ -493,9 +499,9 @@ describe('AskUserQuestion 展示', () => {
     expect(parseAskAnswers('nothing')).toBeNull();
   });
   it('toolLine 兜底时对 Cosyee 工具去掉 mcp__cosyee__ 前缀', () => {
-    expect(toolLine({ name: 'mcp__cosyee__delegate_send', input: {}, summary: '' })).toBe('delegate_send');
+    expect(toolLine({ name: 'mcp__cosyee__AgentAppend', input: {}, summary: '' })).toBe('AgentAppend');
     expect(toolLine({ name: 'mcp__github__search', input: {}, summary: '' })).toBe('mcp__github__search');
-    expect(toolLine({ name: 'mcp__cosyee__delegate_send', input: {}, summary: 'delegate_send: a1b2c3d4' })).toBe('delegate_send: a1b2c3d4');
+    expect(toolLine({ name: 'mcp__cosyee__AgentAppend', input: {}, summary: 'AgentAppend: a1b2c3d4' })).toBe('AgentAppend: a1b2c3d4');
   });
 });
 

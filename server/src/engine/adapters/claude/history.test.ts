@@ -53,8 +53,11 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-it('20 项能力不含停止后台任务，安装版本固定为宿主版本，传 guest 时优先返回 guest', async () => {
-  expect(new Set(adapter.capabilities.map(c => c.id)).size).toBe(20);
+it('必备和可选能力无重复且不含停止后台任务，安装版本固定为宿主版本，传 guest 时优先返回 guest', async () => {
+  expect(adapter.capabilities.map(c => c.id).sort()).toEqual([
+    'session', 'queue', 'tools', 'skills', 'mcp', 'system-prompt', 'models', 'accounts', 'usage',
+    'steer', 'rewind', 'fork', 'compact', 'images', 'ask', 'effort', 'quota', 'login', 'subagents',
+  ].sort());
   expect(adapter.capabilities.some(c => c.id === 'background')).toBe(false);
   expect(await adapter.guestInstall()).toEqual({ kind: 'npm', package: '@anthropic-ai/claude-code', version: '2.1.351', bin: 'claude' });
   const custom = { kind: 'archive' as const, url: 'https://example.invalid/c.tgz', sha512: 'a'.repeat(128), version: '2.1.357', bin: 'claude' };
@@ -68,21 +71,6 @@ it('冷认领取原绑定、模型与标题，旧配置优先，保留已删除�
   const configured = createClaudeAdapter({ ...options, legacy: () => old });
   expect(await configured.adopt!(id)).toMatchObject(old);
   expect(await adapter.adopt!(crypto.randomUUID())).toBeNull();
-});
-
-it('旧委派的独立历史只导入 JSONL，源记录保持不变', async () => {
-  const legacy = path.join(root, 'sub');
-  const oldDir = path.join(legacy, 'one', 'projects', encodeCwd(cwd));
-  await fs.mkdir(oldDir, { recursive: true });
-  const oldFile = path.join(oldDir, id + '.jsonl');
-  await fs.rename(file, oldFile);
-  const before = await fs.readFile(oldFile, 'utf8');
-  const delegated = createClaudeAdapter({ ...options, legacy: () => ({ cwd, kind: 'delegate', accountId: 'one',
-    fallbackRoot: () => path.join(legacy, 'one', 'projects') }) });
-  expect(await delegated.adopt!(id)).toMatchObject({ kind: 'delegate', cwd, accountId: 'one' });
-  expect((await delegated.nativeHistory!.page(ref(), cwd, {})).entries.length).toBeGreaterThan(0);
-  expect(await fs.readFile(oldFile, 'utf8')).toBe(before);
-  expect(await fs.readFile(file, 'utf8')).toBe(before);
 });
 
 it('按工具定位、按轮分页、since 与追加后缓存失效，meta 只按消息 ID 合入对应项', async () => {

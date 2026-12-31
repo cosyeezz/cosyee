@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import type { ArtifactRegistry, RegisteredArtifact } from './artifacts.js';
 import { artifactSemantics } from './artifactSemantics.js';
-import { HubError, type Artifact, type HubTask } from './contract.js';
+import { HubError, type Artifact, type Evidence, type HubTask, type Role } from './contract.js';
 
 /** 宿主独立核准的目标版次。grantId 是宿主持久授权代次，撤销重授必须换代，不可复用。 */
 export interface ArtifactGrant {
@@ -68,6 +68,43 @@ function validRecord(m: Measurement) {
         && (m.result !== 'pass' || m.entryObserved));
 }
 function digest(bytes: Uint8Array) { return createHash('sha256').update(bytes).digest('hex'); }
+
+/** 只投影交接字段。未挂到任务上的材料仅允许架构师在相应提交前核对。 */
+export function readRoleArtifact(reader: ArtifactRegistry, task: HubTask, role: Role, { ref, digest: hash }: Artifact) {
+  const same = (a: Artifact) => a.ref === ref && a.digest === hash;
+  const proposal = [task.proposal, task.reviewed].find(p => p && same(p.artifact));
+  const delivery = task.delivery;
+  const submitted = delivery?.evidence.find(e => same(e.log));
+  const drafting = role === 'architect' && ['design', 'review', 'build'].includes(task.phase);
+  const testing = role === 'architect' && task.phase === 'build';
+  function stale(): never { throw new HubError(409, '工件与当前任务不符'); }
+  if (!task.baseline || (!proposal && !submitted && !drafting)) return stale();
+  const snapshot = reader.snapshot(task.id, task.workspaceId);
+  const record = snapshot?.lookup(ref);
+  if (!snapshot || !record || !same(record) || record.taskId !== task.id || record.workspaceId !== task.workspaceId
+    || record.architectSessionId !== task.owners.architect || record.requirement !== task.requirement
+    || !(record.bytes instanceof Uint8Array) || !record.bytes.length || record.bytes.length > maxBytes
+    || digest(record.bytes) !== hash) return stale();
+  const { kind, requirement, contract } = record;
+  const artifact = { ref, digest: hash };
+  if (kind === 'proposal') {
+    if (proposal ? proposal.version !== task.contract || proposal.requirement !== requirement
+      || contract !== proposal.version || !isDeepStrictEqual(record.wiring, proposal.wiring)
+      : !drafting || contract !== task.contract + 1) return stale();
+    const content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(record.bytes);
+    return { kind, requirement, contract, artifact, wiring: [...record.wiring], content };
+  }
+  const { version, commit, base, environment, criterion, wiring, method, result, entryObserved, covers } = record;
+  const evidence: Evidence = { criterion, wiring, environment, method, result, log: artifact };
+  if (kind !== 'run' || contract !== task.contract || commit !== snapshot.commit || base !== snapshot.base
+    || environment !== snapshot.environment || !task.baseline.criteria.includes(criterion)) return stale();
+  if (submitted && delivery) {
+    if (version !== task.submission || version !== delivery.version || delivery.contract !== contract
+      || delivery.requirement !== requirement || delivery.commit !== commit || delivery.base !== base
+      || !isDeepStrictEqual(submitted, evidence)) return stale();
+  } else if (!testing || version !== task.submission + 1) return stale();
+  return { kind, requirement, contract, version, commit, base, evidence, entryObserved, covers: [...covers] };
+}
 
 /** 本机受保护库。写端只交给宿主，向 HubHost.artifacts 仅传 reader。 */
 export class LocalArtifactRegistry {

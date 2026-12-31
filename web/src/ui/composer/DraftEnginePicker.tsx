@@ -2,7 +2,7 @@ import { MAIN_ENGINE_IDS, type EngineDescriptor } from '@cosyee/shared';
 import type { EngineId } from '../../core/api';
 import { ENGINE_NAME } from '../../core/engineNames';
 import { EngineIcon } from '../../engine/EngineDisplay';
-import { Select } from '../kit/Select';
+import { Select, type SelectSize } from '../kit/Select';
 import { Text } from '../kit/Text';
 import './DraftEnginePicker.css';
 
@@ -30,15 +30,15 @@ export function engineOptions(engines?: EngineCatalog): EngineOption[] {
 }
 
 /** 不替用户改选，只说明当前选中的为什么不能用；其他不可用的在下拉里各自写明。 */
-export function DraftEnginePicker({ value, onChange, engines, className }: {
-  value: EngineId; onChange: (engine: EngineId) => void; engines?: EngineCatalog; className?: string;
+export function DraftEnginePicker({ value, onChange, engines, className, size = 'sm' }: {
+  value: EngineId; onChange: (engine: EngineId) => void; engines?: EngineCatalog; className?: string; size?: SelectSize;
 }) {
   const options = engineOptions(engines);
   const selected = options.find((item) => item.value === value);
   return (
     <div className={`cz-draft-engine${className ? ` ${className}` : ''}`}>
       <Select
-        size="sm"
+        size={size}
         aria-label="会话引擎"
         value={value}
         onValueChange={onChange}

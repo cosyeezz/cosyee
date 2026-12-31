@@ -5,10 +5,12 @@
 
 import { formatDelegateCompactStep, isCosyeeUsageEvent, isDelegateCompactEvent, parseDelegateNotification, type CachePoint, type DelegateNotification, type SessionMeta, type Turn } from '@cosyee/shared';
 import {
+  acceptedAppend,
   addUserSkill,
   applyAssistantMessage,
   applySkillBody,
   applyToolResults,
+  beginDelegateWork,
   finishTurn,
   isActive,
   makeTurn,
@@ -19,11 +21,11 @@ import {
   type Draft,
 } from './core';
 import { arr, isObj, str, textOf } from './util';
-import { parseDelegateStop, settleFromNotification } from './delegate';
+import { settleFromNotification } from './delegate';
 import { cachePointOf, compactMarkOf, pushCachePoint, pushCompactMark } from './cacheHit';
 
 /** 不是用户说的话的 user 文本（标签开头） */
-const NOISE_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|(?:cosyee-)?delegate-notification|command-[\w-]+)[\s>]/;
+const NOISE_RE = /^\s*<(?:bash-[\w-]+|local-command-[\w-]+|task-notification|system-reminder|tick|teammate-message|cross-session-message|delegate-notification|command-[\w-]+)[\s>]/;
 const INTERRUPT_PREFIX = '[Request interrupted by user';
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
 const CMD_ARGS_RE = /<command-args>([\s\S]*?)<\/command-args>/;
@@ -204,16 +206,6 @@ function activeBranch(entries: unknown[]): unknown[] {
   });
 }
 
-/** 工具结果里有 delegate_stop 的停止结果：把对应的委派子代理落定为已停止 */
-function settleStopped(ctx: Ctx, content: unknown, at: number): void {
-  for (const b of arr(content)) {
-    if (!isObj(b) || b.type !== 'tool_result' || b.is_error === true) continue;
-    const stop = parseDelegateStop(textOf(b.content));
-    if (!stop) continue;
-    noteDelegate(ctx, { ...stop, status: 'stopped', conversationId: '', description: '' }, at);
-  }
-}
-
 function processEntries(
   entries: unknown[],
   sub: boolean,
@@ -280,8 +272,7 @@ function processEntries(
         if (text === null) {
           if (sub && !ctx.cur) openTurn(ctx, '', at);
           if (ctx.cur) {
-            applyToolResults(ctx.cur, content, raw.toolUseResult);
-            if (!sub) settleStopped(ctx, content, at);
+            applyToolResults(ctx.cur, content, ctx.turns);
           }
           break;
         }
@@ -290,7 +281,7 @@ function processEntries(
           break;
         }
         if (sub) {
-          // 首条 user 文本开首轮；之后的 user 文本（delegate_send 追加的消息）开新一轮，steer 标记沿用记录里的字段
+          // 首条 user 文本开首轮；之后的 user 文本（AgentAppend 追加的消息）开新一轮，steer 标记沿用记录里的字段
           if (text.trim()) {
             if (!ctx.cur) openTurn(ctx, text, at);
             else openTurn(ctx, text, at, raw.steer === true ? { steer: true } : undefined);
@@ -443,6 +434,27 @@ export function prependFromHistory(
   const seen = new Set(conv.turns.map((t) => t.id));
   const freshOlder = older.turns.filter((t) => !seen.has(t.id));
   const turns = freshOlder.length > 0 ? [...freshOlder, ...conv.turns] : conv.turns;
+  // 续接回执可能先于原调用所在页载入。只补刚找到来源、尚未关联的续接，不改已展示的原轮。
+  const found = new Map<string, Turn['subagents'][number]>();
+  for (const t of freshOlder) for (const run of t.subagents) {
+    if (run.delegate && run.conversationId) found.set(run.conversationId, run);
+  }
+  if (found.size) for (let i = freshOlder.length; i < turns.length; i++) {
+    const original = turns[i]!;
+    for (const run of original.subagents) if (run.conversationId) found.delete(run.conversationId);
+    for (const st of original.steps) {
+      const follow = st.kind === 'tool' && acceptedAppend(st);
+      if (!follow) continue;
+      const old = found.get(follow.conversationId);
+      if (!old || old.taskId === follow.taskId) continue;
+      const copy = { ...turns[i]!, subagents: turns[i]!.subagents.slice() };
+      beginDelegateWork(copy, old, follow.taskId, follow.text, original.startedAt);
+      const run = copy.subagents.find(r => r.toolUseId === old.toolUseId)!;
+      for (const { n, at } of newerNotes) if (n.taskId === follow.taskId) settleFromNotification([{ ...copy, subagents: [run] }], n, at);
+      found.set(follow.conversationId, run);
+      turns[i] = copy;
+    }
+  }
   return offset > 0
     ? { turns, meta: conv.meta, book: conv.book, turnOffset: offset }
     : { turns, meta: conv.meta, book: conv.book };
@@ -451,7 +463,7 @@ export function prependFromHistory(
 export interface SubagentHistory {
   /** 末轮 */
   turn: Turn;
-  /** 末轮之前的各轮（delegate_send 追加消息开的新轮）；只有一轮时没有 */
+  /** 末轮之前的各轮（AgentAppend 追加消息开的新轮）；只有一轮时没有 */
   prevTurns?: Turn[];
   cache?: CachePoint[];
   contextWindow?: number;

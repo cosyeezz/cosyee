@@ -1,12 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { Bridge } from '../codex/common/resources.js';
 import { delegateTools, permit } from './hooks.js';
 
-const bridge = { permits: (name: string): boolean => name === 'vault_search' } as Bridge;
+const bridge = { externalId: () => undefined, permits: (name: string): boolean => name === 'vault_search' };
 
 describe('Agy 工具权限', () => {
   it('Cosyee 工具直调和 call_mcp_tool 均按桥策略检查', () => {
-    for (const name of ['vault_search', 'delegate', 'ExitPlanMode']) {
+    for (const name of ['vault_search', 'AgentStart', 'ExitPlanMode']) {
       expect(permit(bridge, false, 'mcp_cosyee_' + name, {})).toBe(name === 'vault_search');
       expect(permit(bridge, false, 'call_mcp_tool', { ServerName: 'cosyee', ToolName: name })).toBe(name === 'vault_search');
     }

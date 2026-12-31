@@ -18,7 +18,7 @@ const config = { model: 'local', effort: 'medium', permissionMode: 'auto' } as c
 afterEach(() => vi.unstubAllEnvs());
 
 function fixture(hasGeneration = true, recovery?: Pick<ConstructorParameters<typeof Manager>[0],
-  'delegateRecord' | 'delegateBackends' | 'hubDatabasePath'>) {
+  'delegateRecord' | 'delegateBackends'>) {
   const dir = mkdtempSync(join(tmpdir(), 'cosyee-pi-scope-'));
   vi.stubEnv('COSYEE_HOME', dir);
   const state = new StateStore(join(dir, 'state.json'));
@@ -137,13 +137,13 @@ it.each([true, false])('Manager 先扫描再装配，重启后无后端会话号
   const conversationId = 'dlg_' + 'a'.repeat(24);
   try {
     await first.saveJobs(id, { ...(marked && { controlled: true }), pendingNotifications: [], jobs: [{
-      conversationId, toolUseId: 'use', description: '测试', agent: 'general-purpose', background: true,
+      conversationId, taskId: 'task_' + 'b'.repeat(32), toolUseId: 'use', description: '测试', agent: 'implement', background: true,
       startedAt: Date.now(), state: 'running', prompt: '不得重发', cwd: dir,
     }] });
   } finally { await first.close(); }
-  const record = new DelegateRecorder(dir);
+  const record = new DelegateRecorder(dir, undefined, { managed: session => !marked && session === id });
   const run = vi.fn();
-  const { manager } = fixture(true, { delegateRecord: record, hubDatabasePath: marked ? undefined : hubDatabasePath,
+  const { manager } = fixture(true, { delegateRecord: record,
     delegateBackends: { claude: { id: 'claude', label: 'test', available: () => true, models: vi.fn(), run } } });
   try {
     const resolve = vi.spyOn(manager as never, 'buildResumeCtx');

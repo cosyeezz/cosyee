@@ -114,7 +114,7 @@ describe('页签与记忆分组', () => {
     expect(promptSection('delegate:guidance')).toBe('main');
     expect(promptSection('global:injection')).toBe('pref');
     expect(promptSection('agent:research')).toBe('sub');
-    expect(promptSection('tool:delegate')).toBe('main');
+    expect(promptSection('tool:AgentStart')).toBe('main');
     expect(promptSection('delegate:progress')).toBe('main');
     expect(promptSection('hello:abc')).toBeNull();
     expect(tabForTarget('hello:abc')).toBe('issues');

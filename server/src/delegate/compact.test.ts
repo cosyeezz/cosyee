@@ -13,7 +13,7 @@ function setup() {
   const gen = newGen();
   gen.activeRunner = runner;
   const job = {
-    gen, conversationId: 'task', compactNote: 'note', queue: [{ text: 'next', steer: false }],
+    gen, conversationId: 'task', taskId: `task_${'a'.repeat(32)}`, compactNote: 'note', queue: [{ text: 'next', steer: false }],
     drainAborted: new WeakSet(), usagePoints: new Map(),
   } as Job;
   const item = {
@@ -51,7 +51,7 @@ it.each(['backend', 'accountId', 'sessionId'] as const)('压缩前复核绑定�
 it.each(['返回失败', '抛错', '成功'])('压缩%s，笔记续接排在已有消息之前', async mode => {
   const { compact, host, run, job, item } = setup();
   compact.mockImplementation(async opts => {
-    expect(opts).toMatchObject({ taskId: 'task', parentSessionId: 'parent', sessionId: 's', accountId: 'a' });
+    expect(opts).toMatchObject({ taskId: job.taskId, parentSessionId: 'parent', sessionId: 's', accountId: 'a' });
     opts.onUsage!({ id: 'p', turn: 1, input: 200000, read: 0, create: 0, rate: 0 }, null);
     if (mode === '抛错') throw new Error('failed');
     return { ok: mode === '成功' };
@@ -154,8 +154,9 @@ async function drainOnResume(mode: string) {
     }
   } });
   try {
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: false },
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' },
       { cwd: '/work', backend, agents: { configDir: '', cwd: '', disabled: [] } }, 'tu-drain', new AbortController().signal);
+    await jobs['table'].all[0]!.gen.done;
     return { order, resumedAt, resumed: prompts[2]?.includes('handoff-note') ?? false, report: await drain, cid: jobs.list()[0]?.conversationId };
   } finally { jobs.abortAll(); }
 }

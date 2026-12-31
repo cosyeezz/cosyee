@@ -20,7 +20,7 @@ async function fixture() {
     const command = args.join(' ');
     state.commands.push(command);
     // 占位进程和真的 cat 一样，输入管道关闭才退出。
-    if (command.endsWith('--exec cat')) {
+    if (command.endsWith('LANG=C.UTF-8 cat')) {
       state.held++;
       child.stdin.once('finish', () => { state.held--; child.emit('close', 0); });
       return child;
@@ -47,6 +47,20 @@ async function fixture() {
   }) as unknown as typeof spawn);
   return { disk, state, vm: createVmHost({ name, disk }, 'win32') };
 }
+
+it('隔离测试拒绝更改 Windows 组件，启动器不传 WSLENV、账号或宿主代理', async () => {
+  const { disk, state } = await fixture();
+  state.wsl = 1;
+  const vm = createVmHost({ name, disk, forbidComponentInstall: true }, 'win32');
+  vi.mocked(spawn).mockClear();
+  await expect(vm.ensure()).rejects.toThrow('禁止修改系统组件');
+  expect(state.installs).toBe(0);
+  for (const call of vi.mocked(spawn).mock.calls) {
+    const env = (call[2] as { env: NodeJS.ProcessEnv }).env;
+    expect(env.PATH).toBeTruthy();
+    expect(Object.keys(env).join(' ')).not.toMatch(/WSLENV|proxy|token|key|cosyee/i);
+  }
+});
 
 it('导入失败保留归属和原因，再次 ensure 恢复，不重复导入', async () => {
   const { disk, state, vm } = await fixture();

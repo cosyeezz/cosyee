@@ -8,9 +8,9 @@ import {
   applyAssistantMessage,
   applySkillBody,
   applyToolResults,
+  beginDelegateWork,
   cloneTurn,
   commit,
-  endSub,
   endText,
   endThinking,
   endTool,
@@ -253,32 +253,12 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
       if (!d || !taskId) return s;
       let toolName: string | undefined;
       let toolInput: unknown;
-      let runTitle = '';
-      if (toolUseId) {
-        const launched = findRun(d, toolUseId);
-        if (launched) {
-          // 首次启动：tool_use_id 就是 Agent 调用
-          if (!launched.taskId) launched.taskId = taskId;
-          d.book.taskMap[taskId] = toolUseId;
-          toolName = 'Agent';
-          runTitle = launched.title;
-        } else {
-          // SendMessage 恢复子代理：tool_use_id 是 SendMessage 的，按 task_id（兜底按标题）找回原来的子代理
-          const run = e.task_type === 'local_agent' ? resolveRun(s, d, { taskId, title: str(e.description) }) : undefined;
-          d.book.taskMap[taskId] = run ? run.toolUseId : toolUseId;
-          if (run) {
-            toolName = 'Agent';
-            runTitle = run.title;
-          } else {
-            const ref = d.book.tools[toolUseId];
-            if (ref && !ref.agent) {
-              const st = getTurn(d, ref.scope)?.steps[ref.idx];
-              if (st && st.kind === 'tool') {
-                toolName = st.name;
-                toolInput = st.input;
-              }
-            }
-          }
+      const ref = toolUseId ? d.book.tools[toolUseId] : undefined;
+      if (ref && !ref.agent) {
+        const st = getTurn(d, ref.scope)?.steps[ref.idx];
+        if (st && st.kind === 'tool') {
+          toolName = st.name;
+          toolInput = st.input;
         }
       }
       const kind = classifyBackgroundTask({
@@ -287,7 +267,7 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
         toolInput,
       });
       const inputDesc = isObj(toolInput) ? str(toolInput.description) || str(toolInput.command) : '';
-      const description = str(e.description) || inputDesc || runTitle;
+      const description = str(e.description) || inputDesc;
       d.book.bgTasks[taskId] = { id: taskId, kind, description };
       syncTurnBgTasks(d);
       return commit(s, d);
@@ -297,16 +277,9 @@ function applySystem(s: ConvState, e: Record<string, unknown>, now: number): Con
       const d = openDraft(s, now);
       if (!d) return s;
       const taskId = str(e.task_id);
-      // 恢复后的通知里 tool_use_id 是 SendMessage 的，task_updated 则只有 task_id：依次尝试
-      const run =
-        findRun(d, d.book.taskMap[taskId] ?? '') ??
-        findRun(d, str(e.tool_use_id)) ??
-        (taskId ? d.turn.subagents.find((r) => r.taskId === taskId) : undefined);
-      if (taskId && !d.book.taskMap[taskId] && str(e.tool_use_id)) d.book.taskMap[taskId] = str(e.tool_use_id);
       const status = e.subtype === 'task_updated' ? (isObj(e.patch) ? e.patch.status : undefined) : e.status;
       const end = taskEnd(status);
       if (end && taskId) delete d.book.bgTasks[taskId];
-      if (end && run) endSub(d, run.toolUseId, end);
       maybeFinishPending(d);
       return commit(s, d);
     }
@@ -339,7 +312,7 @@ function applyStream(s: ConvState, e: Record<string, unknown>, now: number): Con
   if (type === 'content_block_stop' && scope !== '' && delegateEnded(s, scope)) return s;
   const d = openDraft(s, now);
   if (!d) return s;
-  if (scope !== '' && !resolveRun(s, d, { toolUseId: scope })) return s;
+  if (scope !== '' && !resolveRun(s, d, scope)) return s;
 
   if (type === 'message_start') {
     d.book.curMsg[scope] = (isObj(ev.message) ? str(ev.message.id) : '') || str(e.api_message_id);
@@ -478,7 +451,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
       const d = openDraft(s, now);
       if (!d) return s;
       const scope = scopeOf(e);
-      const run = scope !== '' ? resolveRun(s, d, { toolUseId: scope }) : undefined;
+      const run = scope !== '' ? resolveRun(s, d, scope) : undefined;
       if (scope !== '' && !run) return s;
       touch(d, scope);
       applyAssistantMessage(d, scope, e.message);
@@ -515,14 +488,28 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
         return commit(s, d);
       }
       const content = isObj(e.message) ? e.message.content : undefined;
-      // 委派子代理收到追加消息（delegate_send 真正开跑时服务端发的 scoped 纯文本 user 事件）：
+      // 委派子代理收到追加消息（AgentAppend 真正开跑时服务端发的 scoped 纯文本 user 事件）：
       // 当前轮收尾推进 prevTurns，新开一轮（steer 为插话），后续事件落在新轮
       const sub = scopeOf(e);
       if (sub !== '' && !arr(content).some((b) => isObj(b) && b.type !== 'text')) {
         const text = textOf(content);
         if (!text.trim()) return s;
+        const taskId = str(e.delegate_task_id);
+        // 第一次真正开跑和 accepted 谁先到都只创建一个子轮。
+        if (taskId && e.delegate_initial === true) {
+          const d = openDraft(s, now);
+          if (!d) return s;
+          for (let i = s.turns.length - 1; i >= 0; i--) {
+            const old = s.turns[i]!.subagents.find(r => isDelegateRun(r) && r.toolUseId === sub);
+            if (!old) continue;
+            if (old.taskId === taskId) return s;
+            beginDelegateWork(d.turn, old, taskId, text, now);
+            return commit(s, d);
+          }
+          return s;
+        }
         return mapSubagentRuns(s, sub, (run) => {
-          if (!isDelegateRun(run)) return run;
+          if (!isDelegateRun(run) || (taskId && run.taskId && run.taskId !== taskId)) return run;
           const prev = cloneTurn(run.turn);
           if (isActive(prev)) finishTurn(prev, 'done', now);
           const prevTurns = [...(run.prevTurns ?? []), prev];
@@ -538,7 +525,7 @@ export function applyLive(s: ConvState, e: unknown, now: number): ConvState {
       // 后台委派的过程事件可能在主轮结束后才到（运行还在更早的轮里）：不重开主轮
       const scope = scopeOf(e);
       if (!(scope !== '' && s.turns.some((t) => t.subagents.some((r) => r.toolUseId === scope && isDelegateRun(r))))) touch(d, scope);
-      applyToolResults(d, content, e.tool_use_result);
+      applyToolResults(d, content, s.turns);
       maybeFinishPending(d);
       return commit(s, d);
     }

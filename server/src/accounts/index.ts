@@ -707,7 +707,7 @@ export class Accounts {
 
   /** 本机默认账号是否应在列表与解析中可见：必须本机已登录且未被用户移除（换了另一个本机登录身份时自动失效） */
   isDefaultVisible(info: LocalInfo = cachedLocalInfo(null)): boolean {
-    if (!info.loggedIn) return false;
+    if (!info.loggedIn || !this.record(DEFAULT_ID)) return false;
     return !this.isDefaultHidden(info);
   }
 
@@ -778,14 +778,14 @@ export class Accounts {
   activeId(): string {
     const id = this.s.active;
     if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.find(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
-    return this.firstUsableAccount()?.id ?? DEFAULT_ID;
+    return this.firstUsableAccount()?.id ?? '';
   }
 
-  /** Claude 委派子代理当前选用的默认账号 id（账号不在时回落到第一个可用账号，都没有时退回 'default'） */
+  /** 与 activeId 一样，旧字符串接口用空串表示没有可选账号，不虚构 default。 */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
     if (id && (this.placed(id) || this.record(id)?.directoryPlace) && this.has(id) && !this.deps.store.isAccountDisabled('claude', id)) return id;
-    return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? DEFAULT_ID;
+    return this.firstUsableAccount(undefined, { subscriptionOnly: true })?.id ?? this.firstUsableAccount()?.id ?? '';
   }
 
   /** 标记可用性缓存过期 */
@@ -959,6 +959,7 @@ export class Accounts {
   }
 
   private availableTarget(id: string): { id: string; dir: string | null } | null {
+    if (!id) return null;
     const row = this.record(id);
     if (!row || row.disabled || row.hiddenIdentity || this.isLoggingIn(id)) return null;
     try { assertAccountAvailable(this.db, claudeKey(id)); } catch { return null; }
@@ -984,6 +985,7 @@ export class Accounts {
   resolve(sessionId: string): { id: string; dir: string | null } {
     const bound = this.boundAccount(sessionId);
     const id = bound || this.activeId();
+    if (!id) throw new HttpError(409, '没有可用账号，请添加或选择账号');
     const target = this.availableTarget(id);
     if (!target) throw new HttpError(409, '会话账号不可用，请重新选择账号');
     return target;
@@ -1016,7 +1018,10 @@ export class Accounts {
   /** 会话摘要展示用：会话有绑定且绑定的账号已不存在（含被隐藏的 default）时 missing=true 且保留原绑定 id */
   sessionAccountState(sessionId: string): { id: string; missing: boolean } {
     const bound = this.boundAccount(sessionId);
-    if (!bound) return { id: this.activeId(), missing: false };
+    if (!bound) {
+      const id = this.activeId();
+      return { id, missing: !id };
+    }
     const row = this.record(bound);
     if (!row || row.hiddenIdentity || row.disabled || this.isLoggingIn(bound)) return { id: bound, missing: true };
     try { assertAccountAvailable(this.db, claudeKey(bound)); } catch { return { id: bound, missing: true }; }
@@ -1688,7 +1693,7 @@ export class Accounts {
     const key = { family: 'codebuddy' as const, id };
     try { assertAccountAvailable(this.db, key); } catch { return; }
     const source = this.db.get(key);
-    return source && source.place !== 'vm' && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
+    return source && source.place === 'host' && source.removedAt === null && !source.disabled && !source.hiddenIdentity ? source : undefined;
   }
 
   /** 启动前只同步已登记的 CodeBuddy 主账号，来源失效时不写入。 */
@@ -1739,7 +1744,8 @@ export class Accounts {
     const api = projectApi({ ...cfg, models });
     const at = this.now();
     this.db.write([
-      { op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: at }, api, directoryPlace },
+      { op: 'add', family: 'claude', account: { id, label: cleanLabel(label), dir, createdAt: at }, api, directoryPlace,
+        ...(cfg.codebuddy ? { place: 'host' as const } : {}) },
       ...(cfg.kiro && isVmKiro(cfg.kiro)
         ? [{ op: 'observe' as const, key: claudeKey(id), generation: 1, value: { at, login: { status: 'loggedOut' as const } } }] : []),
     ], revision);

@@ -105,7 +105,12 @@ it('整理只替换本轮已读部分，保留并发追加，不要求保留历�
   const save = { action: 'organize', text: '短\n- ' + '字'.repeat(2001) };
   store.replaceAll(SID, '- 旧 #3');
   expect(run(save).isError).toBe(true);
-  expect(run(read, { subagent: true }).isError).toBe(true);
+  expect(run(read, { subagent: true })).toMatchObject({
+    isError: true, content: [{ text: 'organize_decision 只能在主会话调用，不能在子代理中调用。' }],
+  });
+  expect(run(read, { subagent: true, sessionId: 'other' })).toMatchObject({
+    isError: true, content: [{ text: '纪要会话归属不符' }],
+  });
   expect(run(read, { sessionId: 'other' }).isError).toBe(true);
   expect(textOf(run(read))).toBe('- 旧 #3\n');
   expect(run(save, { turnId: 'other' }).isError).toBe(true);
@@ -189,7 +194,9 @@ it('request_compaction 只登记无参请求，子代理被拒', () => {
   });
   expect(host.takeCompactRequest(SID)).toBeNull();
 
-  expect(host.request_compaction(call('request_compaction', { focus: '重点' })).isError).toBe(true);
+  expect(host.request_compaction(call('request_compaction', { focus: '重点' }))).toMatchObject({
+    isError: true, content: [{ text: 'request_compaction 不接受参数。' }],
+  });
   expect(host.takeCompactRequest(SID)).toBeNull();
   expect(textOf(host.request_compaction(call('request_compaction', {})))).toBe(accepted);
   expect(host.takeCompactRequest(SID)).toBe('');

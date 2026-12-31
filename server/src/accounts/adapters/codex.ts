@@ -10,6 +10,7 @@ import {
 } from '@cosyee/shared';
 import { baseCodexHome, codexAccountsRoot } from '../../paths.js';
 import { createCodexAdapter as createEngineAdapter } from '../../engine/host/codexFamily.js';
+import { fault } from '../../engine/contract.js';
 import { codexLogin } from '../../engine/adapters/codex/common/host.js';
 import { kindOfRecord } from '../record-kind.js';
 import { vmAccountRoot } from '../isolated.js';
@@ -44,9 +45,11 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
   return {
     kind,
     vmLogin(method = 'chatgpt') {
+      if (method !== 'deviceAuth' && method !== 'apiKey')
+        throw fault('UNSUPPORTED', '虚拟机不支持 ChatGPT 本机浏览器回调，请选择设备码或 API Key');
       const { args, port } = codexLogin(method);
       return {
-        stageRelogin: true, command: kind, browser: port ? 'host' : method === 'apiKey' ? 'none' : 'vm', port,
+        stageRelogin: true, command: kind, browser: method === 'apiKey' ? 'none' : 'vm', port,
         site(t) {
           const engine = createEngineAdapter({ machine: t.machine, accounts: { list: () => ({ list: [] }),
             accountFor: id => id === t.accountId ? { dir: t.dir, generation: t.generation } : null } });
@@ -70,7 +73,7 @@ export function createCodexAdapter(deps: CodexAdapterDeps): AccountAdapter {
             authCode: 'none',
             description: '请在运行服务的电脑上打开浏览器，远程访问建议用设备码。',
             label: 'ChatGPT 浏览器登录',
-            places,
+            places: ['host'],
             fields: [
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],

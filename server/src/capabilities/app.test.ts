@@ -9,7 +9,7 @@ import { policy, sdkRequest } from '../engine/adapters/claude/resources.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { CapabilityService } from './service.js';
 
-async function fixture(engine: 'codex' | 'claude', before?: SkillMode, intent?: AppToolContext['intent']) {
+async function fixture(engine: 'codex' | 'claude', before?: SkillMode) {
   const cwd=mkdtempSync(join(tmpdir(),'cosyee-cap-app-'));
   const home=join(cwd,'synthetic');
   mkdirSync(home);
@@ -34,7 +34,7 @@ async function fixture(engine: 'codex' | 'claude', before?: SkillMode, intent?: 
     expect(session.skillPolicies().get('contracts')?.mode).toBe('resident');
   }
   const send=vi.fn(async()=>({ok:false as const,error:'fixture'}));
-  const context:AppToolContext={engine,accountId:account,onNativeId:vi.fn(),intent,init:{
+  const context:AppToolContext={engine,accountId:account,onNativeId:vi.fn(),init:{
     sessionId,cwd,isNew:true,account:{id:account,dir:home},
     config:{model:'local-only',effort:'medium',permissionMode:'auto'},
     hooks:{onEvent:vi.fn(),onSettings:vi.fn(),onStatus:vi.fn(),onTurnEnd:vi.fn(),onExit:vi.fn()},
@@ -85,7 +85,7 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
         state,{sessionId,toolUseId,subagent},new AbortController().signal);
     expect(state.defs.map(t=>t.name)).toContain('CapabilitySearch');
     expect(state.defs.map(t=>t.name)).not.toContain('Skill');
-    expect(f.row('session_send').facts).toMatchObject({route:'sdk',registered:null,visible:null});
+    expect(f.row('AgentAppend').facts).toMatchObject({route:'sdk',registered:null,visible:null});
     expect(f.row('contracts').supportedModes).not.toContain('deferred');
     const response=JSON.stringify(await run('CapabilitySearch',{query:'合同',type:'skill'},'one'));
     expect(response).toContain('contracts');
@@ -95,11 +95,11 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
     f.service.accept(sessionId,'x',text);
     expect(f.session.expand(text,'x')).toBe(text); // startup driver owns resident slash expansion
     expect(await run('CapabilitySearch',{query:'合同'},'sub',true)).toHaveProperty('error');
-    f.edit('session_send','disabled');
-    expect(await run('session_send',{text:'internal'},'two')).toHaveProperty('error');
+    f.edit('AgentAppend','disabled');
+    expect(await run('AgentAppend',{session_id:'other',message:'internal'},'two')).toHaveProperty('error');
     expect(f.send).not.toHaveBeenCalled();
-    expect(f.row('session_send').facts.callable).toBe(false);
-    expect(state.defs.map(t=>t.name)).toContain('session_send');
+    expect(f.row('AgentAppend').facts.callable).toBe(false);
+    expect(state.defs.map(t=>t.name)).toContain('AgentAppend');
     f.done();
   });
   it('Codex discovers a deferred skill, loads its root once, rejects arbitrary paths and revokes old references',async()=>{
@@ -109,12 +109,14 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
     f.edit('contracts','deferred');
     const id=f.row('contracts').id;
     const selected=await f.call('CapabilitySearch',{query:'合同',type:'skill'});
-    expect(JSON.stringify(selected)).toContain(id);
+    expect(JSON.stringify(selected)).toContain('contracts');
+    expect(JSON.stringify(selected)).not.toContain(id);
     expect(JSON.stringify(selected)).not.toContain('private-fixture-document');
     expect(f.session.delegateVersion('contracts',f.request.cwd)).toBeTruthy();
     expect(f.session.delegateVersion('contracts',join(f.request.cwd,'other'))).toBeUndefined();
     await expect(f.call('Skill',{skill:'contracts',path:'refs/a.md'})).rejects.toThrow();
-    const doc=JSON.stringify(await f.call('Skill',{skill:id}));
+    const doc=JSON.stringify(await f.call('Skill',{skill:'contracts'}));
+    expect(doc).not.toContain('Base directory');
     expect(doc).toContain(f.dir.replaceAll('\\','/'));
     expect(doc).not.toMatch(/SKILL_DIR|description:/);
     expect(doc.match(/private-fixture-document/g)).toHaveLength(1);
@@ -123,16 +125,16 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
     f.edit('contracts','disabled');
     await expect(f.call('Skill',{skill:id})).rejects.toThrow();
     expect(f.session.delegateVersion('contracts',f.request.cwd)).toBeUndefined();
-    expect(JSON.stringify(await f.call('CapabilitySearch',{query:'合同'}))).not.toContain(id);
+    expect(JSON.stringify(await f.call('CapabilitySearch',{query:'合同'}))).not.toContain('contracts');
     await expect(f.call('CapabilitySearch',{query:'查询',command:'forbidden'})).rejects.toThrow();
     expect(JSON.stringify(f.session.activity())).not.toContain('private-fixture-document');
     f.done();
   });
   it.each(['claude','codex'] as const)('rejects a stopped, denied or stale %s invocation without re-dispatch',async engine=>{
     const f=await fixture(engine);
-    await expect(f.call('session_send',{},AbortSignal.abort())).rejects.toThrow();
+    await expect(f.call('AgentAppend',{session_id:'other',message:'internal'},AbortSignal.abort())).rejects.toThrow();
     f.deny();
-    await expect(f.call('session_send',{})).rejects.toThrow();
+    await expect(f.call('AgentAppend',{session_id:'other',message:'internal'})).rejects.toThrow();
     expect(f.send).not.toHaveBeenCalled();
     f.switchAccount();
     await expect(f.call('CapabilitySearch',{query:'表格'})).rejects.toThrow();
@@ -142,7 +144,7 @@ describe('host boundary with existing CLI contracts and no CLI processes',()=>{
     const f=await fixture('codex');
     let finish!:()=>void;
     const written=vi.fn();
-    const request=f.session.invoke('session_send',undefined,async()=>{
+    const request=f.session.invoke('AgentAppend',undefined,async()=>{
       written();
       await new Promise<void>(r=>{finish=r});
       return {isError:false,secret:'must not return'};
@@ -179,10 +181,13 @@ it('invalidates both the local index and the pending activation when authorizati
 describe('observed tool terminal states',()=>{
   it.each(['confirmed','corrected','timeout','cancelled'] as const)('preserves %s without inferring a result from the payload',async outcome=>{
     const privateText='private timeout: cancelled';
-    const f=await fixture('claude',undefined,async()=>outcome==='corrected'?{outcome,text:privateText}:{outcome});
+    const f=await fixture('claude');
     try {
-      const message=await f.call('confirm_intent',{understanding:privateText});
-      expect(message.content[0]).toMatchObject({type:'text',text:expect.stringContaining(outcome)});
+      await f.session.invoke('AgentAppend',new AbortController().signal,async (_,op)=>{
+        op.waiting();
+        op.answered(outcome);
+        return { isError: false, content: privateText };
+      });
       const events=f.session.activity();
       const terminal=outcome==='timeout'||outcome==='cancelled'?outcome:'success';
       expect(events.map(e=>e.stage)).toEqual(['running','waiting',terminal]);
@@ -194,7 +199,7 @@ describe('observed tool terminal states',()=>{
     const f=await fixture('codex');
     const c=new AbortController();
     try {
-      const job=f.session.invoke('session_send',c.signal,async signal=>{
+      const job=f.session.invoke('AgentAppend',c.signal,async signal=>{
         if(cause==='timeout')throw fault('TIMEOUT','private external failure');
         await new Promise<void>(r=>signal.addEventListener('abort',()=>r(),{once:true}));
         throw fault('CANCELLED','private external failure');

@@ -1,11 +1,13 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import type { CosyeeToolCall, CosyeeToolResult, CosyeeToolSpec } from '../contract.js';
+import type { CosyeeToolCall, CosyeeToolResult, CapabilityToolSpec } from '../contract.js';
 import { testResourceRequest } from '../testing/specFixture.js';
 import { createAppTools, runnerTools, type AppHubTools, type AppToolContext } from './appTools.js';
 
+import { AGENT_HOST_TOOL_NAMES } from '../tools/registry.js';
+
 const bare = 'hub_expand';
 const sdk = 'mcp__cosyee__hub_expand';
-const spec: CosyeeToolSpec = {
+const spec: CapabilityToolSpec = {
   name: bare, description: '扩大范围', category: 'task',
   inputSchema: { type: 'object', properties: { reason: { type: 'string' } }, additionalProperties: false },
 };
@@ -15,8 +17,8 @@ async function fixture(ordinary = false, delegateJobs?: AppToolContext['init']['
   const sessionId = 'synthetic', accountId = 'test', cwd = process.cwd();
   const execute = vi.fn(() => reply);
   const definitions = vi.fn<AppHubTools['definitions']>(() => delegateJobs
-    ? ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents'].map(name => ({ ...spec, name }))
-    : [spec, { ...spec, name: 'session_send' }]);
+    ? AGENT_HOST_TOOL_NAMES.map(name => ({ ...spec, name }))
+    : [spec, { ...spec, name: 'unauthorized_tool' }]);
   const authorize = vi.fn<AppHubTools['authorize']>(() => ({ authorizedMain: true as const, operationId: 'original', execute }));
   const sessionSend = vi.fn(async () => ({ ok: false as const, error: 'not sent' }));
   const deny = vi.fn<() => string[]>(() => []);
@@ -51,14 +53,14 @@ it.each([bare, sdk])('管家主会话通过 SDK 注册和宿主实际分发 %s',
 it('普通主会话不能调用任一管家名称，原有工具仍可分发', async () => {
   const f = await fixture(true);
   for (const name of [bare, sdk]) await expect(f.call({ name })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-  await f.call({ name: 'session_send', args: { message: 'test' } });
+  await f.call({ name: 'AgentAppend', args: { session_id: 'other', message: 'test' } });
   expect(f.sessionSend).toHaveBeenCalledOnce();
 });
 
 it('管家拒绝普通兜底、非标准前缀、子会话、身份缺失和参数冒用', async () => {
   const f = await fixture();
   for (const patch of [
-    { name: 'session_send' }, { name: 'mcp_cosyee_hub_expand' }, { name: 'mcp__other__hub_expand' },
+    { name: 'unauthorized_tool' }, { name: 'AgentAppend' }, { name: 'mcp_cosyee_hub_expand' }, { name: 'mcp__other__hub_expand' },
     { subagent: true }, { subagent: undefined }, { turnId: undefined }, { toolUseId: undefined },
     { args: { reason: 'scope', operationId: 'forged' } }, { args: { reason: { sessionId: 'other' } } },
   ]) await expect(f.call(patch)).rejects.toMatchObject({ code: 'UNSUPPORTED' });
@@ -81,22 +83,30 @@ it('启动清单不能替代执行前复核，未知来源、缺原操作号和�
   expect(f.execute).not.toHaveBeenCalled();
 });
 
-it('四项经主调用授权且不直调任务表；普通会话仍走原任务表', async () => {
+it('五项经主调用授权且不直调任务表；普通会话仍走原任务表', async () => {
   const { DelegateJobs } = await import('../../delegate/jobs.js');
   const jobs = new DelegateJobs();
   onTestFinished(() => jobs.forget());
   const native = vi.spyOn(jobs, 'callTool').mockResolvedValue(reply);
   const hub = await fixture(false, jobs);
-  const names = ['delegate', 'delegate_send', 'delegate_result', 'delegate_stop'];
-  for (const name of names) {
+  expect(hub.resources.cosyeeTools.map(t => t.name).sort()).toEqual([...AGENT_HOST_TOOL_NAMES].sort());
+  await expect(hub.call({ name: 'unregistered_tool' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(hub.authorize).not.toHaveBeenCalled();
+  for (const name of AGENT_HOST_TOOL_NAMES) {
     expect(await hub.call({ name: 'mcp__cosyee__' + name })).toEqual(reply);
     expect(hub.execute).toHaveBeenLastCalledWith({ reason: 'scope' }, expect.any(AbortSignal), expect.objectContaining({ jobs }));
+    hub.authorize.mockReturnValueOnce(undefined);
+    await expect(hub.call({ name })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
   }
-  hub.authorize.mockReturnValueOnce(undefined);
-  await expect(hub.call({ name: 'delegate' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
-  await expect(hub.call({ name: 'delegate_agents' })).rejects.toMatchObject({ code: 'UNSUPPORTED' });
+  expect(hub.execute).toHaveBeenCalledTimes(5);
+  expect(hub.sessionSend).not.toHaveBeenCalled();
   expect(native).not.toHaveBeenCalled();
   const ordinary = await fixture(true, jobs);
-  for (const name of names) expect(await ordinary.call({ name })).toEqual(reply);
-  expect(native).toHaveBeenCalledTimes(4);
+  const args: Record<typeof AGENT_HOST_TOOL_NAMES[number], Record<string, unknown>> = {
+    AgentList: {}, AgentStart: { type: 'research', description: '调研', prompt: '看代码' },
+    AgentAppend: { session_id: 'dlg_c1', message: '继续' }, AgentCancel: { session_id: 'dlg_c1', task_id: 't1' },
+    AgentResult: { result_id: 'r1' },
+  };
+  for (const name of AGENT_HOST_TOOL_NAMES) expect(await ordinary.call({ name, args: args[name] })).toEqual(reply);
+  expect(native).toHaveBeenCalledTimes(5);
 });

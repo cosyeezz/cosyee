@@ -9,6 +9,7 @@ import { type RunningServer, startServer } from './server.js';
 let tmp: string;
 let srv: RunningServer;
 const calls: (string | null)[] = [];
+let unavailable = false;
 const saved: Record<string, string | undefined> = {};
 
 beforeAll(async () => {
@@ -27,6 +28,7 @@ beforeAll(async () => {
     stateFile,
     fetchCliModels: async (dir) => {
       calls.push(dir && path.basename(dir));
+      if (unavailable) return null;
       const v = dir ? 'haiku' : 'opus';
       return { models: [{ value: v, displayName: v }], cli: 'test' };
     },
@@ -58,6 +60,25 @@ describe('GET /api/models', () => {
     expect((await get('')).body?.models[0]!.value).toBe('opus');
     await get('?account=work1');
     expect(calls).toEqual(['work1', null]);
+  });
+
+  it('账号目录的别名只影响展示；刷新失败不能虚报成功或修改时间', async () => {
+    const url = `http://127.0.0.1:${srv.port}/api/account-models`;
+    const read = () => fetch(`${url}?backend=claude&account=work1`).then(r => r.json());
+    const post = (body: object) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ backend: 'claude', account: 'work1', ...body }) });
+    await get('?account=work1');
+    expect((await post({ op: 'alias', modelId: 'haiku', alias: '短名' })).status).toBe(200);
+    const before = await read();
+    expect((await get('?account=work1')).body?.models[0]).toMatchObject({ value: 'haiku', displayName: '短名' });
+    unavailable = true;
+    try {
+      expect((await post({ op: 'refresh' })).status).toBe(503);
+      expect(await read()).toEqual(before);
+    } finally { unavailable = false; }
+    expect((await post({ op: 'alias', modelId: 'haiku', alias: '' })).status).toBe(200);
+    expect((await post({ op: 'refresh' })).status).toBe(200);
+    expect(await read()).toMatchObject({ aliases: { haiku: '' }, list: { models: [{ displayName: 'haiku' }] } });
   });
 
   it('落盘到 state.json 同目录的 cli-models.json，只有模型字段', () => {

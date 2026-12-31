@@ -58,6 +58,22 @@ const resolver = () => createResourceResolver(() => ({ configDir: accountDir, pl
 const request = (o: Partial<LegacyResourceRequestInput> = {}): ResourceRequest =>
   (testResourceRequest({ type: 'claude', accountId: 'a', cwd, kind: 'chat', unattended: false, ephemeral: false, paths, ...o }));
 
+it('启动提示词和驱动共用登记表，重复解析不把绑定版本混入内容摘要', async () => {
+  let observed: unknown;
+  const service = createResourceResolver(() => ({ configDir: accountDir, pluginDir, policy: {},
+    definitions: [{ name: 'AgentStart', category: 'agent', description: '启动', inputSchema: {} }],
+    prompt(binding) { observed = binding; return binding?.entries.find(e => e.logical === 'AgentStart' && e.available)?.actual ?? ''; },
+  }));
+  const resolve = (agentVersion: string) => service.resolve({ ...request({ paths: undefined }), agentVersion });
+  const first = await resolve('first');
+  expect(first.systemPrompt).toBe('mcp__cosyee__AgentStart');
+  expect(first.resources.agentBinding).toBe(observed);
+  expect(first.resources.agentBinding?.version).toBe('first');
+  const next = await resolve('next');
+  expect(next.resources.agentBinding?.version).toBe('next');
+  expect(next.resources.revision).toBe(first.resources.revision);
+});
+
 describe('虚拟机里的主会话资源', () => {
   it('只读会话按客体路径只读挂载工作目录', async () => {
     const readOnly = createResourceResolver(() => ({ configDir: accountDir, pluginDir, definitions: [], prompt: () => '', policy: { readOnly: true } }));
@@ -80,7 +96,17 @@ describe('虚拟机里的主会话资源', () => {
     const stdio = (name: string, command = 'node') => ({ name, command, transport: 'stdio' as const });
     const other = path.join(root, 'project-other', 'bad');
     const remote = { name: 'remote', transport: 'sse' as const, url: 'https://example.invalid/mcp' };
-    const add = [remote, ...local.map(host => ({ name: host, transport: 'http' as const, url: `http://${host}/mcp` })),
+    const restricted = [
+      { ...remote, name: 'header', headers: { Authorization: 'Bearer synthetic-only' } },
+      { ...remote, name: 'user', url: 'https://synthetic-only@example.invalid/' },
+      { ...remote, name: 'query', url: remote.url + '?api%5Fkey=synthetic-only' },
+      { ...stdio('env'), env: { CLIENT_SECRET: 'synthetic-only' } },
+      { ...remote, name: 'custom', headers: { 'X-Workspace': 'synthetic-only' } },
+      { ...stdio('tokenArg'), args: ['--token=synthetic-only'] },
+      { ...stdio('passwordArg'), args: ['--password', 'synthetic-only'] },
+      { ...stdio('urlArg'), args: ['--endpoint=https://user:synthetic-only@example.invalid/mcp'] },
+    ];
+    const add = [remote, ...restricted, ...local.map(host => ({ name: host, transport: 'http' as const, url: `http://${host}/mcp` })),
       ...['exe', 'CMD', 'bat', 'ps1'].map(ext => stdio(ext, 'run.' + ext)), stdio('unc', '\\\\server\\share\\run'),
       stdio('outside', other), { ...stdio('badArg'), args: [other] }, { ...stdio('badEnv'), env: { FILE: other } },
       stdio('python', 'python'), stdio('npx', 'npx'),
@@ -95,6 +121,8 @@ describe('虚拟机里的主会话资源', () => {
     }]);
     const list = await service.mcp!(r);
     expect(list.filter(s => s.state === 'failed')).toHaveLength(add.length - 4);
+    for (const { name } of restricted) expect(list.find(s => s.name === name)?.error).toMatch(/认证凭据/);
+    expect(JSON.stringify(list)).not.toContain('synthetic-only');
     for (const host of local) expect(list.find(s => s.name === host)?.error).toBe('该 MCP 只在本机可用，虚拟机会话连不上');
     for (const s of list.filter(s => s.state === 'failed')) expect(s.error).toMatch(/虚拟机/);
 

@@ -47,7 +47,8 @@ export function runOptions(data: RunData): BackendRunOptions {
     ...(resume ? { resume } : {}),
     ...(mcpServers.length ? { mcpServers } : {}),
     ...(origin ? { origin } : {}),
-    ...(job.conversationId ? { taskId: job.conversationId } : {}),
+    // 跨机邮箱按会话串联多轮；本地进程与浏览器调用方按本次工作隔离。
+    taskId: attempt.runner.id === 'remote' ? job.conversationId : job.taskId,
     ...(attach ? { attach: true } : {}),
     signal: attempt.ctl.signal,
   };

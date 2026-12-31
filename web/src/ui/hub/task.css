@@ -34,7 +34,7 @@
 .cz-hub-choice:hover:not(:disabled) { background: var(--bg-hover); }
 .cz-hub-choice:active:not(:disabled) { transform: scale(.985); }
 .cz-hub-choice:disabled { cursor: default; opacity: .55; }
-.cz-hub-choice__name { font-size: var(--fs-sm); font-weight: 600; }
+.cz-hub-choice__name { font-size: var(--fs-sm); font-weight: 600; overflow-wrap: anywhere; }
 .cz-hub-choice__effect { grid-row: 2; font-size: var(--fs-xs); line-height: 1.5; color: var(--text-3); }
 .cz-hub-choice svg { grid-row: 1 / span 2; grid-column: 2; color: var(--text-3); }
 .cz-hub-choice.is-danger .cz-hub-choice__name { color: color-mix(in srgb, var(--danger) 78%, var(--text)); }

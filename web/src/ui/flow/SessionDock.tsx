@@ -1,4 +1,4 @@
-// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（session_send）、子代理、技能、MCP 与纪要。
+// 会话级活动区：放在会话流末尾（随内容滚动），依次以独立面板展示整个会话的会话往来（AgentAppend）、子代理、技能、MCP 与纪要。
 // 每个面板各自：进行中展开，交付后收起成标题行（点标题行可再开合）；切换会话（sessionKey 变化）时通过 key 复位。
 import { api } from '../../core/api';
 import { memo, useCallback, useDeferredValue, useId, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -93,7 +93,17 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
     [local, deferredTurns, summary, turnOffset, mcpServers, delegates],
   );
   const skillGroups = useMemo(() => groupSkills(activity.skills), [activity.skills]);
-  const subProg = useMemo(() => subagentProgress(activity.runs.map((a) => a.run)), [activity.runs]);
+  const { subProg, running, paused, unconfirmed } = useMemo(() => {
+    const subProg = subagentProgress(activity.runs.map((a) => a.run));
+    let running = 0, paused = 0, unconfirmed = 0;
+    for (const { run } of activity.runs) {
+      if (run.status === 'unconfirmed') unconfirmed++;
+      if (run.status !== 'running') continue;
+      if (resolveDelegateState(run) === 'paused') paused++;
+      else running++;
+    }
+    return { subProg, running, paused, unconfirmed };
+  }, [activity.runs]);
   const localTalk = useMemo(() => collectSessionMsgs(deferredTurns, turnOffset), [deferredTurns, turnOffset]);
   const talkMsgs = useMemo(() => mergeSessionMsgs(localTalk, summary, turnOffset), [localTalk, summary, turnOffset]);
   const threads = useMemo(() => groupTalkThreads(talkMsgs), [talkMsgs]);
@@ -116,8 +126,12 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
   const talkSent = talkMsgs.filter((m) => m.dir === 'out').length;
   const skillLoading = hasSkills && skillGroups.some((g) => g.status === 'loading');
   const mcpRunning = hasMcp && activity.mcp.some((g) => g.running);
-  const unfinishedRuns = activity.runs.filter((a) => a.run.status === 'running');
-  const allUnfinishedPaused = unfinishedRuns.length > 0 && unfinishedRuns.every((a) => resolveDelegateState(a.run) === 'paused');
+  const mixedLabel = unconfirmed > 0 ? [
+    `${unconfirmed} 个状态未确认`,
+    running && `${running} 个执行中`,
+    paused && `${paused} 个已暂停`,
+    subProg.finished && `${subProg.finished} 个已结束`,
+  ].filter(Boolean).join(' · ') : '';
 
   return (
     <div className="cz-dock" key={sessionKey ?? ''}>
@@ -134,18 +148,18 @@ export const SessionDock = memo(function SessionDock({ turns, sessionKey, onOpen
       )}
       {hasRuns && (
         <DockPanel
-          icon={<AgentIcon size={18} className={subProg.allDone || allUnfinishedPaused ? 'is-still' : undefined} />}
-          busy={!subProg.allDone && !allUnfinishedPaused}
-          label={
+          icon={<AgentIcon size={18} className={running ? undefined : 'is-still'} />}
+          busy={running > 0}
+          label={mixedLabel ? `子代理 · ${mixedLabel}` :
             subProg.allDone
               ? `${subProg.total} 个子代理已完成`
-              : allUnfinishedPaused
+              : !running
                 ? `${subProg.total} 个子代理已暂停 ${subProg.finished}/${subProg.total}`
                 : `${subProg.total} 个子代理执行中 ${subProg.finished}/${subProg.total}`
           }
           live={activity.live.runs}
         >
-          <SubagentList runs={activity.runs} onOpenSubagent={onOpenSubagent} />
+          <SubagentList runs={activity.runs} delegates={delegates} onOpenSubagent={onOpenSubagent} />
         </DockPanel>
       )}
       {hasSkills && (

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { BackendRunOptions, DelegateBackend } from './backend.js';
+import { runTask } from './taskFixture.js';
 import { DelegateJobs, type DelegateJobsOptions } from './jobs.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { accountLimiterKey, WorkspaceLimiter } from './limiter.js';
@@ -50,9 +51,9 @@ function fixture(from = 'a', to = from, opts: DelegateJobsOptions = {}) {
     ...opts,
   });
   managers.push(jobs);
-  const resume = () => jobs.callTool('delegate', {
-    conversation_id: 'dlg_' + from.repeat(24), prompt: 'continue', run_in_background: false,
-  }, ctx, 'tool', new AbortController().signal);
+  const session_id = 'dlg_' + from.repeat(24);
+  const resume = () => runTask(jobs, ctx, 'tool', { session_id, message: 'continue' });
+  const stop = () => jobs.stopByToolUse('tool', jobs['table'].find(session_id)!.taskId!);
   const key = (id: string) => accountLimiterKey('claude', id);
   const active = (id: string) => limiter.activeCount(key(id));
   const held = () => leases.filter(l => !l.release.mock.calls.length).map(l => l.id);
@@ -63,7 +64,7 @@ function fixture(from = 'a', to = from, opts: DelegateJobsOptions = {}) {
     }
     for (const lease of leases) expect(lease.release).toHaveBeenCalledOnce();
   });
-  return { jobs, resume, run, rec, saveId, backend, limiter, key, active, held, clear, leases };
+  return { jobs, resume, stop, run, rec, saveId, backend, limiter, key, active, held, clear, leases };
 }
 
 it.each(['取消', '超时'])('排队%s后移除等待，不取得账号占用', async mode => {
@@ -73,7 +74,7 @@ it.each(['取消', '超时'])('排队%s后移除等待，不取得账号占用',
   try {
     const result = h.resume();
     await vi.waitFor(() => expect(h.limiter.waitingCount(key)).toBe(1), { interval: 5 });
-    if (mode === '取消') expect(h.jobs.stopByToolUse('tool')).toBe(true);
+    if (mode === '取消') expect(h.stop()).toBe(true);
     await result;
     expect(h.jobs.list()[0]?.state).toBe(mode === '取消' ? 'stopped' : 'error');
     if (mode === '超时') expect(h.jobs.list()[0]?.error).toBe('超时');
@@ -93,7 +94,7 @@ it.each(['停止', '排空'])('刚排到名额就%s：归还名额，不启动�
   await vi.waitFor(() => expect(h.limiter.waitingCount(h.key('a'))).toBe(1), { interval: 5 });
   release(); // 名额已转给排队的任务，它还没来得及继续执行
   expect(h.active('a')).toBe(1);
-  if (mode === '停止') h.jobs.stopByToolUse('tool');
+  if (mode === '停止') h.stop();
   else await h.jobs.drain({ timeoutMs: 1000 });
   await vi.waitFor(() => expect(h.active('a')).toBe(0));
   expect(h.run).not.toHaveBeenCalled();
@@ -205,7 +206,7 @@ it('用户停止后只提前还名额，后端退场才且仅归还一次占用'
   const result = h.resume();
   try {
     await vi.waitFor(() => expect(h.run).toHaveBeenCalledOnce());
-    expect(h.jobs.stopByToolUse('tool')).toBe(true);
+    expect(h.stop()).toBe(true);
     await vi.waitFor(() => expect(h.active('a')).toBe(0));
     expect(h.held()).toEqual(['a']);
   } finally {
@@ -225,14 +226,14 @@ it('旧一代迟到退场不动新一代的名额登记', async () => {
   const results = [h.resume()];
   try {
     await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(1));
-    h.jobs.stopByToolUse('tool');
+    h.stop();
     await results[0];
     results.push(h.resume());
     await vi.waitFor(() => expect(h.run).toHaveBeenCalledTimes(2));
     exits[0]!.open();
     await vi.waitFor(() => expect(h.held()).toEqual(['a']));
     expect(h.active('a')).toBe(1);
-    h.jobs.stopByToolUse('tool');
+    h.stop();
     await vi.waitFor(() => expect(h.active('a')).toBe(0));
     expect(h.held()).toEqual(['a']);
   } finally {

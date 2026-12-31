@@ -25,12 +25,12 @@ const emptyTurn = (id: string, userText = ''): Turn => ({
 });
 
 describe('contextGrowth', () => {
-  it('工具缺 summary 时用 toolLabel 兜底；委派子代理显示 delegate: 标题，原生子代理显示 Agent: 标题', () => {
+  it('工具缺 summary 时用 toolLabel 兜底；委派子代理显示 AgentStart: 标题，不再识别原生子代理', () => {
     const turns: Turn[] = [
       {
         ...emptyTurn('t0', '做件事'),
         steps: [
-          { kind: 'tool', id: 'c1', name: 'mcp__cosyee__delegate_agents', input: {}, summary: '', result: { content: 'a'.repeat(400), isError: false } },
+          { kind: 'tool', id: 'c1', name: 'mcp__cosyee__AgentList', input: {}, summary: '', result: { content: 'a'.repeat(400), isError: false } },
           { kind: 'tool', id: 'g1', name: 'mcp__github__search', input: {}, summary: '', result: { content: 'b'.repeat(200), isError: false } },
         ],
         subagents: [
@@ -43,10 +43,10 @@ describe('contextGrowth', () => {
     expect(g.delta).toBe(1000);
     const byId = Object.fromEntries(g.items.map((x) => [x.id, x.label]));
     expect(byId).toEqual({
-      c1: 'delegate_agents',
+      c1: 'AgentList',
       g1: 'mcp__github__search',
-      d1: 'delegate: 写单测',
-      a1: 'Agent: 查代码',
+      d1: 'AgentStart: 写单测',
+      a1: '（会话流里已找不到这次调用）',
     });
   });
 });

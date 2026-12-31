@@ -145,39 +145,16 @@ description: 设计、实现、打磨网页或桌面应用界面与交互动效�
 
 const DELEGATE_SCHEMA = {
   type: 'object',
-  required: ['agent', 'prompt'],
+  required: ['description', 'prompt'],
   properties: {
-    agent: {
-      type: 'string',
-      description: '目标智能体名称，如 explore / coder / reviewer',
-    },
+    mode: { type: 'string', enum: ['delegate', 'independent'], default: 'delegate' },
+    type: { type: 'string', description: '委派时从 AgentList 选择角色，独立会话不填写' },
+    description: { type: 'string', description: '任务标题' },
     prompt: {
       type: 'string',
       description: '需要子智能体完成的完整任务说明与上下文要求',
     },
-    background: {
-      type: 'boolean',
-      description: '是否在后台异步执行，完成后通过结果 ID 回传',
-      default: true,
-    },
-    options: {
-      type: 'object',
-      description: '可选执行参数配置',
-      required: ['mode'],
-      properties: {
-        mode: {
-          type: 'string',
-          enum: ['auto', 'readonly'],
-          description: '子智能体执行权限模式',
-          default: 'auto',
-        },
-        maxSteps: {
-          type: 'number',
-          description: '单次任务最大工具调用轮次上限',
-          default: 40,
-        },
-      },
-    },
+    cwd: { type: 'string', description: '目标工作目录' },
   },
 };
 
@@ -211,16 +188,16 @@ const MOCK_USAGE: ContextUsage = {
       tokens: 1480,
       tools: [
         {
-          name: 'delegate',
+          name: 'AgentStart',
           tokens: 720,
           description:
             '把独立子任务派发给委派智能体在同一工作目录里并行完成，默认后台运行，结束后回传结果 ID。\n\ninput_schema: ' +
             JSON.stringify(DELEGATE_SCHEMA),
         },
-        { name: 'delegate_send', tokens: 210, description: '给已有的委派任务追加指令或插话。' },
-        { name: 'delegate_stop', tokens: 160, description: '停止正在运行的委派任务。' },
-        { name: 'delegate_result', tokens: 190, description: '凭完成通知中的 result_id 读取任务完整输出。' },
-        { name: 'delegate_agents', tokens: 200, description: '列出当前可委派的智能体清单与用途。' },
+        { name: 'AgentAppend', tokens: 210, description: '按会话编号向委派或普通会话追加消息，可插话或排队。' },
+        { name: 'AgentCancel', tokens: 160, description: '按会话和任务编号请求取消委派任务。' },
+        { name: 'AgentResult', tokens: 190, description: '凭完成通知中的 result_id 读取任务完整输出。' },
+        { name: 'AgentList', tokens: 200, description: '列出可用角色及匹配的资源。' },
         {
           name: 'request_compaction',
           tokens: 240,
@@ -235,32 +212,32 @@ const MOCK_USAGE: ContextUsage = {
     'Read',
     'Edit',
     'Bash',
-    'mcp__cosyee__delegate',
-    'mcp__cosyee__delegate_send',
-    'mcp__cosyee__delegate_stop',
-    'mcp__cosyee__delegate_result',
-    'mcp__cosyee__delegate_agents',
+    'mcp__cosyee__AgentStart',
+    'mcp__cosyee__AgentAppend',
+    'mcp__cosyee__AgentCancel',
+    'mcp__cosyee__AgentResult',
+    'mcp__cosyee__AgentList',
     'mcp__cosyee__request_compaction',
   ],
   disabledTools: [],
   toolTokens: [
     { name: 'Read', tokens: 860, estimated: true },
     { name: 'Edit', tokens: 1120, estimated: true },
-    { name: 'mcp__cosyee__delegate', tokens: 720 },
-    { name: 'mcp__cosyee__delegate_send', tokens: 210 },
-    { name: 'mcp__cosyee__delegate_stop', tokens: 160 },
-    { name: 'mcp__cosyee__delegate_result', tokens: 190 },
-    { name: 'mcp__cosyee__delegate_agents', tokens: 200, deferred: true, loaded: true },
+    { name: 'mcp__cosyee__AgentStart', tokens: 720 },
+    { name: 'mcp__cosyee__AgentAppend', tokens: 210 },
+    { name: 'mcp__cosyee__AgentCancel', tokens: 160 },
+    { name: 'mcp__cosyee__AgentResult', tokens: 190 },
+    { name: 'mcp__cosyee__AgentList', tokens: 200, deferred: true, loaded: true },
     { name: 'mcp__cosyee__request_compaction', tokens: 240, deferred: true },
   ],
   toolLoad: {
     Read: { load: 'resident' },
     Edit: { load: 'resident' },
-    mcp__cosyee__delegate: { load: 'resident' },
-    mcp__cosyee__delegate_send: { load: 'resident' },
-    mcp__cosyee__delegate_stop: { load: 'resident' },
-    mcp__cosyee__delegate_result: { load: 'resident' },
-    mcp__cosyee__delegate_agents: { load: 'deferred', loaded: true },
+    mcp__cosyee__AgentStart: { load: 'resident' },
+    mcp__cosyee__AgentAppend: { load: 'resident' },
+    mcp__cosyee__AgentCancel: { load: 'resident' },
+    mcp__cosyee__AgentResult: { load: 'resident' },
+    mcp__cosyee__AgentList: { load: 'deferred', loaded: true },
     mcp__cosyee__request_compaction: { load: 'deferred' },
   },
   untilAutocompact: 118000,
@@ -326,7 +303,7 @@ const MOCK_TURNS: Turn[] = [
 const MOCK_STATS: ToolStats = {
   counts: {
     Read: 1284,
-    mcp__cosyee__delegate: 64,
+    mcp__cosyee__AgentStart: 64,
     mcp__cosyee__request_compaction: 19,
   },
   skills: {
@@ -350,7 +327,7 @@ const PRESETS: { label: string; target: EntityTarget }[] = [
   { label: 'Skill（内置已自定义）', target: { kind: 'skill', name: 'cosyee:ui-design' } },
   { label: 'Skill（插件只读）', target: { kind: 'skill', name: 'anthropic-skills:pdf' } },
   { label: 'Skill（CLI 自带）', target: { kind: 'skill', name: 'simplify' } },
-  { label: '工具（应用自带 + Schema）', target: { kind: 'tool', name: 'mcp__cosyee__delegate' } },
+  { label: '工具（应用自带 + Schema）', target: { kind: 'tool', name: 'mcp__cosyee__AgentStart' } },
   { label: '工具（CLI 内置）', target: { kind: 'tool', name: 'Read' } },
 ];
 
@@ -359,7 +336,7 @@ function parseInitialTarget(params: URLSearchParams): EntityTarget {
   const name = params.get('name');
   if (name) return { kind, name };
   return kind === 'tool'
-    ? { kind: 'tool', name: 'mcp__cosyee__delegate' }
+    ? { kind: 'tool', name: 'mcp__cosyee__AgentStart' }
     : { kind: 'skill', name: 'my-workflow' };
 }
 

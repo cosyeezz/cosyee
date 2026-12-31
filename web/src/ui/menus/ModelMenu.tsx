@@ -50,7 +50,7 @@ export const ModelMenu = memo(function ModelMenu({ config, onChange, disabled, u
         disabled={disabled}
         aria-haspopup="menu"
         aria-expanded={open}
-        title={`模型与思考强度：${modelSummary(config, ctx)}`}
+        title={`模型与思考强度：${modelSummary(config, ctx)}${config.model && config.model !== shownModel ? `\n${config.model}` : ''}`}
         // mousedown 不抢编辑区的焦点
         onMouseDown={(e) => e.preventDefault()}
         onClick={() => setOpen((v) => !v)}

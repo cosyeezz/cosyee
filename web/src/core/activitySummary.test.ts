@@ -105,6 +105,14 @@ describe('activitySummary per-session LRU store', () => {
     expect(peekActivitySummary('s1')).toBe(newerVersion);
   });
 
+  it('同版本同一委派续接的新任务和更新的错误原因刷新缓存', () => {
+    for (const [taskId, error] of [['t1', '超时'], ['t2', '超时'], ['t2', '实际原因']]) {
+      const next = makeSummary('v1', { subagents: [{ toolUseId: 'a', title: '任务', delegate: true, taskId, status: 'error', error, turn: 0 }] });
+      setActivitySummary('s1', next);
+      expect(peekActivitySummary('s1')).toBe(next);
+    }
+  });
+
   it('falls back to structural comparison when version is empty', () => {
     const first = makeSummary('', { toolCalls: { Bash: { main: 1, sub: 0 } } });
     const same = makeSummary('', { toolCalls: { Bash: { main: 1, sub: 0 } } });

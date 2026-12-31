@@ -75,7 +75,7 @@ export interface RunnerHooks {
   onStopped?(info: RunnerStopInfo): void;
   /** 本轮以成功 result 正常收尾（用于清除之前的错误停止记录） */
   onTurnOk?(): void;
-  /** 待用户回应的请求（AskUserQuestion / confirm_intent）变了（完整快照） */
+  /** 待用户回应的请求（AskUserQuestion）变了（完整快照） */
   onPrompts?(items: PendingPrompt[]): void;
   /** 会话纪要列表变了（完整快照） */
   onDecisions?(items: Decision[]): void;
@@ -122,9 +122,10 @@ export interface RunnerInit {
   rtkBin?: () => string | null;
   /** 工具包「回复精简」档位（开启时返回 lite / full，关闭时返回 null）；启动时读取一次 */
   cavemanLevel?: () => CavemanLevel | null;
+  executionMode?: () => 'standard' | 'ultra';
   /** 跨机协同会话的系统提示词（非跨机会话返回空串）；启动时读取一次 */
   peerPrompt?: () => string;
-  /** session_send 工具回调：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
+  /** 普通会话投递回调（AgentStart 独立模式 / AgentAppend）：fromSessionId 是本会话；成功返回消息 id，校验失败返回错误文本 */
   vaultDeps?: Omit<Parameters<typeof vaultTools>[0], 'sessionId' | 'immediate'>;
   sessionSend?: (fromSessionId: string, args: Record<string, unknown>) => Promise<SessionSendResult>;
   /** 用户消息写给 CLI 前的改写（附上句中引用的 skill 正文）；界面与排队列表仍用原文 */

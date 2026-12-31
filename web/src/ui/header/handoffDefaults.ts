@@ -1,64 +1,36 @@
-// 「整理后交给新会话」两组选择的默认值（交接框与停止提示条小字共用）。
-// 服务端到点自动交接按同一规则取值（manager.ts 的 resetHandoffRequest）。
+// 交接框与停止提示条共用新会话默认值，与服务端 resetHandoffRequest 保持一致。
 import type { HandoffChoice, HandoffPref, SessionConfig } from '@cosyee/shared';
-import { modelAvailable } from '../../app/useDraftModelMemory';
 import { defaultModelConfig } from './SwitchAccountDialog';
 import { NO_MODEL_SOURCE } from './modelPick';
-import { fitMainEffort, followsModelEffort, usesDynamicCatalog } from '../../core/effort';
+import { usesDynamicCatalog } from '../../core/effort';
 import { ENGINE_NAME } from '../../core/engineNames';
 import type { ModelSource } from '../../app/useDraftModelMemory';
 
-/**
- * 有原账号（交接前会话所用账号）的记忆就用记忆；没有时：
- * 整理 = 原账号 + 会话当前的模型与思考程度；新会话 = 原账号 + 该账号的默认模型。
- */
+/** 优先使用按来源账号记忆的目标，否则使用该账号的默认模型。 */
 export function handoffDefaults(args: {
   from: string;
   /** 原会话引擎（各引擎的默认强度不同） */
   engine?: SessionConfig['engine'];
   pref?: HandoffPref | null;
-  /** 会话当前的模型 / 思考程度；缺失时退回原账号的默认模型 */
+  /** 动态目录未读且该账号没有模型记忆时，沿用会话的实际选择 */
   session?: Partial<SessionConfig> | null;
   memory: Record<string, SessionConfig> | undefined;
   defaults: SessionConfig;
   models?: Record<string, ModelSource | undefined>;
-}): { organize: HandoffChoice; target: HandoffChoice } {
+}): HandoffPref {
   const { from, engine, pref, session, memory, defaults, models } = args;
-  if (pref) return { organize: { ...pref.organize }, target: { ...pref.target } };
+  if (pref?.target) return { target: { ...pref.target } };
   const src = models?.[from] ?? NO_MODEL_SOURCE;
-  if (usesDynamicCatalog(engine) && !Array.isArray(src.list)) {
-    // 目录未读时全局默认不代表原账号可用；只复用该会话或原账号的真实选择。
-    const choice = (config?: Partial<SessionConfig> | null): HandoffChoice => ({
-      account: from, model: config?.model ?? '', ...(config?.effort ? { effort: config.effort } : {}),
-    });
-    const saved = memory?.[from];
-    return {
-      organize: choice(session?.model ? session : saved),
-      target: choice(saved?.model ? saved : session),
-    };
-  }
-  const own = defaultModelConfig(from, memory, defaults, src, engine);
-  let model = session?.model || own.model;
-  let effort = session?.model ? session.effort ?? own.effort : own.effort;
-  if (usesDynamicCatalog(engine) && session?.model && modelAvailable(session.model, src, engine) === false) {
-    model = own.model;
-    effort = own.effort;
-  } else if (followsModelEffort(engine) || usesDynamicCatalog(engine)) {
-    effort = fitMainEffort(engine, effort, model, src.list);
-  }
-  return {
-    organize: { account: from, model, ...(effort ? { effort } : {}) },
-    target: { account: from, model: own.model, ...(own.effort ? { effort: own.effort } : {}) },
-  };
+  // 动态目录未读时，全局默认不代表这个账号实际可用的模型。
+  const saved = memory?.[from];
+  const config = usesDynamicCatalog(engine) && !Array.isArray(src.list)
+    ? (saved?.model ? saved : session)
+    : defaultModelConfig(from, memory, defaults, src, engine);
+  return { target: { account: from, model: config?.model ?? '', ...(config?.effort ? { effort: config.effort } : {}) } };
 }
 
-/**
- * 「整理到新会话执行」实际采用的两组（到点自动执行、停止提示条「立即执行」；与 manager.ts 的 resetHandoffRequest 同一规则）：
- * 有原账号的交接设置就用设置（新会话可以是别的引擎类型，target.engine 缺省 = 原类型），没有时按 handoffDefaults 的默认值。
- */
-export function resetHandoffChoices(args: Parameters<typeof handoffDefaults>[0]): { organize: HandoffChoice; target: HandoffChoice } {
-  return handoffDefaults(args);
-}
+/** 停止提示条「立即执行」使用同一份目标设置。 */
+export const resetHandoffChoices = handoffDefaults;
 
 type Engine = NonNullable<HandoffChoice['engine']>;
 
@@ -73,9 +45,9 @@ export function choiceText(
   return engine ? `${ENGINE_NAME[engine]} ${text}` : text;
 }
 
-/** 停止提示条选「整理到新会话执行」时的说明小字；新会话换了类型时写明类型 */
+/** 停止提示条的交接摘要；跨引擎时写明新引擎。 */
 export function handoffSummaryText(
-  c: { organize: HandoffChoice; target: HandoffChoice },
+  c: HandoffPref,
   labelOf: (account: string, engine?: Engine) => string,
   modelLabel: (account: string, model: string, engine?: Engine) => string,
   sourceEngine: Engine = 'claude',

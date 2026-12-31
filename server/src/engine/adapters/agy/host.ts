@@ -13,8 +13,6 @@ export interface AgyHostOptions extends Pick<HostOptions, 'guest' | 'placement' 
   };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
-  /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
   locate(env?: NodeJS.ProcessEnv): Pick<Cli, 'command'> | undefined;
   env?: NodeJS.ProcessEnv;
 }
@@ -42,9 +40,5 @@ export function createAgyHost(o: AgyHostOptions): HostOptions {
     placement: o.placement,
     onProcReady: o.onProcReady,
     ...(o.watch && { watchAccounts: o.watch }),
-    async legacy(id) {
-      const row = o.legacy?.(id);
-      return row ? { engine: 'agy', accountId: row.accountId, cwd: row.cwd, nativeId: row.nativeId, kind: 'delegate' } : null;
-    },
   };
 }

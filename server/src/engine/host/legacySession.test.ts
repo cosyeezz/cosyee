@@ -635,7 +635,7 @@ it('Claude：消息交给会话后一直找不到，宽限后返回不明', asyn
   await expect(pending).resolves.toMatchObject({ state: 'unknown' });
 });
 
-it('委派：用 runId 作消息编号续接原会话，带旧会话接管信息，等空闲后再跑', async () => {
+it('委派：等待原会话空闲，用 runId 作为消息和任务编号续接，重复调用不重投', async () => {
   const t = setup();
   t.setBusy(true);
   const pending = t.port.run(t.request({ engine: 'codex', accountId: 'd-acc', model: 'gpt', readOnly: true }));
@@ -644,8 +644,8 @@ it('委派：用 runId 作消息编号续接原会话，带旧会话接管信息
   t.setBusy(false);
   await expect(pending).resolves.toEqual({ state: 'done', text: '委派完成', accountId: 'd-acc' });
   expect(t.runs[0]).toMatchObject({
-    cwd: '/work', cwdExplicit: true, sessionId: 's', accountId: 'd-acc', messageId: 'run-1', readOnly: true,
-    resume: { model: 'gpt', effort: null }, legacy: { backend: 'codex', sessionId: 's', accountId: 'd-acc', cwd: '/work' },
+    cwd: '/work', cwdExplicit: true, sessionId: 's', accountId: 'd-acc', messageId: 'run-1', taskId: 'run-1', readOnly: true,
+    resume: { model: 'gpt', effort: null },
   });
   expect(t.accepted).toEqual(['d-acc']);
   // 重复调用返回原结果
@@ -679,7 +679,7 @@ it('委派：会话被别处占用时重试，不算不可用', async () => {
   let first = true;
   const base = t.backend.run.getMockImplementation()!;
   t.backend.run.mockImplementation(async o => {
-    if (first) { first = false; throw new Error('该 conversation_id 正在执行中'); }
+    if (first) { first = false; throw new Error('该子会话正在执行中'); }
     return base(o);
   });
   await expect(t.port.run(t.request({ engine: 'codex' }))).resolves.toMatchObject({ state: 'done' });

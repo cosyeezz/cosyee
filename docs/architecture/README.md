@@ -4,6 +4,8 @@
 
 | 要查什么 | 当前依据 |
 |---|---|
+| 用户与系统消息去重、输出确认、投递恢复与结果已读 | [统一邮箱](mailbox-delivery.md) |
+| 账号模型、完整 ID、展示别名、刷新与委派校验 | [账号模型目录](account-models.md) |
 | 管家默认入口、调试模式、分析员与架构师的分工、接线和验收 | [双主代理协作方案](fleet.md) · [可编辑 SVG](cosyee-fleet-tasks.svg) · [高清 PNG](cosyee-fleet-tasks.png) |
 | 设计会话的留档规则 | [系统提示词片段](design-system-prompt.md) |
 | 会话身份与主子关系 | [会话与协作](sessions-and-prompts.md) · [交接后的来信](sessions-and-prompts.md#交接后的来信) · [贯穿验收场景](sessions-and-prompts.md#贯穿验收场景) |
@@ -26,6 +28,7 @@
 | v2 委派机制 | [可编辑 SVG](cosyee-engine-target-v2-delegation.svg) · [高清 PNG](cosyee-engine-target-v2-delegation.png) |
 | v2 实现对照与验收 | [目标清单模板](target-v2-checklist.md) · [实现记录与证据](../engine-v2/target/target-v2-checklist.md) |
 | 第三阶段旧图（历史） | [SVG](cosyee-engine-target.svg) · [PNG](cosyee-engine-target.png) |
+| 统一能力层、内置资源、MCP 接管与技能交付边界 | [统一能力层与引擎契约重构方案](unified-capabilities.md) |
 | 早期决策、工具、Skill、Decision Engine、源码调研和验收证据 | [原始交接](engine-discussion-handoff-2026-12-21.md)，重点看第 3、5、6、7 节 |
 
 ## 分层与责任

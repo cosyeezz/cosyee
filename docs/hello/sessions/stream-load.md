@@ -31,9 +31,9 @@ paths:
 
 ### 交给新会话
 
-- `useSessionAccount` 只读与原会话 ID 一致的实时状态。以交接进度的 `remaining` 为准，发起前看本次连接的 `delegates` 全量快照，尚未收到时仅用本次连接中大于零的 `waiting.delegates`。状态仅用于提示，主轮执行中、排队、后台工作、压缩、切号、待确认或已有交接均可提交。
-- 侧栏其他会话的状态点不能区分主轮和委派，只显示通用提示。提交返回 `wrapping` 时引导去原会话查看进度或取消，即使返回值是 0 也表示仍在等待。账号、模型和流程见[交接设置](../accounts/handoff.md)。
-- `useSessionStream` 按 `sessionId` 接收 `handoff` 快照。订阅和重连补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在原会话显示剩余子代理数，`wrapping` 且 `remaining=0` 时显示「等待主会话到达安全点」。等待没有倒计时，期间可以取消，取消失败可重试。整理时不可取消，失败显示原因，成功后可打开新会话。
+- `useSessionAccount` 在交接框中只读显示来源会话名，只配置新会话。当前会话按匹配的实时状态判断主轮是否在执行或等待安全点，侧栏其他会话参考自己的 `running`；不使用委派数阻止提交。只有执行模式显示等待提示，「设置」仅保存目标。见[交接设置](../accounts/handoff.md)。
+- 直接交接不等待子代理。为侧栏其他会话提交时，返回 `wrapping`（包括 0）仍表示等待，引导去原会话查看或取消。
+- `useSessionStream` 按 `sessionId` 接收 `handoff` 快照。订阅和重连补发，`info: null` 清空，历史重放不覆盖进度。`HandoffNotice` 在 `wrapping` 时显示「等待主会话到达安全点」，不显示子代理数或倒计时。此时可取消，取消失败可重试；`preparing` 时不可取消。失败显示原因，成功后可打开新会话。
 - 预览可用 `?dev=shell&handoff=delegates`、`idle-delegates`、`other`、`background`、`compressing`。提示条用 `?dev=flow&handoff=all&stop=none&prompt=none&queue=0`，其中 `handoff=main` 单独查看只等主轮。两页都可追加 `&handoffFail=1`，分别模拟首次提交或取消失败，第二次操作成功。
 
 ## 踩坑

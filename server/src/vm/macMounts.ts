@@ -30,6 +30,8 @@ function validate(m: SandboxMount, home: string, data: string) {
   const host = fold(macPaths.toGuest(m.host));
   const guest = macPaths.toGuest(m.guest);
   if (!['ro', 'rw'].includes(m.mode) || contains(host, home) || contains(host, data)
+    || /^\/(?:private\/)?(?:var\/db|var\/root|etc)(?:\/|$)/.test(host)
+    || /\/keychains(?:\/|$)/.test(host)
     || /^\/(?:users(?:\/[^/]+)?|volumes(?:\/[^/]+)?)$/.test(host) || /^\/system(?:\/|$)/.test(host)
     || /^\/(usr|bin|sbin|lib(?:64)?|etc|proc|dev|sys|engine|cli|ipc|start\.json|run)(\/|$)/.test(guest)) throw invalid();
   const accounts = data + '/engine-isolated/accounts';
@@ -40,10 +42,11 @@ function validate(m: SandboxMount, home: string, data: string) {
       ? parts.length !== 2 || parts[0] !== 'claude'
       : !guest.startsWith('/home/'))) throw invalid();
   } else {
+    if (/^\/users\/[^/]+\/(?:library|\.cosyee|\.claude-accounts|\.codex|\.kiro|\.codebuddy|\.gemini|\.agy|\.ssh|\.gnupg|\.aws|\.config|\.pi|\.dsh)(?:\/|$)/.test(host)) throw invalid();
     const record = /^\/home\/self\/\.claude\/projects\/[^/]+$/.test(guest)
       && m.host.endsWith('/projects/' + guest.split('/').at(-1));
     if (guest !== m.host && !record) throw invalid();
-    if (contains(data, host) || ['.cosyee', '.ssh', '.gnupg', 'library', '.aws', '.config', '.claude-accounts',
+    if (contains(data, host) || ['.cosyee', '.ssh', '.gnupg', '.pi', '.dsh', 'library', '.aws', '.config', '.claude-accounts',
       '.claude-subagents', '.codex', '.kiro', '.codebuddy', '.gemini', '.agy']
       .some(dir => overlaps(host, home + '/' + dir))) throw invalid();
     if (contains(home + '/.claude', host) && !(record && host.startsWith(home + '/.claude/projects/')
@@ -78,13 +81,13 @@ async function inspect(path: string, created?: string[]) {
   return `${info.dev}:${info.ino}`;
 }
 
-/** Build once from trusted account sites + explicit project/resource grants before VM boot. */
-export async function planMacMounts(grants: readonly MacGrant[], cosyeeHome: string): Promise<MacMountPlan> {
+/** 排队阶段只做纯校验，不创建目录；启动时再检查每级目录和文件标识。 */
+export function validateMacGrants(grants: readonly MacGrant[], cosyeeHome: string) {
   if (grants.length > 256) throw invalid();
   const home = fold(macPaths.toGuest(homedir()));
   const data = fold(macPaths.toGuest(cosyeeHome));
   const entries = grants.map(({ key, mount }) => {
-    if (!key || key.length > 256) throw invalid();
+    if (typeof key !== 'string' || !key.trim() || key.length > 256) throw invalid();
     const account = validate(mount, home, data);
     return { key, host: mount.host, guest: mount.guest, mode: mount.mode, account, create: !!mount.create };
   });
@@ -96,6 +99,12 @@ export async function planMacMounts(grants: readonly MacGrant[], cosyeeHome: str
       if (overlaps(fold(a.host), fold(b.host)) && (a.host !== b.host || a.mode !== b.mode || a.account)) throw invalid();
     }
   }
+  return entries;
+}
+
+/** Build once from trusted account sites + explicit project/resource grants before VM boot. */
+export async function planMacMounts(grants: readonly MacGrant[], cosyeeHome: string): Promise<MacMountPlan> {
+  const entries = validateMacGrants(grants, cosyeeHome);
   const shares: MacMountPlan['shares'] = [];
   const mounts: MacMountPlan['mounts'] = [];
   const lookup = new Map<string, { host: string; tag: string; account: boolean; mode: SandboxMount['mode'] }>();

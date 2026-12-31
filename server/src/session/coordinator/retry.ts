@@ -1,7 +1,9 @@
 import type { CompactTarget, SessionConfig, StopInfo, StopKind } from '@cosyee/shared';
 import type { RunnerStopInfo } from '../../claude/runnerTypes.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
+import { eventText } from '../../promptEngineering/catalog.js';
 import { scheduler } from '../../scheduler/index.js';
+import { ConcurrencyRetryGate } from './concurrencyGate.js';
 import type { DrainPorts, Drains } from './drain.js';
 import { decide } from './occupancy.js';
 import type { Recovery, RecoveryPorts } from './recovery.js';
@@ -13,7 +15,7 @@ export interface RetryPorts {
   interval?: number;
   epoch(): number;
   beforeRetry(): Promise<void>;
-  delegate(id: string): boolean;
+  delegate(id: string, foregroundOnly?: boolean): boolean;
   account(id: string): { id: string; dir?: string | null } | null | undefined;
   defaultAccount: string;
   suggest(account: string, id: string, update: (pick: StopInfo['suggest'] | null) => void): StopInfo['suggest'] | null | Promise<StopInfo['suggest'] | null>;
@@ -29,18 +31,21 @@ export interface RetryPorts {
 /** 根据错误类型构造重试消息文案 */
 export function retryPromptText(kind: StopKind): string {
   switch (kind) {
+    case 'concurrency':
+      return eventText('recovery/retry-concurrency', 'resume', 'main');
     case 'rate_limit':
-      return '【自动重试】上一次请求因额度用尽中断，现已恢复。请从中断处继续，不要重复已完成的步骤。';
+      return eventText('recovery/retry-rate-limit', 'resume', 'main');
     case 'transient':
-      return '【自动重试】上一次请求因网络或服务异常中断。请从中断处继续，不要重复已完成的步骤。';
+      return eventText('recovery/retry-transient', 'resume', 'main');
     case 'fatal':
-      return '【重试】上一次请求出错中断，请从中断处继续，不要重复已完成的步骤。';
+      return eventText('recovery/retry-fatal', 'resume', 'main');
     case 'interrupted':
-      return '【重试】上一次请求因服务重启中断，请从中断处继续，不要重复已完成的步骤。';
+      return eventText('recovery/retry-interrupted', 'resume', 'main');
   }
 }
 
 export class Retry {
+  private readonly concurrencyGate = new ConcurrencyRetryGate();
   private registered = false;
   private closed = false;
   private polling?: Promise<void>;
@@ -49,7 +54,7 @@ export class Retry {
     private readonly drains: Drains, private readonly host: DrainPorts, private readonly recovery: Recovery) {}
 
   start() {
-    const everyMs = this.actions.interval ?? 60_000;
+    const everyMs = this.actions.interval ?? 1_000;
     if (this.registered || this.closed || !this.p.stops || everyMs <= 0) return;
     scheduler.register({
       id: 'claude.retryPoll', owner: 'claude', title: '限流/额度到期自动重试',
@@ -134,8 +139,15 @@ export class Retry {
 
   undelivered(id: string, held = this.p.stops?.get(id), restored?: Restored) {
     const { dual, stops, dots, cwdOf, runners } = this.p;
-    const messageId = dual.local.store.receipts.blocked(id)[0]?.item.messageId;
-    if (!messageId || this.closed || (this.host.flow(id).quota && (!restored || !this.actions.restored(id, restored)))) return;
+    const blocked = dual.local.store.receipts.blocked(id);
+    const messageId = blocked[0]?.item.messageId;
+    if (!messageId || this.closed) return;
+    if (this.recovery.noticeHead(id, blocked) ||
+        this.recovery.observed(id, blocked.filter(row => row.attempt === blocked[0].attempt).map(row => row.item.messageId))) {
+      this.recovery.checkReceipt(id);
+      return;
+    }
+    if (this.host.flow(id).quota && (!restored || !this.actions.restored(id, restored))) return;
     const cwd = cwdOf.get(id) ?? runners.get(id)?.cwd;
     if (stops && !stops.replaceIfCurrent(id, held ?? null, {
       kind: 'fatal', reason: '上一条消息可能没有送达，请选择重新发送或放弃',
@@ -144,18 +156,18 @@ export class Retry {
     if (!this.closed) dots.markUnread(id);
   }
 
-  private facts(id: string, restored?: Restored) {
+  private facts(id: string, restored?: Restored, stop?: StopInfo) {
     const flow = this.host.flow(id);
     const r = this.p.runners.get(id);
     return {
       handingOff: flow.handoff, compacting: flow.compact || (restored ? !this.actions.restored(id, restored) : flow.quota),
       engine: r && (r.alive ? r.status : 'exited' as const),
       pending: this.recovery.hasPendingResume(id) || this.p.dual.opened?.mailbox.isIsolated(id) || (!!r && !restored && !flow.paused && r.queueItems().length > 0),
-      prompt: this.p.prompt(id), delegate: this.actions.delegate(id), background: this.p.dots?.hasBackground(id),
+      prompt: this.p.prompt(id), delegate: this.actions.delegate(id, stop?.kind === 'concurrency'), background: this.p.dots?.hasBackground(id),
     };
   }
 
-  idle(id: string, restored?: Restored) { return idleForRetry(this.facts(id, restored)); }
+  idle(id: string, restored?: Restored, stop?: StopInfo) { return idleForRetry({ ...this.facts(id, restored, stop), stop }); }
 
   poll(): Promise<void> {
     return this.polling ??= this.pollDue().finally(() => { this.polling = undefined; });
@@ -163,7 +175,7 @@ export class Retry {
 
   private dueAction(id: string, info: StopInfo) {
     return dueRetry({
-      ...this.facts(id), retrying: this.p.retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
+      ...this.facts(id, undefined, info), retrying: this.p.retrying.has(id), draining: this.drains.isDraining(id), holding: this.drains.isHolding(id),
       switching: this.p.switching(id), purging: this.p.purging(id), stop: info,
       expectedOperation: info, currentOperation: this.p.stops?.operation(id, info) ?? null,
     }, this.p.now());
@@ -191,7 +203,7 @@ export class Retry {
         // 原生压缩可能耗时数分钟，不阻塞其它会话的到点动作。
         void this.reset(id, info, decision).catch(e => console.warn('[retry] 到点压缩失败', e));
       } else if (decision === 'handoff' || decision === 'switch') await this.reset(id, info, decision);
-      else await this.execute(id, info);
+      else await this.execute(id, info, undefined, true);
     }
   }
 
@@ -240,7 +252,7 @@ export class Retry {
     });
   }
 
-  async execute(id: string, expected: StopInfo, restored?: Restored): Promise<Result> {
+  async execute(id: string, expected: StopInfo, restored?: Restored, automatic = false): Promise<Result> {
     const { stops, dual, retrying, runners, cwdOf, sessions, sessionStore } = this.p;
     const epoch = this.actions.epoch();
     const paused = () => this.closed || epoch !== this.actions.epoch() || this.drains.isDraining(id) || this.drains.isHolding(id);
@@ -268,7 +280,8 @@ export class Retry {
         ? { ok: false, error: decision.error } : { ok: true };
     }
     if (!permit()) return changed;
-    if (!this.idle(id, restored)) return busy;
+    const concurrency = expected.kind === 'concurrency';
+    if (!this.idle(id, restored, expected)) return busy;
     retrying.add(id);
     let written: StopInfo | undefined;
     let delivery: ReturnType<Retry['delivery']> | undefined;
@@ -300,11 +313,12 @@ export class Retry {
         return { ok: false, error: '找不到会话的工作目录' };
       }
       cwdOf.set(id, cwd);
-      if (!this.idle(id, restored)) return busy;
+      if (!this.idle(id, restored, expected)) return busy;
       const config = sessionStore.configOf(id) ?? await this.p.resolveConfig?.(id, cwd) ?? this.p.fallback(id);
-      if (!this.idle(id, restored)) return busy;
+      if (!this.idle(id, restored, expected)) return busy;
       const aligned = this.actions.align(id, config);
       if (!bound() || paused() || !permit() || !stops.isCurrent(id, expected)) return changed;
+      if (automatic && concurrency && !this.concurrencyGate.tryAcquire(account?.id ?? this.actions.defaultAccount, this.p.now())) return busy;
       const owner = runner = this.p.acquire(id, cwd, aligned);
       let rejection: string | undefined;
       let replacing: Promise<void> | undefined;
@@ -318,7 +332,7 @@ export class Retry {
         return bound() && owner.cwd === cwd && owner.accountId === (account?.id ?? this.actions.defaultAccount) &&
           cwdOf.get(id) === cwd && runners.get(id) === owner && !owner.exited && !paused() && !this.p.purging(id) &&
           !this.host.flow(id).handoff && (restored ? this.actions.restored(id, restored) && !restored.cancelled : !this.host.flow(id).quota) &&
-          !this.p.dots.hasBackground(id) && !this.actions.delegate(id) && !this.recovery.hasPendingResume(id) &&
+          (concurrency || !this.p.dots.hasBackground(id)) && !this.actions.delegate(id, concurrency) && !this.recovery.hasPendingResume(id) &&
           !owner.promptItems().length && (owner.status === 'idle' || owner.status === 'starting') &&
           !!written && stops.isCurrent(id, written);
       };

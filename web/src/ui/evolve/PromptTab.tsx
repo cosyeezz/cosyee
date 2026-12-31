@@ -9,9 +9,12 @@ import { Icon } from '../icons/Icon';
 import { Badge, Select } from '../kit';
 import { LiquidCapsule } from '../motion/LiquidCapsule';
 import { ChangeCard } from './ChangeCard';
+import { ExecutionMode } from './ExecutionMode';
 import { Count } from './IssueRow';
 import { changeTargets, EVOLVE_COMMAND, isIssueList, PROMPT_MAIN_EXTRA_TARGETS, promptSection, promptTargetDesc, promptTargetName, type PromptTab as Section } from './model';
+import { PromptCatalog } from './PromptCatalog';
 import { PromptPref } from './PromptPref';
+import { PromptReceipt } from './PromptReceipt';
 import { TargetIssues } from './TargetIssues';
 import './PromptTab.css';
 
@@ -50,6 +53,7 @@ interface Item {
   group: 'seg' | 'tool' | 'msg' | 'extra';
   title: string;
   text?: string;
+  parameters?: MainPromptPreview['tools'][number]['parameters'];
   sourceKind?: PromptSourceKind;
   sourceRef?: string;
   editable?: PromptEditable;
@@ -108,7 +112,7 @@ export function PromptTab(props: PromptTabProps) {
 }
 
 function PromptDoc({ section, sessionId, rev, kick, focusTarget, focusNonce = 0, onNotice, onJump, onStart, onSection, data }: PromptTabProps & { data: EvolveData }) {
-  const { alive, counts } = data;
+  const { counts } = data;
   const isSub = section === 'sub';
 
   // 子代理视图：后端与代理（focusTarget 是 agent:x 时落在 x）
@@ -117,16 +121,19 @@ function PromptDoc({ section, sessionId, rev, kick, focusTarget, focusNonce = 0,
 
   const [view, setView] = useState<MainPromptPreview | DelegatePromptPreview | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [modeRev, setModeRev] = useState(0);
   useEffect(() => {
+    let current = true;
     const p = isSub ? api.evolvePromptSub(backend, agent) : api.evolvePromptMain(sessionId);
     p.then(
       (v) => {
-        if (!alive.current) return;
+        if (!current) return;
         if (Array.isArray(v?.segments)) { setView(v); setErr(null); } else setErr('返回内容不对');
       },
-      (e) => { if (alive.current) setErr(errText(e)); },
+      (e) => { if (current) setErr(errText(e)); },
     );
-  }, [isSub, backend, agent, sessionId, rev, kick, alive]);
+    return () => { current = false; };
+  }, [isSub, backend, agent, sessionId, rev, kick, modeRev]);
 
   const items = useMemo<Item[]>(() => {
     if (!view) return [];
@@ -137,7 +144,7 @@ function PromptDoc({ section, sessionId, rev, kick, focusTarget, focusNonce = 0,
     if (view.view === 'main') {
       return [
         ...segs,
-        ...view.tools.map((t): Item => ({ key: `tool:${t.name}`, group: 'tool', title: t.name, text: t.description, editable: t.target ? 'evolve' : 'code', sourceKind: t.target ? 'factory' : 'code', ...(t.target ? { sourceRef: 'delegate/tools.json', target: t.target } : {}), condition: t.condition })),
+        ...view.tools.map((t): Item => ({ key: `tool:${t.name}`, group: 'tool', title: t.name, text: t.description, parameters: t.parameters, editable: t.target ? 'evolve' : 'code', sourceKind: t.target ? 'factory' : 'code', ...(t.target ? { sourceRef: 'delegate/tools.json', target: t.target } : {}), condition: t.condition })),
         ...PROMPT_MAIN_EXTRA_TARGETS.map((t): Item => ({ key: t, group: 'extra', title: promptTargetName(t), note: promptTargetDesc(t), target: t, editable: 'evolve' })),
       ];
     }
@@ -231,6 +238,9 @@ function PromptDoc({ section, sessionId, rev, kick, focusTarget, focusNonce = 0,
         </nav>
 
         <section ref={bodyRef} className="cz-evolve__main cz-pp-main" aria-live="polite">
+          {!isSub && <ExecutionMode sessionId={sessionId} onSaved={() => setModeRev((n) => n + 1)} />}
+          {!isSub && <PromptCatalog key={kick} />}
+          {!isSub && sessionId && <PromptReceipt key={`receipt:${sessionId}`} sessionId={sessionId} />}
           {isSub && (
             <div className="cz-pp-pick">
               <label className="cz-pp-pick__f">
@@ -346,6 +356,20 @@ function SegCard({ item, no, open, active, count, onToggle, data, onNotice, onJu
         <div className="cz-pp-seg__body">
           {item.note && <div className="cz-pp-seg__note is-in">{item.note}</div>}
           {item.text !== undefined && <pre className="cz-pp-seg__text">{item.text || '（空）'}</pre>}
+          {!!item.parameters?.length && (
+            <section aria-label="声明参数" className="cz-catalog-params">
+              <b>声明参数 · 只读</b>
+              <p className="cz-pp-lead">必填标记仅来自静态 Schema，未标记的参数仍可能在特定条件下必填。</p>
+              <dl>
+                {item.parameters.map((param) => (
+                  <div key={param.name}>
+                    <dt><code>{param.name}</code>{param.required && ' · 必填'}</dt>
+                    <dd>{param.description || '暂无说明'}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          )}
           {item.sourceKind && (
             <div className="cz-pp-seg__src">
               <span>{SOURCE_LABEL[item.sourceKind]}</span>

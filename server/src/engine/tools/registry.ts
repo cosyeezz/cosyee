@@ -1,8 +1,10 @@
 // 宿主提供的工具唯一登记表：供引擎层与业务层共同派生权限、桥目录、预览清单与覆盖白名单。
 // 本文件仅依赖 @cosyee/shared 类型，不引用任何业务代码；引擎自带的原生工具表不并入此处。
 import type { EngineToolPermission } from '@cosyee/shared';
+import { AGENT_HOST_TOOL_NAMES } from '../shared/agentToolNames.js';
+export { AGENT_HOST_TOOL_NAMES };
 
-export type HostBridgeOptionKey = 'vaultEnabled' | 'intentEnabled' | 'sessionSendEnabled';
+export type HostBridgeOptionKey = 'vaultEnabled' | 'sessionSendEnabled';
 
 export interface HostToolEntry {
   /** 裸工具名（不含 mcp__cosyee__ 前缀） */
@@ -41,9 +43,6 @@ export interface HostToolEntry {
   readonly previewCondition?: string;
 }
 
-/** 新代理套件工具的裸名清单（唯一字面量来源，供 delegate/toolSpecs.contract.ts 直接复用） */
-export const AGENT_HOST_TOOL_NAMES = ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'] as const;
-
 export const HOST_TOOLS: readonly HostToolEntry[] = [
   {
     name: 'CapabilitySearch',
@@ -78,86 +77,28 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     bridgeOrder: 4,
     bridgeExcludeEngines: ['agy'],
   },
-  {
-    name: 'delegate',
-    canonicalName: 'mcp__cosyee__delegate',
-    permission: 'control',
-    mainOnly: false,
+  ...AGENT_HOST_TOOL_NAMES.map((name, index): HostToolEntry => ({
+    name,
+    canonicalName: `mcp__cosyee__${name}`,
+    permission: name === 'AgentList' || name === 'AgentResult' ? 'read' : 'write',
+    mainOnly: true,
+    subagentGuard: true,
     eager: true,
-    overridable: true,
-    promptTarget: 'tool:delegate',
+    overridable: false,
     delegateGroup: true,
-    definitionsOrder: 2,
+    definitionsOrder: 2 + index,
     bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '向子代理委派独立任务（支持前台等待或后台并发）',
-    bridgeOrder: 5,
-    previewOrder: 1,
+    bridgeDescription: {
+      AgentList: '查询可用的代理角色与执行资源',
+      AgentStart: '启动独立的代理任务',
+      AgentAppend: '向获授权的任务或会话追加消息',
+      AgentCancel: '取消代理任务',
+      AgentResult: '查询代理任务的状态与结果',
+    }[name],
+    bridgeOrder: 5 + index,
+    previewOrder: 1 + index,
     previewCondition: '委派工具启用时',
-  },
-  {
-    name: 'delegate_send',
-    canonicalName: 'mcp__cosyee__delegate_send',
-    permission: 'control',
-    mainOnly: false,
-    eager: true,
-    overridable: true,
-    promptTarget: 'tool:delegate_send',
-    delegateGroup: true,
-    definitionsOrder: 3,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '向运行中的委派子代理追加消息或指令',
-    bridgeOrder: 6,
-    previewOrder: 2,
-    previewCondition: '委派工具启用时',
-  },
-  {
-    name: 'delegate_stop',
-    canonicalName: 'mcp__cosyee__delegate_stop',
-    permission: 'control',
-    mainOnly: false,
-    eager: true,
-    overridable: true,
-    promptTarget: 'tool:delegate_stop',
-    delegateGroup: true,
-    definitionsOrder: 4,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '终止指定的委派子代理任务',
-    bridgeOrder: 7,
-    previewOrder: 3,
-    previewCondition: '委派工具启用时',
-  },
-  {
-    name: 'delegate_result',
-    canonicalName: 'mcp__cosyee__delegate_result',
-    permission: 'read',
-    mainOnly: false,
-    eager: true,
-    overridable: true,
-    promptTarget: 'tool:delegate_result',
-    delegateGroup: true,
-    definitionsOrder: 5,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '查询委派子代理的运行状态与输出结果',
-    bridgeOrder: 8,
-    previewOrder: 4,
-    previewCondition: '委派工具启用时',
-  },
-  {
-    name: 'delegate_agents',
-    canonicalName: 'mcp__cosyee__delegate_agents',
-    permission: 'read',
-    mainOnly: false,
-    eager: false,
-    overridable: true,
-    promptTarget: 'tool:delegate_agents',
-    delegateGroup: true,
-    definitionsOrder: 6,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '列出当前可用的委派子代理类型与路由',
-    bridgeOrder: 9,
-    previewOrder: 5,
-    previewCondition: '委派工具启用时',
-  },
+  })),
   {
     name: 'request_compaction',
     canonicalName: 'mcp__cosyee__request_compaction',
@@ -213,35 +154,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     bridgeOrder: 12,
   },
   {
-    name: 'confirm_intent',
-    canonicalName: 'mcp__cosyee__confirm_intent',
-    permission: 'control',
-    mainOnly: true,
-    subagentGuard: true,
-    eager: true,
-    overridable: false,
-    definitionsOrder: 11,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '执行高影响操作前弹出意图确认卡片',
-    bridgeOrder: 13,
-    bridgeOption: 'intentEnabled',
-    previewOrder: 8,
-  },
-  {
-    name: 'session_send',
-    canonicalName: 'mcp__cosyee__session_send',
-    permission: 'write',
-    mainOnly: false,
-    eager: true,
-    overridable: false,
-    definitionsOrder: 7,
-    bridgeSource: 'mcp:cosyee',
-    bridgeDescription: '向同机或跨机的其他会话发送协作消息',
-    bridgeOrder: 14,
-    bridgeOption: 'sessionSendEnabled',
-    previewOrder: 7,
-  },
-  {
     name: 'vault_save',
     canonicalName: 'mcp__cosyee__vault_save',
     permission: 'write',
@@ -293,16 +205,6 @@ export const HOST_TOOLS: readonly HostToolEntry[] = [
     bridgeOrder: 18,
     bridgeOption: 'vaultEnabled',
   },
-  ...AGENT_HOST_TOOL_NAMES.map(
-    (name): HostToolEntry => ({
-      name,
-      canonicalName: `mcp__cosyee__${name}`,
-      permission: name === 'AgentList' || name === 'AgentResult' ? 'read' : 'write',
-      mainOnly: true,
-      eager: true,
-      overridable: false,
-    }),
-  ),
 ] as const;
 
 const BY_NAME = new Map<string, HostToolEntry>(HOST_TOOLS.map((t) => [t.name, t]));
@@ -311,17 +213,23 @@ export function hostToolEntry(name: string): HostToolEntry | undefined {
   return BY_NAME.get(name);
 }
 
+/** 只约束已获准定义的说明出口，不从静态表推断可见性。管家有独立绑定，不能套普通会话权限。 */
+export function toolPromptPolicy(name: string, scope: 'host' | 'hub') {
+  const entry = BY_NAME.get(name);
+  if (scope === 'hub') {
+    if (!entry?.delegateGroup && !/^hub_[a-zA-Z0-9_]+$/.test(name)) return;
+    return { audience: 'main', editable: false } as const;
+  }
+  if (scope !== 'host' || !entry) return;
+  return { audience: entry.mainOnly ? 'main' : 'both', editable: entry.overridable } as const;
+}
+
 export function hostToolCanonicalName(name: string): string {
   return BY_NAME.get(name)?.canonicalName ?? `mcp__cosyee__${name}`;
 }
 
 /** 允许通过 delegate/tools.json 覆盖说明与 Schema 的工具裸名清单（唯一来源） */
 export const OVERRIDABLE_HOST_TOOL_NAMES = HOST_TOOLS.filter((t) => t.overridable).map((t) => t.name) as readonly (
-  | 'delegate'
-  | 'delegate_send'
-  | 'delegate_stop'
-  | 'delegate_result'
-  | 'delegate_agents'
   | 'request_compaction'
 )[];
 

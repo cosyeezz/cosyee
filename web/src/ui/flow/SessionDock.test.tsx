@@ -320,7 +320,10 @@ describe('SessionDock', () => {
     ];
     render(
       <DelegateContext.Provider value={{ stop }}>
-        <SessionDock turns={turns} sessionKey="s1" onOpenSubagent={onOpen} />
+        <SessionDock turns={turns} sessionKey="s1" onOpenSubagent={onOpen} delegates={[{
+          toolUseId: 'D', conversationId: 'c', description: '任务', state: 'running',
+          background: true, startedAt: 1, pending: 0, tail: '',
+        }]} />
       </DelegateContext.Provider>,
     );
     act(() => host!.querySelector<HTMLButtonElement>('.cz-flow__agent-stop')!.click());

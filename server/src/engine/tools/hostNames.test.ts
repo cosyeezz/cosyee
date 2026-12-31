@@ -10,6 +10,15 @@ const define = (name: string) => hostedDefinition({
   name, inputSchema: {}, description: 'test', category: 'other',
 });
 
+it.each(AGENT_HOST_TOOL_NAMES)('scopes grants and denials to %s alone', name => {
+  const id = canonicalCosyeeToolName(name);
+  for (const other of AGENT_HOST_TOOL_NAMES) {
+    expect(toolAllowed({ only: [other] }, id)).toBe(other === name);
+    expect(toolAllowed({ disable: [other] }, id)).toBe(other !== name);
+  }
+  expect(toolAllowed({ disable: ['mcp__external__' + name] }, id)).toBe(true);
+});
+
 it('hides registered main-only agent tools from subagents', () => {
   const scope = { engine: 'claude' as const, accountId: 'A', sessionId: 'S', cwd: '/app' };
   let subagent = false;

@@ -48,6 +48,8 @@ export type TurnStatus =
   | 'understanding'
   /** 执行中（有模型输出 / 工具调用）。状态行措辞固定，不显示模型文字 */
   | 'running'
+  /** 后台委派暂时没有可核实的状态；不表示正在运行或已经结束。 */
+  | 'unconfirmed'
   | 'done'
   | 'interrupted'
   | 'error';
@@ -60,7 +62,9 @@ export interface SubagentRun {
   subagentType?: string;
   /** delegate 工具发起的委派（不是 claude 原生子代理） */
   delegate?: boolean;
-  /** 子代理的 agent id（= 后台任务的 task_id）；SendMessage 恢复时靠它找回原来的子代理 */
+  /** 委派会话 id：AgentAppend 在同一会话续接的新工作沿用最初的 toolUseId。 */
+  conversationId?: string;
+  /** 原生子代理的 agent id，或委派的本次 task_id（同一 toolUseId 续接新工作时会变化）。 */
   taskId?: string;
   /** 实际使用的模型：子代理 assistant 消息里的 model；还没有输出时取 Agent 调用参数里的 model（如 sonnet） */
   model?: string;
@@ -68,8 +72,8 @@ export interface SubagentRun {
   effort?: string;
   /** 委派实际用的后端 / 账号 / 模型（服务端上报）；有它就按它显示，旧记录没有时才按设置推算 */
   route?: DelegateRunRoute;
-  status: 'running' | 'done' | 'error';
-  /** 后台运行（delegate run_in_background / delegate_send 续跑）：主轮结束不影响它，状态由委派任务快照或完成通知决定 */
+  status: 'running' | 'unconfirmed' | 'done' | 'error';
+  /** 后台运行（AgentStart / AgentAppend 续跑）：主轮结束不影响它，状态由委派任务快照或完成通知决定 */
   background?: boolean;
   /**
    * 委派时所在轮的 steps.length：它排在 steps[afterStep - 1] 之后。
@@ -78,7 +82,7 @@ export interface SubagentRun {
   afterStep?: number;
   /** 子代理自己的会话流的末轮（始终是最新一轮；不会再有 subagents） */
   turn: Turn;
-  /** 末轮之前的各轮：delegate_send 追加的消息开新一轮，旧轮收尾后推到这里；只有一轮时没有 */
+  /** 末轮之前的各轮：AgentAppend 追加的消息开新一轮，旧轮收尾后推到这里；只有一轮时没有 */
   prevTurns?: Turn[];
   /** 子代理每次 API 请求的用量（turn 一律为 0） */
   cache?: CachePoint[];

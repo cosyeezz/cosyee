@@ -8,6 +8,32 @@ import { HttpError } from './workspaces.js';
 /** 单张粘贴图片的大小上限 */
 export const PASTE_LIMIT = 20 * 1024 * 1024;
 
+// 只缓存本进程成功写入的附件；淘汰或重启后宁可跳过去重，不回读文件。
+const DIGEST_LIMIT = 4096;
+const digests = new Map<string, { digest: string; stat: fs.BigIntStats }>();
+
+export async function rememberPasteDigest(file: string, digest: string, bytes: number): Promise<void> {
+  digests.delete(file);
+  const stat = await fs.promises.lstat(file, { bigint: true }).catch(() => undefined);
+  if (!stat?.isFile() || stat.size !== BigInt(bytes)) return;
+  if (digests.size >= DIGEST_LIMIT) digests.delete(digests.keys().next().value!);
+  digests.set(file, { digest, stat });
+}
+
+/** 仅对已知路径核对元数据，不打开附件；清理、替换或改写后丢弃旧摘要。 */
+export function pasteDigest(file: string): string | undefined {
+  const entry = digests.get(file);
+  if (!entry) return undefined;
+  const old = entry.stat;
+  try {
+    const st = fs.lstatSync(file, { bigint: true });
+    if (st.isFile() && st.dev === old.dev && st.ino === old.ino && st.size === old.size &&
+        st.mtimeNs === old.mtimeNs && st.ctimeNs === old.ctimeNs) return entry.digest;
+  } catch { /* 文件已清理或不可访问 */ }
+  digests.delete(file);
+  return undefined;
+}
+
 export interface PasteKind {
   mime: string;
   ext: string;
@@ -98,5 +124,7 @@ export async function savePaste(data: Buffer, declared?: string, cwd?: string): 
   const name = `paste-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${kind.ext}`;
   const file = path.join(dir, name);
   await fs.promises.writeFile(file, data, { flag: 'wx', mode: 0o600 });
-  return path.join(pastesDir(cwd), name);
+  const saved = path.join(pastesDir(cwd), name);
+  await rememberPasteDigest(saved, crypto.createHash('sha256').update(data).digest('hex'), data.length);
+  return saved;
 }

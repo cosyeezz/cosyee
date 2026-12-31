@@ -9,7 +9,7 @@ function turn(over: Partial<Turn>): Turn {
   return { id: 't', userText: '', attachments: [], status: 'done', statusText: '', steps: [], answer: '', subagents: [], skills: [], startedAt: 1000, ...over } as Turn;
 }
 const sendStep = (id: string, to: string, message: string, result?: { content: string; isError: boolean }) => ({
-  kind: 'tool' as const, id, name: 'mcp__cosyee__session_send', input: { session_id: to, message }, summary: '', ...(result ? { result } : {}),
+  kind: 'tool' as const, id, name: 'mcp__cosyee__AgentAppend', input: { session_id: to, message }, summary: '', ...(result ? { result } : {}),
 });
 
 describe('collectSessionMsgs', () => {
@@ -32,10 +32,10 @@ describe('collectSessionMsgs', () => {
 });
 
 describe('新建会话的发送', () => {
-  it('不传 session_id 时对方 id 取自工具结果的「已新建会话，sessionId」；结果到达前不单独成组', () => {
+  it('不传 session_id 时对方 id 取自工具结果的「预分配 sessionId」；结果到达前不单独成组', () => {
     const newId = 'bbbbbbbb-0000-4000-8000-000000000002';
-    const okText = `消息 id：aaaaaaaa-0000-4000-8000-000000000001；已新建会话，sessionId：${newId}`;
-    const step = { kind: 'tool' as const, id: 's-nav', name: 'mcp__cosyee__session_send', input: { message: '新建一个' }, summary: '', result: { content: okText, isError: false, summary: '' } };
+    const okText = `消息 id：aaaaaaaa-0000-4000-8000-000000000001；预分配 sessionId：${newId}`;
+    const step = { kind: 'tool' as const, id: 's-nav', name: 'AgentStart', input: { mode: 'independent', prompt: '新建一个' }, summary: '', result: { content: okText, isError: false, summary: '' } };
     const msgs = collectSessionMsgs([turn({ steps: [step] })], 0);
     expect(msgs).toHaveLength(1);
     expect(msgs[0]!.peer).toBe(newId);

@@ -12,10 +12,8 @@ import {
   type ToolProfilePatch,
 } from '@cosyee/shared';
 import { api } from '../core/api';
-import { DELEGATE_AUX_ORDER, DELEGATE_TOOL } from '../ui/context/tools';
+import { agentToolName } from '../core/reducer/util';
 import { overlaySubagentState } from './useSubagents';
-
-const DELEGATE_AUX_SET = new Set<string>([...DELEGATE_AUX_ORDER, 'mcp__cosyee__delegate_status']);
 
 export interface ToolDraftBase {
   subagents: SubagentState | null;
@@ -84,23 +82,20 @@ export function sameSubagentConfig(a: SubagentConfig | null | undefined, b: Suba
   return true;
 }
 
-/** 把工具开关补丁应用到已停用工具名单上（镜像服务端规则：启用 delegate 时顺手清掉历史残留的辅助工具停用项） */
+/** 与服务端一致：五个工具分别启停。 */
+function disabledNames(names: readonly string[]): Set<string> {
+  return new Set(names.map(agentToolName));
+}
+
 export function applyToolsPatch(
   disabledTools: readonly string[],
   tools: Record<string, boolean> | undefined,
 ): string[] {
-  if (!tools || Object.keys(tools).length === 0) return [...disabledTools];
-  const off = new Set(disabledTools);
-  for (const [name, enabled] of Object.entries(tools)) {
-    if (DELEGATE_AUX_SET.has(name) && !enabled) continue;
-    if (enabled) {
-      off.delete(name);
-      if (name === DELEGATE_TOOL) {
-        for (const aux of DELEGATE_AUX_SET) off.delete(aux);
-      }
-    } else {
-      off.add(name);
-    }
+  const off = disabledNames(disabledTools);
+  for (const [raw, enabled] of Object.entries(tools ?? {})) {
+    const name = agentToolName(raw);
+    if (enabled) off.delete(name);
+    else off.add(name);
   }
   return [...off];
 }
@@ -144,13 +139,10 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
     if (raw.subagents && !sameSubagentConfig(raw.subagents, base.subagents?.config)) {
       out.subagents = raw.subagents;
     }
-    const baseToolsOff = new Set(base.disabledTools);
+    const baseToolsOff = disabledNames(base.disabledTools);
     const tools: Record<string, boolean> = {};
     for (const [name, enabled] of Object.entries(raw.tools)) {
-      if (DELEGATE_AUX_SET.has(name) && !enabled) continue;
-      const baseEnabled = !baseToolsOff.has(name);
-      const hasStaleAux = name === DELEGATE_TOOL && enabled && base.disabledTools.some((n) => DELEGATE_AUX_SET.has(n));
-      if (enabled !== baseEnabled || hasStaleAux) tools[name] = enabled;
+      if (enabled === baseToolsOff.has(name)) tools[name] = enabled;
     }
     if (Object.keys(tools).length > 0) out.tools = tools;
 
@@ -197,14 +189,11 @@ export function useToolDraft(base: ToolDraftBase, opts: ToolDraftOptions = {}) {
   }, []);
 
   const setTool = useCallback((name: string, enabled: boolean) => {
-    // 委派辅助工具跟随 delegate 一起启停，不能单独停用
-    if (DELEGATE_AUX_SET.has(name) && !enabled) return;
+    name = agentToolName(name);
     setRaw((prev) => {
-      const baseOff = baseRef.current.disabledTools;
-      const baseEnabled = !baseOff.includes(name);
-      const hasStaleAux = name === DELEGATE_TOOL && enabled && baseOff.some((n) => DELEGATE_AUX_SET.has(n));
+      const baseEnabled = !disabledNames(baseRef.current.disabledTools).has(name);
       const nextTools = { ...prev.tools };
-      if (enabled === baseEnabled && !hasStaleAux) delete nextTools[name];
+      if (enabled === baseEnabled) delete nextTools[name];
       else nextTools[name] = enabled;
       return { ...prev, tools: nextTools };
     });

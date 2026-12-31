@@ -52,9 +52,10 @@ export interface ReceiptData {
 /** 会话流里的一条 */
 export type FlowEntry =
   | { kind: 'user'; key: string; text: string }
-  | { kind: 'front'; key: string; text?: string; receipts?: ReceiptData[] }
+  | { kind: 'front'; key: string; text?: string; waiting?: boolean; receipts?: ReceiptData[] }
   | { kind: 'choose'; key: string; question: string; candidates: { id: number; title: string }[] }
   | { kind: 'result'; key: string; itemId: number }
+  | RouteEntry
   | MatchEntry
   | IntentEntry
   | DecideEntry
@@ -106,6 +107,34 @@ interface PanelEntry {
   key: string;
   settled?: string;
 }
+export type RouteTarget = Exclude<SendTarget, { kind: 'auto' }>;
+export interface RouteEntry {
+  kind: 'route';
+  key: string;
+  settled?: never; // 兼容演示卡片判别，真实路由由服务端换版或替换。
+  text: string;
+  signal: 'new' | 'supplement';
+  workspaceIds: string[];
+  taskIds: number[];
+  selected?: RouteTarget;
+  frozen?: boolean;
+}
+
+export function routeChoices(entry: RouteEntry, items: readonly HubItem[], workspaces: readonly Workspace[]) {
+  const spaces = new Set(entry.workspaceIds);
+  const tasks = new Set(entry.taskIds);
+  const choices: { target: RouteTarget; label: string; selected: boolean }[] = [];
+  for (const w of workspaces) {
+    if (!w.disabled && spaces.has(w.id)) choices.push({ target: { kind: 'new', workspaceId: w.id },
+      label: `新建任务 · ${w.name}`, selected: entry.selected?.kind === 'new' && entry.selected.workspaceId === w.id });
+  }
+  for (const i of items) {
+    if (canSupplement(i) && tasks.has(i.id)) choices.push({ target: { kind: 'task', itemId: i.id },
+      label: `补充 #${i.id} ${i.title}`, selected: entry.selected?.kind === 'task' && entry.selected.itemId === i.id });
+  }
+  return choices;
+}
+
 /** 匹配有把握：倒计时到自动派发 */
 export interface MatchEntry extends PanelEntry {
   kind: 'match';
@@ -140,6 +169,7 @@ export interface DecideEntry extends PanelEntry {
 }
 export interface DeliverEntry extends PanelEntry {
   kind: 'deliver';
+  mergeAvailable?: false; // 缺省沿用可合并的交付卡。
   itemId: number;
   summary: string;
   /** 选「合并并提交」时会一起推送的其他任务 */
@@ -213,6 +243,8 @@ export interface TaskDetail {
 
 export type DeliverOp = 'merge' | 'merge-push' | 'revise' | 'abandon';
 export type HubAction =
+  | { type: 'route'; key: string; op: 'pick'; target: RouteTarget }
+  | { type: 'route'; key: string; op: 'confirm' }
   /** pick 的 itemId 为 null 表示新建 */
   | { type: 'match'; key: string; op: 'confirm' | 'pick'; itemId?: number | null }
   | { type: 'intent'; key: string; op: 'confirm' | 'correct'; text?: string }

@@ -423,10 +423,11 @@ describe('3. 账号选择与 Claude / Antigravity 互不干扰', () => {
     const agyDir = path.join(agyRoot, 'agy001');
     fs.mkdirSync(agyDir, { recursive: true });
     fs.writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), 'tok');
-    store.accountDb.write([{ op: 'add', family: 'agy', account: { id: 'agy001', label: 'Agy工作', dir: agyDir, createdAt: 100 } }]);
+    store.accountDb.write([{ op: 'add', family: 'agy', place: 'host', account: { id: 'agy001', label: 'Agy工作', dir: agyDir, createdAt: 100 } }]);
     const agy = new AgyAccounts({ store, resolveAgy: () => 'agy' });
     instances.push(agy);
     agy.init();
+    await store.accountDb.directoriesReady();
 
     // 分别设置：Claude 主账号 = default，Claude 子代理 = work，Agy = agy001
     a.accounts.setSubagentClaude(work.id);

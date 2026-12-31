@@ -15,7 +15,6 @@ import {
   type SubagentState,
 } from '@cosyee/shared';
 import type { BackendDefaults, DelegateBackend } from './backend.js';
-import { splitModelId } from './models.js';
 import { delegateQuota, type QuotaBlock, type QuotaRouteRef } from './quota.js';
 
 const LABEL: Record<string, string> = DELEGATE_LABELS;
@@ -128,45 +127,42 @@ export function accountCandidates(group: DelegateAccountGroup, opts?: AccountCan
   return result;
 }
 
-/**
- * 判断路线的 model 在候选账号上是否可用：
- * - route.model 为 null → 返回 null
- * - 拿不到该账号的已缓存模型列表（或列表为空）→ 原样返回 route.model
- * - route.model 在该账号可用模型列表里 → 返回 route.model
- * - Pi 显式模型保留原请求，由执行时绑定账号的正式目录校验，避免缓存把歧义或缺失变成默认模型
- * - 其他后端不在列表里 → 返回 null（使用该账号默认模型）
- */
-export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
-  if (!route.model) return null;
-  if (route.backend === 'pi') return route.model;
+/** 目录缺失时保留原值交给引擎；不能把目录不匹配翻译成「未指定」。 */
+export function accountModelError(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
+  if (!route.model && !route.effort) return null;
   const d = deps ?? defaultRoutes.at(-1)?.deps;
-  if (!d) return route.model;
-  const list = d.cachedModels
-    ? d.cachedModels(route.backend, accountId)
-    : (d.backendFor(route.backend)?.cachedModels?.(accountId) ?? null);
-  if (!list || !list.models.length) return route.model;
-  const want = route.model;
-  if (list.models.some((m) => m.value === want)) return want;
-  if (route.backend === 'agy') {
-    const base = splitModelId(want).model;
-    if (list.models.some((m) => m.value === base)) return want;
-  }
+  const list = d?.cachedModels ? d.cachedModels(route.backend, accountId) : d?.backendFor(route.backend)?.cachedModels?.(accountId);
+  if (!list) return null;
+  const model = route.model ? list.models.find(m => m.value === route.model)
+    : list.models.find(m => m.isDefault) ?? list.models.find(m => m.value === list.current?.model) ?? list.models[0];
+  if (!model) return `账号 ${accountId} 不支持模型 ${route.model ?? '默认模型'}，请重新选择完整模型 ID`;
+  if (route.effort && !model.efforts.includes(route.effort)) return `账号 ${accountId} 的模型 ${model.value} 不支持强度 ${route.effort}`;
   return null;
+}
+
+export function modelForAccount(route: SubagentRoute, accountId: string, deps?: RouteDeps): string | null {
+  return accountModelError(route, accountId, deps) ? null : route.model;
+}
+
+function routeAccounts(route: SubagentRoute, deps: RouteDeps): string[] {
+  const ids = accountCandidates(route.group, { model: route.model, pinAccount: route.pinAccount, deps });
+  return route.pinAccount ? ids.filter(id => id === route.pinAccount) : ids;
 }
 
 /** 额度已知用完时的原因：仅当该类型下全部候选账号都额度用完才返回 QuotaBlock；只要还有一个没用完就返回 null */
 function routeQuotaBlock(route: SubagentRoute | null | undefined, deps: RouteDeps): QuotaBlock | null {
   if (!route) return null;
-  const candidates = accountCandidates(route.group, { model: route.model, deps });
+  const candidates = routeAccounts(route, deps);
   if (!candidates.length) return null;
   const blocks: QuotaBlock[] = [];
   for (const accountId of candidates) {
-    const m = modelForAccount(route, accountId, deps);
-    const q = checkQuota({ backend: route.backend, accountId, model: m }, deps);
+    if (accountModelError(route, accountId, deps)) continue;
+    const q = checkQuota({ backend: route.backend, accountId, model: route.model }, deps);
     if (!q) return null;
     blocks.push(q);
   }
   // 全部候选都用完：取最早重置的那个（那之后该类型就会恢复可用）；未知重置时间的排最后
+  if (!blocks.length) return null;
   return blocks.reduce((best, b) => ((b.resetsAt ?? Infinity) < (best.resetsAt ?? Infinity) ? b : best));
 }
 
@@ -199,13 +195,14 @@ function chainAvailability(
 ): SubagentAvailability {
   if (!route) return check(route, deps);
   const chain = routeChain(route);
-  let first: SubagentAvailability | null = null;
+  if (chain.length === 1) return check(route, deps);
+  const reasons: string[] = [];
   for (const step of chain) {
     const a = check(step, deps);
     if (a.ok) return a;
-    first ??= a;
+    reasons.push(`${groupLabel(step.group)}：${a.reason ?? '路线不可用'}`);
   }
-  return first ?? check(route, deps);
+  return { ok: false, reason: reasons.join('；') };
 }
 
 /** 账号类型的显示名（给通知 / 提示用） */
@@ -236,7 +233,13 @@ function stepAvailability(route: SubagentRoute | null | undefined, deps: RouteDe
   if (!route) return { ok: false, reason: '还没有选择委派账号' };
   const backend = deps.backendFor(route.backend);
   if (!backend) return { ok: false, reason: `${LABEL[route.backend] ?? route.backend} 委派不可用` };
-  if (accountCandidates(route.group, { deps }).length > 0) return { ok: true };
+  const reasons: string[] = [];
+  for (const id of routeAccounts(route, deps)) {
+    const reason = accountModelError(route, id, deps);
+    if (!reason) return { ok: true };
+    reasons.push(reason);
+  }
+  if (reasons.length) return { ok: false, reason: reasons.join('；') };
   if (!deps.accountsForGroup && backend.accountAvailability) return backend.accountAvailability('default');
   if (backend.availability) {
     const ba = backend.availability();
@@ -279,7 +282,7 @@ interface ChainPick {
 }
 
 function accountOf(step: SubagentRoute, deps: RouteDeps): string | undefined {
-  return accountCandidates(step.group, { model: step.model, pinAccount: step.pinAccount, deps })[0];
+  return routeAccounts(step, deps).find(id => !accountModelError(step, id, deps));
 }
 
 /**
@@ -326,6 +329,7 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
         ...(p.index > 0 ? { chainIndex: p.index, chainSkipped: p.skipped } : {}),
       };
     }
+    if (routeChain(ownRoute).some(step => step.model || step.effort)) return null;
     fallbackReason = ownRouteAvailability(ownRoute, deps).reason ?? '路线不可用';
   }
   const def = cfg.delegate.default;
@@ -342,10 +346,8 @@ export function resolveRoute(cfg: SubagentConfig, agentName: string, deps: Route
 }
 
 interface FallbackRoute extends ResolvedRoute {
-  /** true = 同一后端同一账号，改用账号自己的默认模型（不传模型）；false = 改走默认路线 / 链里下一个类型 */
-  accountDefault: boolean;
-  /** chain = 同一条路线链里的下一个类型；default = 自己的链用完改走默认路线；accountDefault = 同账号默认模型 */
-  kind: 'chain' | 'default' | 'accountDefault';
+  accountDefault: false;
+  kind: 'chain' | 'default';
 }
 
 interface FallbackOptions {
@@ -361,7 +363,7 @@ interface FallbackOptions {
  * 委派还没开始（没有模型输出 / 工具调用）就失败时换什么重跑，按顺序：
  * 1. 类型自己的路线链里，还没失败且可用的下一个类型（kind = chain）；
  * 2. 默认路线链里第一个还没失败且可用的类型（走的是自己的路线时 kind = default，已经在默认路线上时 kind = chain）；
- * 3. 默认路线上的类型都用过了 → 同后端同账号、模型改为账号默认（route.model = null，kind = accountDefault）。
+ * 指定模型或强度的自有链不隐式转默认路线；永不合成账号默认模型。
  * 和刚失败的是不是同一个由调用方按实际用的后端 / 账号 / 模型比较。
  * 自己的路线刚因额度用完失败时额度记忆已经记下、resolveRoute 会判它不可用，这时仍按「跑的是自己的路线」算；
  * opts.onDefault = 这次一开始就因额度跳过了自己的路线、跑的是默认路线（由委派任务告知）。
@@ -370,23 +372,30 @@ export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: Rout
   const ownRoute = cfg.delegate.agents?.[agentName];
   const def = cfg.delegate.default;
   let failed = opts.failed;
-  let lastDefault: SubagentRoute | null = null;
   if (!failed) {
     const r = resolveRoute(cfg, agentName, deps);
     if (!r) return null;
     const ranOwn = r.own || (!opts.onDefault && !!ownRoute && !!r.fallbackFrom && routeAvailability(ownRoute, deps).ok);
     failed = [{ group: r.route.group, own: ranOwn }];
-    if (!ranOwn) lastDefault = r.route;
   }
-  const failedOwn = new Set(failed.filter((f) => f.own).map((f) => f.group));
-  const failedDef = new Set(failed.filter((f) => !f.own).map((f) => f.group));
+  // 已跳过的项不会在后面的尝试失败时被重新插到队首。
+  const throughLast = (route: SubagentRoute, own: boolean) => {
+    const chain = routeChain(route);
+    const last = failed.filter(f => f.own === own).at(-1);
+    const index = chain.findIndex(step => step.group === last?.group);
+    return new Set(chain.slice(0, index + 1).map(step => step.group));
+  };
   const ranDefault = !!opts.onDefault || !!opts.afterDefault || failed.some((f) => !f.own);
 
   if (ownRoute && !ranDefault && !opts.afterDefault) {
+    const failedOwn = throughLast(ownRoute, true);
     const p = pickFromChain(ownRoute, deps, true, failedOwn);
-    if (p) return { backend: p.backend, route: p.route, accountId: p.accountId, own: true, accountDefault: false, kind: 'chain', chainIndex: p.index };
+    if (p) return { backend: p.backend, route: p.route, accountId: p.accountId, own: true, accountDefault: false, kind: 'chain', chainIndex: p.index,
+      chainSkipped: p.skipped.filter(s => !failedOwn.has(s.group)) };
+    if (routeChain(ownRoute).some(step => step.model || step.effort)) return null;
   }
   if (def) {
+    const failedDef = throughLast(def, false);
     const p = pickFromChain(def, deps, false, failedDef);
     if (p) {
       return {
@@ -396,21 +405,12 @@ export function fallbackRoute(cfg: SubagentConfig, agentName: string, deps: Rout
         own: false,
         accountDefault: false,
         kind: ranDefault ? 'chain' : 'default',
+        chainSkipped: p.skipped.filter(s => !failedDef.has(s.group)),
         ...(p.index > 0 ? { chainIndex: p.index } : {}),
       };
     }
   }
-  // 默认路线链也用完：只有「本来就跑在默认路线上」才退到同账号的默认模型；自己的路线走完后默认路线不可用 = 没有可退的
-  if (!ranDefault || opts.afterDefault || !def) return null;
-  if (!lastDefault) {
-    const chain = routeChain(def);
-    const lastFailed = [...failed].reverse().find((f) => !f.own);
-    lastDefault = (lastFailed && chain.find((c) => c.group === lastFailed.group)) || resolveRoute(cfg, agentName, deps)?.route || null;
-  }
-  const backend = lastDefault ? deps.backendFor(lastDefault.backend) : null;
-  const accountId = lastDefault && backend && stepAvailability(lastDefault, deps).ok ? accountOf(lastDefault, deps) : undefined;
-  if (!lastDefault || !backend || !accountId) return null;
-  return { backend, route: { ...lastDefault, model: null }, accountId, own: false, accountDefault: true, kind: 'accountDefault' };
+  return null;
 }
 
 /**
@@ -515,7 +515,7 @@ export function routeBackendIds(cfg: SubagentConfig): string[] {
  * 把路线换成后端认的默认值：
  * - 类型自己的路线：放进 agents[类型名]，优先于智能体定义里的 model / effort；
  * - 跟随默认：放在 model / effort，排在智能体定义之后。
- * 除 Pi 外，路线 model 在首选账号上不可用时自动降为 null（使用该账号默认模型）。
+ * 选路后仍保留配置原值，派发前重新核验目录；Pi 显式模型由引擎校验。
  * Claude 后端另带主会话当前的模型 / 强度（路线为 null 时跟随主会话）。
  */
 export function routeDefaults(
@@ -524,7 +524,7 @@ export function routeDefaults(
   parent: { model?: string | null; effort?: Effort | null },
   deps?: RouteDeps,
 ): BackendDefaults {
-  const model = modelForAccount(r.route, r.accountId, deps);
+  const model = r.route.model;
   const out: BackendDefaults = r.own
     ? { model: null, effort: null, agents: { [agentName]: { model, effort: r.route.effort } } }
     : { model, effort: r.route.effort };

@@ -60,14 +60,14 @@ export function AccountHistory({ row, quota, probe }: { row: AccountRow; quota: 
   return <div className="cz-am-detail__meta">
     {estimate && <span title={estimate.title}>{estimate.text}</span>}
     {expiry && <span className={`is-${expiry.tone}`}>{expiry.text}</span>}
-    {row.login.lastLoginAt && <span>上次登录 {formatAbsoluteTime(row.login.lastLoginAt)}</span>}
-    {row.login.checkedAt && <span>登录检查 {formatAbsoluteTime(row.login.checkedAt)}</span>}
+    {row.login.lastLoginAt != null && <span><span>上次登录</span> <time>{formatAbsoluteTime(row.login.lastLoginAt)}</time></span>}
+    {row.login.checkedAt != null && <span><span>登录检查</span> <time>{formatAbsoluteTime(row.login.checkedAt)}</time></span>}
     {'kiro' in row && row.kiro?.kirocliReason && <span>{row.kiro.kirocliReason}</span>}
     {quota && <>
       {issue && <span>{issue}</span>}
-      {row.quota.fetchedAt != null && <span>{issue ? '上次有效值' : '采样'} {formatAbsoluteTime(row.quota.fetchedAt)}</span>}
+      {row.quota.fetchedAt != null && <span><span>{issue ? '上次有效值' : '采样'}</span> <time>{formatAbsoluteTime(row.quota.fetchedAt)}</time></span>}
       {row.unifiedQuota?.windows.map(w => w.usedPercent == null && !w.unavailableReason && (w.value || w.amount != null)
-        ? <span key={w.key}>{w.label} {w.value ?? `${w.amount} ${w.currency ?? ''}`}</span> : null)}
+        ? <span key={w.key}><span>{w.label}</span> <span>{w.value ?? `${w.amount} ${w.currency ?? ''}`}</span></span> : null)}
     </>}
     {status && <span role={probe?.state === 'warn' ? 'alert' : 'status'}>{status}</span>}
   </div>;

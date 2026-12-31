@@ -432,7 +432,7 @@ export function WorkMock() {
         <div className="hb-items__num"><b>38.2k</b><span>/ 200k</span></div>
         <MeterBar className="hb-items__meter" segments={[{ key: 's', pct: 12, color: 'var(--text-2)' }, { key: 'c', pct: 7, color: 'var(--text-3)' }]} />
         <div className="hb-group__label" style={{ marginTop: 'var(--sp-4)' }}>工具</div>
-        <div className="hb-detail__chips">{['Read', 'Edit', 'Bash', 'Grep', 'delegate', 'session_send'].map((t) => <span key={t} className="hb-chip"><StatusDot tone="ok" />{t}</span>)}</div>
+        <div className="hb-detail__chips">{['Read', 'Edit', 'Bash', 'Grep', 'AgentStart', 'AgentAppend'].map((t) => <span key={t} className="hb-chip"><StatusDot tone="ok" />{t}</span>)}</div>
       </aside>
     </div>
   );

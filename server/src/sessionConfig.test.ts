@@ -26,7 +26,8 @@ let srv: RunningServer;
 let stateFile: string;
 
 const line = (o: unknown) => JSON.stringify(o) + '\n';
-const user = (text: string) => line({ type: 'user', timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: text } });
+// 无进程配置从历史原件恢复工作目录，不从编码后的目录名反推。
+const user = (text: string) => line({ type: 'user', cwd: wsDir, timestamp: '2026-01-01T00:00:00Z', message: { role: 'user', content: text } });
 const asst = (model: string, extra: Record<string, unknown> = {}) =>
   line({ type: 'assistant', timestamp: '2026-01-01T00:00:01Z', ...extra, message: { id: 'm', model, role: 'assistant', content: [{ type: 'text', text: 'hi' }] } });
 
@@ -95,6 +96,29 @@ describe('会话配置持久化与下发', () => {
     const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')).sessionConfigs;
     expect(saved[retired]).toEqual(original);
     expect(saved[pi]).toEqual({ ...original, engine: 'pi' });
+  });
+
+  it('执行模式：全局默认、显式覆盖、持久化与恢复继承独立于模型和引擎', async () => {
+    const request = (suffix = '', mode?: string) => fetch(`http://127.0.0.1:${srv.port}/api/execution-mode${suffix}`,
+      mode ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) } : {});
+    const session = `?sessionId=${A}`;
+    expect(await (await request()).json()).toEqual({ global: 'standard', override: null, effective: 'standard' });
+    for (const suffix of ['', '?sessionId=', '?sessionId=../bad', '?session=wrong']) {
+      expect((await request(suffix, suffix ? 'ultra' : 'inherit')).status).toBe(400);
+    }
+    expect((await request(session, 'bad')).status).toBe(400);
+    expect((await request(session, 'standard')).status).toBe(200);
+    expect((await request('', 'ultra')).status).toBe(200);
+    expect(await (await request(session)).json()).toEqual({ global: 'ultra', override: 'standard', effective: 'standard' });
+    expect(await (await request(`?sessionId=${pi}`)).json()).toMatchObject({ override: null, effective: 'ultra' });
+    await srv.store.idle();
+    const reloaded = stores.track(new StateStore(stateFile));
+    expect(reloaded.executionMode(A).effective).toBe('standard');
+    expect(reloaded.executionMode(pi).effective).toBe('ultra');
+    expect(await (await request(session, 'inherit')).json()).toMatchObject({ override: null, effective: 'ultra' });
+    await srv.store.idle();
+    expect(JSON.parse(fs.readFileSync(stateFile, 'utf8')).sessionExecutionModes[A]).toBeUndefined();
+    await request('', 'standard');
   });
 
   it('没有持久配置的旧会话由服务端按最后一条主线程 assistant 模型下发配置', async () => {
@@ -167,14 +191,14 @@ describe('state.json 清洗', () => {
         '../x': { model: 'opus', effort: 'high' },
         [B]: { model: 'opus', effort: 'bogus' },
       },
-      disabledTools: ['NotebookEdit', 'WebFetch', 'mcp__a__b', 'mcp__bad', 'bad name', 'NotebookEdit', 3, 'mcp__cosyee__delegate', 'mcp__cosyee__custom'],
-      knownTools: ['Bash', 'mcp__a__b', 'mcp__bad', 'Read', 'Bash', null, 'mcp__cosyee__delegate'],
+      disabledTools: ['NotebookEdit', 'WebFetch', 'mcp__a__b', 'mcp__bad', 'bad name', 'NotebookEdit', 3, 'mcp__cosyee__AgentStart', 'mcp__cosyee__custom'],
+      knownTools: ['Bash', 'mcp__a__b', 'mcp__bad', 'Read', 'Bash', null, 'mcp__cosyee__AgentStart'],
     }));
     const s = stores.track(new StateStore(f)).state;
     expect(Object.keys(s.sessionConfigs)).toEqual([A]);
     // 合法的外部 mcp__<server>__<tool> 与 mcp__cosyee__* 均保留，非法 mcp__bad 丢弃，锁定工具从 disabledTools 中剔除
-    expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__a__b', 'mcp__cosyee__custom']);
-    expect(s.knownTools).toEqual(['Bash', 'mcp__a__b', 'Read', 'mcp__cosyee__delegate']);
+    expect(s.disabledTools).toEqual(['NotebookEdit', 'mcp__a__b', 'mcp__cosyee__AgentStart', 'mcp__cosyee__custom']);
+    expect(s.knownTools).toEqual(['Bash', 'mcp__a__b', 'Read', 'mcp__cosyee__AgentStart']);
   });
 
   it('Codex 配置允许真实档位与 default 占位；其他引擎仍拒绝 Codex 扩展档位', () => {

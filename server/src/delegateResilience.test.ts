@@ -1,4 +1,5 @@
-// 委派失败分类、同账号退避重试、跨账号迁移续接、迁移失败兜底、delegate_send 换号、重启扫描恢复与 forgetSession 钩子测试。
+import type { DelegateNotification } from '@cosyee/shared';
+// 委派失败分类、同账号退避重试、跨账号迁移续接、迁移失败兜底、AgentAppend 换号、重启扫描恢复与 forgetSession 钩子测试。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,7 +30,10 @@ function mkTmp(prefix = 'cosyee-resilience-'): string {
   return dir;
 }
 const stores = new TestStores();
+const recoveryManagers = new Set<Manager>();
 afterEach(async () => {
+  for (const manager of recoveryManagers) await manager.shutdown();
+  recoveryManagers.clear();
   await stores.close();
   await DelegateRecorder.closeAll();
   while (temps.length) fs.rmSync(temps.pop()!, { recursive: true, force: true });
@@ -40,7 +44,7 @@ const noGit = async () => {
 };
 
 const textOf = (r: Json): string => r.content[0].text as string;
-const cidOf = (r: Json): string => /conversation_id: (dlg_[0-9a-f]{24})/.exec(textOf(r))![1]!;
+const cidOf = (r: Json): string => JSON.parse(textOf(r)).session_id;
 
 type Script = (o: BackendRunOptions, n: number) => Promise<BackendResult>;
 
@@ -201,7 +205,9 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       accountsForGroup: (g) => (g === group ? opts.accounts : []),
       defaultAccountForGroup: () => opts.accounts[0] ?? null,
     };
+    const notes: DelegateNotification[] = [];
     const jobs = new DelegateJobs({
+      onFinish: n => notes.push(n),
       git: noGit,
       quota,
       routeDeps,
@@ -239,7 +245,7 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       }),
       agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] },
     });
-    return { cwd, jobs, ctx, ids, quota, migrateCalls };
+    return { cwd, jobs, ctx, notes, ids, quota, migrateCalls };
   }
 
   it('transient 失败 3 次同账号同会话重试，第 4 次失败后换账号并迁移原 sessionId + 发续接提示', async () => {
@@ -256,10 +262,11 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'acc2 完成', sessionId: o.sessionId ?? 'new-sess', accountId: acc, toolCalls: 0 };
     });
 
-    const { jobs, ctx, ids, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 't', prompt: '完成任务 X', run_in_background: false }, ctx(), 'tu1', new AbortController().signal);
+    const { notes, jobs, ctx, ids, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 't', prompt: '完成任务 X' }, ctx(), 'tu1', new AbortController().signal);
     expect(r.isError).toBeUndefined();
-    expect(textOf(r)).toContain('acc2 完成');
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
+    expect(notes[0]!.result).toContain('acc2 完成');
 
     // acc1 运行 4 次（首跑 + 3 次重试），之后切换到 acc2 运行 1 次
     expect(fake.runs).toHaveLength(5);
@@ -290,14 +297,15 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'acc2 完成', sessionId: o.sessionId ?? 'sess-2', accountId: acc, toolCalls: 0 };
     });
 
-    const { jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'agy' });
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'v', prompt: '原任务', run_in_background: false }, ctx(), 'tu-verify', new AbortController().signal);
+    const { notes, jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'agy' });
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'v', prompt: '原任务' }, ctx(), 'tu-verify', new AbortController().signal);
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(fake.runs).toHaveLength(2);
     expect(fake.runs[1]!.accountId ?? fake.runs[1]!.routeAccountId).toBe('acc2');
-    expect(textOf(r)).toContain('acc2 完成');
-    expect(textOf(r)).toContain('账号 acc1 认证失效');
-    expect(textOf(r)).not.toMatch(/^⚠ Verification Required/);
+    expect(notes[0]!.result).toContain('acc2 完成');
+    expect(notes[0]!.result).toContain('账号 acc1 认证失效');
+    expect(notes[0]!.result).not.toMatch(/^⚠ Verification Required/);
   });
 
   it('quota 立即换账号（不重试同账号）并调用迁移，DelegateIdRecord 与 fallbackNote 已更新', async () => {
@@ -311,15 +319,16 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'acc2 续接完成', sessionId: o.sessionId!, accountId: acc, toolCalls: 0 };
     });
 
-    const { jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'q', prompt: '原任务', run_in_background: false }, ctx(), 'tu2', new AbortController().signal);
+    const { notes, jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'q', prompt: '原任务' }, ctx(), 'tu2', new AbortController().signal);
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(fake.runs).toHaveLength(2); // acc1 1 次 + acc2 1 次，无同账号重试
     expect(migrateCalls).toHaveLength(1);
     expect(fake.runs[1]!.sessionId).toBe('sess-q');
     expect(fake.runs[1]!.accountId).toBe('acc2');
-    expect(textOf(r)).toContain('acc2 续接完成');
-    expect(textOf(r)).toContain('账号 acc1 额度已用完，已切换到账号 acc2 续接');
+    expect(notes[0]!.result).toContain('acc2 续接完成');
+    expect(notes[0]!.result).toContain('账号 acc1 额度已用完，已切换到账号 acc2 续接');
     expect(quota.check({ backend: 'claude', accountId: 'acc1', model: null })).not.toBeNull();
     expect(ids.get(cidOf(r))).toMatchObject({ accountId: 'acc2', sessionId: 'sess-q', group: 'claude' });
   });
@@ -333,8 +342,9 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'switched', sessionId: 's2', accountId: acc, toolCalls: 0 };
     });
     const h1 = harness(f1.backend, { accounts: ['acc1', 'acc2'], group: 'claude', jobsExtra: { now: () => now } });
-    const r1 = await h1.jobs.callTool('delegate', { agent: 'general-purpose', description: 'rl', prompt: 'p', run_in_background: false }, h1.ctx(), 'tu3a', new AbortController().signal);
+    const r1 = await h1.jobs.callTool('AgentStart', { type: 'general-purpose', description: 'rl', prompt: 'p' }, h1.ctx(), 'tu3a', new AbortController().signal);
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(h1.notes[0]?.status).toBe('done'));
     expect(f1.runs).toHaveLength(2);
     expect(f1.runs[1]!.routeAccountId).toBe('acc2');
     expect(h1.quota.check({ backend: 'claude', accountId: 'acc1', model: null })).not.toBeNull();
@@ -347,8 +357,9 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: 'retried-ok', sessionId: 's1', accountId: 'acc1', toolCalls: 0 };
     });
     const h2 = harness(f2.backend, { accounts: ['acc1', 'acc2'], group: 'claude', jobsExtra: { now: () => now } });
-    const r2 = await h2.jobs.callTool('delegate', { agent: 'general-purpose', description: 'rl2', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu3b', new AbortController().signal);
+    const r2 = await h2.jobs.callTool('AgentStart', { type: 'general-purpose', description: 'rl2', prompt: 'p' }, h2.ctx(), 'tu3b', new AbortController().signal);
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(h2.notes[0]?.status).toBe('done'));
     expect(f2.runs).toHaveLength(2);
     expect(f2.runs[1]!.routeAccountId).toBe('acc1');
   });
@@ -376,15 +387,16 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: '兜底完成', sessionId: 'sess-fresh', accountId: acc, toolCalls: 0 };
     });
 
-    const { jobs, ctx, ids } = harness(fake.backend, {
+    const { notes, jobs, ctx, ids } = harness(fake.backend, {
       accounts: ['acc1', 'acc2'],
       group: 'claude',
       recorder,
       sessionId: sid,
       migrate: async () => ({ ok: false, reason: '源文件不存在' }),
     });
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'fb', prompt: '重构 foo 模块', run_in_background: false }, ctx(), 'tu4', new AbortController().signal);
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'fb', prompt: '重构 foo 模块' }, ctx(), 'tu4', new AbortController().signal);
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(fake.runs).toHaveLength(2);
     // 兜底新开会话：不带旧 sessionId
     expect(fake.runs[1]!.sessionId).toBeUndefined();
@@ -394,8 +406,8 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
     expect(fake.runs[1]!.prompt).toContain('src/foo.ts');
     expect(fake.runs[1]!.prompt).toContain('已经改完 src/foo.ts 的第一处逻辑');
     // fallbackNote 注明兜底
-    expect(textOf(r)).toContain('兜底');
-    expect(textOf(r)).toContain('源文件不存在');
+    expect(notes[0]!.result).toContain('兜底');
+    expect(notes[0]!.result).toContain('源文件不存在');
     expect(ids.get(cidOf(r))).toMatchObject({ accountId: 'acc2', sessionId: 'sess-fresh' });
   });
 
@@ -405,27 +417,29 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       if (acc === 'acc1') throw new BackendError("You've hit your 5-hour limit", undefined, 'acc1');
       throw new BackendError('API Error: 401 token expired', undefined, 'acc2');
     });
-    const { jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'all', prompt: 'p', run_in_background: false }, ctx(), 'tu5', new AbortController().signal);
-    expect(r.isError).toBe(true);
+    const { notes, jobs, ctx } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'all', prompt: 'p' }, ctx(), 'tu5', new AbortController().signal);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     expect(fake.runs).toHaveLength(2);
-    expect(textOf(r)).toContain('所有候选账号均失败');
-    expect(textOf(r)).toContain('acc1');
-    expect(textOf(r)).toContain('5-hour limit');
-    expect(textOf(r)).toContain('acc2');
-    expect(textOf(r)).toContain('401 token expired');
+    expect(notes[0]!.result).toContain('所有候选账号均失败');
+    expect(notes[0]!.result).toContain('acc1');
+    expect(notes[0]!.result).toContain('5-hour limit');
+    expect(notes[0]!.result).toContain('acc2');
+    expect(notes[0]!.result).toContain('401 token expired');
 
     // fatal 不重试也不换账号
     const fatalFake = fakeBackend('claude', async () => {
       throw new BackendError('prompt is too long: 300000 tokens');
     });
     const h2 = harness(fatalFake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r2 = await h2.jobs.callTool('delegate', { agent: 'general-purpose', description: 'f', prompt: 'p', run_in_background: false }, h2.ctx(), 'tu5b', new AbortController().signal);
-    expect(r2.isError).toBe(true);
+    const r2 = await h2.jobs.callTool('AgentStart', { type: 'general-purpose', description: 'f', prompt: 'p' }, h2.ctx(), 'tu5b', new AbortController().signal);
+    expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(h2.notes[0]?.status).toBe('error'));
     expect(fatalFake.runs).toHaveLength(1);
   });
 
-  it('delegate_send 时原账号额度用完自动换号并迁移后续接，保留追问内容', async () => {
+  it('AgentAppend 时原账号额度用完自动换号并迁移后续接，保留追问内容', async () => {
     const fake = fakeBackend('claude', async (o) => {
       const acc = o.accountId ?? o.routeAccountId ?? 'acc1';
       const sid = o.sessionId ?? 'sess-init';
@@ -433,16 +447,18 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
       return { stopReason: 'end_turn', response: `${acc}:${o.prompt}`, sessionId: sid, accountId: acc, toolCalls: 0 };
     });
 
-    const { jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
-    const r1 = await jobs.callTool('delegate', { agent: 'general-purpose', description: 's', prompt: '第一轮', run_in_background: false }, ctx(), 'tu6', new AbortController().signal);
+    const { notes, jobs, ctx, ids, quota, migrateCalls } = harness(fake.backend, { accounts: ['acc1', 'acc2'], group: 'claude' });
+    const r1 = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 's', prompt: '第一轮' }, ctx(), 'tu6', new AbortController().signal);
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     const cid = cidOf(r1);
     expect(ids.get(cid)).toMatchObject({ accountId: 'acc1', sessionId: 'sess-init' });
 
-    // 模拟 acc1 额度用完后再 delegate_send
+    // 模拟 acc1 额度用完后再 AgentAppend
     quota.record({ backend: 'claude', accountId: 'acc1', pool: '*' });
-    const r2 = await jobs.callTool('delegate_send', { conversation_id: cid, message: '请继续第二步' }, ctx(), 'tu6b', new AbortController().signal);
+    const r2 = await jobs.callTool('AgentAppend', { session_id: cid, message: '请继续第二步' }, ctx(), 'tu6b', new AbortController().signal);
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('done'));
     for (let i = 0; i < 50 && fake.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 20));
 
@@ -456,8 +472,21 @@ describe('DelegateJobs 重试、换账号迁移与兜底', () => {
   });
 });
 
-describe('重启扫描恢复 running 任务与用户取消不续接', () => {
-  it('Manager.recoverInterruptedDelegates 主动扫描 jobs.json：running 任务自动续接并在完成后拉起主会话投递通知；stopped 不续接', async () => {
+describe('重启扫描恢复委派与补投通知', () => {
+  async function settle(manager: Manager, sid: string) {
+    await vi.waitFor(() => expect(manager['flushing'].has(sid)).toBe(false));
+    await manager.assignmentJobs(sid)?.flushPersist();
+  }
+
+  async function startupDots(dir: string) {
+    const stateFile = path.join(dir, 'state.json');
+    fs.writeFileSync(stateFile, '{}');
+    const state = stores.track(new StateStore(stateFile, { groupsFile: null }));
+    await state.load();
+    return new DotState(state);
+  }
+
+  it.each(['running', 'paused', 'resuming'] as const)('主动扫描 %s：有无后端会话均自动恢复一次；stopped 不续接', async stateAtRestart => {
     const dir = mkTmp('cosyee-recover-');
     const cwd = mkTmp('cosyee-cwd-');
     const rec = new DelegateRecorder(dir);
@@ -487,11 +516,12 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
       jobs: [
         {
           conversationId: runningCid,
+          taskId: `task_${'a'.repeat(32)}`,
           toolUseId: 'tu_run_1',
-          description: '有会话的运行中任务',
+          description: '有会话的未完成任务',
           agent: 'general-purpose',
           background: true,
-          state: 'running',
+          state: stateAtRestart,
           startedAt: 100,
           prompt: '原任务1',
           cwd,
@@ -499,11 +529,12 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
         },
         {
           conversationId: noSessCid,
+          taskId: `task_${'b'.repeat(32)}`,
           toolUseId: 'tu_run_2',
-          description: '无会话的运行中任务',
+          description: '无会话的未完成任务',
           agent: 'general-purpose',
           background: true,
-          state: 'running',
+          state: stateAtRestart,
           startedAt: 101,
           prompt: '重发原任务2',
           cwd,
@@ -511,6 +542,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
         },
         {
           conversationId: stoppedCid,
+          taskId: `task_${'c'.repeat(32)}`,
           toolUseId: 'tu_stop_1',
           description: '用户取消的任务',
           agent: 'general-purpose',
@@ -539,7 +571,7 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     const host = fakeMainHost();
     const manager = new Manager({ sessionStore: testSessionStore(),
       dual: host.dual,
-      dots: new DotState(stores.track(new StateStore(path.join(dir, 'state.json')))),
+      dots: await startupDots(dir),
       sessions: { findCwd: async () => cwd } as any,
       delegateRecord: rec,
       delegateBackends: { claude: fake.backend },
@@ -553,17 +585,27 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
         set: () => {},
       },
     });
+    recoveryManagers.add(manager);
     await manager.coordinator.recovery.startRecovery();
 
     manager.recoverInterruptedDelegates();
+    manager.recoverInterruptedDelegates();
 
-    // 等两个 running 任务自动跑完并投递通知
+    // 父会话未打开、没订阅；即使重复扫描也只续接每项工作一次。
     await vi.waitFor(() => expect(host.runners[0]?.sends).toHaveLength(1));
+    // 首轮开始不代表另一项已落盘入箱；等两项都完成并投递后，再释放主会话。
+    await vi.waitFor(() => {
+      const table = manager.assignmentJobs(sid)!;
+      expect(table.list().filter(j => j.state === 'done')).toHaveLength(2);
+      expect(table.pendingNotifications()).toHaveLength(0);
+      expect(host.runners[0]!.queueItems()).toHaveLength(1);
+    });
     host.runners[0]!.finish();
     await vi.waitFor(() => expect(host.runners[0]?.sends).toHaveLength(2));
+    await settle(manager, sid);
     const injected = host.runners[0]!.sends.map(item => item.text);
 
-    // 只续接了 2 个 running 任务，stopped 任务未运行
+    // 只续接了 2 个未完成任务，stopped 任务未运行
     expect(fake.runs).toHaveLength(2);
     const withSess = fake.runs.find((r) => r.sessionId === 'sess-running-1');
     const withoutSess = fake.runs.find((r) => !r.sessionId);
@@ -582,6 +624,122 @@ describe('重启扫描恢复 running 任务与用户取消不续接', () => {
     expect(jobs.list().find((j) => j.conversationId === noSessCid)?.state).toBe('done');
     expect(jobs.list().find((j) => j.conversationId === stoppedCid)?.state).toBe('stopped');
     expect(jobs.pendingNotifications()).toHaveLength(0);
+  });
+
+  it.each(['冷启动', '已加载', '恢复失败', '管家接管', '独立保护', '已签收', '缺正文', '续跑并补投'] as const)('%s：只补投普通会话未签收的结果，正文可读', async mode => {
+    const dir = mkTmp();
+    const rec = new DelegateRecorder(dir);
+    const sid = '33333333-3333-4333-8333-333333333333';
+    const n: DelegateNotification = {
+      conversationId: `dlg_${'a'.repeat(24)}`, taskId: `task_${'b'.repeat(32)}`, toolUseId: 'tool',
+      status: 'done', resultId: `res_${'c'.repeat(32)}`, description: '委派', result: '结果摘要',
+    };
+    const failed = mode === '恢复失败';
+    const controlled = mode === '管家接管';
+    const protectedByHub = mode === '独立保护';
+    const acknowledged = mode === '已签收';
+    const mixed = mode === '续跑并补投';
+    const missing = mode === '缺正文';
+    const running = mixed || protectedByHub || controlled;
+    const taskId = running ? `task_${'d'.repeat(32)}` : n.taskId;
+    if (running) await rec.saveId(n.conversationId, {
+      backend: 'claude', group: 'claude', accountId: 'acc1', sessionId: 'resume-me',
+      agent: 'general-purpose', cwd: dir, createdAt: 1,
+    }, sid);
+    // 缺少后端会话和原任务时，恢复上下文完成后才会生成中断通知。
+    await rec.saveJobs(sid, {
+      ...(controlled && { controlled: true }),
+      jobs: [{ conversationId: n.conversationId, taskId, toolUseId: running ? 'new-tool' : n.toolUseId, description: n.description,
+        agent: 'general-purpose', background: true, startedAt: 1, state: failed || running ? 'running' : 'done', cwd: dir,
+        ...(running && { prompt: '继续任务', route: { backend: 'claude', group: 'claude', model: null, effort: null } }) }],
+      pendingNotifications: failed || acknowledged ? [] : [n],
+      ...(acknowledged && { unreadNotifications: [n] }),
+    }, { results: failed || missing ? [] : [{ id: n.resultId, conversationId: n.conversationId, text: '结果全文' }] });
+    const host = fakeMainHost();
+    let complete!: () => void;
+    const gate = new Promise<void>(resolve => { complete = resolve; });
+    const fake = fakeBackend('claude', async () => {
+      if (!mixed) throw new Error('不应重跑');
+      await gate;
+      return { stopReason: 'end_turn', response: '续跑结果', sessionId: 'resume-me', accountId: 'acc1', toolCalls: 0 };
+    });
+    const dots = await startupDots(dir);
+    const open = (record: DelegateRecorder, main: ReturnType<typeof fakeMainHost>) => new Manager({
+      sessionStore: testSessionStore(), dual: main.dual, delegateRecord: record, dots,
+      isHubProtected: id => protectedByHub && id === sid,
+      delegateAccounts: () => [{ backend: 'claude', id: 'acc1', label: 'acc1', group: 'claude' }],
+      delegateDefaultAccounts: () => ({ claude: 'acc1' }),
+      sessions: { findCwd: async () => dir } as any, delegateBackends: { claude: fake.backend },
+    });
+    const manager = open(rec, host);
+    await manager.coordinator.recovery.startRecovery();
+    if (mode === '已加载') manager['jobsFor'](sid);
+    manager.recoverInterruptedDelegates();
+    manager.recoverInterruptedDelegates();
+    if (controlled || protectedByHub) {
+      expect(manager.assignmentJobs(sid)).toBeUndefined();
+      expect(host.runners).toHaveLength(0);
+      expect(rec.readJobs(sid)).toMatchObject({ jobs: [{ state: 'running', taskId }], pendingNotifications: [n] });
+    } else if (acknowledged) {
+      expect(manager.assignmentJobs(sid)).toBeUndefined();
+      expect(host.runners).toHaveLength(0);
+      const jobs = manager['jobsFor'](sid);
+      expect(jobs.unreadResultIds(sid)).toEqual([n.resultId]);
+      const result = await jobs.callTool('AgentResult', { result_id: n.resultId }, {
+        cwd: dir, backend: fake.backend, agents: { cwd: dir, configDir: dir, disabled: [] },
+      }, 'read', new AbortController().signal);
+      expect(JSON.parse(textOf(result))).toMatchObject({ eof: true, body: '结果全文' });
+      jobs.ackNotification({ ...n });
+      expect(jobs.unreadResultIds(sid)).toEqual([]);
+      await jobs.flushPersist();
+      await manager.shutdown();
+      await rec.close();
+      const reopened = new DelegateRecorder(dir);
+      const nextHost = fakeMainHost();
+      const next = open(reopened, nextHost);
+      await next.coordinator.recovery.startRecovery();
+      next.recoverInterruptedDelegates();
+      expect(next.assignmentJobs(sid)).toBeUndefined();
+      expect(nextHost.runners).toHaveLength(0);
+      expect(reopened.readJobs(sid)!.pendingNotifications).toEqual([]);
+      expect(next['jobsFor'](sid).unreadResultIds(sid)).toEqual([]);
+      expect(await reopened.ports(sid).results.readResult(n.resultId!)).toBe('结果全文');
+      await next.shutdown();
+    } else if (missing) {
+      await settle(manager, sid);
+      expect(manager.assignmentJobs(sid)!.pendingNotifications()).toEqual([{ n, fromRestart: true }]);
+      expect(rec.readJobs(sid)!.pendingNotifications).toEqual([n]);
+      expect(host.runners).toHaveLength(0);
+    } else {
+      await vi.waitFor(() => expect(host.runners[0]?.sends).toHaveLength(1));
+      await settle(manager, sid);
+      const snapshot = rec.readJobs(sid)!;
+      expect(snapshot.pendingNotifications).toEqual([]);
+      const [delivered] = snapshot.unreadNotifications!;
+      expect(delivered).toMatchObject({ taskId: n.taskId, status: failed ? 'error' : 'done' });
+      expect(host.runners[0]!.sends[0]!.text).toContain(delivered!.resultId);
+      if (!failed) expect(delivered!.resultId).toBe(n.resultId);
+      expect(await rec.ports(sid).results.readResult(delivered!.resultId)).toEqual(failed ? expect.stringContaining(n.taskId) : '结果全文');
+      if (mixed) {
+        await vi.waitFor(() => expect(fake.runs).toHaveLength(1));
+        expect(fake.runs[0]!.sessionId).toBe('resume-me');
+        manager.recoverInterruptedDelegates();
+        complete();
+        host.runners[0]!.finish();
+        await vi.waitFor(() => expect(host.runners[0]!.sends).toHaveLength(2));
+        await settle(manager, sid);
+        const saved = rec.readJobs(sid)!;
+        expect(saved.pendingNotifications).toEqual([]);
+        expect(saved.unreadNotifications?.map(item => item.taskId)).toEqual([n.taskId, taskId]);
+        const id = saved.unreadNotifications![1]!.resultId!;
+        expect(id).not.toBe(n.resultId);
+        expect(host.runners[0]!.sends[1]!.text).toContain(id);
+        expect(await rec.ports(sid).results.readResult(id)).toContain('续跑结果');
+        expect(host.runners).toHaveLength(1);
+      }
+    }
+    if (!acknowledged) await manager.shutdown();
+    expect(fake.runs).toHaveLength(mixed ? 1 : 0);
   });
 });
 

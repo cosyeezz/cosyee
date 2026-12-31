@@ -1,10 +1,10 @@
 import { expect, it, vi } from 'vitest';
-import type { CosyeeToolSpec, EngineAdapter, HostServices } from '../contract.js';
+import type { CapabilityToolSpec, EngineAdapter, HostServices } from '../contract.js';
 import { fixture } from './fake-adapter.js';
 import { memoryPair } from './fake-link.js';
 import { exposeHost } from './sandbox.js';
 
-const cosyeeTools: CosyeeToolSpec[] = ['read', 'ask'].map((category) => ({
+const cosyeeTools: CapabilityToolSpec[] = ['read', 'ask'].map((category) => ({
   category, name: category, description: category, inputSchema: {},
 }));
 

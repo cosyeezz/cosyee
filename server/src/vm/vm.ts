@@ -9,6 +9,7 @@ import { uptime } from 'node:os';
 import { join, resolve } from 'node:path';
 import { EngineFault, fault, type DriverProcess, type VmHost, type VmStatus } from '../engine/contract.ts';
 import { drvfs } from './paths.ts';
+import { buildMacVm } from './macVm.ts';
 
 export { ensureBrowserRuntime } from './browserRuntime.ts';
 
@@ -16,6 +17,8 @@ type Options = NonNullable<Parameters<VmHost['exec']>[1]>;
 export interface WslOptions {
   name: string;
   disk: string;
+  /** 临时实例不允许申请管理员权限或改变 Windows 功能。 */
+  forbidComponentInstall?: boolean;
   /** 可选本地覆盖，仍校验固定摘要。 */
   rootfs?: string;
   node?: string;
@@ -124,13 +127,28 @@ function sameVmStatus(a: VmStatus, b: VmStatus): boolean {
 }
 
 export function createVmHost(options: WslOptions, platform = process.platform): VmHost {
-  if (!/^cosyee-engine-(?:v2|test-[a-z0-9-]{1,48})$/.test(options.name))
+  return buildHost(options, platform).host;
+}
+
+export async function unregisterVm(options: WslOptions, platform = process.platform): Promise<void> {
+  await buildHost(options, platform).unregister();
+}
+
+function buildHost(options: WslOptions, platform: NodeJS.Platform) {
+  if (!/^cosyee-engine-(?:v2|vm-[a-f0-9]{32}|test-[a-z0-9-]{1,48})$/.test(options.name))
     throw fault('INVALID_ARGUMENT', '仅允许专用引擎发行版');
+  if (platform === 'darwin') return buildMacVm(options);
   const { name, disk } = options;
   const spawnFn = options.spawn ?? spawn;
   const setTimer = options.setTimeout ?? setTimeout;
   const clearTimer = options.clearTimeout ?? clearTimeout;
-  const argv = ['-d', name, '--cd', '/', '-u', 'root', '--exec'];
+  // WSLENV 可在 Linux 进程启动前注入变量，WSL 自身也可能注入系统代理。两层分别清理。
+  const launcherEnv: NodeJS.ProcessEnv = { PATH: system };
+  for (const key of ['SystemRoot', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP', 'ProgramData', 'ProgramFiles']) {
+    if (process.env[key]) launcherEnv[key] = process.env[key];
+  }
+  const argv = ['-d', name, '--cd', '/', '-u', 'root', '--exec', '/usr/bin/env', '-i',
+    'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOME=/root', 'LANG=C.UTF-8'];
   const marker = join(disk, 'engine-owner');
   /** 完整装好后写入版本，服务重启后据此区分“已停止”和“装到一半”。 */
   const readyFile = join(disk, 'engine-ready');
@@ -138,8 +156,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   const restartFile = join(disk, 'wsl-restart');
   const listeners = new Set<(s: VmStatus) => void>();
   let current: VmStatus = platform === 'win32' ? { kind: 'wsl2', state: 'missing' } : {
-    kind: platform === 'darwin' ? 'macos' : 'none', state: 'unsupported',
-    reason: platform === 'darwin' ? 'macOS 暂不支持虚拟机，尚未验证钥匙串登录态共享' : '当前平台不支持引擎虚拟机',
+    kind: 'none', state: 'unsupported', reason: '当前平台不支持引擎虚拟机',
   };
   let pending: PendingBoot | undefined;
   let stoppingOp: Promise<void> | undefined;
@@ -159,7 +176,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
 
   // WSL 的 list/terminate 输出是 UTF-16，--exec 原样透传字节。
   async function run(file: string, args: readonly string[], o: Options = {}) {
-    const child = spawnFn(file, args, { windowsHide: true, stdio: 'pipe' });
+    const child = spawnFn(file, args, { windowsHide: true, stdio: 'pipe', env: launcherEnv });
     const out: Buffer[] = [], err: Buffer[] = [];
     let bytes = 0;
     let settled = false;
@@ -371,7 +388,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
     if (currentRun !== runObj || runObj.holder || stopping) return;
     clearRunTimer(runObj);
     runObj.holdStartedAt = Date.now();
-    const child = spawnFn(wsl, [...argv, 'cat'], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const child = spawnFn(wsl, [...argv, 'cat'], { windowsHide: true, env: launcherEnv, stdio: ['pipe', 'ignore', 'ignore'] });
     const gone = () => {
       if (runObj.holder !== child) return;
       runObj.holder = undefined;
@@ -398,7 +415,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
   async function inspect(signal?: AbortSignal) {
     if (signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
     // 先查注册表中的磁盘位置，不执行可能触发默认发行版启动的探测命令。
-    const query = `[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $cosyKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'; if (-not (Test-Path $cosyKey)) { exit 0 }; Get-ChildItem $cosyKey | Get-ItemProperty | Where-Object DistributionName -eq '${name}' | ForEach-Object { if ($_.Version -ne 2) {exit 2}; $_.BasePath }; exit 0`;
+    const query = `$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $cosyKey = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss'; if (-not (Test-Path $cosyKey)) { exit 0 }; Get-ChildItem $cosyKey | Get-ItemProperty | Where-Object DistributionName -eq '${name}' | ForEach-Object { if ($_.Version -ne 2 -or !$_.BasePath) {exit 2}; $_.BasePath }; exit 0`;
     const base = (await checked(powershell,
       ['-NoProfile', '-NonInteractive', '-Command', query], '无法核实发行版位置', { signal })).trim();
     if (signal?.aborted) throw fault('CANCELLED', '虚拟机操作已取消');
@@ -463,6 +480,7 @@ export function createVmHost(options: WslOptions, platform = process.platform): 
     }
     let installedNow = false;
     async function addComponent() {
+      if (options.forbidComponentInstall) throw failure('测试实例要求已启用 WSL2 和虚拟机平台，禁止修改系统组件');
       step('installing', 0, '正在安装 WSL 组件，请在运行 Cosyee 的电脑上确认管理员权限');
       const { code } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', installComponent],
         { signal, timeoutMs: 20 * 60_000 });
@@ -874,7 +892,7 @@ echo ${version} > /opt/engine/version`], '虚拟机 Node 安装失败', { input:
       const id = '/run/engine/' + randomUUID();
       const child = spawnFn(wsl, [...argv, 'setsid', '--wait', 'bash', '-ec',
         'echo $$ > "$1"; path=$1; shift; "$@"; status=$?; rm -f -- "$path"; exit $status',
-        'engine', id, ...cmd], { windowsHide: true });
+        'engine', id, ...cmd], { windowsHide: true, env: launcherEnv });
       child.stdin?.on('error', () => {});
       const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
         child.once('error', () => resolve({ code: -1, signal: null }));
@@ -963,5 +981,18 @@ rm -f -- "$1"`, 'stop', id, String(seconds)], { timeoutMs: 35_000 });
     },
     onState(cb) { listeners.add(cb); return () => listeners.delete(cb); },
   };
-  return host;
+  async function unregister() {
+    const image = join(disk, 'ext4.vhdx');
+    const state = platform === 'win32' ? await inspect() : 'missing';
+    if (state === 'running') throw failure('请先停止虚拟机再删除');
+    if (state === 'missing') {
+      const orphan = await stat(image).catch(e => {
+        if (e.code !== 'ENOENT') throw e;
+      });
+      if (orphan) throw failure('存在未登记的虚拟机磁盘，已拒绝删除');
+      return;
+    }
+    await checked(wsl, ['--unregister', name], '注销专用发行版失败', { timeoutMs: 120_000 });
+  }
+  return { host, unregister };
 }

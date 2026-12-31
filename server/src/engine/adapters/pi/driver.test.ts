@@ -47,6 +47,35 @@ it.each(['text', 'thinking'])('Pi %s 完成只补严格前缀的尾巴，条目�
   } finally { await d.dispose(); }
 });
 
+it('Pi 插话：RPC 受理与旧流都不是输入边界，实际出队后关联新助手消息', async () => {
+  const d = await f.adapter.createDriver(f.ctx);
+  const s = await d.start(await f.spec(), emit);
+  f.intercept = m => m.type === 'prompt' || m.type === 'steer';
+  await s.prompt(turn());
+  f.child.reply(f.child.input.at(-1)!);
+  const input = turn('插话').messages[0]!;
+  const sent = s.steer!(input);
+  await vi.waitFor(() => expect(f.child.input.at(-1)?.type).toBe('steer'));
+  const rpc = f.child.input.at(-1)!;
+  f.child.send({ type: 'queue_update', steering: [rpc.message] });
+  f.child.reply(rpc, { disposition: 'queued' });
+  await sent;
+  expect(f.events.some(e => e.kind === 'input.entered')).toBe(false);
+  const user = { role: 'user', content: [{ type: 'text', text: rpc.message }] };
+  f.child.send({ type: 'queue_update', steering: [] });
+  f.child.send({ type: 'message_start', message: user });
+  f.child.send({ type: 'message_end', message: user });
+  f.child.send({ type: 'message_start', message: { role: 'assistant' } });
+  f.child.send({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'ok' } });
+  f.child.send({ type: 'agent_settled' });
+  await ended();
+  const started = f.events.find(e => e.kind === 'assistant.started');
+  expect(started).toBeDefined();
+  expect(f.events.filter(e => e.kind === 'input.entered').map(e => e.data.messageIds)).toEqual([[input.messageId]]);
+  expect(f.events.some(e => e.kind === 'message' && (e.data as any).assistant_id === started!.data.assistantId)).toBe(true);
+  await d.dispose();
+});
+
 it('助手消息按响应编号记账，推理已含在输出内，重放不重记', async () => {
   const d = await f.adapter.createDriver(f.ctx);
   try {
@@ -623,9 +652,9 @@ it('发给模型的工具按固定顺序排列，各家请求格式都适用，�
   const file = path.join(f.root, 'extension.mjs');
   await writeFile(file, extension);
   const { reorderProviderPayload } = await import(/* @vite-ignore */ pathToFileURL(file).href);
-  const order = ['read', 'bash', 'mcp__cosyee__delegate', 'Skill'];
-  const names = ['other', 'Skill', 'delegate', 'BASH', 'read'];
-  const sorted = ['read', 'BASH', 'delegate', 'Skill', 'other'];
+  const order = ['read', 'bash', 'mcp__cosyee__AgentStart', 'Skill'];
+  const names = ['other', 'Skill', 'AgentStart', 'BASH', 'read'];
+  const sorted = ['read', 'BASH', 'AgentStart', 'Skill', 'other'];
   const cases: [(n: string) => object, (tools: object[]) => any, (p: any) => string[]][] = [
     [name => ({ type: 'function', function: { name } }), tools => ({ tools }), p => p.tools.map((t: any) => t.function.name)],
     [name => ({ name }), tools => ({ tools }), p => p.tools.map((t: any) => t.name)],

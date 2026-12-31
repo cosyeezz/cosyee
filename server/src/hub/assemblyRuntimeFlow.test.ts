@@ -77,7 +77,7 @@ function runtime() {
     authorize(value: RunGrant, proposal?: ProposalTarget) { grant = value; design = proposal; } };
 }
 
-it('跨模块重审、退修与重验按原信重签主回合，只有用户确认当前交付才进入合并中', async () => {
+it('跨模块重审、退修与重验按原信重签主回合，无合并器时可修改或放弃但不能批准', async () => {
   const { channels, target, sent, store, hub, http, collect, designs, runs, authorize } = runtime();
   const goal = '导出全部筛选结果';
   const created = await http('/send', { clientId: 'create', text: goal, target: { kind: 'new', workspaceId: 'local' } });
@@ -170,7 +170,10 @@ it('跨模块重审、退修与重验按原信重签主回合，只有用户确�
     await turn('analyst', 'hub_accept', { version, pass: true, reason: '已核对跨页导出实测' });
     expect(current().phase).toBe('delivery');
     expect(current().approved).toBeUndefined();
-    return (await http()).flow.find(e => e.kind === 'deliver' && !e.settled)!.key;
+    const key = current().deliveryKey!;
+    const { flow } = await http();
+    expect(flow.filter(e => e.kind === 'deliver' && !e.settled)).toMatchObject([{ key, mergeAvailable: false }]);
+    return key;
   }
 
   await confirm('包含下一页匹配项');
@@ -198,16 +201,20 @@ it('跨模块重审、退修与重验按原信重签主回合，只有用户确�
   await http('/action', { clientId: 'stale', action: { type: 'deliver', key: oldKey, op: 'merge' } }, 409);
   expect(current()).toEqual(pending);
   const approve = { clientId: 'approve', action: { type: 'deliver', key, op: 'merge' } };
-  await http('/action', approve);
-  await http('/action', approve);
-  expect(current()).toMatchObject({ phase: 'merging', approved: delivery, revision: pending.revision + 1 });
-  expect(current().deliveryKey).toBeUndefined();
+  await http('/action', approve, 503);
+  await http('/action', approve, 503);
+  expect(current()).toEqual(pending);
+  expect(current()).toMatchObject({ phase: 'delivery', delivery, deliveryKey: key });
   const letters = store.letters(taskId);
   expect(letters).toHaveLength(14);
   expect(sent.map(m => m.id)).toEqual(letters.map(m => m.id));
   expect(letters.every(m => m.state === 'handled')).toBe(true);
   expect(store.history(taskId).flatMap(e => e.operation.handledLetterId ? [e.operation.handledLetterId] : []))
     .toEqual(letters.map(m => m.id));
+  const abandoned = await http('/action', { clientId: 'abandon', action: { type: 'deliver', key, op: 'abandon' } });
+  expect(current().phase).toBe('abandoned');
+  expect(abandoned.flow.find(e => e.key === key)).toMatchObject({ settled: expect.stringContaining('已放弃') });
+  expect(abandoned.flow.find(e => e.key === key)).not.toHaveProperty('mergeAvailable');
 });
 
 it('总装仅认可自身实际挂接的注册表，关闭后立即失效', async () => {

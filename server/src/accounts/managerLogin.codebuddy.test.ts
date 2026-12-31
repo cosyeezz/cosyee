@@ -114,7 +114,7 @@ function setup(timeout = 5000) {
   return { tmp, root, before, deps, manager, db, changed, facade, start, wait, children, release, prepared: () => prepared, context: () => context };
 }
 
-const vmRoute = { place: 'vm', via: 'direct' } as const;
+const vmRoute = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
 
 async function guestSetup(timeout = 5000, missing = false) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-login-codebuddy-vm-'));
@@ -292,7 +292,7 @@ it.each(['one', 'other'])('换到虚拟机须用相同身份重新登录：%s', 
   const dir = path.join(r.tmp, 'host', id);
   writeCred(credFileIn(dir), 'one', 1);
   const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
-  r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt: 1, source: 'browser', identityHash } }]);
+  r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id, dir, label: '', createdAt: 1, source: 'browser', identityHash } }]);
   const before = r.db.snapshot();
   const job = await r.start(id, true);
   job.finish(identity);
@@ -443,7 +443,7 @@ it('门面导入一次通知；重复待确认不占位；原账号优先且整�
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: old.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', source: 'importLocal' });
-  s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
+  s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
   await s.wait(flow, 'duplicate');
   const next = await s.start();
@@ -457,7 +457,7 @@ it('门面导入一次通知；重复待确认不占位；原账号优先且整�
     replaces: [{ key }, { key: { family, id: second } }] });
   const before = s.db.snapshot();
   expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
+  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
   commit('other001');
   expect(s.db.get({ family, id })?.maxRuns).toBe(3);
 });

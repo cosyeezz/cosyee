@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { DELEGATE_BG_MARKER, formatDelegateNotification, type DelegateJobInfo } from '@cosyee/shared';
+import { formatDelegateNotification, type DelegateJobInfo } from '@cosyee/shared';
 import { applyDelegates, applyEvent, applyEvents, applyStatus, fromHistory, initState, prependHistory, recordFuller, subagentHistoryFromHistory, subagentTurnFromHistory, toolSummary, withRecord, type ConvState, type DelegateNoteAt } from './reducer';
 
-// 后台委派（delegate run_in_background / delegate_send 续跑）：主轮结束不影响它，状态由任务快照或完成通知决定
+// 后台委派（AgentStart / AgentAppend 续跑）：主轮结束不影响它，状态由任务快照或完成通知决定
 const D = 'toolu_D';
 const NOW = 2_000_000;
 const user = (text: string, id?: string) => ({ type: 'cosyee_user', text, at: 1_000_000, ...(id ? { id } : {}) });
-const call = (id = D, name = 'mcp__cosyee__delegate', input: unknown = { description: '重构登录页', prompt: '把登录页拆组件' }) => ({
+const call = (id = D, name = 'mcp__cosyee__AgentStart', input: unknown = { description: '重构登录页', prompt: '把登录页拆组件' }) => ({
   type: 'assistant',
   parent_tool_use_id: null,
   message: { id: `m-${id}`, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] },
@@ -16,7 +16,7 @@ const result = (text: string, id = D, isError = false) => ({
   parent_tool_use_id: null,
   message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: [{ type: 'text', text }], is_error: isError }] },
 });
-const bgResult = (id = D) => result(`${DELEGATE_BG_MARKER}\nconversation_id: conv-1`, id);
+const bgResult = (id = D) => result(JSON.stringify({ session_id: 'dlg_1', task_id: 'task_1', status: 'accepted' }), id);
 const done = { type: 'result', subtype: 'success', is_error: false };
 /** 后台委派过程里的一段文字（parent_tool_use_id = delegate 调用） */
 const progress = (text: string, id = D, mid = 'agy-1') => ({
@@ -25,7 +25,7 @@ const progress = (text: string, id = D, mid = 'agy-1') => ({
   message: { id: `${mid}-${text}`, role: 'assistant', model: 'gemini-3-pro', content: [{ type: 'text', text }] },
 });
 const job = (over: Partial<DelegateJobInfo> = {}): DelegateJobInfo => ({
-  toolUseId: D, conversationId: 'conv-1', description: '重构登录页', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
+  toolUseId: D, taskId: 'task_1', conversationId: 'dlg_1', description: '重构登录页', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
 });
 const play = (events: unknown[], s: ConvState = initState()): ConvState => applyEvents(s, events, NOW);
 const runOf = (s: ConvState, turn = s.turns.length - 1) => s.turns[turn]!.subagents.find((r) => r.toolUseId === D)!;
@@ -36,7 +36,7 @@ const launchedAndWaiting = (): ConvState => play([user('后台做一下'), call(
 const launchedAndDone = (): ConvState => applyStatus(launchedAndWaiting(), 'idle', undefined, NOW);
 
 describe('后台委派：启动', () => {
-  it('回执（DELEGATE_BG_MARKER）不结束子代理，也不当回答', () => {
+  it('AgentStart 回执不结束子代理，也不当回答', () => {
     const s = play([user('x'), call(), bgResult()]);
     const run = runOf(s);
     expect(run).toMatchObject({ status: 'running', background: true, delegate: true });
@@ -45,10 +45,10 @@ describe('后台委派：启动', () => {
     expect(run.turn.status).not.toBe('done');
   });
 
-  it('前台调用的结果仍然结束子代理', () => {
-    const run = runOf(play([user('x'), call(), result('做完了\n\n[conversation_id: conv-1]')]));
-    expect(run).toMatchObject({ status: 'done' });
-    expect(run.background).toBeUndefined();
+  it('独立会话启动不进入委派等待名单', () => {
+    const s = play([user('x'), call(D, 'AgentStart', { mode: 'independent', description: '另开', prompt: '独立任务' })]);
+    expect(s.turns[0]!.subagents).toEqual([]);
+    expect(s.turns[0]!.steps).toContainEqual(expect.objectContaining({ name: 'mcp__cosyee__AgentStart' }));
   });
 
   it('主轮 result 后仍有后台委派在跑：主轮保持 running，状态行列出等待的委派', () => {
@@ -141,9 +141,8 @@ describe('后台委派：主轮结束后的进度', () => {
     expect(runOf(s, 0).status).toBe('running');
   });
 
-  it('delegate_send 续跑已结束的委派：同一个子代理回到运行中并标为后台，主轮不动', () => {
-    // 前台委派先做完（主轮也结束了），之后服务端在后台续跑，进度仍然带原来的 toolUseId
-    const s0 = play([user('x'), call(), result('第一次的结果\n\n[conversation_id: conv-1]'), done]);
+  it('AgentAppend 续跑已结束的委派：同一个子代理回到运行中并标为后台，主轮不动', () => {
+    const s0 = applyDelegates(launchedAndDone(), [job({ state: 'done' })], NOW);
     expect(runOf(s0)).toMatchObject({ status: 'done' });
     const s = play([progress('续跑的输出')], s0);
     expect(runOf(s)).toMatchObject({ status: 'running', background: true });
@@ -163,12 +162,12 @@ describe('后台委派：主轮结束后的进度', () => {
       stream({ type: 'content_block_stop', index: 0 }),
       { type: 'user', parent_tool_use_id: D, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'agy_x', content: '已中断', is_error: true }] } },
     ];
-    // 前台调用超时：先到工具结果（出错），再到收尾事件
+    // 未受理的工具请求失败后，迟到的收尾事件不能重开任务。
     const timedOut = play([result('timed out after 3600s', D, true)], running);
     expect(runOf(play(closers, timedOut))).toMatchObject({ status: 'error', turn: { status: 'error' } });
     expect(runOf(play(closers, timedOut)).background).toBeUndefined();
     // 先到任务快照（已停止），再到收尾事件；主轮已进入下一轮也一样
-    const stopped = applyDelegates(timedOut, [job({ state: 'stopped', background: false, endedAt: 5 })], NOW);
+    const stopped = applyDelegates(play([bgResult()], running), [job({ state: 'stopped', endedAt: 5 })], NOW);
     expect(runOf(play(closers, stopped)).status).toBe('done');
     const next = play([done, user('下一句')], stopped);
     expect(play(closers, next).turns[1]!.subagents).toEqual([]);
@@ -225,19 +224,28 @@ describe('applyDelegates：任务快照', () => {
     expect(runOf(s, 0).turn.answer).toBe('好了');
   });
 
-  it('running：已结束的后台任务（续跑）回到运行中；前台任务不复活', () => {
+  it('迟到的 running 快照不能复活同代已结束任务或未受理的请求', () => {
     const finished = applyDelegates(launchedAndDone(), [job({ state: 'done', tail: 'a' })], NOW);
     const again = applyDelegates(finished, [job({ state: 'running' })], NOW);
-    expect(runOf(again)).toMatchObject({ status: 'running' });
-    expect(runOf(again).turn.status).toBe('running');
-    const fg = play([user('x'), call(), result('结果'), done]);
-    expect(runOf(applyDelegates(fg, [job({ state: 'running', background: false })], NOW)).status).toBe('done');
+    expect(again).toBe(finished);
+    expect(runOf(again)).toMatchObject({ status: 'done', turn: { status: 'done', answer: 'a' } });
+    const rejected = play([user('x'), call(), result('未受理', D, true), done]);
+    expect(runOf(applyDelegates(rejected, [job({ state: 'running', background: false })], NOW)).status).toBe('error');
   });
 
-  it('快照里没有的后台运行 → error（任务已丢失）；前台与已结束的不受影响', () => {
-    const lost = applyDelegates(launchedAndDone(), [], NOW);
-    expect(runOf(lost)).toMatchObject({ status: 'error' });
-    expect(runOf(lost).turn.answer).toContain('任务已丢失');
+  it('快照缺项是未确认，保留已有回答、不再等待；等待受理与已结束的不受影响', () => {
+    const running = play([progress('已有进度')], launchedAndWaiting());
+    const lost = applyDelegates(running, [], NOW);
+    expect(runOf(lost)).toMatchObject({ status: 'unconfirmed', taskId: 'task_1', turn: { status: 'unconfirmed', answer: '已有进度' } });
+    expect(runOf(lost).turn.endedAt).toBeUndefined();
+    expect(runOf(lost).turn.reason).toBeUndefined();
+    expect(lost.turns[0]!.waitingTasks).toBeUndefined();
+    expect(lost.book?.bgDelegates).toEqual([]);
+    expect(applyDelegates(lost, [], NOW)).toBe(lost);
+    expect(runOf(running).status).toBe('running');
+    const again = applyDelegates(lost, [job({ taskId: 'task_1', state: 'resuming' })], NOW);
+    expect(runOf(again)).toMatchObject({ status: 'running', delegateState: 'resuming', turn: { answer: '已有进度' } });
+    expect(again.turns[0]!.waitingTasks?.map(x => x.id)).toEqual([D]);
     const fg = play([user('x'), call()]);
     expect(runOf(applyDelegates(fg, [], NOW)).status).toBe('running');
     const ended = applyDelegates(launchedAndDone(), [job({ state: 'done', tail: 'a' })], NOW);
@@ -278,22 +286,19 @@ describe('applyDelegates：任务快照', () => {
     expect(runOf(finished).delegateState).toBeUndefined();
   });
 
-  it('前台运行中的委派也可更新 paused / resuming，但已结束的前台任务不会复活', () => {
+  it('受理回执到达前可更新 paused，但失败的启动请求不会复活', () => {
     const fgRunning = play([user('x'), call()]);
     const fgPaused = applyDelegates(fgRunning, [job({ state: 'paused', background: false })], NOW);
     expect(runOf(fgPaused)).toMatchObject({ status: 'running', delegateState: 'paused' });
-    const fgDone = play([user('x'), call(), result('结果'), done]);
+    const fgDone = play([user('x'), call(), result('启动失败', D, true), done]);
     expect(applyDelegates(fgDone, [job({ state: 'resuming', background: false })], NOW)).toBe(fgDone);
   });
 });
 
 describe('后台委派：完成通知', () => {
-  /** 旧格式：正文直接写在通知里 */
-  const note = ({ status = 'done', result = '拆成了 3 个组件' }: { status?: string; result?: string } = {}) =>
-    `<cosyee-delegate-notification>\nnote: x\nconversation_id: conv-1\ntool_use_id: ${D}\nstatus: ${status}\ndescription: 重构登录页\nresult_id: res_1\nresult:\n${result}\n</cosyee-delegate-notification>`;
-  /** 现在的格式：只有 result_id */
   const idNote = (status: 'done' | 'error' | 'stopped', result = '') =>
-    formatDelegateNotification({ conversationId: 'conv-1', toolUseId: D, status, description: '重构登录页', resultId: 'res_1', result });
+    formatDelegateNotification({ conversationId: 'dlg_1', taskId: 'task_1', toolUseId: D, status, description: '重构登录页', resultId: 'res_1', result });
+  const note = () => idNote('done');
   const histEntries = (text: string) => [
     { type: 'user', timestamp: '2026-11-16T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: '后台做一下' } },
     { ...call(), timestamp: '2026-11-16T10:00:01.000Z' },
@@ -302,12 +307,63 @@ describe('后台委派：完成通知', () => {
     { type: 'user', timestamp: '2026-11-16T10:05:00.000Z', message: { role: 'user', content: text } },
   ];
 
-  it('历史：通知不开新轮，按 toolUseId 落定对应子代理，结果当回答', () => {
+  const deliver = (s: ConvState, text: string) => applyEvent(s, { type: 'user', message: { role: 'user', content: text } }, NOW);
+
+  it('缺项后迟到的成功、失败和停止通知覆盖所有同代副本，保留真实进度', () => {
+    const copied = play([user('第二问'), progress('真实进度')], launchedAndDone());
+    const missing = applyDelegates(copied, [], NOW);
+    for (const status of ['done', 'error', 'stopped'] as const) {
+      const real = deliver(missing, idNote(status, '真实超时'));
+      for (const t of real.turns) {
+        expect(t.subagents[0]?.status).toBe(status === 'error' ? 'error' : 'done');
+        expect(t.subagents[0]?.turn.reason).toBe(status === 'error' ? '真实超时' : undefined);
+      }
+      expect(runOf(real).turn.answer).toBe('真实进度');
+      expect(applyDelegates(real, [], NOW)).toBe(real);
+    }
+  });
+
+  it('缺任务号的快照不能凭调用号结算当前任务', () => {
+    const s = launchedAndDone();
+    expect(applyDelegates(s, [job({ taskId: undefined, state: 'done', tail: '误投' })], NOW)).toBe(s);
+  });
+
+  it('调用号复用时旧通知不能绑定待受理请求，同批快照按任务号而不是顺序分配', () => {
+    const first = launchedAndDone();
+    const pending = play([user('新请求'), call()]);
+    const both = { ...pending, turns: [...first.turns, ...pending.turns] };
+    const stale = deliver(both, note());
+    expect(runOf(stale, 0).status).toBe('done');
+    expect(runOf(stale).taskId).toBeUndefined();
+    const old = job({ state: 'done', tail: '旧结果' });
+    const fresh = job({ taskId: 'task_2', conversationId: 'dlg_2', state: 'done', tail: '新结果' });
+    for (const rows of [[old, fresh], [fresh, old]]) {
+      const updated = applyDelegates(both, rows, NOW);
+      expect(runOf(updated, 0)).toMatchObject({ taskId: 'task_1', turn: { answer: '旧结果' } });
+      expect(runOf(updated)).toMatchObject({ taskId: 'task_2', conversationId: 'dlg_2', turn: { answer: '新结果' } });
+    }
+    expect(applyDelegates(first, [job({ conversationId: 'dlg_other', state: 'done' })], NOW)).toBe(first);
+  });
+
+  it('跨轮新任务只接受本代快照和通知，与之前的真实失败互不覆盖', () => {
+    const previous = deliver(launchedAndDone(), idNote('error', '旧工作失败'));
+    const next = play([user('继续'), call('A2', 'AgentAppend', { session_id: 'dlg_1', message: '新任务' }),
+      result(JSON.stringify({ session_id: 'dlg_1', task_id: 'task_2', status: 'accepted' }), 'A2')], previous);
+    expect(runOf(next)).toMatchObject({ status: 'running', taskId: 'task_2' });
+    const stale = deliver(next, note());
+    expect(runOf(stale).status).toBe('running');
+    const current = applyDelegates(next, [job({ taskId: 'task_2', state: 'done', tail: '新结果' })], NOW);
+    expect(runOf(current)).toMatchObject({ status: 'done', turn: { answer: '新结果' } });
+    expect(runOf(current, 0)).toMatchObject({ status: 'error', taskId: 'task_1', turn: { reason: '旧工作失败' } });
+    expect(runOf(deliver(next, note().replace('task_1', 'task_2'))).status).toBe('done');
+  });
+
+  it('历史：通知不开新轮，按 toolUseId 落定对应子代理，不填入结果正文', () => {
     const h = fromHistory(histEntries(note()));
     expect(h.turns).toHaveLength(1);
     const run = runOf(h);
     expect(run).toMatchObject({ status: 'done' });
-    expect(run.turn.answer).toBe('拆成了 3 个组件');
+    expect(run.turn.answer).toBe('');
   });
 
   it('只带 result_id 的通知：落定状态，流式收到的回答保留；出错写原因', () => {
@@ -331,12 +387,12 @@ describe('后台委派：完成通知', () => {
   });
 
   it('历史：error / stopped', () => {
-    const e = fromHistory(histEntries(note({ status: 'error', result: 'agy 退出码 1' })));
+    const e = fromHistory(histEntries(idNote('error', 'agy 退出码 1')));
     expect(runOf(e)).toMatchObject({ status: 'error' });
-    const st = fromHistory(histEntries(note({ status: 'stopped', result: '做到一半' })));
+    const st = fromHistory(histEntries(idNote('stopped')));
     expect(runOf(st).status).toBe('done');
-    expect(runOf(st).turn.answer).toBe('（已停止）做到一半');
-    const empty = fromHistory(histEntries(note({ status: 'done', result: '' })));
+    expect(runOf(st).turn.answer).toBe('（已停止）');
+    const empty = fromHistory(histEntries(idNote('done')));
     expect(runOf(empty).status).toBe('done');
   });
 
@@ -380,38 +436,15 @@ describe('后台委派：完成通知', () => {
       ]);
       expect(h.turns).toHaveLength(1);
       expect(runOf(h)).toMatchObject({ status: 'done' });
-      expect(runOf(h).turn.answer).toBe('拆成了 3 个组件');
+      expect(runOf(h).turn.answer).toBe('');
     }
-  });
-
-  it('旧记录里没有 note 行的通知也能解析', () => {
-    const old = note().replace(/\nnote: .*/, '');
-    expect(old).not.toContain('note:');
-    expect(runOf(fromHistory(histEntries(old))).turn.answer).toBe('拆成了 3 个组件');
-  });
-
-  it('历史：模型用 delegate_stop 停掉的没有通知，靠停止结果落定；没有 tool_use_id 的普通文本不认', () => {
-    const stop = (text: string) =>
-      fromHistory([
-        ...histEntries('占位').slice(0, 3),
-        { type: 'user', timestamp: '2026-11-16T10:00:02.500Z', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_stop', content: [{ type: 'text', text }] }] } },
-        ...histEntries('占位').slice(3, 4),
-      ]);
-    const foot = '\n\n[conversation_id: conv-1]';
-    const some = stop('Stopped delegate conv-1.\nPartial output (tail):\n第一段\n\n第二段' + foot + '\n[tool_use_id: ' + D + ']');
-    expect(runOf(some).status).toBe('done');
-    expect(runOf(some).turn.answer).toBe('（已停止）第一段\n\n第二段');
-    const none = stop('Stopped delegate conv-1.\nNo output yet.' + foot + '\n[tool_use_id: ' + D + ']');
-    expect(runOf(none).status).toBe('done');
-    expect(runOf(none).turn.answer).toBe('（已停止）');
-    expect(runOf(stop('Stopped delegate conv-1.\nNo output yet.' + foot)).status).toBe('running');
   });
 
   it('实时：通知 user 事件落定运行，不开轮', () => {
     const s = applyEvent(launchedAndDone(), { type: 'user', parent_tool_use_id: null, message: { role: 'user', content: note() } }, NOW);
     expect(s.turns).toHaveLength(1);
     expect(runOf(s)).toMatchObject({ status: 'done' });
-    expect(runOf(s).turn.answer).toBe('拆成了 3 个组件');
+    expect(runOf(s).turn.answer).toBe('');
   });
 });
 
@@ -458,24 +491,23 @@ describe('后台委派：用过程记录补全', () => {
 });
 
 describe('delegate 配套工具是普通工具步骤', () => {
-  it('delegate_send / stop / status 不进子代理，摘要带会话 id 短写与消息摘录', () => {
+  it('AgentAppend / AgentCancel / AgentList 不进子代理，摘要带会话 id 短写与消息摘录', () => {
     const cid = 'a1b2c3d4-0000-4000-8000-000000000000';
     const s = play([
       user('x'),
-      call('S1', 'mcp__cosyee__delegate_send', { conversation_id: cid, message: '再加上单测', mode: 'steer' }),
-      call('S2', 'mcp__cosyee__delegate_stop', { conversation_id: cid }),
-      call('S3', 'mcp__cosyee__delegate_status', { wait_seconds: 5 }),
+      call('S1', 'mcp__cosyee__AgentAppend', { session_id: cid, message: '再加上单测', mode: 'steer' }),
+      call('S2', 'mcp__cosyee__AgentCancel', { session_id: cid, task_id: 'task_123' }),
+      call('S3', 'mcp__cosyee__AgentList', {}),
     ]);
     expect(s.turns[0]!.subagents).toHaveLength(0);
     const tools = s.turns[0]!.steps.filter((x) => x.kind === 'tool');
     expect(tools.map((t) => t.kind === 'tool' && t.summary)).toEqual([
-      'delegate_send: a1b2c3d4 · 再加上单测',
-      'delegate_stop: a1b2c3d4',
-      'delegate_status',
+      'AgentAppend: a1b2c3d4 · 再加上单测',
+      'AgentCancel: a1b2c3d4 · task_123',
+      'AgentList',
     ]);
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: `res_${'a1b2c3d4'.repeat(4)}` })).toBe('delegate_result: a1b2c3d4');
-    expect(toolSummary('mcp__cosyee__delegate_status', { conversation_id: cid })).toBe('delegate_status: a1b2c3d4');
-    expect(toolSummary('mcp__cosyee__delegate_send', { message: '只有消息' })).toBe('delegate_send: 只有消息');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: `res_${'a1b2c3d4'.repeat(4)}` })).toBe('AgentResult: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__AgentAppend', { message: '只有消息' })).toBe('AgentAppend: 只有消息');
   });
 });
 
@@ -590,9 +622,9 @@ describe('委派追加消息：多轮', () => {
     expect(new Set([...r2.prevTurns!, r2.turn].map((t) => t.id)).size).toBe(3);
   });
 
-  it('live：非委派子代理的 scoped user 文本、空文本、tool_result 都不开新轮', () => {
-    const native = play([user('x'), call('toolu_N', 'Agent', { description: '查', prompt: '查一下' }), scoped('x', false)]);
-    expect(native.turns[0]!.subagents[0]!.prevTurns).toBeUndefined();
+  it('live：无对应委派的 scoped user 文本、空文本、tool_result 都不开新轮', () => {
+    const orphan = play([user('x'), scoped('x', false)]);
+    expect(orphan.turns[0]!.subagents).toEqual([]);
     const s = play([user('x'), call(), bgResult(), scoped('   ', true), { type: 'user', parent_tool_use_id: D, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'z', content: 'ok' }] } }]);
     expect(runOf(s).prevTurns).toBeUndefined();
   });

@@ -2,6 +2,9 @@
 paths:
   - server/src/promptEngineering/
   - server/src/capabilities/skills.ts
+  - server/src/engine/shared/skillSource.ts
+  - server/src/capabilities/skillReference.ts
+  - server/src/paths.ts
   - server/src/capabilities/skillMode.ts
   - server/src/capabilities/files.ts
   - server/src/capabilities/frontmatter.ts
@@ -21,7 +24,9 @@ paths:
 
 ## 概要
 
-内置 `cosyee:prompt-engineering` 默认开启，入口 `server/src/promptEngineering/assets/SKILL.md`。开发本应用能力涉及模型行为时按 `docs/architecture/prompt-authoring-standard.md` 设计、编写、审查和分析迁移；实际写入须等 `docs/architecture/prompt-engineering.md` 的能力开发契约落地。技能先区分已定约束、示例和待决项，新增交付可评审文案，修改只给最小差异，审查迁移核对反例和正反场景。不要把技能正文当作另一份标准。
+内置资源根由 `paths.ts:builtinResourceRoot` 选择：干净安装使用数据根的 `builtin/`，已有独立 `claude-plugin/` 时旧树优先，不移动、不混读。`engine/shared/skillSource.ts` 统一解析两种目录变量，按执行端路径单次绑定。`CapabilitySession.resolveSkillReference` 仅预检本地当轮已交付、版本未变、正文明确引用的单层 references/*.md（≤16 KiB），不读正文、不授权。Pi 1.12.0 原生 Read 在预检后按路径重新打开，不能保证文件身份或 16 KiB 上限，故未接入；不能把脚本路径改成相对于项目的 `./`。宿主 Skill 工具只返回正文。`engine/shared/skillMention.ts:renderSkillBody` 统一手动点名与委派的展示，纯文本不附根目录，超限不交付。ACP、Codex/Agy 与 Claude 按可用工具名引导加载；资源依赖正文与 Claude 无宿主工具时的原生读取仍有路径兼容，不能视为全部隐藏。目标见 `docs/architecture/unified-capabilities.md`。
+
+内置 `cosyee:prompt-engineering` 默认开启，入口 `server/src/promptEngineering/assets/SKILL.md`。开发本应用能力涉及模型行为时按 `docs/architecture/prompt-authoring-standard.md` 设计、编写、审查和分析迁移；`docs/architecture/prompt-service-v1.md` 已定义注册与纯装配，修改前按 `prompt-migration.md` 核对具体出口；不自动写入用户副本。技能先区分已定约束、示例和待决项，新增交付可评审文案，修改只给最小差异，审查迁移核对反例和正反场景。不要把技能正文当作另一份标准。
 
 Cosyee 只从当前执行环境的 `~/.agents/skills/` 和 `<项目>/.agents/skills/` 加载外部技能，保留内置插件及管理包。加载目录与原生扫描目录分离。未接入的远端和沙箱不能复用本机路径。
 

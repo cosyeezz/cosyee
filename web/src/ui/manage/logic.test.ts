@@ -6,7 +6,6 @@ import {
   kindTitle,
   layoutMap,
   methodsForPlace,
-  moveLocalDefaultBlockReason,
   needsRelogin,
   parseProgressRatio,
   relocateContinuityText,
@@ -16,9 +15,9 @@ import {
 } from './logic';
 
 const HOST: Route = { place: 'host' };
-const VM_DIRECT: Route = { place: 'vm', via: 'direct' };
-const VM_UNSET: Route = { place: 'vm', via: 'unset' };
-const via = (nodeId: string): Route => ({ place: 'vm', via: 'node', nodeId });
+const VM_DIRECT: Route = { place: 'vm', vmId: 'a', via: 'direct' };
+const VM_UNSET: Route = { place: 'vm', vmId: 'a', via: 'unset' };
+const via = (nodeId: string, vmId = 'a'): Route => ({ place: 'vm', vmId, via: 'node', nodeId });
 
 const nodes: TopologyNode[] = [
   { id: 'n1', name: '东京', protocol: 'vless', source: 'manual', state: 'ok', latencyMs: 60 },
@@ -29,12 +28,12 @@ const mapItem = (id: string, route: Route): MapAccountItem => ({ id, kind: 'clau
 
 describe('线路与位置工具', () => {
   it('routeLabel 同时写明运行位置和网络方式，包括 unset 与已删节点', () => {
-    expect([HOST, VM_DIRECT, VM_UNSET, via('n1'), via('gone')].map((r) => routeLabel(r, nodes))).toEqual([
-      '本机',
-      '虚拟机 · 直连',
-      '虚拟机 · 未选网络',
-      '虚拟机 · 东京',
-      '虚拟机 · 节点已删除',
+    expect([HOST, VM_DIRECT, VM_UNSET, via('n1'), via('gone')].map((r) => routeLabel(r, nodes, '工作机'))).toEqual([
+      '本机直连',
+      '工作机 · 直连',
+      '工作机 · 未选出口',
+      '工作机 · 东京',
+      '工作机 · gone',
     ]);
   });
 
@@ -44,7 +43,9 @@ describe('线路与位置工具', () => {
     expect(effectiveRoute({ place: 'vm', route: via('n1') })).toEqual(via('n1'));
   });
 
-  it('只有本机与虚拟机互换才要重新登录', () => {
+  it('切换实例或本机要重新登录，同机更换出口不必', () => {
+    expect(needsRelogin(via('n1'), via('n1', 'b'))).toBe(true);
+    expect(sameRoute(via('n1'), via('n1', 'b'))).toBe(false);
     expect(needsRelogin(HOST, VM_DIRECT)).toBe(true);
     expect(needsRelogin(via('n1'), HOST)).toBe(true);
     expect(needsRelogin(VM_DIRECT, via('n1'))).toBe(false);
@@ -103,10 +104,8 @@ describe('能力与换位置说明', () => {
     expect(methodsForPlace(undefined, 'host')).toEqual([]);
   });
 
-  it('moveLocalDefaultBlockReason 按能力返回明确说明', () => {
-    expect(moveLocalDefaultBlockReason({ id: 'default', place: 'host', capabilities: sampleCap }, 'vm')).toBeTruthy();
-    expect(moveLocalDefaultBlockReason({ id: 'other', place: 'host', capabilities: sampleCap }, 'vm')).toBeNull();
-
+  it('位置未选择不回落本机或隐式直连', () => {
+    expect(routeLabel(effectiveRoute({ place: null, route: null }), [])).toBe('未选位置和出口');
   });
 
   it('relocateContinuityText 依据 ACCOUNT_KIND_CONTINUITY 区分 native 与 notes', () => {

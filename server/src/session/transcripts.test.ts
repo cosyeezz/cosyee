@@ -945,21 +945,21 @@ describe('detail', () => {
     expect(got?.skillOpt).toEqual({ target: 'skill:cosyee:browser', stage: 'struct' });
   });
 
-  it('talk 标记：识别 session_send 工具调用、收到会话间消息（含大文件中间区间）与普通文本不误报，并带出 createdBy / hasTalk', async () => {
+  it('talk 标记：识别 AgentAppend 与 AgentStart 工具调用、收到会话间消息（含大文件中间区间）与普通文本不误报，并带出 createdBy / hasTalk', async () => {
     const dir = path.join(tmp, 'projects', encodeCwd(CWD));
     const sendId = '00000000-0000-4000-8000-0000000000a1';
     const recvId = '00000000-0000-4000-8000-0000000000a2';
     const plainId = '00000000-0000-4000-8000-0000000000a3';
     const bigId = '00000000-0000-4000-8000-0000000000a4';
 
-    // 1. 调用了 mcp__cosyee__session_send 工具
+    // 1. 调用了 mcp__cosyee__AgentAppend 工具
     fs.writeFileSync(
       path.join(dir, `${sendId}.jsonl`),
       [
         JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '通知另一个会话' } }),
         JSON.stringify({
           type: 'assistant', uuid: 'a1',
-          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__cosyee__session_send', input: { message: 'hi' } }] },
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'mcp__cosyee__AgentAppend', input: { session_id: 'other', message: 'hi' } }] },
         }),
       ].join('\n') + '\n',
     );
@@ -975,11 +975,11 @@ describe('detail', () => {
     fs.writeFileSync(
       path.join(dir, `${plainId}.jsonl`),
       [
-        JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '解释一下 mcp__cosyee__session_send 和 ⟦会话间消息｜ 的用法' } }),
-        JSON.stringify({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'mcp__cosyee__session_send 用于发消息' }] } }),
+        JSON.stringify({ type: 'user', uuid: 'u1', message: { role: 'user', content: '解释一下 mcp__cosyee__AgentAppend 和 ⟦会话间消息｜ 的用法' } }),
+        JSON.stringify({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [{ type: 'text', text: 'mcp__cosyee__AgentAppend 用于发消息' }] } }),
       ].join('\n') + '\n',
     );
-    // 4. 大文件（> 128KB），session_send 出现在中间（头尾 64KB 窗口之外）
+    // 4. 大文件（> 128KB），AgentStart 出现在中间（头尾 64KB 窗口之外）
     const fillerLine = JSON.stringify({ type: 'assistant', uuid: 'pad', message: { role: 'assistant', content: [{ type: 'text', text: 'x'.repeat(4000) }] } });
     const padBlock = Array.from({ length: 18 }, () => fillerLine);
     fs.writeFileSync(
@@ -989,7 +989,7 @@ describe('detail', () => {
         ...padBlock,
         JSON.stringify({
           type: 'assistant', uuid: 'a1',
-          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu2', name: 'mcp__cosyee__session_send', input: { message: 'mid' } }] },
+          message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu2', name: 'mcp__cosyee__AgentStart', input: { mode: 'independent', prompt: 'mid' } }] },
         }),
         ...padBlock,
         JSON.stringify({ type: 'assistant', uuid: 'a2', message: { role: 'assistant', content: [{ type: 'text', text: '大文件结尾' }] } }),

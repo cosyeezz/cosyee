@@ -2,6 +2,8 @@
 paths:
   - server/src/collab/
   - server/src/delegate/remote.ts
+  - server/src/delegate/turn.ts
+  - server/src/delegate/resume.ts
   - server/src/delegate/jobs.ts
   - server/src/claude/manager.ts
   - server/src/engine/host/appResources.ts
@@ -31,8 +33,9 @@ paths:
   - 处理器正常返回或返回 `{error}`（永久失败）才写 `processed_at`。异常、写确认失败及任务信返回 `retry` 时保留来信，按 `1/2/5/15/30/60s` 封顶退避；同 `task_id` 后信不得越过队头，其他任务继续。按入箱 `rowid` 分页扫描，跳过暂扣信不读正文；重启从未处理记录重试，不持久化等待时间。非任务信主动返回 `retry` 仍按 `redispatchMs`（默认 30s）或下次分发重试。`receiveLocal` 让本机发给本机的邮件走同一套入箱去重；`enqueue` 可传固定邮件 id。
   - 会话间消息类型 `session.msg` / `session.msg.failed` 由 `server/src/collab/sessionMsg.ts` 处理，404 / 400 永久失败经 `onDeliveryFailed` 给发送方会话插入失败通知，见 session-send.md。
 - **B 侧执行器**（`server/src/collab/executor.ts`）：消费 `task.new` / `task.append` / `task.cancel`；消息正文直传不拼信封头；调用 `Manager.entries.peer`（内部以 `source: 'peer'` 发出 `cosyee_user`） / `cancelPeerTurn` 并挂 `setPeerTurnListener`（只对 peer 会话触发）；角色说明由 `engine/host/appResources.ts` 经 `assembleMainPrompt` 注入 `--append-system-prompt`（`peerPrompt` 不一致且进程空闲时自动重建）；历史接口由 `collab_turn.msg_id` 经 `peerMsgIds` 标记跨机轮次（前端 `Turn.fromPeer` + 会话 `peer` 渲染跨机气泡，旧消息仍用 `parsePeerHeader` 兼容）；轮结束从 `sessions.detail(..., { full: true })` 取 `lastReplyFull`、用 `ClaudeUsageAdapter` 汇总用量并回发 `task.result`；启动扫描补发已空闲 `running` 轮的结果并调用 `deliverPeerQueue` 补投 `queued` 轮。
-- **执行方目录**：`task.new` 的 payload 带 `cwd` 时按它建执行方会话并写进 `collab_task.cwd`；不带则用协同工作空间。新建执行方会话（`isNew: true`）后若 `cwd` 不是协作工作空间，`CollabExecutor` 调用注入的 `onSessionCreated(sessionId, cwd)`（与 `session_send` 同一套回调）将目录加入工作空间并刷新侧栏，保证指定目录的执行方会话在侧栏可见。`task.append` 首次处理和断电补受理都优先使用来信 `payload.cwd`，未指定则沿用 `task.cwd`，再缺省才用协作工作空间。来信显式目录及非默认任务目录均预检；默认目录缺了留给启动阶段报真实错误。显式目录在建立时和后续轮不可用都按本轮 `task.result` 永久失败回执（`工作目录不可用：…`），不悄悄换目录。
-- **A 侧远端后端与恢复**（`server/src/delegate/remote.ts`、`server/src/delegate/jobs.ts`）：新任务先查对方 `mailbox` 能力（离线不阻断入箱，推「等待送达」），写 `collab_task`/`collab_turn` 并入箱等待 `task.result`；收到 `task.status` 后 `onSession` 并尽力而为 WS 订阅按 `msgId` 过滤进度；`jobs.ts` 重启时若 `collab_task` 有未消费任务则以 `attach: true` 恢复为运行中而不重发信，无记录旧任务仍标中断；远端任务不设硬超时。
+- **执行方目录**：`task.new` 的 payload 带 `cwd` 时按它建执行方会话并写进 `collab_task.cwd`；不带则用协同工作空间。新建执行方会话（`isNew: true`）后若 `cwd` 不是协作工作空间，`CollabExecutor` 调用注入的 `onSessionCreated(sessionId, cwd)`（与 独立会话新建 同一套回调）将目录加入工作空间并刷新侧栏，保证指定目录的执行方会话在侧栏可见。`task.append` 首次处理和断电补受理都优先使用来信 `payload.cwd`，未指定则沿用 `task.cwd`，再缺省才用协作工作空间。来信显式目录及非默认任务目录均预检；默认目录缺了留给启动阶段报真实错误。显式目录在建立时和后续轮不可用都按本轮 `task.result` 永久失败回执（`工作目录不可用：…`），不悄悄换目录。
+- **A 侧远端后端与恢复**（`server/src/delegate/remote.ts`、`server/src/delegate/jobs.ts`）：新任务先查对方 `mailbox` 能力（离线不阻断入箱，推「等待送达」），写 `collab_task`/`collab_turn` 并入箱等待 `task.result`；收到 `task.status` 后 `onSession` 并尽力而为 WS 订阅按 `msgId` 过滤进度；远端任务不设硬超时。排空、强制排空和关服只断开本地等待，重启可 `attach` 原轮；主动停止或 steer 打断则尝试发 `task.cancel`，不代表对端已停。
+- **跨机续聊与追加**　信箱 `task_id` 用子会话号，不等于每代工作 `taskId`。`turn.ts` 先把待发输入的 `mailId` 刷入委派快照（合并插话共用），再写本地发件箱，入箱回调后才标交付。恢复有 `pendingInitial` 或队首邮件号时不直接接旧轮：按同号查发件箱，已入箱须核对任务、对端、最新轮次和信种后接回，未入箱才投递，不能把旧结果当新指令的回答。两库不是一个事务，同号接回不保证业务恰好执行一次。
 - **delegate 的 cwd**：`delegate` 工具新增 `cwd`（仅新任务可传，续聊带 cwd 直接报错）。本机后端要求目录存在；跨机委派的显式目录也先经 `normalizeDir` 规范化，再交对端检查是否存在。`jobs.ts` 用 `job.cwdExplicit` 标记调用方显式指定，只有它为 true 时 `RemoteBackend` 才把 `cwd` 放进 `task.new`；不指定时对端用协作工作空间。`cwd` / `cwdExplicit` 随 job 持久化，重启恢复时保留。
 - **本机作为委派目标**：delegate 的 agent 填本机机器名时，在本机新建完整执行方会话（侧栏可见，与远端执行方同一套逻辑）。`CollabPeers.selfPeer()` 给出本机条目（name=`selfName()`，agent 撞本地代理名时加 `remote-` 前缀，url=本服务回环 `http://127.0.0.1:<actualPort>`，由 server.ts 经 `selfUrl` 注入），`resolve()` 可能先命中同名远端代理，所以本机进度订阅直接取 `selfPeer()`； `list()` / `/api/collab/peers` / 协同面板仍只列远端；`setRemoteAgentsProvider` 在远端机器后追加本机代理，`resolveAgent` 在名字不匹配时也按 `remote.machine` 匹配。`Mailbox.deliverOne` 对 `isSelfPeer(row.peer)` 的邮件直接 `receiveLocal` 并按 acked 处理，不走 HTTP / 来源 IP 校验。`RemoteBackend` 对本机跳过 mailbox 能力探测；进度 WS 照常连回环地址（若服务启用 authToken 则握手被拒，仅少实时进度，结果仍走信箱）；本机目标不显示「等待送达」。前端 peer.machine 等于本机名（`/api/collab/info`，`core/localMachine.ts` 的 `machineLabel`）时气泡、侧栏行、协同面板、委派卡片显示「本机」。
 - **同库主键冲突与派生 id**：本机委派本机时 A 侧（`RemoteBackend` 写 role='out'）与 B 侧（`CollabExecutor` 写 role='in'）共用同一个 collab.db，而 `collab_task` 主键只有 `task_id`、`collab_turn` 主键 `(task_id, turn)`，不分 role。`receiveLocal` 直接以 `selfName()` 入箱，不走发现解析。执行器按落库的完整机器名判断自投，只对本机的 `task.new`、`task.append`、`task.cancel` 在库内使用派生 id `${taskId}#local`（`toInId` / `toWireId` 成对集中在 executor.ts），所有读写、去重、启动恢复扫描都用派生 id，回发 `task.status` / `task.result` 时还原为原 task_id；远端来源行为不变。不迁移表结构。
@@ -51,4 +54,4 @@ paths:
 
 ## 关键变更
 
-- 用 HTTP 信箱 + SQLite 替代原 WS 直发任务与 10 分钟重连预算 / detail 兜底，使 A/B 任意一方离线或重启都不丢任务与结果；跨机委派改为正文直传 + `--append-system-prompt` 注入角色说明 + 实时 `cosyee_user.source='peer'` / 历史 `peerMsgIds` 结构化标记，避免污染自动标题与重复信封头，`shared/src/peerHeader.ts` 仅保留 `parsePeerHeader` 兼容旧消息。
+- 用 HTTP 信箱 + SQLite 替代原 WS 直发任务与 10 分钟重连预算 / detail 兜底，让 A/B 离线或重启后可继续投递已入箱的任务与结果；跨机委派改为正文直传 + `--append-system-prompt` 注入角色说明 + 实时 `cosyee_user.source='peer'` / 历史 `peerMsgIds` 结构化标记，避免污染自动标题与重复信封头，`shared/src/peerHeader.ts` 仅保留 `parsePeerHeader` 兼容旧消息。

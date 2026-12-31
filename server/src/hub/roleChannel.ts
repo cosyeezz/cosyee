@@ -1,9 +1,15 @@
 import { assignmentTool, type AssignmentRun, type AssignmentDispatch } from './assignmentRuntime.js';
 import type { CosyeeToolResult } from '../engine/contract.js';
 import type { AppHubTools } from '../engine/host/appTools.js';
+import { captureEvidence, evidenceDefinition, evidenceName, type EvidenceTool } from './evidenceTool.js';
 import type { LetterProofDeps } from './letterProof.js';
 import { classifyOwnerSession, type SessionProof } from './ownerIdentity.js';
+import { projectDefinitions, runProject, type ProjectTool } from './projectTools.js';
 import type { createHubRoleTools } from './roleTools.js';
+
+export type { ProjectTool } from './projectTools.js';
+
+const projectNames = new Set(projectDefinitions().map(spec => spec.name));
 
 type Ref = Readonly<Parameters<AppHubTools['authorize']>[0]>;
 type Owner = Extract<SessionProof, { kind: 'owner' }> & { readonly accountId: string };
@@ -13,6 +19,8 @@ export type RoleRegistration = Owner & Ref & Origin & { readonly callGeneration:
 export interface RoleChannelDeps {
   run?: AssignmentRun;
   assignment?: AssignmentDispatch;
+  evidence?: EvidenceTool;
+  project?: ProjectTool;
   store: NonNullable<Parameters<typeof classifyOwnerSession>[0]>;
   workspaces: NonNullable<Parameters<typeof classifyOwnerSession>[1]> & { workspaceGrant(id: string): symbol | false };
   tools: ReturnType<typeof createHubRoleTools>;
@@ -57,11 +65,19 @@ export function createRoleChannel(deps: RoleChannelDeps): AppHubTools {
     const { operationId, letterId, callGeneration } = entry;
     return { binding, operationId, letterId, callGeneration };
   }
+  function definitions(binding: Parameters<typeof deps.tools.definitions>[0]) {
+    const specs = deps.tools.definitions(binding, !!deps.assignment);
+    if (specs.length && original.role === 'architect') {
+      if (typeof deps.project === 'function') return [...specs, ...projectDefinitions()];
+      if (typeof deps.evidence === 'function') return [...specs, evidenceDefinition()];
+    }
+    return specs;
+  }
   return {
     definitions(sessionId) {
       try {
         const binding = owner(sessionId);
-        return binding ? deps.tools.definitions(binding, !!deps.assignment) : [];
+        return binding ? definitions(binding) : [];
       } catch { return []; }
     },
     authorize(request) {
@@ -70,8 +86,10 @@ export function createRoleChannel(deps: RoleChannelDeps): AppHubTools {
         if (![sessionId, accountId, turnId, toolUseId, name].every(valid)) return;
         const ref = Object.freeze({ sessionId, accountId, turnId, toolUseId, name });
         const grant = lookup(ref);
-        if (!grant || !deps.tools.definitions(grant.binding, !!deps.assignment).some(spec => spec.name === name)) return;
+        if (!grant || !definitions(grant.binding).some(spec => spec.name === name)) return;
         const { operationId, letterId, callGeneration } = grant;
+        const evidence = name === evidenceName ? deps.evidence : undefined;
+        const project = projectNames.has(name) ? deps.project : undefined;
         const call = Object.freeze({ ...grant.binding, operationId });
         const origin = Object.freeze({ ...call, turnId, letterId });
         return {
@@ -87,17 +105,33 @@ export function createRoleChannel(deps: RoleChannelDeps): AppHubTools {
               return deps.assignment(operationId, name, input, args, toolUseId, signal, valid).catch(failed);
             }
             let open = true;
-            let result: CosyeeToolResult | undefined;
+            let result: CosyeeToolResult | Promise<CosyeeToolResult> | undefined;
+            const current = () => {
+              const entry = lookup(ref);
+              return !!entry && entry.callGeneration === callGeneration && entry.operationId === operationId &&
+                entry.letterId === letterId && !signal.aborted;
+            };
             try {
               if (signal.aborted) return failed();
               deps.withLetter(origin, () => {
                 // 作用域不能留存回调，也不能在进入期间替换调用或撤权后继续提交。
                 if (!open) return;
                 open = false;
-                const live = lookup(ref);
-                if (!live || live.callGeneration !== callGeneration || live.operationId !== operationId
-                  || live.letterId !== letterId || signal.aborted) return;
-                const saved = deps.tools.execute(call, name, args);
+                if (project) {
+                  if (original.role !== 'architect') return;
+                  const { taskId, revision } = original;
+                  result = runProject(project, { name, args, operationId, sessionId, taskId, revision }, signal,
+                    () => current() && deps.project === project).catch(failed);
+                  return;
+                }
+                if (name === evidenceName) {
+                  if (!evidence || original.role !== 'architect') return;
+                  result = captureEvidence(evidence, args, operationId, signal,
+                    () => current() && !deps.project && deps.evidence === evidence).catch(failed);
+                  return;
+                }
+                if (!current()) return;
+                const saved = deps.tools.execute(call, name, args, current);
                 result = { content: [{ type: 'text', text: JSON.stringify(saved) }] };
               });
               return result ?? failed();

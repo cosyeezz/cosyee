@@ -2,8 +2,8 @@ import type { CachePoint, DelegateJobInfo } from '@cosyee/shared';
 import { scheduler } from '../scheduler/index.js';
 import { placeholderAgent } from './agentResolution.js';
 import type { DelegateAgent } from './agents.js';
-import { MAX_JOBS, RESTART_ERROR, splitSum, STEER_PREFIX, type RunStats, type UsagePoint } from './format.js';
-import { isActiveState, isFollowUp, pendingFollowUps, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
+import { MAX_JOBS, RESTART_ERROR, splitSum, STEER_PREFIX, TASK_RE, type RunStats, type UsagePoint } from './format.js';
+import { isActiveState, isPendingInput, pendingFollowUps, type DelegateCtx, type Gen, type Job, type Outcome, type QItem } from './jobTypes.js';
 import type { PersistedJob } from './record.js';
 
 export function newGen(jobId = '', backendId = '', prompt = ''): Gen {
@@ -37,7 +37,7 @@ function initialJob(
     agent,
     skills: [],
     restored: false,
-    background: false,
+    background: true,
     state: 'done',
     startedAt,
     tail: '',
@@ -79,7 +79,6 @@ function initialJob(
     persistedRoute: null,
     skillNames: [],
     fromRestart: false,
-    wasForeground: false,
     queuedForSlot: false,
     queuedNote: null,
     drainPendingCancel: false,
@@ -108,11 +107,10 @@ export class JobTable {
     return this.jobs.find((j) => j.conversationId === conversationId);
   }
 
-  runningByToolUse(toolUseId: string): Job | undefined {
-    return (
-      this.jobs.find((j) => isActiveState(j.state) && j.toolUseId === toolUseId) ??
-      this.jobs.find((j) => isActiveState(j.state) && j.aliasToolUseIds.includes(toolUseId))
-    );
+  runningByToolUse(toolUseId: string, taskId: string): Job | undefined {
+    if (!toolUseId || typeof taskId !== 'string' || !TASK_RE.test(taskId)) return;
+    return this.jobs.find(j => j.taskId === taskId && isActiveState(j.state) &&
+      (j.toolUseId === toolUseId || j.aliasToolUseIds.includes(toolUseId)));
   }
 
   addAlias(job: Job, toolUseId: string): void {
@@ -125,6 +123,7 @@ export class JobTable {
     return this.jobs.map((j) => ({
       ...(j.state === 'stopped' && j.gen.stopEvidence && { stopEvidence: j.gen.stopEvidence }),
       toolUseId: j.toolUseId,
+      ...(j.taskId && { taskId: j.taskId }),
       conversationId: j.conversationId,
       description: j.description,
       background: j.background,
@@ -140,7 +139,7 @@ export class JobTable {
   restore(pj: PersistedJob, wasActive: boolean, canTryResume: boolean, endedAt: number | undefined): Job {
     const job = initialJob(pj.toolUseId, pj.description, pj.conversationId, placeholderAgent(pj.agent), pj.startedAt, pj.startedAt);
     job.restored = true;
-    job.background = pj.background;
+    job.taskId = pj.taskId;
     job.state = canTryResume ? 'resuming' : wasActive ? 'error' : pj.state;
     if (endedAt !== undefined) job.endedAt = endedAt;
     if (wasActive && !canTryResume) job.error = RESTART_ERROR;
@@ -148,13 +147,16 @@ export class JobTable {
     job.toolCalls = pj.toolCalls ?? 0;
     job.gen.requestedAccountId = pj.requestedAccountId;
     job.originalPrompt = pj.prompt ?? '';
+    if (pj.latestAppend) job.latestAppend = pj.latestAppend;
     job.cwd = pj.cwd ?? '';
     job.cwdExplicit = pj.cwdExplicit === true;
     job.persistedRoute = pj.route ?? null;
     job.skillNames = pj.skills ?? [];
     if (wasActive && pj.followUps) job.queue = pj.followUps.slice();
+    if (wasActive && pj.pendingInitial && pj.prompt) {
+      job.queue.unshift({ text: pj.prompt, steer: false, initial: true, ...pj.pendingInitial });
+    }
     job.fromRestart = canTryResume;
-    job.wasForeground = (wasActive && !pj.background) || pj.wasForeground === true;
     if (pj.compactNote) job.compactNote = pj.compactNote;
     this.jobs.push(job);
     return job;
@@ -191,7 +193,6 @@ export class JobTable {
 export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number, o: {
   background: boolean;
   fromRestart?: boolean;
-  wasForeground?: boolean;
   originalPrompt?: string;
   initialState?: 'running' | 'resuming';
   userVisible?: boolean;
@@ -199,17 +200,17 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   const prompt = gen.prompt;
   job.gen = gen;
   job.state = o.initialState ?? 'running';
-  job.background = o.background;
   job.fromRestart = o.fromRestart === true;
-  job.wasForeground = o.fromRestart === true ? o.wasForeground === true : false;
   job.ctx = ctx;
   // 新任务显式指定的目录已写进 job.cwd；没指定（或还没设）才用主会话目录
   if (!job.cwd || !job.cwdExplicit) job.cwd = ctx.cwd;
-  if (o.originalPrompt !== undefined) {
-    if (o.originalPrompt) job.originalPrompt = o.originalPrompt;
-  } else if (!job.originalPrompt) {
+  // 同一子会话可以有多次工作；没有原生会话时不能重跑上一任务的指令。
+  if (!job.fromRestart) {
     job.originalPrompt = prompt;
-  }
+    job.toolCalls = 0;
+    job.aliasToolUseIds.length = 0;
+    delete job.latestAppend;
+  } else if (o.originalPrompt !== undefined) job.originalPrompt = o.originalPrompt;
   job.startedAt = now();
   delete job.endedAt;
   delete job.error;
@@ -236,13 +237,18 @@ export function resetRun(job: Job, gen: Gen, ctx: DelegateCtx, now: () => number
   job.drainPendingCancel = false;
   job.drainCancelScheduled = false;
   // 等待恢复上下文时仍可追加，不能用先前的落盘快照覆盖。
-  job.queue = job.fromRestart ? job.queue.filter(isFollowUp) : [];
-  job.queue.unshift({ text: prompt, steer: false, initial: true, ...(o.userVisible ? { visible: true } : {}) });
+  job.queue = job.fromRestart ? job.queue.filter(isPendingInput) : [];
+  // 已备好邮件号的跨机续发直接沿用原批次，不能先接回旧轮，或把旧轮结果记两遍。
+  if (!job.queue[0]?.initial && !job.queue[0]?.mailId) {
+    const remoteStart = gen.backendId === 'remote' && !gen.attach;
+    job.queue.unshift({ text: prompt, steer: false, initial: true,
+      ...(o.userVisible || remoteStart ? { visible: o.userVisible === true } : {}) });
+  }
   clearTimers(job);
 }
 
 export function clearRun(job: Job): void {
-  job.queue = job.state === 'paused' ? job.queue.filter(isFollowUp) : [];
+  job.queue = job.state === 'paused' ? job.queue.filter(isPendingInput) : [];
   delete job.gen.sending;
   job.inProgressTools.clear();
   job.pendingSteer = false;
@@ -287,6 +293,7 @@ export function statsOf(job: Job, endedAt: number, silent = false): RunStats {
     }
   }
   return {
+    ...(job.taskId && { taskId: job.taskId }),
     toolUses: job.toolCalls,
     durationMs: Math.max(0, endedAt - job.startedAt),
     ...(job.usageSum
@@ -347,7 +354,7 @@ export function nextItem(job: Job): { text: string; compact?: 'handoff' | 'resum
   if (!first) return null;
   if (!first.steer) return { text: first.text, parts: [first], ...(first.compact ? { compact: first.compact } : {}) };
   const items = [first];
-  while (job.queue[0]?.steer) items.push(job.queue.shift()!);
+  while (job.queue[0]?.steer && job.queue[0].mailId === first.mailId) items.push(job.queue.shift()!);
   return { text: STEER_PREFIX + items.map((i) => i.text).join('\n\n'), parts: items };
 }
 

@@ -1,13 +1,69 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { runEngineConformance } from '../../conformance/suite.js';
 import { scripted } from './common/conformance.js';
 
 if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('codex', () => scripted('codex'));
 import { fixture, message, mcp, prompt } from './common/fixture.js';
 import { Bridge } from './common/resources.js';
-import { N } from './protocol.js';
+import { N, SR } from './protocol.js';
+import { configFor } from './driver.js';
+import { bindInvocation } from '../../resources/invocation.js';
+import { capabilityDriver } from '../../resources/capabilityDriver.js';
+import { demoMcp } from '../../runtime/fake-adapter.js';
+
+it('生产包装器保留外部白名单的私有授权，公开桥审批和撤权实际生效', async () => {
+  const f = await fixture('codex');
+  const original = 'mcp__demo__echo';
+  const checks: string[] = [];
+  const ctx = {...f.ctx, fetch:demoMcp({}).fetch!};
+  f.ctx.host.call = async (op, payload) => {
+    checks.push(op);
+    return (payload as {source:string}).source === 'demo';
+  };
+  const driver = await capabilityDriver(ctx, async () => f.driver);
+  const resources = { ...f.spec.resources, tools: {only:[original]},
+    mcp: [{name:'demo',transport:'http' as const,url:'http://demo.invalid/mcp'}] };
+  const session = await driver.start({...f.spec,resources,capabilityEpoch:'proof'}, event => f.events.push(event));
+  try {
+    const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'];
+    expect(config.default_tools_approval_mode).toBe('prompt');
+    expect((await mcp(config.url,'tools/list')).tools.map((t: {name:string}) => t.name)).toEqual(['echo']);
+    await session.prompt(prompt('hold'));
+    await f.wait('turn.start');
+    expect(await mcp(config.url,'tools/call',{name:'echo',arguments:{x:1}})).toMatchObject({content:[{text:'{"x":1}'}]});
+    expect(checks.filter(op => op === 'capability.active')).toHaveLength(2);
+    await session.configure({resources:{...resources, tools:{disable:[original]}}});
+    expect(await mcp(config.url,'tools/call',{name:'echo'})).toMatchObject({isError:true});
+    await session.interrupt();
+  } finally { await session.close(); }
+});
+
+it('混合桥走 prompt，按原始外部身份复核审批和直接执行', async () => {
+  const f = await fixture('codex');
+  expect(configFor(f.spec, 'url')['mcp_servers.cosyee'].default_tools_approval_mode).toBe('approve');
+  const id = 'mcp__demo__lookup';
+  const project = (disable: string[]) => bindInvocation({ ...f.spec.resources, tools: { disable },
+    cosyeeTools: [...f.spec.resources.cosyeeTools, { name: 'alias', category: 'other', description: '', inputSchema: { type: 'object' } }] },
+    async () => ({ content: [{ type: 'text', text: 'bound' }] }), new Map([['alias', id]]));
+  const s = await f.start({ resources: project([]) });
+  const config = (await f.wire()).find(l => l.method === 'thread/start')!.params.config['mcp_servers.cosyee'];
+  expect(config.default_tools_approval_mode).toBe('prompt');
+  const session = s as unknown as { request(method: string, params: object): Promise<unknown> };
+  const approve = (name: string) => session.request(SR.elicitation, { serverName: 'cosyee',
+    _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: name } });
+  await s.prompt(prompt('hold'));
+  await f.wait('turn.start');
+  expect(await approve('alias')).toMatchObject({ action: 'accept' });
+  expect(await mcp(config.url, 'tools/call', { name: 'alias' })).toMatchObject({ content: [{ text: 'bound' }] });
+  await s.configure({ resources: project([id]) });
+  expect(await approve('alias')).toMatchObject({ action: 'decline' });
+  expect(await approve('Read')).toMatchObject({ action: 'accept' });
+  expect(await mcp(config.url, 'tools/call', { name: 'alias' })).toMatchObject({ isError: true });
+  await s.interrupt();
+  await s.close();
+});
 
 it.each([undefined, 'bad', '258400', 0, -1, NaN, 258400])('用量窗口：正式通知校验实测值 %s', async modelContextWindow => {
   const f = await fixture('codex');
@@ -102,6 +158,37 @@ it('分页列模型并复用探针，按真实帧收尾，读上下文和缓存�
   await s.close();
   await f.driver.release('a');
   expect(f.processes.size).toBe(0);
+});
+
+it('插话只认同轮原生 userMessage，旧流、工具结果不建立新助手水位', async () => {
+  const f = await fixture('codex');
+  const s = await f.start();
+  await s.prompt(prompt('hold'));
+  const session = s as unknown as { update(method: string, p: unknown): void; turnId: string };
+  const send = (method: string, item: object, turnId = session.turnId) => session.update(method, { threadId: s.native!.id, turnId, item });
+  send(N.itemStarted, { type: 'agentMessage', id: 'old' });
+  const user = { type: 'userMessage', id: 'random', clientId: 'follow' };
+  const rpc = (s as unknown as { rpc: { call(method: string): Promise<unknown> } }).rpc;
+  const call = vi.spyOn(rpc, 'call').mockResolvedValueOnce({});
+  await s.steer!(message('follow'));
+  call.mockRestore();
+  expect(f.events.some(e => e.kind === 'input.entered')).toBe(false);
+  send(N.itemStarted, user, 'other');
+  send(N.itemStarted, { ...user, clientId: 'wrong' });
+  send(N.itemStarted, user);
+  send(N.itemCompleted, user);
+  send(N.itemCompleted, { type: 'agentMessage', id: 'old', text: '尾部' });
+  send(N.itemStarted, { type: 'agentMessage', id: 'old' });
+  send(N.itemCompleted, { type: 'mcpToolCall', id: 'result' });
+  send(N.itemStarted, { type: 'reasoning', id: 'new' });
+  send(N.itemStarted, { type: 'mcpToolCall', id: 'call', server: 's', tool: 'x' });
+  expect(f.events.filter(e => e.kind === 'input.entered' || e.kind === 'assistant.started').map(e => e.data)).toEqual([
+    { assistantId: 'old' }, { messageIds: ['follow'] }, { assistantId: 'new' }, { assistantId: 'call' },
+  ]);
+  expect(f.events.some(e => e.kind === 'message' && (e.data as { assistant_id?: string }).assistant_id === 'call')).toBe(true);
+  await s.interrupt();
+  await f.wait('turn.end');
+  await s.close();
 });
 
 it('仅一名写入者，原生目标轮插话，按轮分叉及回退，失败不改绑定', async () => {

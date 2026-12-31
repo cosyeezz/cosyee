@@ -38,11 +38,10 @@ export function staticEngineTools(engine: EngineId, model?: string): string[] {
 
 export interface HostBridgeCatalogOptions {
   vaultEnabled?: boolean;
-  intentEnabled?: boolean;
   sessionSendEnabled?: boolean;
 }
 
-/** 返回指定引擎启用的 Cosyee 宿主桥工具清单（归一化名，含 delegate 4 项从属工具以便归组） */
+/** 返回指定引擎启用的 Cosyee 宿主桥工具清单（归一化名） */
 export function hostBridgeTools(engine: EngineId, opts: HostBridgeCatalogOptions = {}): string[] {
   const out: string[] = [];
   for (const entry of ORDERED_BRIDGE_TOOLS) {

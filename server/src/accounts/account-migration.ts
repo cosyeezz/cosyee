@@ -30,6 +30,7 @@ export interface AccountLegacy {
   defaultDirs?: Partial<Record<LocalFamily, string>>;
   /** 可选运行位置快照（恢复含位置数据的备份时传入）；旧备份不含此项，按未填处理。 */
   places?: Record<string, AccountPlace>;
+  vmIds?: Record<string, string>;
 }
 export interface AccountApi {
   kind: 'api' | 'kiro' | 'codebuddy';
@@ -49,6 +50,12 @@ export interface AccountRollback {
   api: Array<{ id: string; config: AccountApi }>;
   groups: ApiGroupMaps;
   places?: Record<string, AccountPlace>;
+  vmIds?: Record<string, string>;
+}
+
+export function accountVmId(value: unknown): string {
+  check(typeof value === 'string' && value.length > 0 && value.length <= 128 && value.trim() === value && !value.includes('\0'));
+  return value;
 }
 
 export function check(ok: unknown): asserts ok {
@@ -60,7 +67,7 @@ function object(value: unknown): Record<string, unknown> {
 }
 function optional(value: unknown) { return value === undefined ? {} : object(value); }
 
-/** 与 workspaces.migrateSubagents 一致：有效 delegate 优先，否则按 kind 迁移，忽略旧 mode。 */
+/** 与 workspaces 的首次导入一致：有效 delegate 优先，否则按 kind 迁移，忽略旧 mode。 */
 export function usesLegacyKind(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !('kind' in value) || value.kind === undefined) return false;
   const delegate = 'delegate' in value ? value.delegate : undefined;
@@ -281,6 +288,14 @@ function projectFields(input: unknown): AccountFields {
   return out;
 }
 
+function claudeDelegateGroup(cfg?: AccountApi) {
+  return !cfg ? 'claude' : cfg.kind === 'kiro' ? 'kiro' : 'api';
+}
+
+export function legacyClaudeGroup(dir: string) {
+  return claudeDelegateGroup(readApi(dir));
+}
+
 /** 文件 I/O 全部在开启写事务之前完成。只按已登记的 Claude 目录找单个文件，不枚举根目录。 */
 export function prepareLegacy(legacy: AccountLegacy): AccountRollback {
   const fields = projectFields(legacy.sanitized);
@@ -307,7 +322,7 @@ export function prepareLegacy(legacy: AccountLegacy): AccountRollback {
   }
   const claudeGroup = (id: string) => {
     const cfg = api.find(a => a.id === id)?.config;
-    return !cfg ? 'claude' : cfg.kind === 'kiro' ? 'kiro' : 'api';
+    return claudeDelegateGroup(cfg);
   };
   const unregistered = (id: string) => id !== 'default' &&
     ACCOUNT_FAMILIES.every(family => !fields[listField[family]].list.some(a => a.id === id));
@@ -379,7 +394,14 @@ export function prepareLegacy(legacy: AccountLegacy): AccountRollback {
       (places ??= {})[k] = value;
     }
   }
-  return { version: 1, fields, api, groups, ...(places ? { places } : {}) };
+  let vmIds: Record<string, string> | undefined;
+  if (legacy.vmIds !== undefined) {
+    for (const [k, value] of Object.entries(object(legacy.vmIds))) {
+      check(places?.[k] === 'vm');
+      (vmIds ??= {})[k] = accountVmId(value);
+    }
+  }
+  return { version: 1, fields, api, groups, ...(places ? { places } : {}), ...(vmIds ? { vmIds } : {}) };
 }
 
 export { projectFields };

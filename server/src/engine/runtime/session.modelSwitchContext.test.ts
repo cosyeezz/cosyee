@@ -591,6 +591,8 @@ describe('真实 Session + configure 链路：驱动负责切模型发 context�
     });
     try {
       const engine = await h1.get('pi');
+      await expect(engine.open({ kind: 'delegate', cwd: tmpdir(), model: 'claude-sonnet-4-6' }))
+        .rejects.toMatchObject({ code: 'MODEL_UNAVAILABLE' });
       const session = await engine.open({ sessionId: 'pi-switch', cwd: tmpdir(), model: 'anthropic/claude-sonnet-4-6' }) as Session;
       await session.start();
       await piLive.context();

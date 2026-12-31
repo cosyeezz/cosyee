@@ -17,10 +17,10 @@ const turn = (over: Partial<Turn> = {}): Turn => ({
   id: 'sub-D', userText: '拆组件', attachments: [], status: 'running', statusText: '', steps: [], answer: '', subagents: [], startedAt: 1, ...over,
 });
 const run = (over: Partial<SubagentRun> = {}): SubagentRun => ({
-  toolUseId: 'D', title: '重构登录页', status: 'running', afterStep: 0, delegate: true, subagentType: 'general-purpose', background: true, turn: turn(), ...over,
+  toolUseId: 'D', taskId: 'current', title: '重构登录页', status: 'running', afterStep: 0, delegate: true, subagentType: 'general-purpose', background: true, turn: turn(), ...over,
 });
 const job = (over: Partial<DelegateJobInfo> = {}): DelegateJobInfo => ({
-  toolUseId: 'D', conversationId: 'c1', description: '重构登录页', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
+  toolUseId: 'D', taskId: 'current', conversationId: 'c1', description: '重构登录页', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
 });
 
 let root: Root | null = null;
@@ -46,6 +46,17 @@ const q = <T extends HTMLElement>(sel: string) => document.querySelector<T>(sel)
 
 describe('SubagentOverlay：委派的执行过程', () => {
   const done = run({ status: 'done', turn: turn({ status: 'done', answer: '最终结果', endedAt: 2 }) });
+
+  it('未确认只在当前轮提示一次，保留已有正文，不沿用旧轮状态或计时', () => {
+    const missing = run({ status: 'unconfirmed', turn: turn({ status: 'error', endedAt: 5001, answer: '已有正文' }) });
+    mount(<SubagentOverlay run={missing} onClose={() => {}} delegates={[job()]} onDelegateStop={vi.fn()} />);
+    expect(q('.cz-flow__status-main')?.textContent).toBe('状态未确认');
+    expect(q('.cz-flow__status .icon-question')).not.toBeNull();
+    expect(document.body.textContent?.match(/状态未确认/g)).toHaveLength(1);
+    expect(document.body.textContent).toContain('已有正文');
+    expect(document.body.textContent).not.toMatch(/已完成|出错了|执行中|5 秒/);
+    expect(q('.cz-flow__head-btn, .cz-st-tool, .cz-st-error, .cz-flow__no-record')).toBeNull();
+  });
 
   it('历史里只有结果：提示没有记录；补上过程记录后点「完成」能展开步骤', () => {
     mount(<SubagentOverlay run={done} onClose={() => {}} />);
@@ -113,12 +124,24 @@ describe('SubagentOverlay：Esc 分层关闭', () => {
 describe('SubagentOverlay：委派停止与底部统计区', () => {
   const props = () => ({ onClose: () => {}, delegates: [job()], onDelegateStop: vi.fn() });
 
+  it('双方都缺任务号时不能凭工具号停止', () => {
+    mount(<SubagentOverlay {...props()} run={run({ taskId: undefined })} delegates={[job({ taskId: undefined })]} />);
+    expect(q('.cz-flow__head-btn')).toBeNull();
+  });
+
+  it('停止时携带匹配快照的任务编号', () => {
+    const p = props();
+    mount(<SubagentOverlay {...p} run={run({ taskId: 'same' })} delegates={[job({ taskId: 'same' })]} />);
+    act(() => q<HTMLButtonElement>('.cz-flow__head-btn')!.click());
+    expect(p.onDelegateStop).toHaveBeenCalledWith('D', 'same');
+  });
+
   it('运行中且有任务快照：头部保留「停止」，不再渲染追加输入框，统计区标题行含后台 / 排队信息', () => {
     const p = props();
     mount(<SubagentOverlay run={run({ model: 'gpt-5.3-codex', effort: 'high' })} {...p} delegates={[job({ pending: 2 })]} />);
     const stop = [...document.querySelectorAll<HTMLElement>('.cz-flow__head-btn')].find((b) => b.textContent?.includes('停止'))!;
     act(() => stop.click());
-    expect(p.onDelegateStop).toHaveBeenCalledWith('D');
+    expect(p.onDelegateStop).toHaveBeenCalledWith('D', 'current');
     expect(q('.cz-flow__append')).toBeNull();
     expect(q('.cz-flow__append-input')).toBeNull();
     // 顶栏不再有 meta 行
@@ -189,15 +212,44 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
     const open = vi.fn();
     mount(
       <DelegateContext.Provider value={{ stop }}>
-        <SessionDock turns={[t([run()])]} sessionKey="s1" onOpenSubagent={open} />
+        <SessionDock turns={[t([run({ taskId: 'same' })])]} delegates={[job({ taskId: 'same' })]} sessionKey="s1" onOpenSubagent={open} />
       </DelegateContext.Provider>,
     );
     expect(q('.cz-flow__agent-bg')!.textContent).toBe('后台');
     act(() => q<HTMLButtonElement>('.cz-flow__agent-stop')!.click());
-    expect(stop).toHaveBeenCalledWith('D');
+    expect(stop).toHaveBeenCalledWith('D', 'same');
     expect(open).not.toHaveBeenCalled();
     act(() => q<HTMLButtonElement>('.cz-flow__agent-row')!.click());
     expect(open).toHaveBeenCalledWith('t1', 'D');
+  });
+
+  it.each([[], [job()], [job({ taskId: 'other' })], [job({ taskId: 'same', state: 'done' })]].map(delegates => ({ delegates })))('缺少同一次未结束快照时两处都不能停止：$delegates', ({ delegates }) => {
+    const current = run({ taskId: 'same' });
+    const stop = vi.fn();
+    mount(<DelegateContext.Provider value={{ stop }}>
+      <SessionDock sessionKey="no-stop" turns={[t([current])]} delegates={delegates} />
+      <SubagentOverlay run={current} onClose={() => {}} delegates={delegates} onDelegateStop={stop} />
+    </DelegateContext.Provider>);
+    expect(q('.cz-flow__agent-row')).not.toBeNull();
+    expect(q('.cz-flow__agent-stop, .cz-flow__head-btn')).toBeNull();
+  });
+
+  it('未确认不进已结束折叠，无活动时汇总静止，有活动时单独计数', () => {
+    const missing = run({ status: 'unconfirmed', turn: turn({ endedAt: 5001 }) });
+    const ended = Array.from({ length: 4 }, (_, i) => run({ toolUseId: `e${i}`, status: 'done' }));
+    mount(<SessionDock sessionKey="unknown" turns={[t([missing, ...ended])]} />);
+    const head = q<HTMLButtonElement>('.cz-flow__agents-head')!;
+    expect(head.textContent).toBe('子代理 · 1 个状态未确认 · 4 个已结束');
+    expect(head.querySelector('.cz-ss-agent.is-still')).not.toBeNull();
+    expect(head.querySelector('.cz-st-compacting')).toBeNull();
+    if (head.getAttribute('aria-expanded') === 'false') act(() => head.click());
+    expect(q('.cz-flow__agents-fold-label')?.textContent).toBe('已结束 4');
+    const row = q('[data-delegate-state="unconfirmed"]')!;
+    expect(row.textContent).toContain('状态未确认');
+    expect(row.querySelector('.icon-question')).not.toBeNull();
+    expect(row.querySelector('.cz-flow__agent-time, .cz-st-tool, .cz-flow__agent-bg')).toBeNull();
+    mount(<SessionDock sessionKey="mixed" turns={[t([missing, run({ toolUseId: 'live' })])]} />);
+    expect(q('.cz-flow__agents-head')?.textContent).toBe('子代理 · 1 个状态未确认 · 1 个执行中');
   });
 
   it('已结束的委派、普通子代理、没有 Provider：不显示停止按钮', () => {
@@ -224,6 +276,7 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
               run({ toolUseId: 'D1', status: 'done', title: '已完成任务' }),
             ]),
           ]}
+          delegates={[job({ toolUseId: 'R', state: 'resuming' }), job({ toolUseId: 'P', state: 'paused' })]}
           sessionKey="s-rp"
         />
       </DelegateContext.Provider>,
@@ -268,7 +321,7 @@ describe('SessionDock 子代理行：委派的停止按钮', () => {
     expect(q('.cz-subdock__meta')!.textContent).toContain('已暂停，重启后续跑');
     const stopBtn = [...document.querySelectorAll<HTMLElement>('.cz-flow__head-btn')].find((b) => b.textContent?.includes('停止'))!;
     act(() => stopBtn.click());
-    expect(onStop).toHaveBeenCalledWith('P');
+    expect(onStop).toHaveBeenCalledWith('P', 'current');
   });
 });
 

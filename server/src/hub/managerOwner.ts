@@ -21,6 +21,7 @@ export interface ManagerGate extends OwnerGate {
   ready?(): boolean;
   letter?(grant: OwnerGrant, messageId: string): string | undefined;
   onRecovery?(resume: () => Promise<void>): void;
+  bindRunners?(checks: Omit<import('./runnerBridge.js').RunnerChecks, 'letter'>): void;
 }
 
 type Spaces = Pick<HubWorkspaces, 'workspaceAllowed' | 'registeredTree'>;

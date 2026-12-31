@@ -5,6 +5,7 @@ import { accountKey } from '../../engine/runtime/common.js';
 import type { MainBinding } from '../../engine/host/localTypes.js';
 import type { DualApplication } from '../../engine/host/application.js';
 import type { V2MainEngine } from '../../engine/host/mainEngine.js';
+import { eventText } from '../../promptEngineering/catalog.js';
 import type { DotState, InflightPhase } from '../../state.js';
 import type { Sessions } from '../index.js';
 import type { StopStore } from '../../stops.js';
@@ -69,10 +70,8 @@ export function resumePhaseOf(outcome: SessionDrainOutcome, runnerPhase?: Inflig
 }
 
 export function resumePromptText(phase: InflightPhase, extras?: readonly string[], reason: ResumeReason = 'restart'): string {
-  const lead = reason === 'account' ? '执行账号已切换，从中断处继续。' : '服务已重启，从中断处继续。';
-  const base = phase === 'tool-running'
-    ? `${lead}上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。`
-    : lead;
+  const lead = eventText(reason === 'account' ? 'recovery/account' : 'recovery/restart', 'resume', 'main');
+  const base = phase === 'tool-running' ? lead + eventText('recovery/tool-running', 'resume', 'main') : lead;
   const parts = (extras ?? []).map(s => s.trim()).filter(Boolean);
   return parts.length > 0 ? `${base}\n\n${parts.join('\n\n')}` : base;
 }
@@ -94,6 +93,8 @@ export class Recovery {
   protected readonly pendingResume = new Map<string, NodeJS.Timeout>();
   private readonly running = new Map<string, object>();
   private readonly checks = new Map<string, DeliveryCheck>();
+  // 连续失联最多立即补投一次。只记每个会话最近的业务号，不保留正文。
+  private readonly retriedNotice = new Map<string, string>();
   // 只在有授权的会话跟踪停止操作；清空再同值写回也必须废掉旧授权。
   private readonly revisions = new Map<string, object>();
   recoveryStarted = false;
@@ -235,6 +236,7 @@ export class Recovery {
     this.externalRecovery.delete(id);
     this.answeredPrompts.delete(id);
     this.startupRoutes.delete(id);
+    this.retriedNotice.delete(id);
   }
 
   dispose() {
@@ -245,6 +247,7 @@ export class Recovery {
     this.pendingResume.clear();
     for (const check of this.checks.values()) clearTimeout(check.timer);
     this.checks.clear();
+    this.retriedNotice.clear();
     this.running.clear();
     this.revisions.clear();
     this.externalRecovery.clear();
@@ -361,7 +364,7 @@ export class Recovery {
         const input = store.turnInput(id, turnId);
         const original = input.map(item => item.text).filter(Boolean).join('\n\n');
         if (original && await local.evidence(id, input.map(item => item.id)) === 'absent') {
-          text += `\n\n上一轮的用户消息没有写入历史，原文如下：\n${original}`;
+          text += `\n\n${eventText('recovery/missing-input', 'resume', 'main')}\n${original}`;
         }
         if (!eligible() || !valid() || this.retireInterrupted(id, turnId)) return false;
         const runner = owner = p.acquire(id, cwd, config);
@@ -428,6 +431,27 @@ export class Recovery {
         });
       } finally { done(); this.retire(id); }
     }).catch(error => this.backgroundFailure(id, error));
+  }
+
+  // 只认持久原件。重试、交接等专用系统头可能携带用户整批，仍按原流程处置。
+  noticeHead(id: string, blocked = this.p.dual.local.store.receipts.blocked(id)) {
+    const first = blocked[0];
+    if (!first || first.item.source !== 'system' || blocked.some(row => row.attempt === first.attempt && row.item.source !== 'system') ||
+        this.p.dual.local.store.receipts.systemHead(id, first.attempt) !== undefined) return;
+    return first;
+  }
+
+  observed(id: string, keys: readonly string[]) {
+    const { lifecycle } = this.p.dual.local.store.receipts;
+    return keys.every(key => {
+      const state = lifecycle.state(id, key);
+      return state === 'completed' || state === 'delivered';
+    });
+  }
+
+  checkReceipt(id: string) {
+    this.p.dual.local.mailbox.awaitSettlement(id);
+    void this.checkDelivery(id, 'restart');
   }
 
   // 核对归回执所有，续跑只是结清后的可取消动作。错峰和等待占用结束共用同一份授权。
@@ -524,7 +548,9 @@ export class Recovery {
     // 先撤销旧授权。只按当前队首登记选择入口，不用旧查询结果，也不查新账号历史。
     const undelivered = p.stops?.get(id)?.undelivered;
     if (blocked) {
-      if (!undelivered || undelivered !== p.dual.local.store.receipts.blocked(id)[0]?.item.messageId) p.undelivered(id);
+      const group = p.dual.local.store.receipts.blocked(id);
+      if (this.noticeHead(id, group) || this.observed(id, group.filter(row => row.attempt === group[0].attempt).map(row => row.item.messageId))) return false;
+      if (!undelivered || undelivered !== group[0]?.item.messageId) p.undelivered(id);
       return false;
     }
     if (undelivered) p.stops?.clear(id);
@@ -543,6 +569,8 @@ export class Recovery {
       if (!first) break;
       if (check.stopped) return false;
       const { messageId } = first.item;
+      const notice = this.noticeHead(id, blocked);
+      if (notice && choice) return false;
       check.attempt = first.attempt;
       if (mailbox.isDelivering(first.attempt)) return false;
       const row = store.get(id);
@@ -550,18 +578,44 @@ export class Recovery {
       const original = row && (!bound.accountId || bound.accountId === row.account.accountId) &&
         store.receipts.matchesBinding(id, first.attempt, JSON.stringify([accountKey(row.account), row.cwd]));
       const same = this.identity(id, false, check);
-      const found = !original || choice === 'discard' ? 'unknown' : await local.evidence(id,
-        blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId));
+      const ids = blocked.filter(row => row.attempt === first.attempt).map(row => row.item.messageId);
+      // EOF、模型输出均强于原生输入缺失；历史查询期间也可能刚好读完。
+      let observed = this.observed(id, ids);
+      let found: 'present' | 'absent' | 'unknown' = 'unknown';
+      if (!observed && original && choice !== 'discard' && !(notice && this.retriedNotice.get(id) === messageId)) {
+        found = await local.evidence(id, ids);
+        observed = this.observed(id, ids);
+      }
       const automatic = !choice;
       const action = found === 'present' ? 'confirm' : found === 'absent' ? 'resend' : choice;
       choice = undefined;
       if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      if (observed || (notice && action !== 'confirm')) {
+        // 已有输出的整组只补结清，不补造中断轮再插入原文。通知失联不改业务 pending。
+        const retry = !observed && action === 'resend' && !this.retireInterrupted(id, store.inflightTurnId(id));
+        const changed = store.transaction(() => {
+          if (mailbox.isDelivering(first.attempt) || !same() || !this.isDeliveryIdle(id)) return false;
+          const live = store.receipts.blocked(id);
+          const head = observed ? live[0] : this.noticeHead(id, live);
+          if (head?.attempt !== first.attempt || head.item.messageId !== messageId) return false;
+          if (!retry || this.observed(id, ids)) return store.receipts.resolve(id, first.attempt, 'confirm') !== false;
+          if (!row || !store.receipts.matchesBinding(id, first.attempt, JSON.stringify([accountKey(row.account), row.cwd]))) return false;
+          const kind = store.receipts.turnOf(id, first.attempt)?.steer ? 'steer' : 'prompt';
+          return store.receipts.release({ sessionId: id, attempt: first.attempt, kind, ids });
+        });
+        if (!changed) return false;
+        if (retry) this.retriedNotice.set(id, messageId);
+        else this.retriedNotice.delete(id);
+        mailbox.publishSettlement(id, ids);
+        continue;
+      }
       const cwd = p.cwdOf.get(id) ?? store.get(id)?.cwd;
       if (!cwd) return false;
       if (!action) return false;
       p.cwdOf.set(id, cwd);
       const config = p.sessionStore.configOf(id) ?? await p.resolveConfig?.(id, cwd) ?? p.fallback(id);
       if (!same() || !this.isDeliveryIdle(id) || store.receipts.blocked(id)[0]?.attempt !== first.attempt) return false;
+      if (this.observed(id, ids)) continue;
       if (automatic && action === 'resend' && this.retireInterrupted(id, store.inflightTurnId(id))) return false;
       const runner = p.acquire(id, cwd, config);
       if (!this.canRecover(id, runner)) return false;
@@ -581,7 +635,8 @@ export class Recovery {
     p.checkNotPurging(id);
     const { store } = p.dual.local;
     if (this.p.dual.local.mailbox.blocksOrdinary(id)) throw new Error('会话不可按普通投递处置');
-    if (store.receipts.blocked(id)[0]?.item.messageId !== messageId) throw new Error('这条消息已处理，请刷新后查看');
+    const blocked = store.receipts.blocked(id);
+    if (blocked[0]?.item.messageId !== messageId || this.noticeHead(id, blocked)) throw new Error('这条消息已处理，请刷新后查看');
     if (this.checks.has(id) || p.retrying.has(id) || !this.isDeliveryIdle(id)) throw new Error('会话正忙，请稍后再试');
     await this.checkDelivery(id, 'restart', 0, action);
     if (!this.closed && store.receipts.blocked(id)[0]?.item.messageId === messageId) throw new Error('会话正忙，请稍后再试');

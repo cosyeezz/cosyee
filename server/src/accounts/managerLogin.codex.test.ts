@@ -109,7 +109,7 @@ function setup(timeout = 5000) {
     loginTargets: new LoginTargets(() => {}),
     db, loginTimeoutMs: timeout, cleanupTimeoutMs: 1000,
     adapters: { codex: adapter, claude: adapter, api: adapter, kiro: adapter, agy: adapter, dsh: adapter, pi: adapter, codebuddy: adapter },
-    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family, id: ref.accountId }) }),
+    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family, id: ref.accountId }), vmIdOf: ref => db.vmIdOf({ family, id: ref.accountId }) }),
     vmLifecycle: { acquire, status: unused, policy: unused, onStatus: unused, refreshPolicy: unused, setPolicy: unused, start: unused, stop: unused, activeUses: unused, beginShutdown: unused, shutdown: unused },
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
     checkRoute: () => ({ ok: true }), purgeAccount: unused, management: {} as never, updateLimit: unused, onDelegateDefaultChanged: unused,
@@ -160,13 +160,13 @@ function directLogin(place: 'host' | 'vm' = 'vm', outside = false) {
   const auth = path.join(dir, 'auth.json');
   const old = Buffer.from(JSON.stringify({ tokens: { account_id: 'one', access_token: 'synthetic-old' } }));
   fs.writeFileSync(auth, old);
-  db.write([{ op: 'add', family, place, account: { id: key.id, dir, label: '原账号', createdAt: 1 } }]);
+  db.write([{ op: 'add', family, place, vmId: place === 'vm' ? 'legacy' : undefined, directoryPlace: outside ? 'host' : place, account: { id: key.id, dir, label: '原账号', createdAt: 1 } }]);
   const flowId = 'direct-flow';
   const stage = (base = root, mark = true, flow = flowId) => allocateStagingDir({ root: base, family, db, flowId: flow, mark });
   const staged = stage();
   const ctx: AdapterLoginContext = {
     flowId, kind: family, accountId: key.id, dir, mode: 'relogin', method: 'deviceAuth',
-    route: { place: 'vm', via: 'direct' }, vmLogin: { dir: staged.dir, browser: 'vm' },
+    route: { place: 'vm', vmId: 'legacy', via: 'direct' }, vmLogin: { dir: staged.dir, browser: 'vm' },
     signal: new AbortController().signal, onWaiting: vi.fn(),
   };
   const job = fakeProcess(staged.dir, ['app-server']);
@@ -230,17 +230,21 @@ describe('Codex 管理器直接登录边界', () => {
     await r.expectConflict(message);
   });
 
-  it('ChatGPT 完成通知后等客体退出才读凭据、交付结果和换入', async () => {
+  it.each(['chatgpt', 'deviceAuth'])('虚拟机 %s 拒绝本机浏览器', async method => {
     const r = directLogin();
-    r.ctx.method = 'chatgpt'; r.ctx.vmLogin!.browser = 'host';
+    r.ctx.method = method; r.ctx.vmLogin!.browser = 'host';
+    await r.expectConflict('虚拟机登录不能使用本机浏览器，请选择虚拟机设备码或 API Key');
+    expect(r.page).not.toHaveBeenCalled();
+  });
+
+  it('设备码等客体退出才读凭据、交付结果和换入', async () => {
+    const r = directLogin();
     const handle = await r.begin();
     const settled = vi.fn();
     void handle.done.then(settled, settled);
-    await vi.waitFor(() => expect(r.ctx.onWaiting).toHaveBeenCalledTimes(1));
-    expect(r.page).not.toHaveBeenCalled();
+    expect(r.page).toHaveBeenCalledOnce();
     const reads = vi.spyOn(fs, 'readFileSync');
     r.job.complete('one', 2);
-    await vi.waitFor(() => expect(r.stop).toHaveBeenCalledTimes(1));
     r.job.close();
     await new Promise(resolve => setImmediate(resolve));
     expect(reads.mock.calls.some(([file]) => file === r.job.auth || file === path.join(r.ctx.dir, 'auth.json'))).toBe(false);
@@ -377,7 +381,7 @@ async function vmSetup(timeout: number, missingCli = false) {
   });
   const start = async (method: string, accountId?: string, relocate = false) => {
     const index = jobs.length;
-    const route = { place: 'vm', via: 'direct' } as const;
+    const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
     let flow: string;
     if (relocate && accountId) {
       const result = await h.facade.setRoute(accountId, route, family, { login: { method } });
@@ -391,7 +395,7 @@ async function vmSetup(timeout: number, missingCli = false) {
     const job = jobs[index];
     expect(path.dirname(job.dir)).toBe(vmAccountRoot(family));
     expect(hasStagingMarker(job.dir)).toBe(true);
-    expect(ports).toBe(method === 'chatgpt' ? 1 : 0);
+    expect(ports).toBe(0);
     expect(pages).toBe(method === 'deviceAuth' ? 1 : 0);
     if (method === 'deviceAuth') job.display();
     if (method !== 'apiKey') {
@@ -415,8 +419,8 @@ async function vmSetup(timeout: number, missingCli = false) {
 it('缺命令行时只提示当前位置的安装要求，既不安装也不换位置', async () => {
   const r = await vmSetup(5000, true);
   const before = r.db.snapshot();
-  for (const route of [{ place: 'host' }, { place: 'vm', via: 'direct' }] as const) {
-    const flow = r.begin({ route, method: 'chatgpt' });
+  for (const route of [{ place: 'host' }, { place: 'vm', vmId: 'legacy', via: 'direct' }] as const) {
+    const flow = r.begin({ route, method: route.place === 'host' ? 'chatgpt' : 'deviceAuth' });
     await vi.waitFor(() => expect(r.facade.getLogin(flow)?.status).toBe('failed'));
     const message = route.place === 'vm' ? VM_CLI_REQUIRED_MESSAGE : '没有安装 Codex CLI';
     expect(r.facade.getLogin(flow)?.error === message).toBe(true);
@@ -432,7 +436,7 @@ it.each(['one', 'other'])('本机换到虚拟机只用目标处新登录，提�
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ tokens: { account_id: 'one', access_token: 'synthetic' } }));
   const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
-  r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash } }]);
+  r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash } }]);
   const before = r.db.snapshot();
   const job = await r.start('deviceAuth', id, true);
   expect(fs.existsSync(job.auth)).toBe(false);
@@ -449,7 +453,7 @@ it.each(['one', 'other'])('本机换到虚拟机只用目标处新登录，提�
   }
 });
 
-describe.each(['chatgpt', 'deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
+describe.each(['deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
   it.each(['失败', '取消', '超时', '虚拟机停止'])('新增%s不留空账号', async reason => {
     const r = await vmSetup(reason === '超时' ? 250 : 5000);
     const before = r.db.snapshot();
@@ -577,7 +581,7 @@ describe('Codex 管理器与门面', () => {
     for (const method of ['apiKey', 'deviceAuth']) {
       const other = await r.start(method, undefined, 'synthetic-other'); other.complete();
       const otherId = (await other.wait('done')).accountId!;
-      if (place === 'vm') r.db.write([{ op: 'place', key: { family, id: otherId }, place }]);
+      if (place === 'vm') r.db.write([{ op: 'place', key: { family, id: otherId }, place, vmId: 'legacy' }]);
       const before = r.db.snapshot();
       const retry = await r.start(method, id, 'synthetic-other'); retry.complete();
       expect((await retry.wait('failed')).error).toContain('已经添加');
@@ -596,7 +600,7 @@ describe('Codex 管理器与门面', () => {
     fs.writeFileSync(file, old);
     const key = { family, id };
     const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
-    r.db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash: reason === '旧行缺身份' ? undefined : identityHash } }]);
+    r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash: reason === '旧行缺身份' ? undefined : identityHash } }]);
     const before = r.db.snapshot();
     const job = await r.start('deviceAuth', id);
     expect(job.dir).not.toBe(dir);
@@ -637,7 +641,7 @@ describe('Codex 管理器与门面', () => {
     expect(r.facade.getLogin(blocked.flowId)?.error).toContain('已有一个登录正在进行');
     same.complete();
     expect((await same.wait('failed')).error).toContain('已经添加');
-    r.db.write([{ op: 'place', key, place: 'vm' }]);
+    r.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }]);
     const dup = await r.start();
     dup.complete();
     await dup.wait('duplicate');

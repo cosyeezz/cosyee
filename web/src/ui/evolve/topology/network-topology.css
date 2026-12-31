@@ -108,7 +108,9 @@
 .nt-root .node .country{line-height:1.4}
 .nt-root .node .place>.globe{width:21px;height:17px;color:var(--nt-muted)}
 .nt-root .node :is(.country,.subline){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nt-root .node .subline{display:block;max-width:100%;color:var(--nt-muted);font-family:var(--font-mono);font-size:var(--fs-xs);font-weight:500;position:relative}
+.nt-root .node .subline{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;white-space:normal;overflow-wrap:anywhere;max-width:100%;color:var(--nt-muted);font-family:var(--font-mono);font-size:var(--fs-xs);font-weight:500;position:relative}
+.nt-root .nt-node-preview{position:absolute;top:var(--sp-2);left:50%;transform:translateX(-50%);z-index:4;pointer-events:none;width:max-content;max-width:90%;overflow-wrap:anywhere;padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm);background:var(--nt-card);color:var(--nt-ink);box-shadow:var(--nt-float)}
+.nt-root .nt-node-preview.is-bottom{top:auto;bottom:var(--sp-2)}
 .nt-root .node .flag{width:25px;height:17px;flex:none;overflow:hidden;border-radius:var(--r-xs);box-shadow:0 0 0 1px #53618724}
 .nt-root .node .city{position:absolute;right:0;bottom:0;width:47%;height:auto;pointer-events:none;overflow:hidden}
 :root[data-theme="dark"] .nt-view .city{opacity:.74}

@@ -1,4 +1,4 @@
-import type { CosyeeToolSpec } from '../engine/contract.js';
+import type { CapabilityToolSpec } from '../engine/contract.js';
 import { HubError } from './contract.js';
 import { readHubRoleContext, type RoleContextDeps } from './roleContext.js';
 import type { HubRoleBinding } from './roleTools.js';
@@ -23,9 +23,9 @@ function pagination(args: unknown) {
 
 /** 宿主只读入口，不接受模型提供的会话、任务、工作空间或信件关联。 */
 export function createRoleReader(deps: RoleContextDeps) {
-  const spec: CosyeeToolSpec = {
+  const spec: CapabilityToolSpec = {
     name: 'hub_context', category: 'read',
-    description: '同步读取本会话绑定版本的任务基线和当前决定。分析员另见待复核旧卡与原问答，架构师另见带版本的复审和验收反馈。旧答和历史结论不代表当前授权。不修改任务、不结信。仅 nextOffset 为 null 才读完，空反馈页也可能有后页。',
+    description: '读取绑定版本的基线、决定、意图和交付卡号。复审前核对 proposal，验收前对照已审契约 reviewed 和交付 delivery；用 artifact 或 evidence[].log 中的 ref、digest 查登记材料。分析员另见待复核旧卡与原问答，架构师另见带版本的复审和验收反馈。旧答和历史结论不代表当前授权。不修改任务、不结信。仅 nextOffset 为 null 才读完，空反馈页也可能有后页。',
     inputSchema: {
       type: 'object', additionalProperties: false, required: [],
       properties: {

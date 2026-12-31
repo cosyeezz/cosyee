@@ -314,7 +314,7 @@ export class CheckinService {
   }
 
   private offVm(acc: CheckinAccountSource): boolean {
-    return acc.place === 'vm' && (!this.deps.vmRunning?.() || !this.deps.vmFetch);
+    return acc.place === 'vm' && (!this.deps.vmRunning?.(acc.id) || !this.deps.vmFetch);
   }
 
   // 单独换位置不一定换代。旧式来源未声明位置，保持原有本机行为。

@@ -1,6 +1,6 @@
-- 按需委派/深度调研/三角色/五工具/任务表/代次/收尾与停止/排空/重启恢复/孤儿检查/执行循环/尝试/浏览器调用方/运行参数/参数校验/覆盖回退/上下文/技能/权限 → principles.md
-- 进程池/看门狗/后端/委派协议与模型解析/报错/用量/KiroCLI/DeepSeek Harness Node 版本与路径 → backends.md
-- agy 模型重载/模型发现/守卫/hook → agy.md
-- 委派自身自动压缩/阈值/交接笔记续接/失败 → compact.md
-- 运行更新/工具终态/追加/steer/queue 气泡/通知投递/未读/直接交接归属与续接/旧交接汇总、旧信箱补确认与冷恢复缺源、旧归档可读性、无编号混批签收与拒写保序、来源快照与受管分支授权 → send-display.md
-- 工具与子代理写入/额度/远端重连/启动/路线/MCP/活动摘要/账号计费、指定与占用/并发/重试/续接预检/换号/回退/Codex 强度 → routes.md
+- 角色、权限、AgentList/AgentStart/AgentAppend/AgentCancel/AgentResult、参数、重启、刷盘、pendingInitial、换号→principles.md
+- 进程池、后端、模型、用量、Kiro/DSH→backends.md
+- agy重载、守卫→agy.md
+- 自动压缩、续接→compact.md
+- steer/queue、通知、分页、EOF 回执、未读、补投、快照缺项、状态未确认、taskId、换模同步、交接→send-display.md
+- 账号授权、调度、并发、重试、续接、路线回退→routes.md

@@ -1,3 +1,4 @@
+import { runTask } from './taskFixture.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -42,9 +43,7 @@ function setup(opts: Partial<DelegateJobsOptions> = {}) {
     cwd, backend, agents: { cwd, configDir: cwd, disabled: [] },
     routeDeps: { backendFor: () => backend, accountsForGroup: () => ['next'] },
   };
-  const resume = () => jobs.callTool('delegate', {
-    conversation_id: cid, prompt: 'continue', run_in_background: false,
-  }, ctx, 'tool', new AbortController().signal);
+  const resume = () => runTask(jobs, ctx, 'tool', { session_id: cid, message: 'continue' });
   return { cid, ctx, run, resume, migrate, saveId, availability, rec, quota };
 }
 
@@ -66,13 +65,12 @@ it('账号仍登录但已停用时不能续接', async () => {
   expect(h.saveId).not.toHaveBeenCalled();
 });
 
-it('旧记录无账号时按 default 检查，delegate_send 不借用主账号', async () => {
+it('AgentAppend 续接显式绑定的 default 账号时不借用主账号', async () => {
   const h = setup();
-  delete h.rec.accountId;
+  h.rec.accountId = 'default';
   h.ctx.account = { id: 'next', dir: cwd };
   h.availability.default = { ok: false, reason: 'Claude 账号已移除' };
-  await jobs.callTool('delegate_send', { conversation_id: h.cid, message: 'continue' }, h.ctx, 'tool', new AbortController().signal);
-  await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('error'));
+  expect((await h.resume()).isError).toBe(true);
   expect(h.run).not.toHaveBeenCalled();
   expect(h.migrate).not.toHaveBeenCalled();
   expect(h.saveId).not.toHaveBeenCalled();
@@ -149,9 +147,7 @@ async function leased(opts: Partial<DelegateJobsOptions> = {}) {
     } };
   };
   const h = setup({ ...opts, useAccount, limiter });
-  const start = () => jobs.callTool('delegate', {
-    agent: 'general-purpose', prompt: 'test', description: 'test', run_in_background: false,
-  }, h.ctx, 'tool', new AbortController().signal);
+  const start = () => runTask(jobs, h.ctx, 'tool', { type: 'general-purpose', prompt: 'test', description: 'test' });
   const clear = () => vi.waitFor(() => {
     for (const [key, n] of counts) {
       expect(n).toBe(0);
@@ -502,9 +498,7 @@ it('新任务首选账号满额时仍使用下一可用账号', async () => {
   });
   h.ctx.routeDeps!.accountsForGroup = () => ['original', 'next'];
   try {
-    const result = await jobs.callTool('delegate', {
-      agent: 'general-purpose', prompt: 'test', description: 'test', run_in_background: false,
-    }, h.ctx, 'tool', new AbortController().signal);
+    const result = await runTask(jobs, h.ctx, 'tool', { type: 'general-purpose', prompt: 'test', description: 'test' });
     expect(result.isError).toBeUndefined();
     expect(h.run.mock.calls[0]?.[0].routeAccountId).toBe('next');
     expect(h.migrate).not.toHaveBeenCalled();

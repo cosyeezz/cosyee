@@ -1,0 +1,62 @@
+.acct-tools .acct-tools__form {
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.acct-tools__form b { font-size: var(--fs-md); }
+.acct-tools__form small,
+.acct-tools__form .ui-stack > span,
+.acct-tools .ui-dialog__foot [role="status"] {
+  font-size: var(--fs-sm);
+  font-weight: 400;
+  color: var(--text-2);
+}
+.acct-tools__form small { margin-inline-start: var(--sp-1); }
+.acct-tools__form .ui-stack > label {
+  display: grid;
+  grid-template-columns: 8em minmax(0, 1fr);
+  align-items: center;
+  gap: var(--sp-2);
+  min-height: var(--ctl-lg);
+}
+.acct-tools__form label > .ui-switch { justify-self: end; }
+.acct-tools__form label > :is(.ui-select, .ui-input) { width: 100%; min-width: 0; }
+.acct-tools__actions { display: flex; flex-wrap: wrap; gap: var(--sp-2); }
+.acct-tools .ui-btn {
+  max-width: 100%;
+  min-height: var(--ctl-lg);
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.acct-tools .ui-dialog__foot {
+  flex-wrap: wrap;
+  padding-top: var(--sp-3);
+  font-size: var(--fs-sm);
+}
+.acct-tools .ui-dialog__foot > :is([role="status"], [role="alert"]) {
+  flex: 1 1 12em;
+  min-width: 0;
+  margin: 0;
+  overflow-wrap: anywhere;
+  max-height: 20dvh;
+  overflow-y: auto;
+}
+.acct-tools .cz-mmap { padding: 0; border: 0; }
+@media (max-width: 599px), (pointer: coarse) {
+  .acct-tools :is(.ui-btn, .ui-dialog__x, .ui-input, .ui-select, .cz-mmap__1m, .cz-mmap__caret, .cz-mmap__del, .cz-mmap__opt),
+  .acct-tools__form .ui-stack > label { min-height: calc(var(--ctl-xl) + var(--sp-1)); }
+  .acct-tools :is(.ui-dialog__x, .cz-mmap__caret, .cz-mmap__del) { min-width: calc(var(--ctl-xl) + var(--sp-1)); }
+}
+@media (max-width: 599px) {
+  .ui-dialog__scrim.acct-tools-layer { padding-inline: var(--sp-2); }
+  .acct-tools-layer > .acct-tools { height: 100%; max-width: none; }
+  .acct-tools-layer .ui-dialog__body { padding-top: var(--sp-2); }
+  .acct-tools .ui-dialog__foot > :is(.ui-dialog__ask, [role="status"], [role="alert"]) { flex-basis: 100%; }
+  .acct-tools .ui-dialog__foot > .ui-btn { flex: 1 1 auto; padding-inline: var(--sp-2); }
+  .acct-tools__actions > .ui-btn { flex: 1 1 9em; padding-inline: var(--sp-2); }
+  .acct-tools__form .ui-stack > label { grid-template-columns: 7em minmax(0, 1fr); }
+}

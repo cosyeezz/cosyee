@@ -85,18 +85,23 @@ it.each([4, 99, 100])('%i 个 Codex 切类、展开和展示增量不取数；�
   await mount('codex');
   expect(all('[data-row] .cz-am-more')).toHaveLength(count);
   const head = () => row('id0').querySelector<HTMLElement>('.cz-am-row__head')!;
+  expect(head().getAttribute('aria-expanded')).toBe('false');
   await click(head());
   await click(tab('Kiro'));
   await click(tab('Codex'));
-  expect(head().getAttribute('aria-expanded')).toBe('false');
+  expect(head().getAttribute('aria-expanded')).toBe('true');
   await click(head());
+  expect(head().getAttribute('aria-expanded')).toBe('false');
   expect(read).toHaveBeenCalledTimes(1);
   expect(refresh).not.toHaveBeenCalled();
   await action('id0', '账号设置');
   await click('刷新账号');
   expect(refresh.mock.calls).toEqual([['codex', 'id0']]);
+  expect(text()).toContain('账号已刷新');
+  await click('取消');
   const first = row('id0');
   const next = row('id1');
+  await click(next.querySelector<HTMLElement>('.cz-am-row__head')!);
   await action('id1', '改名');
   const input = field('[aria-label="修改备注名"]');
   await vi.waitFor(() => expect(document.activeElement === input).toBe(true));
@@ -370,7 +375,7 @@ it.each(['relogin', 'relocate'] as const)('Kiro 设备授权重登接回同一�
   expect(text()).toContain('等待确认');
 });
 
-it('Pi 订阅从提供方到选择题、授权码、完成并设默认', async () => {
+it('Pi 订阅从提供方到选择题、授权码、完成且不设置默认账号', async () => {
   const start = vi.spyOn(client, 'startLogin').mockResolvedValue(flow('pi', { waiting: {
     input: 'none', authCode: 'none', openIn: null, prompt: { kind: 'select', message: '请选择', id: 'p', options: [{ id: 'one', label: '个人' }] },
   } }));
@@ -389,8 +394,9 @@ it('Pi 订阅从提供方到选择题、授权码、完成并设默认', async (
   await fill(code, 'demo');
   await click('提交');
   expect(submit).toHaveBeenCalledOnce();
-  await click('设为默认账号');
-  expect(active).toHaveBeenCalledWith('pi', 'created');
+  expect(text()).not.toContain('设为默认账号');
+  await click('完成');
+  expect(active).not.toHaveBeenCalled();
 });
 
 it.each(['', 'model-a,model-b'])('Pi 自定义地址和可选模型 %s，失败显示原因并清空密钥', async models => {

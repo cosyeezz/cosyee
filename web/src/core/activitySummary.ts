@@ -29,7 +29,8 @@ function delegateOverlayKey(subagents: ActivitySummary['subagents']): string {
   let out = '';
   for (let i = 0; i < subagents.length; i++) {
     const s = subagents[i]!;
-    out += `${s.toolUseId}:${s.status}:${s.delegateState ?? ''}:${s.endedAt ?? ''}:${s.startedAt ?? ''}:${s.route?.backend ?? ''}:${s.route?.accountId ?? ''}:${s.route?.model ?? ''}:${s.route?.effort ?? ''}:${s.model ?? ''}:${s.effort ?? ''};`;
+    out += JSON.stringify([s.toolUseId, s.taskId, s.status, s.delegateState, s.error, s.endedAt, s.startedAt,
+      s.route?.backend, s.route?.accountId, s.route?.model, s.route?.effort, s.model, s.effort]);
   }
   return out;
 }

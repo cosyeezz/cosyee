@@ -10,8 +10,8 @@ export interface AccountSwitchNoticeProps {
   /** 会话在等安全点时所处阶段：tool-running / generating 等 */
   phase?: string | null;
   error?: string | null;
-  onCancel?: () => void;
-  onForce?: () => void;
+  onCancel?: () => void | Promise<void>;
+  onForce?: () => void | Promise<void>;
   onDismiss?: () => void;
 }
 
@@ -21,7 +21,19 @@ const PHASE_TEXT: Record<string, string> = {
 };
 
 export const AccountSwitchNotice = memo(function AccountSwitchNotice({ state, to, phase, error, onCancel, onForce, onDismiss }: AccountSwitchNoticeProps) {
-  const [forcing, setForcing] = useState(false);
+  const [busy, setBusy] = useState<'force' | 'cancel' | null>(null);
+  const [failure, setFailure] = useState('');
+  const run = async (action: 'force' | 'cancel') => {
+    if (busy) return;
+    setBusy(action);
+    setFailure('');
+    try {
+      await (action === 'force' ? onForce : onCancel)?.();
+    } catch (e) {
+      setFailure(`${action === 'force' ? '强制停止并切换' : '取消'}失败：${e instanceof Error ? e.message : String(e)}`);
+      setBusy(null);
+    }
+  };
   if (state === 'failed') {
     const text = `切换到 ${to} 失败${error ? ` · ${error.replace(/\s+/g, ' ').trim()}` : ''}`;
     return (
@@ -37,22 +49,23 @@ export const AccountSwitchNotice = memo(function AccountSwitchNotice({ state, to
     );
   }
   const wait = (phase && PHASE_TEXT[phase]) || '等待安全点';
-  const text = forcing
+  const text = busy === 'cancel' ? '正在取消切换…' : busy === 'force'
     ? `正在停止，切到 ${to}…`
     : `${wait}，然后切到 ${to}…`;
   return (
     <div className="cz-flow__stop is-switching" role="status" aria-busy>
       <span className="cz-flow__stop-dot" aria-hidden />
       <span className="cz-flow__stop-text" title={`${text}（期间发的消息会先暂存，切换后发出）`}>{text}</span>
-      {!forcing && (
+      {failure && <span className="cz-flow__stop-sub" role="alert">{failure}</span>}
+      {!busy && (
         <span className="cz-flow__stop-actions">
-          {onCancel && <button type="button" className="cz-flow__stop-btn" onClick={onCancel}>取消</button>}
+          {onCancel && <button type="button" className="cz-flow__stop-btn" onClick={() => void run('cancel')}>取消</button>}
           {onForce && (
             <button
               type="button"
               className="cz-flow__stop-btn cz-flow__stop-btn--primary"
               title="立即中断当前这一步并切换，可能要重做被中断的工具调用"
-              onClick={() => { setForcing(true); onForce(); }}
+              onClick={() => void run('force')}
             >
               强制停止并切换
             </button>

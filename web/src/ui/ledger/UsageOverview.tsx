@@ -3,7 +3,7 @@
 // 数据来自 GET /api/ledger/summary（按账本请求聚合，不依赖额度快照）。
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { LedgerBackend, LedgerSummary, LedgerSummaryRange } from '@cosyee/shared';
+import type { LedgerBackend, LedgerSummary, LedgerSummaryAccount, LedgerSummaryRange } from '@cosyee/shared';
 import { api } from '../../core/api';
 import { formatCredits, formatUsd } from '../context/cost';
 import { BrandIcon } from '../icons/BrandIcon';
@@ -104,21 +104,25 @@ function rangeCaption(s: LedgerSummary): string {
   return d(a) === d(b) ? d(a) : `${d(a)} – ${d(b)}`;
 }
 
-/** 预选账号在本范围内没有请求时，仍显示该账号（合计为 0），以便看额度窗口 */
-function fallbackNode(t: UsageOverviewTarget): OverviewNode {
-  return {
-    key: accountKey(t.backend, t.account),
-    level: 'account',
-    title: t.accountName || accountLabel({ account: t.account, accountName: null }),
-    path: BACKEND_NAME(t.backend),
-    backend: t.backend,
-    account: null,
-    model: null,
-    totals: EMPTY_TOTALS,
-    partsTitle: '按模型',
-    parts: [],
-    dayTotals: () => [],
+type PinnedTarget = UsageOverviewTarget & { accountKind?: LedgerSummaryAccount['accountKind']; model?: string | null };
+
+/** 只为导航和空节点补齐路径，不把上个账期的用量带过来。null 表示未记录模型，undefined 表示选中账号。 */
+function withPinned(data: LedgerSummary, target: PinnedTarget): LedgerSummary {
+  const { backend, account, model } = target;
+  const b = data.tree.find((row) => row.backend === backend);
+  const a = b?.accounts.find((row) => row.account === account);
+  if (a && (model === undefined || a.models.some((row) => row.model === model))) return data;
+  const row: LedgerSummaryAccount = a ?? {
+    ...EMPTY_TOTALS, account, accountName: target.accountName ?? null,
+    accountKind: target.accountKind ?? 'subscription', models: [],
   };
+  const pinned = model === undefined ? row : { ...row, models: [...row.models, { ...EMPTY_TOTALS, model }] };
+  const accounts = b?.accounts ?? [];
+  const branch = {
+    ...(b ?? EMPTY_TOTALS), backend,
+    accounts: a ? accounts.map((item) => item === a ? pinned : item) : [...accounts, pinned],
+  };
+  return { ...data, tree: b ? data.tree.map((item) => item === b ? branch : item) : [...data.tree, branch] };
 }
 
 export function UsageOverview({ onClose, initial = null, defaultRange = '7d', inline = false, now }: UsageOverviewProps) {
@@ -128,6 +132,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
   const [selected, setSelected] = useState<OverviewKey>(() =>
     initial ? accountKey(initial.backend, initial.account) : ALL_KEY,
   );
+  const [pinned, setPinned] = useState<PinnedTarget | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() =>
     initial ? new Set([backendKey(initial.backend), accountKey(initial.backend, initial.account)]) : new Set(),
   );
@@ -137,7 +142,10 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
   const scrimRef = useRef<HTMLDivElement>(null);
   const closingRef = useRef(false);
 
-  const load = useCallback(() => {
+  const [revision, setRevision] = useState(0);
+  const load = useCallback(() => setRevision((n) => n + 1), []);
+  // 刷新、重试和范围切换共用 effect，清理时同时作废旧请求的成功和失败回调。
+  useEffect(() => {
     setState({ status: 'loading' });
     let alive = true;
     api.ledgerSummary(range).then(
@@ -147,8 +155,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
     return () => {
       alive = false;
     };
-  }, [range]);
-  useEffect(() => load(), [load]);
+  }, [range, revision]);
 
   const requestClose = useCallback(() => {
     if (closingRef.current) return;
@@ -179,13 +186,30 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
   useDismiss(!inline && !leaving, panelRef, requestClose);
 
   const data = state.status === 'ok' ? state.data : null;
-  const node = useMemo<OverviewNode | null>(() => {
+  const navigation = useMemo(() => {
     if (!data) return null;
-    const hit = resolveNode(data, selected, metric);
-    if (hit) return hit;
-    if (initial && selected === accountKey(initial.backend, initial.account)) return fallbackNode(initial);
-    return resolveNode(data, ALL_KEY, metric);
-  }, [data, selected, metric, initial]);
+    const tree = initial ? withPinned(data, initial) : data;
+    return pinned ? withPinned(tree, pinned) : tree;
+  }, [data, initial, pinned]);
+  const node = useMemo<OverviewNode | null>(() => {
+    if (!data || !navigation) return null;
+    return resolveNode(data, selected, metric) ?? resolveNode(navigation, selected, metric) ?? resolveNode(data, ALL_KEY, metric);
+  }, [data, navigation, selected, metric]);
+
+  const choose = (key: OverviewKey) => {
+    const hit = navigation && resolveNode(navigation, key, metric);
+    const a = hit?.account;
+    if (hit?.backend && a) {
+      setPinned({
+        backend: hit.backend, account: a.account, accountName: accountLabel(a),
+        accountKind: a.accountKind, model: hit.model?.model,
+      });
+    } else if (hit?.level !== 'backend' || hit.backend !== pinned?.backend) {
+      // 点击补出的父级时保留路径，否则刚选中的后端会随子项一起消失。
+      setPinned(null);
+    }
+    setSelected(key);
+  };
 
   const select = (key: OverviewKey, expandable: boolean) => {
     if (expandable) {
@@ -196,7 +220,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
         return next;
       });
     }
-    setSelected(key);
+    choose(key);
   };
 
   /** 从右侧构成列表点进子项：顺带展开父级 */
@@ -209,7 +233,7 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
       if (p[0] === 'b' || p[0] === 'a') next.add(key);
       return next;
     });
-    setSelected(key);
+    choose(key);
   };
 
   const panel = (
@@ -280,13 +304,12 @@ export function UsageOverview({ onClose, initial = null, defaultRange = '7d', in
                 ))}
               </div>
             ) : (
-              data && (
+              navigation && (
                 <UsageTree
-                  data={data}
+                  data={navigation}
                   selected={node?.key ?? selected}
                   expanded={expanded}
                   onSelect={select}
-                  pinned={initial}
                 />
               )
             )}
@@ -380,19 +403,13 @@ function UsageTree({
   selected,
   expanded,
   onSelect,
-  pinned,
 }: {
   data: LedgerSummary;
   selected: OverviewKey;
   expanded: Set<string>;
   onSelect: (key: OverviewKey, expandable: boolean) => void;
-  pinned: UsageOverviewTarget | null;
 }) {
   const total = Math.max(1, data.totals.requests);
-  // 预选账号本期没有请求：在对应后端下补一行（合计 0），否则左侧找不到它
-  const pinnedMissing =
-    pinned &&
-    !data.tree.some((b) => b.backend === pinned.backend && b.accounts.some((a) => a.account === pinned.account));
   return (
     <ul className="ui-list cz-uov__tree" role="tree" aria-label="后端、账号与模型">
       <TreeRow
@@ -468,38 +485,10 @@ function UsageTree({
                     </li>
                   );
                 })}
-              {bOpen && pinnedMissing && pinned!.backend === b.backend && (
-                <TreeRow
-                  depth={1}
-                  label={pinned!.accountName || accountLabel({ account: pinned!.account, accountName: null })}
-                  count={0}
-                  selected={selected === accountKey(pinned!.backend, pinned!.account)}
-                  expandable={false}
-                  open={false}
-                  icon={<span className="cz-uov__dot" style={{ '--dot-c': color } as CSSProperties} />}
-                  share={0}
-                  color={color}
-                  onClick={() => onSelect(accountKey(pinned!.backend, pinned!.account), false)}
-                />
-              )}
             </ul>
           </li>
         );
       })}
-      {pinnedMissing && !data.tree.some((b) => b.backend === pinned!.backend) && (
-        <TreeRow
-          depth={0}
-          label={pinned!.accountName || BACKEND_NAME(pinned!.backend)}
-          count={0}
-          selected={selected === accountKey(pinned!.backend, pinned!.account)}
-          expandable={false}
-          open={false}
-          icon={<BrandIcon kind={brandOf(pinned!.backend)} size={14} />}
-          share={0}
-          color={BACKEND_COLOR[pinned!.backend]}
-          onClick={() => onSelect(accountKey(pinned!.backend, pinned!.account), false)}
-        />
-      )}
     </ul>
   );
 }

@@ -1,3 +1,4 @@
+import { bindAgentTools } from '../shared/agentToolNames.js';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import type {
@@ -5,7 +6,7 @@ import type {
 } from '@cosyee/shared';
 import { fault } from '../contract.js';
 import type {
-  CosyeeToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
+  CapabilityToolSpec, EngineAdapter, ResolvedSkill, ResourceRequest, ResourceResolver,
 } from '../contract.js';
 import { installFixtureProfile } from '../testing/specFixture.js';
 import { allowed, blockEditForReadOnly, mergePolicy } from './common.js';
@@ -15,7 +16,7 @@ import { RuntimeRegistry, type RegistryOptions } from './index.js';
 export interface HostTestOptions extends Partial<Omit<RegistryOptions, 'bindings'>> {
   skills?: ResolvedSkill[];
   mcp?: McpServerSpec[];
-  cosyeeTools?: CosyeeToolSpec[];
+  cosyeeTools?: CapabilityToolSpec[];
 }
 
 export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
@@ -60,7 +61,9 @@ export function createTestResources(o: HostTestOptions = {}): ResourceResolver {
         ...(spec.launch.tuning && p.tuning ? { tuning: structuredClone(p.tuning) } : {}),
       };
       const revision = createHash('sha256').update(JSON.stringify([resources, !!p.readOnly, !spec.policy.interactive, spec.persistence === 'ephemeral'])).digest('hex');
-      return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision } };
+      const binding = r.agentVersion && bindAgentTools(spec.account.type, cosyeeTools, r.agentVersion);
+      const registration = binding && binding.entries.some(e => e.available) ? { agentBinding: binding } : {};
+      return { systemPrompt: r.systemPrompt ?? '', mounts: [], resources: { ...resources, revision, ...registration } };
     },
     async tools(r, seen) {
       const p = toolsPolicy(r);

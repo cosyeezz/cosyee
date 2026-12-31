@@ -199,7 +199,7 @@ it.each(['停止记录', '停止', '换号', '交接', '排空'] as const)('核�
   if (event === '停止记录') h.stops.set(SID, { kind: 'interrupted', reason: '变化', state: 'stopped', attempts: 0, at: Date.now() });
   if (event === '停止') expect(manager.interruptSession(SID)).toBe(true);
   if (event === '换号') await expect(manager.switchSessionAccount(SID, 'b', { force: true })).resolves.toMatchObject({ code: 409, error: expect.stringContaining('尚未确认') });
-  if (event === '交接') await expect(manager.startHandoff(SID, { organize: { ...CONFIG, account: 'a' }, target: { ...CONFIG, account: 'b' } })).resolves.toMatchObject({ code: 409, error: expect.stringContaining('尚未确认') });
+  if (event === '交接') await expect(manager.startHandoff(SID, { target: { ...CONFIG, account: 'b' } })).resolves.toMatchObject({ code: 409, error: expect.stringContaining('尚未确认') });
   if (event === '排空') {
     manager.coordinator.setHoldForRestart(true);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

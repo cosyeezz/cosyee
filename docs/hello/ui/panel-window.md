@@ -14,6 +14,7 @@ paths:
   - `name` 校验 `^[a-z][a-z0-9-]{0,31}$`，窗口 label 固定为 `panel-<name>`（不在任何 `capabilities/*.json` 里，无 Tauri 命令权限），URL 为同源 `/?panel=<name>` 附加校验并编码后的 `query` 参数（禁止覆盖 `panel`）。
   - 尺寸缺省 1100×780、最小 480×360 并夹在合理范围；系统标题栏、`on_navigation` 限同源、外链交 `opener`、Windows 走 `webview_net::apply`、macOS 接 `download::handle`。窗口已存在且同源时仅 `unminimize/show/focus`（不重载，新参数由前端经 BroadcastChannel 处理）。
   - 主窗口 `WindowEvent::Destroyed` 与 `watch_server` 切服务器时分别调用 `panelwin::close_all` / `close_all_if_other_origin`，批量关闭所有 `panel-*` 窗口。
+- `web/src/App.tsx` 入口优先处理独立浏览器、旧邮件窗口重定向和独立面板。仅 `import.meta.env.DEV` 为真时注册 `?dev=` 组件预览（含 `composer`、`flow`、`manage`）；生产环境忽略该参数，普通页面仍走 `MainApp` 默认管家入口。
 - 前端通用模块（`web/src/ui/popout/`）：
   - `popout.ts`：`hasPanelWindowBridge()`、`panelWindowPage()`（读 `?panel=`）、`openPanelWindow()`、`closePanelWindow()`、偏好 `getPopoutPref/setPopoutPref(name)`（`localStorage['cz-popout-<name>']`）、BroadcastChannel `cosyee-panel-<name>`（`hello/bye/ping/pong/host-bye/open(payload)/open-browser/dock/close/ack`）。
   - `registry.ts`：面板注册表 `PANEL_WINDOW_REGISTRY`（`name` → lazy 组件、标题、默认尺寸）与 `panelWindowDefaultOpts`。

@@ -1,8 +1,9 @@
+import type { DelegateNotification } from '@cosyee/shared';
 // 委派回退：新委派还没开始（没有模型输出 / 工具调用）就失败时换默认重跑一次；已经开始了就放弃。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, DELEGATE_ROUTE_SUBTYPE, delegateRouteOf, type DelegateModelList, type SubagentAvailability, type SubagentConfig } from '@cosyee/shared';
 import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
@@ -72,7 +73,9 @@ function setup(
   const events: Json[] = [];
   const ids = new Map<string, DelegateIdRecord>();
   const quota = new QuotaMemory();
+  const notes: DelegateNotification[] = [];
   const jobs = new DelegateJobs({
+    onFinish: n => notes.push(n),
     git: noGit,
     quota,
     retryDelaysMs: [0, 0, 0],
@@ -92,74 +95,76 @@ function setup(
     fallbackRoute: fb,
   });
   const call = (agent: string, tu: string, signal = new AbortController().signal) =>
-    jobs.callTool('delegate', { description: 'd', prompt: 'p', agent, run_in_background: false }, ctx(), tu, signal);
+    jobs.callTool('AgentStart', { description: 'd', prompt: 'p', type: agent }, ctx(), tu, signal);
   const routeEvents = (tu: string) => events.filter((e) => e.subtype === DELEGATE_ROUTE_SUBTYPE && e.tool_use_id === tu);
-  return { jobs, ctx, call, events, ids, routeEvents, quota };
+  return { jobs, ctx, notes, call, events, ids, routeEvents, quota };
 }
 
 const textOf = (r: Json): string => r.content[0].text as string;
-const cidOf = (r: Json): string => /conversation_id: (dlg_[0-9a-f]{24})/.exec(textOf(r))![1]!;
+const cidOf = (r: Json): string => JSON.parse(textOf(r)).session_id;
 
 describe('委派回退', () => {
-  it('类型自己的路线额度用完（回答就是报错本身）→ 改走默认路线重跑，结果和路线事件都注明回退', async () => {
+  it('类型自己的路线额度用完（回答就是报错本身）→ 改走显式备选重跑，结果和路线事件都注明回退', async () => {
     const agy = fake('agy', quota('agy'));
     const claude = fake('claude', ok('claude'));
-    const { call, ids, routeEvents } = setup(
+    const { notes, call, ids, routeEvents } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: null, effort: null, agents: { Explore: { model: 'gemini-x', effort: null } } } }),
-      () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: 'opus', effort: null } }),
+      () => ({ backend: claude.backend, accountId: 'accB', group: 'claude', fallbackKind: 'chain', defaults: { model: 'opus', effort: null } }),
       claude.backend,
     );
     const r = await call('Explore', 'tu1');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(agy.runs).toHaveLength(1);
     expect(claude.runs).toHaveLength(1);
     expect(claude.runs[0]!.sessionId).toBeUndefined();
     expect(claude.runs[0]!.routeAccountId).toBe('accB');
     expect(claude.runs[0]!.defaults?.model).toBe('opus');
-    expect(textOf(r)).toContain('claude:accB');
-    expect(textOf(r)).toContain('fallback: agy/accA/gemini-x 没能开始（额度已用完），已改用默认路线 claude/accB/opus 重新运行');
+    expect(notes[0]!.result).toContain('claude:accB');
+    expect(notes[0]!.result).toContain('fallback: agy/accA/gemini-x 没能开始（额度已用完），已改用备选账号类型 Claude claude/accB/opus 重新运行');
     // 续接用回退后的会话
     expect(ids.get(cidOf(r))).toMatchObject({ backend: 'claude', accountId: 'accB', sessionId: 'claude-accB-sid' });
     const last = delegateRouteOf(routeEvents('tu1').at(-1));
     expect(last).toMatchObject({
       backend: 'claude',
       accountId: 'accB',
-      fallback: { reason: '额度已用完', to: 'default', from: { backend: 'agy', accountId: 'accA', model: 'gemini-x' } },
+      fallback: { reason: '额度已用完', to: 'chain', from: { backend: 'agy', accountId: 'accA', model: 'gemini-x' } },
     });
   });
 
-  it('默认路线没输出就失败 → 同账号改用账号默认模型（不传模型）', async () => {
+  it('默认路线指定模型失败 → 禁止同账号改用账号默认模型', async () => {
     const agy = fake('agy', async (o, n) => {
       if (n === 1) throw new BackendError('model_not_found', undefined, o.routeAccountId);
       return ok('agy')(o, n);
     });
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'acc', defaults: { model: 'bad-model', effort: 'high' } }),
       () => ({ backend: agy.backend, accountId: 'acc', defaults: { model: null, effort: 'high' }, accountDefault: true }),
       agy.backend,
     );
     const r = await call('general-purpose', 'tu2');
     expect(r.isError).toBeUndefined();
-    expect(agy.runs).toHaveLength(2);
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
+    expect(agy.runs).toHaveLength(1);
     expect(agy.runs[0]!.defaults).toEqual({ model: 'bad-model', effort: 'high' });
-    expect(agy.runs[1]!.defaults).toEqual({ model: null, effort: 'high' });
-    expect(textOf(r)).toContain('已改用同账号的默认模型 agy/acc 重新运行');
+    expect(notes[0]!.result).toContain('model_not_found');
   });
 
-  it('Claude 后端回退到账号默认模型时，智能体定义里的 model 和主会话模型都不再传', async () => {
+  it('Claude 后端指定模型失败不改用账号或主会话模型', async () => {
     const claude = fake('claude', async (o, n) => {
       if (n === 1) throw new Error('无法启动');
       return ok('claude')(o, n);
     });
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: claude.backend, accountId: 'c', defaults: { model: 'opus', effort: null, parentModel: 'sonnet' } }),
       () => ({ backend: claude.backend, accountId: 'c', defaults: { model: null, effort: null, parentModel: 'sonnet' }, accountDefault: true }),
       claude.backend,
     );
     const r = await call('general-purpose', 'tu3');
     expect(r.isError).toBeUndefined();
-    expect(claude.runs).toHaveLength(2);
-    expect(claude.runs[1]!.defaults?.model ?? null).toBeNull();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
+    expect(claude.runs).toHaveLength(1);
+    expect(notes[0]!.result).toContain('无法启动');
   });
 
   it('已经调过工具后失败 → 不回退，直接报错', async () => {
@@ -168,14 +173,15 @@ describe('委派回退', () => {
       throw new BackendError('网络断了', undefined, o.routeAccountId);
     });
     const claude = fake('claude', ok('claude'));
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
       () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
       claude.backend,
     );
     const r = await call('Explore', 'tu4');
-    expect(r.isError).toBe(true);
-    expect(textOf(r)).toContain('网络断了');
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
+    expect(notes[0]!.result).toContain('网络断了');
     expect(claude.runs).toHaveLength(0);
   });
 
@@ -189,13 +195,14 @@ describe('委派回退', () => {
         throw new BackendError('中途出错', undefined, o.routeAccountId);
       });
       const claude = fake('claude', ok('claude'));
-      const { call } = setup(
+      const { notes, call } = setup(
         () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
         () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
         claude.backend,
       );
       const r = await call('Explore', 'tu5');
-      expect(r.isError).toBe(true);
+      expect(r.isError).toBeUndefined();
+      await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
       expect(claude.runs).toHaveLength(0);
     }
   });
@@ -206,13 +213,14 @@ describe('委派回退', () => {
       throw new BackendError('额度已用完', undefined, o.routeAccountId);
     });
     const claude = fake('claude', ok('claude'));
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
-      () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
+      () => ({ backend: claude.backend, accountId: 'accB', fallbackKind: 'chain', defaults: { model: null, effort: null } }),
       claude.backend,
     );
     const r = await call('Explore', 'tu6');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(claude.runs).toHaveLength(1);
   });
 
@@ -220,15 +228,16 @@ describe('委派回退', () => {
     const agy = fake('agy', async (o) => {
       throw new BackendError('账号未登录', undefined, o.routeAccountId);
     });
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'acc', defaults: { model: null, effort: null } }),
       () => ({ backend: agy.backend, accountId: 'acc', defaults: { model: null, effort: null }, accountDefault: true }),
       agy.backend,
     );
     const r = await call('general-purpose', 'tu7');
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     expect(agy.runs).toHaveLength(1);
-    expect(textOf(r)).not.toContain('回退');
+    expect(notes[0]!.result).not.toContain('回退');
   });
 
   it('回退后再失败 → 报错，同时写明两次的原因；只回退一次', async () => {
@@ -236,16 +245,17 @@ describe('委派回退', () => {
     const claude = fake('claude', async () => {
       throw new Error('Claude 账号未登录');
     });
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
-      () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
+      () => ({ backend: claude.backend, accountId: 'accB', fallbackKind: 'chain', defaults: { model: null, effort: null } }),
       claude.backend,
     );
     const r = await call('Explore', 'tu8');
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     expect(agy.runs).toHaveLength(1);
     expect(claude.runs).toHaveLength(1);
-    expect(textOf(r)).toContain('Claude 账号未登录（这是回退后的重跑；原来的 agy/accA/x 也没能开始：额度已用完）');
+    expect(notes[0]!.result).toContain('Claude 账号未登录（这是回退后的重跑；原来的 agy/accA/x 没能开始：额度已用完）');
   });
 
   it('续接已有会话时失败 → 不回退', async () => {
@@ -254,15 +264,17 @@ describe('委派回退', () => {
       throw new BackendError('额度已用完', o.sessionId, o.accountId, { replyIsError: true });
     });
     const claude = fake('claude', ok('claude'));
-    const { call, jobs, ctx } = setup(
+    const { notes, call, jobs, ctx } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
       () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
       agy.backend,
     );
     const r1 = await call('Explore', 'tu9');
     expect(r1.isError).toBeUndefined();
-    const r2 = await jobs.callTool('delegate_send', { conversation_id: cidOf(r1), message: 'again' }, ctx(), 'tu9b', new AbortController().signal);
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
+    const r2 = await jobs.callTool('AgentAppend', { session_id: cidOf(r1), message: 'again' }, ctx(), 'tu9b', new AbortController().signal);
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('error'));
     for (let i = 0; i < 50 && agy.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     await new Promise((r) => setTimeout(r, 30));
     expect(agy.runs).toHaveLength(2);
@@ -276,26 +288,28 @@ describe('委派回退', () => {
       throw new BackendError('ECONNRESET', 'agy-accA-sid', 'accA');
     });
     const claude = fake('claude', ok('claude'));
-    const { call, jobs, ctx } = setup(
+    const { notes, call, jobs, ctx } = setup(
       () => ({
         backend: agy.backend, accountId: 'accA', defaults: { model: 'gemini-x', effort: null },
         route: { backend: 'agy', group: 'agy', model: 'gemini-x', effort: null },
       }),
       () => ({
-        backend: claude.backend, accountId: 'accB', defaults: { model: 'opus', effort: 'high' },
+        backend: claude.backend, accountId: 'accB', fallbackKind: 'chain', defaults: { model: 'opus', effort: 'high' },
         route: { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
       }),
       agy.backend,
     );
     const r1 = await call('Explore', 'tu-late');
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(agy.runs.map((o) => o.sessionId)).toEqual([undefined, 'agy-accA-sid', 'agy-accA-sid', 'agy-accA-sid']);
     expect(claude.runs).toHaveLength(1);
     expect(claude.runs[0]!.sessionId).toBeUndefined();
     expect(claude.runs[0]!.defaults).toMatchObject({ model: 'opus', effort: 'high' });
 
-    const r2 = await jobs.callTool('delegate_send', { conversation_id: cidOf(r1), message: 'again' }, { ...ctx(), backendFor: () => claude.backend }, 'tu-late-2', new AbortController().signal);
+    const r2 = await jobs.callTool('AgentAppend', { session_id: cidOf(r1), message: 'again' }, { ...ctx(), backendFor: () => claude.backend }, 'tu-late-2', new AbortController().signal);
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('done'));
     await expect.poll(() => claude.runs.length).toBe(2);
     expect(claude.runs[1]!.sessionId).toBe('claude-accB-sid');
     expect(claude.runs[1]!.resume).toEqual({ model: 'opus', effort: 'high' });
@@ -308,30 +322,32 @@ describe('委派回退', () => {
       }),
     );
     const claude = fake('claude', ok('claude'));
-    const { call } = setup(
+    const { jobs, ctx, call } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
       () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
       claude.backend,
     );
-    const ac = new AbortController();
-    const p = call('Explore', 'tu10', ac.signal);
-    for (let i = 0; i < 50 && agy.runs.length === 0; i++) await new Promise((r) => setTimeout(r, 5));
-    ac.abort();
-    await p;
-    await new Promise((r) => setTimeout(r, 20));
+    const started = await call('Explore', 'tu10');
+    const { session_id, task_id } = JSON.parse(textOf(started));
+    await vi.waitFor(() => expect(agy.runs).toHaveLength(1));
+    const cancel = await jobs.callTool('AgentCancel', { session_id, task_id }, ctx(), 'tu10-stop', new AbortController().signal);
+    expect(JSON.parse(textOf(cancel))).toMatchObject({ status: 'cancel_requested', rollback: false });
+    expect(agy.runs[0]!.signal.aborted).toBe(true);
+    expect(jobs.list()[0]?.state).toBe('stopped');
     expect(claude.runs).toHaveLength(0);
   });
 
   it('不传 fallbackRoute → 和以前一样直接报错', async () => {
     const agy = fake('agy', quota('agy'));
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }),
       () => null,
       agy.backend,
     );
     const r = await call('Explore', 'tu11');
-    expect(r.isError).toBe(true);
-    expect(textOf(r)).toContain('额度已用完');
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
+    expect(notes[0]!.result).toContain('额度已用完');
   });
 });
 
@@ -347,10 +363,10 @@ describe('routes.ts fallbackRoute', () => {
     delegate: { default: def, agents },
   });
 
-  it('类型自己的路线 → 默认路线；默认路线 → 同账号账号默认模型', () => {
+  it('指定模型的类型路线与默认路线均不隐式回退', () => {
     const c = cfg({ backend: 'claude', group: 'claude', model: 'opus', effort: 'high' }, { Explore: { backend: 'agy', group: 'agy', model: 'g', effort: null } });
-    expect(fallbackRoute(c, 'Explore', deps)).toMatchObject({ backend: claude, accountId: 'b', route: { backend: 'claude', group: 'claude', model: 'opus' }, own: false, accountDefault: false });
-    expect(fallbackRoute(c, 'Plan', deps)).toMatchObject({ backend: claude, accountId: 'b', route: { backend: 'claude', group: 'claude', model: null, effort: 'high' }, accountDefault: true });
+    expect(fallbackRoute(c, 'Explore', deps)).toBeNull();
+    expect(fallbackRoute(c, 'Plan', deps)).toBeNull();
   });
 
   it('自己的路线可用但默认路线不可用 → null；都不可用 → null', () => {
@@ -360,10 +376,10 @@ describe('routes.ts fallbackRoute', () => {
     expect(fallbackRoute(c, 'Plan', offDeps)).toBeNull();
   });
 
-  it('自己的路线本来就不可用（已经走了默认路线）→ 按默认路线算：同账号默认模型', () => {
+  it('指定模型的路线没有可用账号也不改用默认模型', () => {
     const goneDeps = { ...deps, accountsForGroup: (g: string) => (g === 'agy' ? ['gone'] : ['b']) };
     const c = cfg({ backend: 'claude', group: 'claude', model: 'opus', effort: null }, { Explore: { backend: 'agy', group: 'agy', model: 'g', effort: null } });
-    expect(fallbackRoute(c, 'Explore', goneDeps)).toMatchObject({ accountId: 'b', route: { backend: 'claude', group: 'claude', model: null }, accountDefault: true });
+    expect(fallbackRoute(c, 'Explore', goneDeps)).toBeNull();
   });
 });
 
@@ -373,13 +389,15 @@ describe('委派任务与额度记忆', () => {
       throw new BackendError('Antigravity 账号 accA 的 Claude 等第三方模型额度已用完，约 2h 后重置：请改用 Gemini 模型', undefined, o.routeAccountId, { replyIsError: true });
     });
     const claude = fake('claude', ok('claude'));
-    const { call, quota } = setup(
+    const { notes, call, quota } = setup(
       () => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'claude-sonnet-4-5', effort: null } }),
       () => ({ backend: claude.backend, accountId: 'accB', defaults: { model: null, effort: null } }),
       claude.backend,
     );
     const r = await call('Explore', 'tq1');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
+    expect(claude.runs).toHaveLength(0);
     expect(quota.list()).toMatchObject([{ backend: 'agy', accountId: 'accA', pool: 'third-party', source: 'error' }]);
     expect(quota.check({ backend: 'agy', accountId: 'accA', model: 'claude-opus-4-5' })?.reason).toMatch(/^Claude 等第三方模型额度已用完，约 (2h|1h59m) 后重置$/);
     expect(quota.check({ backend: 'agy', accountId: 'accA', model: 'gemini-3-pro' })).toBeNull();
@@ -388,7 +406,9 @@ describe('委派任务与额度记忆', () => {
     const agy2 = fake('agy', ok('agy'));
     const s2 = setup(() => ({ backend: agy2.backend, accountId: 'accA', defaults: { model: 'claude-opus-4-5', effort: null } }), () => null, agy2.backend);
     s2.quota.record({ backend: 'agy', accountId: 'accA', pool: 'third-party' });
-    expect((await s2.call('Explore', 'tq2')).isError).toBeUndefined();
+    const retry = await s2.call('Explore', 'tq2');
+    expect(retry.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s2.notes[0]?.status).toBe('done'));
     expect(s2.quota.list()).toEqual([]);
   });
 
@@ -396,8 +416,10 @@ describe('委派任务与额度记忆', () => {
     const agy = fake('agy', async (o) => {
       throw new BackendError('账号未登录', undefined, o.routeAccountId);
     });
-    const { call, quota } = setup(() => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }), () => null, agy.backend);
-    expect((await call('Explore', 'tq3')).isError).toBe(true);
+    const { notes, call, quota } = setup(() => ({ backend: agy.backend, accountId: 'accA', defaults: { model: 'x', effort: null } }), () => null, agy.backend);
+    const r = await call('Explore', 'tq3');
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     expect(quota.list()).toEqual([]);
   });
 
@@ -407,14 +429,16 @@ describe('委派任务与额度记忆', () => {
       o.onSession?.('s', acc);
       return { stopReason: 'refusal', response: "You've hit your 5-hour limit · resets 4:40am (UTC)", sessionId: 's', accountId: acc, toolCalls: 0 };
     });
-    const { call, quota } = setup(() => ({ backend: codexLike.backend, accountId: 'sub', defaults: { model: 'opus', effort: null } }), () => null, codexLike.backend);
-    expect((await call('general-purpose', 'tq4')).isError).toBe(true);
+    const { notes, call, quota } = setup(() => ({ backend: codexLike.backend, accountId: 'sub', defaults: { model: 'opus', effort: null } }), () => null, codexLike.backend);
+    const r = await call('general-purpose', 'tq4');
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     expect(quota.list()).toMatchObject([{ backend: 'claude', accountId: 'sub', pool: '*' }]);
   });
 
   it('路线一开始就因额度跳过了自己的路线 → 路线事件带 skipped 回退、结果注明；失败时按「跑的是默认路线」要回退', async () => {
     const claude = fake('claude', ok('claude'));
-    const { call, routeEvents } = setup(
+    const { notes, call, routeEvents } = setup(
       () => ({
         backend: claude.backend,
         accountId: 'accB',
@@ -426,15 +450,16 @@ describe('委派任务与额度记忆', () => {
     );
     const r = await call('Explore', 'tq5');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(claude.runs).toHaveLength(1);
-    expect(textOf(r)).toContain('fallback: agy/accA/gemini-x 暂不可用（额度已用完，约 4h32m 后重置），已改用默认路线 claude/accB/opus');
+    expect(notes[0]!.result).toContain('fallback: agy/accA/gemini-x 暂不可用（额度已用完，约 4h32m 后重置），已改用默认路线 claude/accB/opus');
     expect(delegateRouteOf(routeEvents('tq5').at(-1))).toMatchObject({
       backend: 'claude',
       accountId: 'accB',
       fallback: { reason: '额度已用完，约 4h32m 后重置', to: 'default', skipped: true, from: { backend: 'agy', accountId: 'accA', model: 'gemini-x' } },
     });
 
-    // 跳过后默认路线没开始就失败 → 仍能回退一次，且告诉 fallbackRoute 这次跑的是默认路线
+    // 告诉 fallbackRoute 这次跑的是默认路线，但拒绝其隐式账号默认模型。
     const seen: Array<{ onDefault?: boolean } | undefined> = [];
     const bad = fake('claude', async (o, n) => {
       if (n === 1) throw new Error('无法启动');
@@ -455,16 +480,17 @@ describe('委派任务与额度记忆', () => {
     );
     const r2 = await s2.call('Explore', 'tq6');
     expect(r2.isError).toBeUndefined();
-    expect(bad.runs).toHaveLength(2);
+    await vi.waitFor(() => expect(s2.notes[0]?.status).toBe('error'));
+    expect(bad.runs).toHaveLength(1);
     expect(seen).toEqual([{ onDefault: true }]);
-    expect(textOf(r2)).toContain('已改用同账号的默认模型');
+    expect(s2.notes[0]!.result).toContain('无法启动');
   });
 });
 
 describe('委派续接恢复路线与换号模型过滤', () => {
   function modelList(values: string[]): DelegateModelList {
     return {
-      models: values.map((v) => ({ value: v, displayName: v, efforts: [] })),
+      models: values.map((v) => ({ value: v, displayName: v, efforts: ['medium'] })),
       current: values[0] ? { model: values[0], effort: null } : null,
       at: 100,
     };
@@ -472,7 +498,7 @@ describe('委派续接恢复路线与换号模型过滤', () => {
 
   it('续接时后端收到 opts.resume（模型与强度来自 persistedRoute），路线事件也带模型和强度', async () => {
     const agy = fake('agy', ok('agy'));
-    const { call, jobs, ctx, routeEvents } = setup(
+    const { notes, call, jobs, ctx, routeEvents } = setup(
       () => ({
         backend: agy.backend,
         group: 'agy',
@@ -485,16 +511,18 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     );
     const r1 = await call('Explore', 'tr1');
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(agy.runs[0]!.resume).toBeUndefined();
 
     const r2 = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cidOf(r1), message: '继续' },
+      'AgentAppend',
+      { session_id: cidOf(r1), message: '继续' },
       ctx(),
       'tr1b',
       new AbortController().signal,
     );
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('done'));
     for (let i = 0; i < 50 && agy.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     expect(agy.runs).toHaveLength(2);
     expect(agy.runs[1]!.sessionId).toBe('agy-accA-sid');
@@ -526,7 +554,7 @@ describe('委派续接恢复路线与换号模型过滤', () => {
       accountsForGroup: (g: string) => (g === 'agy' ? ['accA', 'accNoModel', 'accGood'] : []),
       cachedModels: (_backend: string, accId: string) => modelsByAcc[accId] ?? null,
     };
-    const { jobs, ctx } = setup(
+    const { notes, jobs, ctx } = setup(
       () => ({
         backend: agy.backend,
         group: 'agy',
@@ -539,25 +567,27 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     );
     const ctxWithDeps = (): DelegateCtx => ({ ...ctx(), backendFor: routeDeps.backendFor, routeDeps });
     const r1 = await jobs.callTool(
-      'delegate',
-      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      'AgentStart',
+      { description: 'd', prompt: 'p', type: 'Explore' },
       ctxWithDeps(),
       'tr2',
       new AbortController().signal,
     );
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(agy.runs[0]!.routeAccountId).toBe('accA');
 
     // accA 失效后触发续接前换号：accNoModel 不支持 gemini-4-neon 应被跳过，换到 accGood
     avail.accA = { ok: false, reason: '未登录' };
     const r2 = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cidOf(r1), message: '继续' },
+      'AgentAppend',
+      { session_id: cidOf(r1), message: '继续' },
       ctxWithDeps(),
       'tr2b',
       new AbortController().signal,
     );
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('done'));
     for (let i = 0; i < 50 && agy.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     expect(agy.runs).toHaveLength(2);
     expect(agy.runs[1]!.routeAccountId ?? agy.runs[1]!.accountId).toBe('accGood');
@@ -580,7 +610,7 @@ describe('委派续接恢复路线与换号模型过滤', () => {
       accountsForGroup: (g: string) => (g === 'agy' ? ['accA', 'accNoModel'] : []),
       cachedModels: (_backend: string, accId: string) => modelsByAcc[accId] ?? null,
     };
-    const { jobs, ctx } = setup(
+    const { notes, jobs, ctx } = setup(
       () => ({
         backend: agy.backend,
         group: 'agy',
@@ -592,20 +622,21 @@ describe('委派续接恢复路线与换号模型过滤', () => {
       agy.backend,
     );
     const r = await jobs.callTool(
-      'delegate',
-      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      'AgentStart',
+      { description: 'd', prompt: 'p', type: 'Explore' },
       { ...ctx(), backendFor: routeDeps.backendFor, routeDeps },
       'tr3',
       new AbortController().signal,
     );
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('error'));
     // 不能静默切到不支持 gemini-4-neon 的 accNoModel
     expect(agy.runs.map((run) => run.routeAccountId ?? run.accountId)).toEqual(['accA']);
   });
 
   it('persistedRoute.backend 与实际后端不同时不传 opts.resume', async () => {
     const claude = fake('claude', ok('claude'));
-    const { call, jobs, ctx } = setup(
+    const { notes, call, jobs, ctx } = setup(
       () => ({
         backend: claude.backend,
         group: 'claude',
@@ -618,15 +649,17 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     );
     const r1 = await call('Explore', 'tr4');
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
 
     const r2 = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cidOf(r1), message: '继续' },
+      'AgentAppend',
+      { session_id: cidOf(r1), message: '继续' },
       ctx(),
       'tr4b',
       new AbortController().signal,
     );
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[1]?.status).toBe('done'));
     for (let i = 0; i < 50 && claude.runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
     expect(claude.runs).toHaveLength(2);
     expect(claude.runs[1]!.sessionId).toBe('claude-accB-sid');
@@ -643,7 +676,7 @@ describe('委派续接恢复路线与换号模型过滤', () => {
       }
       return ok('agy')(o, n);
     });
-    const { call } = setup(
+    const { notes, call } = setup(
       () => ({
         backend: agy.backend,
         group: 'agy',
@@ -656,6 +689,7 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     );
     const r = await call('Explore', 'tr5');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(agy.runs).toHaveLength(2);
     expect(agy.runs[0]!.sessionId).toBeUndefined();
     expect(agy.runs[0]!.resume).toBeUndefined();
@@ -681,7 +715,9 @@ describe('委派续接恢复路线与换号模型过滤', () => {
 
     const cwd = mkTmp();
     const evs1: Json[] = [];
+    const jobs1Notes: DelegateNotification[] = [];
     const jobs1 = new DelegateJobs({
+      onFinish: n => jobs1Notes.push(n),
       git: noGit,
       onEvents: (evs) => {
         evs1.push(...evs);
@@ -689,13 +725,14 @@ describe('委派续接恢复路线与换号模型过滤', () => {
       },
     });
     const r1 = await jobs1.callTool(
-      'delegate',
-      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      'AgentStart',
+      { description: 'd', prompt: 'p', type: 'Explore' },
       { cwd, backend: silent.backend, agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] } },
       'tu-silent',
       new AbortController().signal,
     );
     expect(r1.isError).toBeUndefined();
+    await vi.waitFor(() => expect(jobs1Notes[0]?.status).toBe('done'));
     const warns1 = evs1.filter((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE);
     expect(warns1).toHaveLength(1);
     expect(warns1[0]!.message).toContain('零用量点');
@@ -703,15 +740,18 @@ describe('委派续接恢复路线与换号模型过滤', () => {
     expect(persisted?.some((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE && String(e.message).includes('零用量点'))).toBe(true);
 
     const evs2: Json[] = [];
-    const jobs2 = new DelegateJobs({ git: noGit, onEvents: (evs) => evs2.push(...evs) });
+    const jobs2Notes: DelegateNotification[] = [];
+    const jobs2 = new DelegateJobs({
+      onFinish: n => jobs2Notes.push(n), git: noGit, onEvents: (evs) => evs2.push(...evs) });
     const r2 = await jobs2.callTool(
-      'delegate',
-      { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false },
+      'AgentStart',
+      { description: 'd', prompt: 'p', type: 'Explore' },
       { cwd, backend: loud.backend, agents: { configDir: path.join(cwd, 'cfg'), cwd, disabled: [] } },
       'tu-loud',
       new AbortController().signal,
     );
     expect(r2.isError).toBeUndefined();
+    await vi.waitFor(() => expect(jobs2Notes[0]?.status).toBe('done'));
     expect(evs2.filter((e) => e.type === 'system' && e.subtype === DELEGATE_WARN_SUBTYPE)).toEqual([]);
   });
 });

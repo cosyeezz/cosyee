@@ -11,7 +11,7 @@ import type { ResourceRequest } from '../engine/contract.js';
 import { createAppTools, type AppToolContext } from '../engine/host/appTools.js';
 import { createDecisionHost } from '../engine/host/decisions.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { agentSystemPrompt, BUILTIN_AGENTS } from '../delegate/agents.js';
+import { agentSystemPrompt, BUILTIN_AGENTS, listAgents, roleFacts, type AgentScope } from '../delegate/agents.js';
 import { NATIVE_SUBAGENT_TOOLS } from '../delegate/mcp.js';
 import { FACTORY_TEXTS } from '../delegate/texts.js';
 import { assembleMainPrompt, joinPromptSegments } from './assemble.js';
@@ -35,7 +35,7 @@ describe('mainPromptPreview', () => {
   });
 
   /** 同一份会话设置，一边取界面预览，一边取新引擎实际要发的提示词。 */
-  function fixture(engine: AppToolContext['engine'], o: { disabledTools?: string[]; evolve?: boolean } = {}) {
+  function fixture(engine: AppToolContext['engine'], o: { disabledTools?: string[]; evolve?: boolean; noEligibleAgents?: boolean } = {}) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-prompt-preview-'));
     dirs.push(root);
     vi.spyOn(os, 'homedir').mockReturnValue(root);
@@ -71,11 +71,14 @@ describe('mainPromptPreview', () => {
     manager['cwdOf'].set('test', cwd);
     const tools = createAppTools();
     tools.register({
-      engine, accountId: 'a', onNativeId() {}, intent: async () => ({ outcome: 'confirmed' }),
+      engine, accountId: 'a', onNativeId() {},
       init: {
         sessionId: 'test', cwd, isNew: true, config, hooks: {}, evolve, delegateBackends, decisionStore,
         decisions: createDecisionHost({ store: decisionStore }),
-        delegateJobs: {}, subagents: () => subagents, disabledAgents: () => disabledAgents,
+        delegateJobs: {
+          eligibleAgents: ({ agents }: { agents: AgentScope }) => o.noEligibleAgents ? [] : listAgents(agents),
+        },
+        subagents: () => subagents, disabledAgents: () => disabledAgents,
         flagSettings: () => ({ ...manager['toolFlagSettings']('test'), skillOverrides }),
       } as unknown as RunnerInit,
     });
@@ -103,6 +106,13 @@ describe('mainPromptPreview', () => {
     expect(actual.systemPrompt).toBe(expectedPrompt(segments));
   });
 
+  it('启动授权角色为空时，不回退到配置预览中的角色', async () => {
+    const { resolve, preview, expectedPrompt } = fixture('claude', { noEligibleAgents: true });
+    const segments = preview();
+    expect(segments.some(s => s.id === 'main:delegate')).toBe(true);
+    expect((await resolve()).systemPrompt).toBe(expectedPrompt(segments.filter(s => s.id !== 'main:delegate')));
+  });
+
   it('agy 预览与实际提示词一致', async () => {
     const { resolve, preview, expectedPrompt } = fixture('agy');
     const { systemPrompt } = await resolve();
@@ -122,7 +132,8 @@ describe('mainPromptPreview', () => {
     const { resolve, preview, expectedPrompt } = fixture(engine);
     const scan = vi.spyOn(fs, 'readdirSync');
     const segments = preview();
-    expect(scan.mock.calls.map(([dir]) => path.basename(String(dir)))).not.toContain('agents');
+    const roleDirs = scan.mock.calls.map(([dir]) => String(dir)).filter(dir => path.basename(dir) === 'agents');
+    expect(new Set(roleDirs).size).toBe(roleDirs.length);
     scan.mockRestore();
     const last = segments.at(-1)!;
     expect(last.id).toBe('main:engine');
@@ -132,11 +143,13 @@ describe('mainPromptPreview', () => {
     expect(joinPromptSegments(segments)).not.toMatch(/PlanMode|计划模式|方案卡/);
     expect(segments.some(s => s.id === 'main:report')).toBe(false);
     const guidance = segments.find(s => s.id === 'main:delegate')!.text;
-    expect(guidance).toContain(engine === 'agy' ? 'mcp_cosyee_delegate' : 'mcp__cosyee__delegate');
+    const start = engine === 'agy' ? 'mcp_cosyee_AgentStart' : engine === 'pi' ? 'AgentStart' : 'mcp__cosyee__AgentStart';
+    expect(guidance).toContain('按需用 ' + start);
     expect(guidance).toContain('深度调研必须委派');
-    expect(guidance).not.toContain('verify');
+    expect(guidance).toContain('research: ');
+    expect(guidance).not.toContain('verify: ');
     const { systemPrompt } = await resolve();
-    expect(systemPrompt).toBe(expectedPrompt(preview()));
+    expect(systemPrompt).toBe(expectedPrompt(segments));
   });
 
   it.each(['claude', 'codex', 'pi', 'agy'] as const)('%s：只有不会自己读 CLAUDE.md 的 Codex 和 Pi 由宿主附上用户与项目指令，且预览与实际一致', async engine => {
@@ -154,7 +167,7 @@ describe('mainPromptPreview', () => {
     }
   });
 
-  it.each(['claude', 'codex'] as const)('%s 停用 confirm_intent 或 record_decision 时，预览与实际提示词同步关闭意图工具段', async engine => {
+  it.each(['claude', 'codex'] as const)('%s 旧配置禁用 confirm_intent 时，预览与实际提示词均无意图确认', async engine => {
     const { resolve, preview, expectedPrompt } = fixture(engine, { disabledTools: ['mcp__cosyee__confirm_intent'] });
     const { systemPrompt } = await resolve();
     const segments = preview();
@@ -164,8 +177,8 @@ describe('mainPromptPreview', () => {
 
   it('segments 与 appPromptParts 逐段一致，并按段附 target', () => {
     const raw: PromptSegment[] = assembleMainPrompt({
-      intentTools: true,
-      delegate: { enabled: new Set(['research', 'verify', 'implement']), template: FACTORY_TEXTS['prompts/guidance.md']! },
+      decisionTool: true,
+      delegate: { enabled: new Map(BUILTIN_AGENTS.map(a => [a.name, roleFacts(a)])), template: FACTORY_TEXTS['prompts/guidance.md']! },
       global: '【用户偏好】\n- 回答简明',
       caveman: null,
       peer: '',
@@ -203,10 +216,8 @@ describe('mainPromptPreview', () => {
           return [];
         },
         toolOverrides: () => ({
-          delegate: { description: 'Custom delegate description for preview' },
+          AgentStart: { description: 'Cannot replace AgentStart' },
           request_compaction: { description: 'Custom compaction description' },
-          // 非法覆盖（空字符串）应回退到出厂描述
-          confirm_intent: { description: '' },
         }),
       },
       null,
@@ -214,32 +225,30 @@ describe('mainPromptPreview', () => {
 
     expect(receivedSid).toBe('');
     expect(preview.tools.map((t) => t.name)).toEqual([
-      'delegate',
-      'delegate_send',
-      'delegate_stop',
-      'delegate_result',
-      'delegate_agents',
+      'AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult',
       'request_compaction',
-      'session_send',
-      'confirm_intent',
       'record_decision',
     ]);
     for (const tool of preview.tools) {
-      if (['session_send', 'confirm_intent', 'record_decision'].includes(tool.name)) {
+      if (tool.name !== 'request_compaction') {
         expect(tool.target).toBeUndefined();
       } else {
         expect(tool.target).toBe(`tool:${tool.name}`);
       }
     }
-    for (const name of ['delegate', 'delegate_send', 'delegate_stop', 'delegate_result', 'delegate_agents']) {
+    for (const name of ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult']) {
       expect(preview.tools.find((t) => t.name === name)?.condition).toBe('委派工具启用时');
     }
-    for (const name of ['request_compaction', 'session_send', 'confirm_intent', 'record_decision']) {
+    for (const name of ['request_compaction', 'record_decision']) {
       expect(preview.tools.find((t) => t.name === name)?.condition).toBeUndefined();
     }
-    expect(preview.tools.find((t) => t.name === 'delegate')?.description).toBe('Custom delegate description for preview');
+    expect(preview.tools.find((t) => t.name === 'AgentStart')?.description).toContain('asynchronously');
+    expect(preview.tools.find(t => t.name === 'AgentStart')?.parameters).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'prompt', required: true, description: expect.any(String) }),
+      expect.objectContaining({ name: 'mode', required: false }),
+    ]));
+    expect(preview.backendNote).toContain('不代表当前授权');
     expect(preview.tools.find((t) => t.name === 'request_compaction')?.description).toBe('Custom compaction description');
-    expect(preview.tools.find((t) => t.name === 'confirm_intent')?.description).toContain('复述你对需求的理解');
   });
 
   it('项目纪要目录不可写时：预览与启动解析到同一回落目录，且预览不创建任何目录', async () => {
@@ -289,7 +298,7 @@ describe('delegatePromptPreview', () => {
             agent.name,
           );
           const withoutBackend = preview.segments.filter((s) => s.id !== 'sub:backend');
-          expect(withoutBackend.filter(s => s.id === 'sub:agent').map(s => s.text)).toEqual([agent.prompt.trim()]);
+          expect(withoutBackend.filter(s => s.id === 'sub:agent').map(s => s.text)).toEqual([`${agent.name}: ${roleFacts(agent)}\n\n${agent.prompt}`.trim()]);
           expect(withoutBackend.some(s => s.id.startsWith('main:'))).toBe(false);
           for (const other of roles) {
             if (other !== agent) expect(joinPromptSegments(withoutBackend)).not.toContain(other.prompt.trim());

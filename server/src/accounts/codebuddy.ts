@@ -184,7 +184,7 @@ export interface CodeBuddyAccountsDeps {
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
   vmLogin?: Omit<VmLogin, 'profile'>;
-  vmRunning?(): boolean;
+  vmRunning?(id: string): boolean;
   vmProbe?(id: string, signal?: AbortSignal): Promise<DriverProcess>;
   occupied?: (id: string) => boolean;
   running?: (accountId: string) => number;
@@ -482,7 +482,7 @@ export class CodeBuddyAccounts {
     };
     const initial = current();
     const dir = initial?.dir;
-    if (!initial || !dir || (initial.place === 'vm' && (!this.deps.vmRunning?.() || !isIsolatedDir(dir, 'codebuddy')))) return;
+    if (!initial || !dir || (initial.place === 'vm' && (!this.deps.vmRunning?.(id) || !isIsolatedDir(dir, 'codebuddy')))) return;
     const use = acquireAccountUse(this.db, key, 'collection');
     if (!use) return;
     try {
@@ -832,7 +832,7 @@ export class CodeBuddyAccounts {
     if (!row?.dir || row.generation !== generation) return false;
     const dir = row.dir;
     const guest = row.place === 'vm';
-    if (guest && (!this.deps.vmRunning?.() || !isIsolatedDir(dir, 'codebuddy'))) return false;
+    if (guest && (!this.deps.vmRunning?.(id) || !isIsolatedDir(dir, 'codebuddy'))) return false;
     const credKey = this.credKey(dir);
     const cred = readAccountCred(dir, this.now());
     if (!this.matchesIdentity(row, cred)) {
@@ -870,7 +870,7 @@ export class CodeBuddyAccounts {
     const result = (async () => {
       const res = guest ? await this.probeGuest(id, signal).catch((e): CodeBuddyProbeResult | null => vmStopped(e) ? null : { kind: 'error' })
         : await this.probeDir(dir, signal, (done) => { closed = done; });
-      if (!res || (guest && !this.deps.vmRunning?.())) return false;
+      if (!res || (guest && !this.deps.vmRunning?.(id))) return false;
       if (this.disposed || signal.aborted || this.isLoggingIn(id) || credKey !== this.credKey(dir)) return false;
       const revision = this.db.revision;
       const current = this.db.get(key);
@@ -1032,12 +1032,17 @@ export class CodeBuddyAccounts {
       || accountUseCount(this.db, { family: 'codebuddy', id }, 'operation') > (target?.use ? 1 : 0);
   }
 
-  private removeOne(id: string): void {
+  private removeOne(id: string, mode: 'manual' | 'dedupe'): void {
     if (id === 'default') throw new HttpError(409, '不能移除本机账号');
     if (!this.find(id)) throw new HttpError(404, '账号不存在');
     if (this.isLoggingIn(id)) throw new HttpError(409, '该账号正在登录');
     if (this.inUse(id)) throw new HttpError(409, '该账号有任务正在执行，请等它们结束后再移除');
-    if (this.db.hasCodeBuddyReference(id)) throw new HttpError(409, '该账号仍被主账号引用，无法移除');
+    // 手动移除保留凭据和历史关联；自动去重不能替用户移除有历史关联的来源。
+    const checkReference = () => {
+      const referenced = mode === 'manual' ? this.db.byCodeBuddyReference(id).length > 0 : this.db.hasCodeBuddyReference(id);
+      if (referenced) throw new HttpError(409, '该账号仍被主账号引用，无法移除');
+    };
+    checkReference();
     if (this.deps.stopAccount && !this.deps.stopAccount(id)) throw new HttpError(409, '该账号还有委派任务正在执行');
     const family = 'codebuddy' as const;
     const next = this.s.active === id
@@ -1045,7 +1050,7 @@ export class CodeBuddyAccounts {
       : undefined;
     const at = this.now();
     if (this.isLoggingIn(id) || this.inUse(id)) throw new HttpError(409, '该账号正在使用');
-    if (this.db.hasCodeBuddyReference(id)) throw new HttpError(409, '该账号仍被主账号引用，无法移除');
+    checkReference();
     this.db.write([
       { op: 'remove', key: { family, id }, at },
       ...(next ? [{ op: 'active' as const, family, id: next.id }] : []),
@@ -1060,7 +1065,7 @@ export class CodeBuddyAccounts {
     if (opts?.force) return Promise.reject(new HttpError(409, '不支持强制移除账号'));
     if (this.isLoggingIn(id)) return Promise.reject(new HttpError(409, '该账号正在登录'));
     return this.serial(async () => {
-      this.removeOne(id);
+      this.removeOne(id, 'manual');
       this.deps.onChanged?.();
     });
   }
@@ -1072,7 +1077,7 @@ export class CodeBuddyAccounts {
       let skipped = 0;
       for (const id of hiddenIds) {
         try {
-          this.removeOne(id);
+          this.removeOne(id, 'dedupe');
           removed++;
         } catch {
           skipped++;

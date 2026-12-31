@@ -213,7 +213,6 @@ export class DualApplication {
           ...context,
           registeredRunner: runner,
           init,
-          intent: runner.intent,
           compactChoice: runner.compactChoice,
           bindRecordAllowed: (check: () => boolean) => { recordAllowed = check; },
           compactContext: runner.compactContext, toolGate: runner.toolGate, toolBatch: runner.toolBatch,

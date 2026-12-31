@@ -16,9 +16,9 @@ const SEARCH_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 const RESET_TOOLS: ReadonlySet<string> = new Set([
-  'mcp__cosyee__delegate',
-  'mcp__cosyee__delegate_send',
-  'mcp__cosyee__delegate_result',
+  'mcp__cosyee__AgentStart',
+  'mcp__cosyee__AgentAppend',
+  'mcp__cosyee__AgentResult',
 ]);
 
 const READ_ONLY_CMDS: ReadonlySet<string> = new Set([

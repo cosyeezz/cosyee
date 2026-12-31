@@ -41,22 +41,20 @@ export function nextChoiceIndex(key: string, index: number, count: number): numb
 }
 
 export const HOST_ROUTE: Route = { place: 'host' };
-export const VM_DIRECT_ROUTE: Route = { place: 'vm', via: 'direct' };
 
 export function effectiveRoute(account: Pick<ManagedAccountView, 'place' | 'route'>): Route {
   if (account.route) return account.route;
-  if (account.place === 'vm') return { place: 'vm', via: 'unset' };
-  return HOST_ROUTE;
+  return account.place === 'host' ? HOST_ROUTE : { place: 'vm', via: 'unset' };
 }
 
 export const nodeOf = (route: Route, nodes: readonly TopologyNode[]) =>
   route.place === 'vm' && route.via === 'node' ? nodes.find((n) => n.id === route.nodeId) : undefined;
 
-export function routeLabel(route: Route, nodes: readonly TopologyNode[]): string {
-  if (route.place === 'host') return '本机';
-  if (route.via === 'direct') return '虚拟机 · 直连';
-  if (route.via === 'unset') return '虚拟机 · 未选网络';
-  return `虚拟机 · ${nodeOf(route, nodes)?.name ?? '节点已删除'}`;
+export function routeLabel(route: Route, nodes: readonly TopologyNode[], vmName?: string): string {
+  if (route.place === 'host') return '本机直连';
+  if (!route.vmId) return '未选位置和出口';
+  const exit = route.via === 'direct' ? '直连' : route.via === 'unset' ? '未选出口' : nodeOf(route, nodes)?.name ?? route.nodeId;
+  return `${vmName ?? route.vmId} · ${exit}`;
 }
 
 export function placeLabel(place: AccountPlace): string {
@@ -66,13 +64,14 @@ export function placeLabel(place: AccountPlace): string {
 export function sameRoute(a: Route, b: Route): boolean {
   if (a.place !== b.place) return false;
   if (a.place === 'host' || b.place === 'host') return true;
-  if (a.via !== b.via) return false;
+  if (a.vmId !== b.vmId || a.via !== b.via) return false;
   if (a.via === 'node' && b.via === 'node') return a.nodeId === b.nodeId;
   return true;
 }
 
-/** 本机和虚拟机各有各的登录；同在虚拟机里换连接方式不影响登录 */
-export const needsRelogin = (from: Route, to: Route) => from.place !== to.place;
+/** 本机和各台虚拟机各有各的登录；同机换出口不影响登录 */
+export const needsRelogin = (from: Route, to: Route) => from.place !== to.place
+  || (from.place === 'vm' && to.place === 'vm' && from.vmId !== to.vmId);
 
 /** 换位置确认框的旧会话接续说明，严格读取 ACCOUNT_KIND_CONTINUITY */
 export function relocateContinuityText(kind: AccountKind): string {
@@ -88,19 +87,6 @@ export function methodsForPlace(
 ): readonly AccountLoginMethodSpec[] {
   if (!capabilities) return [];
   return capabilities.loginMethods.filter((m) => m.places.includes(place));
-}
-
-/** 本机默认账号是否被禁止迁移到其他位置，返回不可迁的原因 */
-export function moveLocalDefaultBlockReason(
-  account: Pick<ManagedAccountView, 'id' | 'place' | 'capabilities'>,
-  targetPlace: AccountPlace,
-): string | null {
-  const fromPlace: AccountPlace = account.place ?? 'host';
-  if (fromPlace === targetPlace) return null;
-  if (account.id === 'default' && fromPlace === 'host' && !account.capabilities.canMoveLocalDefault) {
-    return '本机默认账号暂不支持迁移到虚拟机，请在虚拟机里直接新增账号';
-  }
-  return null;
 }
 
 /** 流程是否仍在进行中（非终态） */

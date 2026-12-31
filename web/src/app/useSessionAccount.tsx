@@ -14,7 +14,7 @@ import { recommendAccount } from '../ui/header/accountAvail';
 import { SwitchAccountDialog, defaultModelConfig, type AccountModelSource } from '../ui/header/SwitchAccountDialog';
 import { HandoffDialog, type HandoffAccountOption, type HandoffTargetSource } from '../ui/header/HandoffDialog';
 import type { EngineCatalog } from '../ui/composer/DraftEnginePicker';
-import { handoffSummaryText, resetHandoffChoices } from '../ui/header/handoffDefaults';
+import { handoffSummaryText } from '../ui/header/handoffDefaults';
 import { modelOptionList, NO_MODEL_SOURCE } from '../ui/header/modelPick';
 import { AccountSwitchNotice } from '../ui/flow/AccountSwitchNotice';
 import { HandoffNotice, handoffPreparingText, handoffWaitText } from '../ui/flow/HandoffNotice';
@@ -72,7 +72,7 @@ export interface UseSessionAccountArgs {
   /** 各账号最后一次用的模型配置 / 全局默认配置（切换框里模型的默认值） */
   accountConfigs?: Record<string, SessionConfig>;
   defaults?: SessionConfig | null;
-  /** 当前会话的模型 / 思考程度（交接框「整理用」的默认值） */
+  /** 当前会话的模型 / 思考程度，供同引擎同账号缺少模型记忆时回退 */
   config?: SessionConfig | null;
 }
 
@@ -143,26 +143,26 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
   }, [currentId, currentAccountMissing, current, list, openDialog]);
 
   // 交给新会话：交接设置记忆按原账号取，打开交接框或额度等待时读
-  const [prefs, setPrefs] = useState<HandoffPrefs | null>(null);
+  const [prefs, setPrefs] = useState<HandoffPrefs | null | undefined>(null);
+  const previewRequest = useRef(0);
+  const dialogRequest = useRef(0);
   const identityRef = useRef(identity);
-  const identityEpoch = useRef(0);
-  const loadPrefs = useCallback(() => {
-    const epoch = identityEpoch.current;
-    return api.handoffPrefs().then((p) => {
-      if (epoch === identityEpoch.current) setPrefs(p);
-      return p;
-    }).catch(() => ({} as HandoffPrefs));
-  }, []);
+  useLayoutEffect(() => () => { dialogRequest.current++; }, []);
+  const [refreshPrefs, setRefreshPrefs] = useState(0);
   // 交接框：prefs 读到后才渲染（框内默认值只在打开时算一次）
   const [handoff, setHandoff] = useState<{ sessionId: string; pref: HandoffPrefs | null; mode: 'run' | 'settings' } | null>(null);
   const openHandoff = useCallback((s: SessionSummary, mode: 'run' | 'settings' = 'run') => {
-    const epoch = identityEpoch.current;
+    const request = ++dialogRequest.current;
     const sessionId = s.id;
     setHandoff({ sessionId, pref: null, mode });
-    void loadPrefs().then((p) => {
-      if (epoch === identityEpoch.current) setHandoff((h) => (h && h.sessionId === sessionId ? { ...h, pref: p } : h));
+    void api.handoffPrefs().then(pref => {
+      if (request === dialogRequest.current) setHandoff(h => h && { ...h, pref });
+    }, () => {
+      if (request !== dialogRequest.current) return;
+      setHandoff(null);
+      flash?.('交接设置读取失败，请重新打开');
     });
-  }, [loadPrefs]);
+  }, [flash]);
   const multi = !!list && selectable.length >= 2;
   const rowMenus = useMemo(() => {
     const menus = new Map<EngineId, { normal: RowAccountMenu; missing: RowAccountMenu; enabled: Set<string> }>();
@@ -231,8 +231,12 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
         state="waiting"
         to={labelOf(pendingTo)}
         phase={sw?.phase ?? null}
-        onCancel={() => { void api.cancelSessionAccountSwitch(id).catch(() => {}); }}
-        onForce={() => { void api.forceSessionAccountSwitch(id).catch(() => {}); }}
+        onCancel={async () => {
+          if (!(await api.cancelSessionAccountSwitch(id)).cancelled) throw new Error('未取消，请确认切换状态');
+        }}
+        onForce={async () => {
+          if (!(await api.forceSessionAccountSwitch(id)).forced) throw new Error('未强制停止，请确认切换状态');
+        }}
       />
     );
   } else if (current && !compacting && sw?.state === 'failed' && failKey !== dismissed) {
@@ -279,9 +283,17 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     const timer = window.setTimeout(() => refreshAdvice(n => n + 1), deadline - Date.now());
     return () => window.clearTimeout(timer);
   }, [deadline]);
-  useEffect(() => {
-    if (resetFrom) void loadPrefs();
-  }, [engine, resetFrom, loadPrefs, identity]);
+  // 预览和设置框分开读：预览是服务端校验后的目标，不能作为原始偏好保存。
+  useLayoutEffect(() => {
+    const request = ++previewRequest.current;
+    setPrefs(null);
+    if (currentId && resetFrom) void api.handoffPrefs(currentId).then(p => {
+      if (request === previewRequest.current) setPrefs(p[handoffPrefKey(engine, resetFrom)]?.target ? p : undefined);
+    }, () => {
+      if (request === previewRequest.current) setPrefs(undefined);
+    });
+    return () => { previewRequest.current++; };
+  }, [currentId, engine, resetFrom, stop?.at, identity, refreshPrefs]);
   // 换号、交接与额度压缩共用列表；主线弹窗只请求当前选中项，停止提示本身不预取。
   const [sources, setSources] = useState<Record<string, AccountModelSource>>({});
   const requests = useRef(new Map<string, Promise<AccountModelSource | undefined>>());
@@ -408,19 +420,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     const src = (usesAccountCatalog(engine) ? models?.[acct] : sources[handoffPrefKey(engine, acct)]) ?? NO_MODEL_SOURCE;
     return menuModelLabel(m, src.list, src.map);
   }, [engine, models, sources]);
-  const resetChoices = useMemo(() => {
-    if (!resetFrom) return null;
-    const pref = prefs?.[handoffPrefKey(engine, resetFrom)] ?? null;
-    if (usesAccountCatalog(engine)) {
-      return resetHandoffChoices({ engine, from: resetFrom, pref, session: config, memory: accountConfigs, defaults: defaults ?? FALLBACK_DEFAULTS, models });
-    }
-    const session = resetFrom === curAccount ? config : null;
-    return resetHandoffChoices({
-      engine, from: resetFrom, pref, session, memory: byAccount(engine, accounts, engineConfigs),
-      defaults: engineConfigs?.[engine + ':'] ?? session ?? engineEmptyDefaults(engine),
-      models: byAccount(engine, accounts, sources),
-    });
-  }, [engine, resetFrom, curAccount, prefs, config, accountConfigs, defaults, models, accounts, engineConfigs, sources]);
+  const resetChoices = resetFrom && prefs ? prefs[handoffPrefKey(engine, resetFrom)] : null;
   // 新会话换了引擎类型时，目标账号名 / 模型名按目标引擎取
   const targetLabel = useCallback((id: string, e?: EngineId) => {
     if (!e || e === engine) return labelOf(id);
@@ -453,19 +453,14 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
   const stopHandoff = useMemo<StopHandoff & Pick<StopNoticeProps, 'compactAccounts' | 'compactModelState' | 'onNeedCompactModels'> | null>(() => {
     if (!current || !list || !actionable) return null;
     const id = current.id;
+    const request = previewRequest.current;
     return {
       onOpen: () => openHandoff(current, 'settings'),
+      handoffLoading: prefs === null,
+      onRetryPrefs: prefs === undefined ? () => setRefreshPrefs(n => n + 1) : undefined,
       onRunNow: async () => {
-        if (!resetChoices) throw new Error('交接设置还没读到，稍后再试');
-        for (const choice of [resetChoices.organize, resetChoices.target]) {
-          const e = choice.engine ?? engine;
-          if (!choice.model.trim()) throw new Error('请先选择可用模型');
-          if (!usesAccountCatalog(e) && sources[handoffPrefKey(e, choice.account)]?.list?.length === 0) {
-            throw new Error('该账号暂无可用模型');
-          }
-        }
-        await api.handoffSession(id, resetChoices);
-        void loadPrefs();
+        if (!resetChoices || request !== previewRequest.current) throw new Error('交接设置还没读到，稍后再试');
+        await api.handoffSession(id, resetChoices, true);
       },
       onSwitchNow: multi ? () => openDialog(current, suggestAccount) : undefined,
       onResetAction: (action, compact) => api.setRetryAction(id, action, compact).then(() => {}),
@@ -473,10 +468,10 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       compactChoices,
       compactModelState: compactLoad?.scope === compactScope ? compactLoad : undefined,
       onNeedCompactModels: loadCompactModels,
-      summary,
+      summary: prefs === null ? '正在读取交接设置…' : prefs === undefined ? '交接设置读取失败' : summary,
       switchSummary,
     };
-  }, [current, list, stop, actionable, suggestAccount, multi, openDialog, openHandoff, engine, sources, resetChoices, loadPrefs, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
+  }, [current, list, stop, actionable, suggestAccount, multi, openDialog, openHandoff, prefs, resetChoices, compactAccounts, compactChoices, compactLoad, compactScope, loadCompactModels, summary, switchSummary]);
 
   // 会话账号没选网络时，停止提示里可以直接去选
   const networkAccount = current ? current.account ?? activeId : null;
@@ -544,7 +539,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
   useLayoutEffect(() => {
     if (identityRef.current === identity) return;
     identityRef.current = identity;
-    identityEpoch.current++;
+    dialogRequest.current++;
     dialogEpoch.current++;
     handoffEpoch.current++;
     selection.current++;
@@ -642,7 +637,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
     const s = handoffSession;
     const isCurrent = s.id === curId;
     const choices = handoffAccounts?.list.filter(a => !a.disabled) ?? [];
-    const from = s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
+    const from = (isCurrent && handoff.mode === 'settings' ? resetFrom : null) ?? s.account ?? choices.find(a => a.active)?.id ?? choices[0]?.id ?? null;
     if (from) {
       const source = isCurrent ? live : null;
       const busy = isCurrent ? (!view || !!live) && running : !!s.running;
@@ -656,9 +651,9 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
       const targets = Object.fromEntries(MAIN_ENGINE_IDS.filter(e => e !== handoffEngine).map(e => [e, targetSource(e)]));
       handoffNode = (
         <HandoffDialog
-          key={`${s.id}:${handoff.mode}`}
+          key={`${s.id}:${handoff.mode}:${handoffEngine}:${from}`}
           mode={handoff.mode}
-          from={{ id: from, label: fromLabel(s, from, handoffAccounts) }}
+          from={{ id: from, label: s.title.trim() || fromLabel(s, from, handoffAccounts) }}
           sourceEngine={handoffEngine}
           targets={targets}
           engines={engines}
@@ -684,7 +679,7 @@ export function useSessionAccount({ engine = DEFAULT_MAIN_ENGINE, accounts, engi
               const { wrapping } = await api.handoffSession(s.id, r);
               if (!isCurrent) flash?.(wrapping == null ? handoffPreparingText : `${handoffWaitText}，可在原会话查看进度或取消交接`);
             }
-            void loadPrefs();
+            setRefreshPrefs(n => n + 1);
           }}
           onClose={close}
         />

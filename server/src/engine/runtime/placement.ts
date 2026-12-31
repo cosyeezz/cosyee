@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { capabilityDriver } from '../resources/capabilityDriver.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -28,6 +29,8 @@ export interface PlacementOptions {
   /** resolve/egress/onChange 一律由 RouteResolver 决定，不再从 namespaceOf 猜本机 */
   route: RouteResolver;
   sandbox?: SandboxOptions;
+  forAccount?(ref: AccountRef): Pick<PlacementOptions, 'sandbox'>;
+  forVm?(id: string): Pick<PlacementOptions, 'sandbox'>;
   machine?: string;
   workRoot?: string;
   log?: EngineLog;
@@ -61,7 +64,7 @@ function blocked(cause?: unknown, ref?: AccountRef) {
 }
 
 function same(a: PlacementTarget, b: PlacementTarget) {
-  return a.mode === 'host' ? b.mode === 'host' : b.mode === 'vm' && a.namespaceId === b.namespaceId;
+  return a.mode === 'host' ? b.mode === 'host' : b.mode === 'vm' && a.vmId === b.vmId && a.namespaceId === b.namespaceId;
 }
 
 interface Cached {
@@ -99,9 +102,20 @@ export class RuntimePlacement implements Placement {
   resolve(ref: AccountRef): PlacementTarget {
     const route = this.options.route.routeOf(ref);
     if (route.place === 'host') return { mode: 'host' };
-    if (route.via === 'unset') return { mode: 'vm', namespaceId: '' };
-    if (route.via === 'direct') return { mode: 'vm', namespaceId: DIRECT_NAMESPACE_ID };
-    return { mode: 'vm', namespaceId: this.options.bindings.namespaceOf(ref) ?? '' };
+    const namespaceId = route.via === 'unset' ? '' : route.via === 'direct' ? DIRECT_NAMESPACE_ID
+      : this.options.bindings.namespaceOf(ref) ?? '';
+    return { mode: 'vm', namespaceId, ...(route.vmId !== undefined ? { vmId: route.vmId } : {}) };
+  }
+
+  /** 跨 await 固定实例；多机缺绑定、指定实例失效时均不得借用根沙箱。 */
+  sandboxFor(ref: AccountRef, target = this.resolve(ref)) {
+    if (target.mode === 'host') return undefined;
+    const { forVm, forAccount, sandbox } = this.options;
+    if (target.vmId === undefined && !forVm && !forAccount) return sandbox;
+    if (!target.vmId) throw blocked();
+    const selected = forVm ? forVm(target.vmId) : forAccount?.(ref);
+    if (!selected?.sandbox || !selected.sandbox.guestInstall) throw blocked();
+    return selected.sandbox;
   }
 
   egress(ref: AccountRef): EgressInfo {
@@ -121,11 +135,15 @@ export class RuntimePlacement implements Placement {
     const info = this.egress(ref);
     if ((this.options.machine !== undefined && ref.machine !== this.options.machine)
         || (expected && !same(target, expected))
-        || (target.mode === 'vm' ? !this.options.sandbox || !target.namespaceId || !vmEgress(info) : vmEgress(info))
+        || (target.mode === 'vm' ? !target.namespaceId || !vmEgress(info) || !this.sandboxFor(ref, target) : vmEgress(info))
         || info.state !== 'ok') {
       throw info.state === 'ok' ? fault('EGRESS_BLOCKED', info.reason ?? '出口尚未放行') : egressFault(info, ref);
     }
     return target;
+  }
+
+  private sandboxKey(ref: AccountRef, target: Extract<PlacementTarget, { mode: 'vm' }>) {
+    return createHash('sha256').update(JSON.stringify([...(target.vmId ? [target.vmId] : []), target.namespaceId, accountKey(ref)])).digest('hex');
   }
 
   async prepare(ref: AccountRef, o?: { startVm?: boolean }) {
@@ -134,12 +152,20 @@ export class RuntimePlacement implements Placement {
     // applying 可能是别人正在建立网关，等同一次结果；正在切换节点时 ensure 会拒绝，仍按当前状态报错。
     const joining = info.state === 'applying';
     if (target.mode === 'vm' && target.namespaceId && vmEgress(info) && (info.state === 'idle' || joining)
-        && (!this.options.machine || ref.machine === this.options.machine) && this.options.sandbox?.network) {
-      try { await this.options.sandbox.network.ensure(target.namespaceId, o); }
-      catch (e) {
+        && (!this.options.machine || ref.machine === this.options.machine)) {
+      let release: (() => void) | undefined;
+      try {
+        const sandbox = this.sandboxFor(ref, target);
+        if (o?.startVm !== false && sandbox?.host.stageBootMounts) {
+          const site = await this.adapter(ref.type).site(ref.accountId, 'sandbox');
+          release = await sandbox.host.stageBootMounts(this.sandboxKey(ref, target), site.mounts);
+          if (!same(this.resolve(ref), target)) throw blocked();
+        }
+        await sandbox?.network?.ensure(target.namespaceId, o);
+      } catch (e) {
         if (joining) this.check(ref, target);
         throw blocked(e, ref);
-      }
+      } finally { release?.(); }
     }
     return this.check(ref, target);
   }
@@ -164,9 +190,10 @@ export class RuntimePlacement implements Placement {
     const site = await adapter.site(ref.accountId, target.mode === 'host' ? 'host' : 'sandbox');
     const account = { accountId: ref.accountId, home: site.home, env: site.env, unset: site.unset, ...(site.auth && { auth: site.auth }) };
     if (target.mode === 'vm') {
-      const sandbox = this.options.sandbox!;
-      const install = await adapter.guestInstall();
-      const key = createHash('sha256').update(JSON.stringify([target.namespaceId, accountKey(ref)])).digest('hex');
+      this.check(ref, target);
+      const sandbox = this.sandboxFor(ref, target)!;
+      const install = sandbox.guestInstall ? await sandbox.guestInstall(ref.type) : await adapter.guestInstall();
+      const key = this.sandboxKey(ref, target);
       this.check(ref, target);
       let handle: SandboxHandle | undefined;
       try {
@@ -174,7 +201,7 @@ export class RuntimePlacement implements Placement {
           key,
           namespaceId: target.namespaceId,
           type: ref.type,
-          site, skillPort: adapter.skillLoopback ? skillPort(sandbox.skillApi?.()) : undefined,
+          site, skillPort: adapter.skillLoopback ? skillPort((sandbox.skillApi ?? this.options.sandbox?.skillApi)?.()) : undefined,
           ...(o?.startVm === false ? { startVm: false } : {}), onCliUpdate,
         });
         this.check(ref, target);
@@ -196,7 +223,7 @@ export class RuntimePlacement implements Placement {
     const clean = () => rm(workDir, { force: true, recursive: true, maxRetries: 10, retryDelay: 50 });
     try {
       this.check(ref, target);
-      const driver = await adapter.createDriver({
+      const driver = await capabilityDriver({
         platform: process.platform, machine: ref.machine, workDir, host: this.services(ref),
         spawn: trackStartSpawn((command, args, o) => {
           this.check(ref, target);
@@ -209,7 +236,7 @@ export class RuntimePlacement implements Placement {
           return (this.options.fetch ?? globalThis.fetch)(input, init);
         },
         log: this.options.log ?? (() => {}),
-      });
+      }, ctx => adapter.createDriver(ctx));
       return { account, driver, dispose: async () => {
         try {
           try { await driver.release(ref.accountId); }
@@ -251,13 +278,13 @@ export class RuntimePlacement implements Placement {
       created.ready.catch(() => {});
       item = created;
       this.sites.set(key, item);
-    } else if (wantStart && item.opening && !item.startVm && target.mode === 'vm' && this.options.sandbox?.vmUse) {
+    } else if (wantStart && item.opening && !item.startVm && target.mode === 'vm' && this.sandboxFor(ref, target)?.vmUse) {
       joinedReadOpen = true;
     }
     let result: Site;
     if (joinedReadOpen) {
       // 读取建沙箱期间有真实发送加入：补记一次活动占用，使空闲计时以真实发送为准。
-      const joinLease = await this.options.sandbox!.vmUse.acquire(
+      const joinLease = await this.sandboxFor(ref, target)!.vmUse.acquire(
         { kind: 'session', id: `site-join:${key}` },
         { start: true },
       );
@@ -284,6 +311,7 @@ export class RuntimePlacement implements Placement {
       await this.releaseAccount(ref);
       if (retryClosed) {
         const refreshed = await this.prepare(ref, o);
+        if (!same(target, refreshed)) throw blocked();
         return this.site(ref, refreshed, false, o);
       }
       throw blocked();
@@ -308,15 +336,17 @@ export class RuntimePlacement implements Placement {
     signal?.throwIfAborted();
     if (options.startVm === false) {
       const target = this.resolve(ref);
-      if (target.mode === 'vm' && this.options.sandbox?.vmUse) {
+      const vmUse = this.sandboxFor(ref, target)?.vmUse;
+      if (vmUse) {
         // 非活动占用必须覆盖整个读取过程（含内层网络与沙箱建立），避免读取重置空闲计时或途中被空闲停机。
-        const lease = await this.options.sandbox.vmUse.acquire(
+        const lease = await vmUse.acquire(
           { kind: 'background', id: `read:${accountKey(ref)}` },
           { start: false, signal },
         );
         try {
           signal?.throwIfAborted();
           const readOpts = { startVm: false as const };
+          if (!same(target, this.resolve(ref))) throw blocked();
           const prepared = await this.prepare(ref, readOpts);
           signal?.throwIfAborted();
           const { driver, account, paths } = await this.site(ref, prepared, true, readOpts);
@@ -386,10 +416,13 @@ export class RuntimePlacement implements Placement {
   // 只用于已登记的客体账号。占用随响应体或进程释放，不能因等待排空或位置变更回落到本机。
   private backgroundGate(target: PlacementTarget): Pick<AccountGate, 'enter'> {
     return { enter: async (ref, holder, signal) => {
-      if (!this.options.sandbox?.vmUse || target.mode !== 'vm') throw blocked();
+      if (target.mode !== 'vm') throw blocked();
       const leave = await this.forwarding.enter(ref, holder, signal);
       try {
-        const lease = await this.options.sandbox.vmUse.acquire(
+        if (!same(target, this.resolve(ref))) throw blocked();
+        const vmUse = this.sandboxFor(ref, target)?.vmUse;
+        if (!vmUse) throw blocked();
+        const lease = await vmUse.acquire(
           { kind: 'background', id: `io:${accountKey(ref)}` }, { start: false, signal });
         return () => { lease.release(); leave(); };
       } catch (err) { leave(); throw err; }
@@ -452,7 +485,7 @@ export class RuntimePlacement implements Placement {
     checkLoginPort(port);
     const target = await this.prepare(ref);
     if (target.mode === 'host') return async () => {};
-    const loginLease = await this.options.sandbox?.vmUse?.acquire(
+    const loginLease = await this.sandboxFor(ref, target)?.vmUse?.acquire(
       { kind: 'login', id: `forward-login:${accountKey(ref)}:${port}` },
       { start: true },
     );

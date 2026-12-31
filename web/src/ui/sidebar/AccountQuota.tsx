@@ -5,6 +5,7 @@
 // 颜色阈值沿用输入框里的额度面板（severity：normal / warning / critical → 主题色 / 警告色 / 危险色）。
 // 进度条第一次出现时从 0 长到目标值（transform: scaleX + @starting-style），数据刷新时从当前值平滑过渡，减少动态效果时不动。
 import { createContext, useContext, type CSSProperties, type ReactNode } from 'react';
+import { formatMoney } from './walletAmounts';
 import type { UnifiedQuotaSnapshot } from '@cosyee/shared';
 
 /** 管理弹窗和菜单卡片都读取源行的统一快照。 */
@@ -251,14 +252,7 @@ export function CodeBuddyQuotaView({ now }: { now?: number }) {
   return <QuotaLines windows={ws} now={now} footer={footer} />;
 }
 
-const CURRENCY_SIGN: Record<string, string> = { CNY: '¥', USD: '$' };
-
-/** 金额：¥12.34 / $0.50；未知币种写成「12.34 XXX」 */
-export function formatMoney(amount: number, currency: string): string {
-  const sign = CURRENCY_SIGN[(currency ?? 'usd').toUpperCase()];
-  const n = amount.toFixed(2);
-  return sign ? `${amount < 0 ? '-' : ''}${sign}${Math.abs(amount).toFixed(2)}` : `${n} ${currency}`;
-}
+export { formatMoney } from './walletAmounts';
 
 const walletDetail = (w: DshWallet): string =>
   [

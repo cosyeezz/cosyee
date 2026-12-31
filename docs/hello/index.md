@@ -3,9 +3,9 @@
 - tailnet：控制器
 - accounts：换号、额度、模型目录
 - collab：跨机
-- engine：主会话引擎、思考强度
-- sessions：会话头像、状态点
-- plan：意图确认与纪要
+- engine：主会话引擎、思考强度、信箱投递
+- sessions：会话头像、状态点、发送去重
+- plan：提问、纪要与已下线的确认流程
 - evolve：自我优化
 - social：社交
 - hub：管家、前台问答、双负责人、原信结信、任务工作树、工件验收、合并失效

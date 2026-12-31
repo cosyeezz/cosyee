@@ -29,6 +29,8 @@ export type EngineErrorCode =
   | 'QUOTA_EXCEEDED'
   /** 短时限流，额度没用完 */
   | 'RATE_LIMITED'
+  | 'CONCURRENCY_LIMITED'
+  | 'PROMPT_POLICY_REJECTED'
   | 'MODEL_UNAVAILABLE'
   /** CLI 没装、版本不符、启动失败 */
   | 'ENGINE_UNAVAILABLE'

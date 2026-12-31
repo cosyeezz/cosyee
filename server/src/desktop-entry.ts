@@ -7,6 +7,7 @@
 import './stripTrialEnv.js';
 import path from 'node:path';
 import { stripTrialEnv, validateTrial, type HubTrial } from '../../shared/src/hubTrialGate.js';
+import type { RunnerExecutionHost } from './engine/host/localTypes.js';
 import type { HubRuntimeHost } from './hub/assembly.js';
 import { startServer } from './server.js';
 
@@ -32,8 +33,8 @@ interface InitMsg {
 }
 
 // 仅允许将来的受信构建静态接入，不能从 IPC、环境或配置加载工厂。
-type TrialFactory = (trial: Readonly<HubTrial>) => HubRuntimeHost & { mergeGit?: never };
-function trialOptions(m: InitMsg, factory?: TrialFactory) {
+type TrialFactory = (trial: Readonly<HubTrial>) => HubRuntimeHost & { executionHost: RunnerExecutionHost; mergeGit?: never };
+export function trialOptions(m: InitMsg, factory?: TrialFactory) {
   if (m.trial === undefined) return { stateFile: m.stateFile };
   const trial = validateTrial(m.trial, {
     packaged: m.packaged === true, dev: process.env.COSYEE_DESKTOP_DEV === '1',
@@ -43,7 +44,8 @@ function trialOptions(m: InitMsg, factory?: TrialFactory) {
     throw new Error('管家隔离试用宿主未就绪');
   }
   const hub = factory(Object.freeze(trial));
-  if ('mergeGit' in hub || hub.databasePath !== path.join(trial.dataRoot, 'hub.db')) {
+  if (!hub || typeof hub !== 'object' || typeof hub.executionHost?.resolve !== 'function'
+    || 'mergeGit' in hub || hub.databasePath !== path.join(trial.dataRoot, 'hub.db')) {
     throw new Error('管家隔离试用宿主配置无效');
   }
   return { stateFile: path.join(trial.dataRoot, 'state.json'), hub };

@@ -47,7 +47,8 @@ async function setup(active = false, onNext?: (port: Port) => void, onFirst?: (p
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
   const observed: EngineEvent[] = [];
-  const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
+  // 此处直接向会话注入退出事件，不经过驱动内部的 demo MCP 租约。
+  const f = fixture(true, { database, mcp: [], onEvent(_, event) { events.push(event); } });
   const s = await f.registry.session('s');
   const main = observeCards(s, observed);
   const initial = s.state();
@@ -829,7 +830,7 @@ it.each(['冷启动', '自主轮'])('集成：普通%s 的实时同号提问立�
   const database = await coldQuestion();
   const db = new DatabaseSync(database);
   const events: EngineEvent[] = [];
-  const f = fixture(true, { database, onEvent(_, e) { events.push(e); } });
+  const f = fixture(true, { database, mcp: [], onEvent(_, e) { events.push(e); } });
   const s = await f.registry.session('s');
   const main = observeCards(s);
   try {

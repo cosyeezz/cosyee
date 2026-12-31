@@ -9,6 +9,7 @@ import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import type { Turn } from '@cosyee/shared';
 import { AnswerActions } from './AnswerActions';
 import type { InlineDivider } from './dividers';
+import { Icon } from '../icons/Icon';
 import { FlowDivider } from './FlowDivider';
 import { Markdown } from './Markdown';
 import { NeuralIcon } from './NeuralIcon';
@@ -39,6 +40,8 @@ function statusIcon(status: StatusLine): ReactNode {
       ) : (
         <OrbitIcon size={STATUS_SIZE} className={className} />
       );
+    case 'unconfirmed':
+      return <Icon name="question" size={STATUS_SIZE} className={className} />;
     case 'done':
       return <DoneIcon size={STATUS_SIZE} className={className} />;
     case 'interrupted':
@@ -54,6 +57,8 @@ function statusTextClass(status: StatusLine): string {
     case 'active':
       if (status.phase === 'waiting') return 'cz-st cz-st-waiting';
       return status.phase === 'text' ? 'cz-st cz-st-tool' : 'cz-st cz-st-thinking';
+    case 'unconfirmed':
+      return 'cz-st';
     case 'done':
       return 'cz-st cz-st-done';
     case 'interrupted':

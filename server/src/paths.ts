@@ -72,6 +72,17 @@ export function cosyeeHome(): string {
   return process.env.COSYEE_HOME || path.join(os.homedir(), '.cosyee');
 }
 
+/** 内置 skills、bin、packs 共用一个根。旧目录整棵优先，不迁移、不合并，也不跟随链接挂载其他目录。 */
+export function builtinResourceRoot(home = cosyeeHome()): string {
+  const legacy = path.join(home, 'claude-plugin');
+  if (fs.lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory()) return legacy;
+
+  const root = path.join(home, 'builtin');
+  const entry = fs.lstatSync(root, { throwIfNoEntry: false });
+  if (entry && !entry.isDirectory()) throw new Error(`内置资源根不是独立目录: ${root}`);
+  return root;
+}
+
 /** 跨机协同工作空间的默认目录（未在设置里指定时用） */
 export function defaultCollabWorkspace(): string {
   return path.join(cosyeeHome(), 'collab-workspace');

@@ -9,29 +9,22 @@ import {
   type PreviewTool,
   type PromptSegment,
 } from '@cosyee/shared';
-import { SESSION_SEND_TOOL } from '../collab/sessionMsg.js';
-import { agentPromptSegments, type DelegateAgent } from '../delegate/agents.js';
+import { agentPromptSegments, roleFacts, type DelegateAgent } from '../delegate/agents.js';
 import {
-  AGENT_LIST_PLACEHOLDER,
-  applyToolOverride,
-  CONFIRM_INTENT_TOOL,
-  DELEGATE_AGENTS_TOOL,
-  DELEGATE_RESULT_TOOL,
-  DELEGATE_SEND_TOOL,
-  DELEGATE_STOP_TOOL,
-  DELEGATE_TOOL_BASE,
+  agentTools,
   RECORD_DECISION_TOOL,
   REQUEST_COMPACTION_TOOL,
 } from '../delegate/mcp.js';
 import type { ToolDef } from '../delegate/schemaOverride.js';
 import { toolOverrides } from '../delegate/texts.js';
+import { composeToolCatalog } from '../promptEngineering/toolCatalog.js';
 import { PREVIEW_MAIN_HOST_TOOLS } from '../engine/tools/registry.js';
 import { currentEvolveWrapper } from '../evolve/skill.js';
 import { readGlobalInjection } from '../hello/global.js';
 import { delegateChannelNote } from './delegate.js';
 
 export const MAIN_BACKEND_NOTE =
-  '后端内置（Claude Code 自带系统提示与工具说明），第一次请求后可在会话的系统提示词里看到';
+  '以下工具与参数为声明预览，不代表当前授权或实际注册。引擎自带内容以可观测的请求记录为准。';
 
 export class PromptPreviewError extends Error {
   constructor(message: string) {
@@ -61,20 +54,12 @@ const MAIN_SEG_TARGET: Readonly<Record<string, string>> = {
 interface MainToolSpec {
   def: ToolDef;
   condition?: string;
-  placeholders?: string[];
-  overridable: boolean;
   target?: string;
 }
 
-const PREVIEW_TOOL_DEFS: Readonly<Record<string, { def: ToolDef; placeholders?: string[] }>> = {
-  delegate: { def: DELEGATE_TOOL_BASE as unknown as ToolDef, placeholders: [AGENT_LIST_PLACEHOLDER] },
-  delegate_send: { def: DELEGATE_SEND_TOOL as unknown as ToolDef },
-  delegate_stop: { def: DELEGATE_STOP_TOOL as unknown as ToolDef },
-  delegate_result: { def: DELEGATE_RESULT_TOOL as unknown as ToolDef },
-  delegate_agents: { def: DELEGATE_AGENTS_TOOL as unknown as ToolDef },
+const PREVIEW_TOOL_DEFS: Readonly<Record<string, { def: ToolDef }>> = {
+  ...Object.fromEntries(agentTools([]).map(def => [def.name, { def }])),
   request_compaction: { def: REQUEST_COMPACTION_TOOL as unknown as ToolDef },
-  session_send: { def: SESSION_SEND_TOOL as unknown as ToolDef },
-  confirm_intent: { def: CONFIRM_INTENT_TOOL as unknown as ToolDef },
   record_decision: { def: RECORD_DECISION_TOOL as unknown as ToolDef },
 };
 
@@ -83,21 +68,10 @@ const MAIN_TOOL_SPECS: readonly MainToolSpec[] = PREVIEW_MAIN_HOST_TOOLS.map((en
   const meta = PREVIEW_TOOL_DEFS[entry.name]!;
   return {
     def: meta.def,
-    ...(meta.placeholders ? { placeholders: meta.placeholders } : {}),
     ...(entry.previewCondition ? { condition: entry.previewCondition } : {}),
-    overridable: entry.overridable,
     ...(entry.promptTarget ? { target: entry.promptTarget } : {}),
   };
 });
-
-function effectiveToolDescription(spec: MainToolSpec, overrides: Record<string, unknown>): string {
-  const { def, placeholders, overridable } = spec;
-  if (!overridable) return def.description;
-  return applyToolOverride(def, overrides, {
-    ...(placeholders ? { placeholders } : {}),
-    report: false,
-  }).description;
-}
 
 /** 主会话系统提示词与 MCP 工具描述预览 */
 export function mainPromptPreview(
@@ -109,12 +83,21 @@ export function mainPromptPreview(
     return target ? { ...seg, target } : { ...seg };
   });
   const overrides = (deps.toolOverrides ?? toolOverrides)();
-  const tools: PreviewTool[] = MAIN_TOOL_SPECS.map((spec) => ({
-    name: spec.def.name,
-    description: effectiveToolDescription(spec, overrides),
-    ...(spec.target ? { target: spec.target } : {}),
-    ...(spec.condition ? { condition: spec.condition } : {}),
-  }));
+  const defs = MAIN_TOOL_SPECS.map(spec => spec.def);
+  const preview = composeToolCatalog(defs, { scope: 'host', audience: 'main', legacyOverrides: overrides,
+    tools: Object.fromEntries(defs.map(({ name }) => [name, name])) });
+  const tools: PreviewTool[] = preview.definitions.map(({ name, description, inputSchema }) => {
+    const spec = MAIN_TOOL_SPECS.find(item => item.def.name === name)!;
+    return {
+      name, description,
+      parameters: Object.entries(inputSchema.properties ?? {}).map(([key, param]) => ({
+        name: key, description: typeof param.description === 'string' ? param.description : '',
+        required: inputSchema.required?.includes(key) ?? false,
+      })),
+      ...(spec.target ? { target: spec.target } : {}),
+      ...(spec.condition ? { condition: spec.condition } : {}),
+    };
+  });
   return {
     view: 'main',
     backendNote: MAIN_BACKEND_NOTE,
@@ -163,7 +146,7 @@ export function delegatePromptPreview(
       note: agent.omitGitStatus ? '当前代理已跳过（omitGitStatus）' : '分支、改动文件与最近提交快照（<system-reminder>）',
     },
     { id: 'date', title: '日期', note: '当前本地日期（<system-reminder>）' },
-    { id: 'task', title: '任务正文', note: '主会话通过 delegate 传入的 prompt' },
+    { id: 'task', title: '任务正文', note: '主会话通过 AgentStart 传入的 prompt' },
     { id: 'skills', title: '自动注入的 skill', note: '代理自带或调用方指定的 skill 正文（<skill-content>）' },
   ];
   return {
@@ -174,7 +157,7 @@ export function delegatePromptPreview(
     segments,
     firstMessage,
     backends: [...DELEGATE_BACKEND_IDS],
-    agents: agents.map((a) => ({ name: a.name, description: a.description })),
+    agents: agents.map((a) => ({ name: a.name, description: roleFacts(a) })),
   };
 }
 

@@ -35,7 +35,8 @@ it('三类后台装配按账号类型转发，和 Codex、签到共用运行状�
   const vmProbe = vi.fn(async () => { throw Error('模拟结束'); });
   const io = accountVmIO({ status: () => ({ kind: 'wsl2', state: running ? 'running' : 'stopped' }), onStatus }, () => ({ vmFetch, vmProbe }));
   for (running of [false, true, false]) {
-    for (const service of [io, io.pi, io.dsh, io.checkin, io.codebuddy]) expect(service.vmRunning()).toBe(running);
+    expect(io.vmRunning({ machine: 'local', type: 'claude', accountId: 'one' })).toBe(running);
+    for (const service of [io.codex, io.pi, io.dsh, io.checkin, io.codebuddy]) expect(service.vmRunning('one')).toBe(running);
   }
   const notify = vi.fn();
   io.checkin.onVmChange(notify);
@@ -48,6 +49,31 @@ it('三类后台装配按账号类型转发，和 Codex、签到共用运行状�
   }
   await expect(io.codebuddy.vmProbe('two', signal)).rejects.toThrow('模拟结束');
   expect(vmProbe).toHaveBeenCalledWith({ machine: 'local', type: 'codebuddy', accountId: 'two' }, 'codebuddy', ['--acp'], signal);
+});
+
+it('后台只读账号绑定机状态，同名跨引擎隔离，未绑定不借默认机也不启动', () => {
+  const start = vi.fn(), acquire = vi.fn();
+  const vm = (state: 'running' | 'stopped') => ({ status: () => ({ kind: 'wsl2', state }), start, acquire } as unknown as VmLifecycle);
+  const active = vm('running'), stopped = vm('stopped');
+  const bindings = new Map([['pi:a', active], ['pi:b', stopped], ['dsh:a', stopped], ['codebuddy:a', active],
+    ['codex:a', stopped], ['agy:a', active], ['claude:a', stopped]]);
+  const io = accountVmIO(active, () => { throw Error('状态检查不应发请求'); }, ref => {
+    expect(ref.machine).toBe('local');
+    return bindings.get(`${ref.type}:${ref.accountId}`);
+  });
+  expect(io.pi.vmRunning('a')).toBe(true);
+  expect(io.pi.vmRunning('b')).toBe(false);
+  expect(io.dsh.vmRunning('a')).toBe(false);
+  expect(io.codex.vmRunning('a')).toBe(false);
+  expect(io.codebuddy.vmRunning('a')).toBe(true);
+  expect(io.checkin.vmRunning('a')).toBe(true);
+  expect(io.vmRunning({ machine: 'local', type: 'agy', accountId: 'a' })).toBe(true);
+  expect(io.vmRunning({ machine: 'local', type: 'claude', accountId: 'a' })).toBe(false);
+  bindings.delete('codebuddy:a');
+  expect(io.checkin.vmRunning('a')).toBe(false);
+  expect(io.codebuddy.vmRunning('a')).toBe(false);
+  expect(start).not.toHaveBeenCalled();
+  expect(acquire).not.toHaveBeenCalled();
 });
 
 it('默认用固定名，设了 COSYEE_ENGINE_VM_NAME 就换名和磁盘目录', () => {

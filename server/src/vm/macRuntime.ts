@@ -14,6 +14,8 @@ export interface MacRuntimeOptions {
   vsockPort: number;
   readyTimeoutMs?: number;
   guestSource: string;
+  onExit?(): void;
+  initialize?(transport: MacTransport, assets: Awaited<ReturnType<typeof prepareMacAssets>>, signal: AbortSignal): Promise<void>;
 }
 
 /** 一个可能独立迟报的来源对应一张凭证。首个最终结论生效，不设超时。 */
@@ -91,10 +93,13 @@ export function createMacRuntime(options: MacRuntimeOptions, deps: Dependencies 
     const host = g.host = deps.host({
       vfkit: assets.vfkit, kernel: assets.kernel, initrd: assets.initrd, disk: disk.rootDisk,
       cmdline: cloud.cmdline, cloudInit: { userData: cloud.userData, metaData: cloud.metaData },
-      privateDir: o.privateDir, socketPath: o.socketPath,
+      privateDir: o.privateDir, socketPath: o.socketPath, nat: !!o.initialize,
+      onExit: () => { if (current === g && !g.stopping) o.onExit?.(); },
       vsockPort: o.vsockPort, readyTimeoutMs: o.readyTimeoutMs, probe: transport.probe,
     });
     await host.start(plan);
+    check(g);
+    await o.initialize?.(transport, assets, signal);
     check(g);
   }
 
@@ -256,7 +261,22 @@ export function createMacRuntime(options: MacRuntimeOptions, deps: Dependencies 
     await retire(g);
   }
 
-  return { acquire, stop, macGeneration, holdMacGeneration, onMacCleanupUncertain,
+  // VmHost.stop 已在上层关闭沙箱入口；先中断本机在途命令，再等 vfkit 退出。
+  async function shutdown() {
+    const g = current;
+    if (!g) return stop();
+    if (g.users || g.sources) throw conflict();
+    try { await retire(g); }
+    catch (err) {
+      // 客体命令断线不等于宿主授权泄漏。仅在显式关机已再次确认 close 后交盘。
+      if (!g.transport?.cleanupUncertain || hostBlocked || busy(g) || current !== g || !g.host) throw err;
+      await g.host.stop();
+      if (g.host.isRunning() || hostBlocked || busy(g) || current !== g) throw err;
+      current = undefined;
+    }
+  }
+
+  return { acquire, stop, shutdown, macGeneration, holdMacGeneration, onMacCleanupUncertain,
     isRunning: () => !!current?.host?.isRunning() && !current.unsafe &&
     !current.transport?.cleanupUncertain };
 }

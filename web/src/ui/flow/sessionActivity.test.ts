@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { DelegateJobInfo, SessionActivity, SkillLoad, SubagentRun, Turn } from '@cosyee/shared';
+import { formatDelegateNotification, type DelegateJobInfo, type SessionActivity, type SkillLoad, type SubagentRun, type Turn } from '@cosyee/shared';
 import { applyEvents, initState } from '../../core/reducer';
 import { collectActivity, mergeActivitySummary } from './sessionActivity';
 
@@ -142,12 +142,18 @@ describe('collectActivity', () => {
         {
           type: 'assistant',
           parent_tool_use_id: null,
-          message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'A1', name: 'Agent', input: { description: '旧调研', prompt: 'p' } }] },
+          message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'A1', name: 'AgentStart', input: { type: 'research', description: '旧调研', prompt: 'p' } }] },
         },
         {
           type: 'user',
           parent_tool_use_id: null,
-          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'A1', content: [{ type: 'text', text: '完成' }] }] },
+          message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'A1', content: JSON.stringify({ session_id: 'dlg_1', task_id: 'task_1', status: 'accepted' }) }] },
+        },
+        {
+          type: 'user', parent_tool_use_id: null,
+          message: { role: 'user', content: formatDelegateNotification({
+            conversationId: 'dlg_1', taskId: 'task_1', toolUseId: 'A1', status: 'done', description: '旧调研', resultId: 'res_1', result: '',
+          }) },
         },
         { type: 'result', subtype: 'success', is_error: false, result: '' },
         { type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 10000 } },

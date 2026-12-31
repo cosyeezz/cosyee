@@ -119,7 +119,7 @@ export function engineModelsToFetched(raw: readonly EngineModel[] | null | undef
 export interface VmModelsBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
-  vmRunning(): Promise<boolean>;
+  vmRunning(ref: AccountRef): Promise<boolean>;
   models(ref: AccountRef, fresh?: boolean): Promise<EngineModel[]>;
 }
 
@@ -135,7 +135,7 @@ export async function fetchVmModels(
   if (!bridge.namespaceOf(ref)) return null;
   const egress = bridge.egressInfo(ref);
   if (!vmEgress(egress) || (egress.state !== 'ok' && egress.state !== 'idle')) return null;
-  if (!(await bridge.vmRunning())) return null;
+  if (!(await bridge.vmRunning(ref))) return null;
   try {
     return await bridge.models(ref, fresh);
   } catch {
@@ -353,7 +353,15 @@ export class CliModelsProvider {
     return this.load();
   }
 
-  private load(): Promise<CliModelList | null> {
+  /** 账号目录手动刷新必须实际探测；不得把旧缓存伪装为成功。 */
+  async probe(): Promise<CliModelList | null> {
+    if (this.stopped) return null;
+    if (this.pending) await this.pending;
+    if (this.stopped) return null;
+    return this.load(true);
+  }
+
+  private load(strict = false): Promise<CliModelList | null> {
     if (this.pending) return this.pending;
     const gen = this.gen;
     const p: Promise<CliModelList | null> = this.o.fetcher()
@@ -370,7 +378,7 @@ export class CliModelsProvider {
         // 失败时保留上一次的成功结果，过一会再试
         const keep = this.cached?.value ?? null;
         this.cached = { at, ttl: TTL_FAIL, value: keep };
-        return keep;
+        return strict ? null : keep;
       })
       .finally(() => {
         if (this.pending === p) this.pending = null;

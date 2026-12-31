@@ -50,7 +50,7 @@ it('only reports loaded state after native activation and transmits no private a
 
 it('does not infer SDK visibility from an inherited catalog or another session', () => {
   const a = usage(), b = usage();
-  const tool = entry('delegate_agents', { registered: null, visible: null });
+  const tool = entry('vault_search', { registered: null, visible: null });
   const snap = { driver: claudeSdk, tools: [tool], running: [] };
   a.toolLoad = { [tool.id]: { load: 'resident', source: 'cache' } };
   b.toolLoad = { [tool.id]: { load: 'deferred', loaded: true, source: 'session' } };
@@ -105,7 +105,7 @@ it('preserves the saved off switch and normalizes only the managed names in an o
 });
 
 describe('引擎加载策略', () => {
-  const aux = 'mcp__cosyee__delegate_agents';
+  const aux = 'mcp__cosyee__vault_search';
   it('旧进程和保存的开关不能重新发布已退役工具', () => {
     const names = ['EnterPlanMode', 'mcp__cosyee__ExitPlanMode', 'exit_plan_mode'];
     expect(engineToolLoad('pi', names)).toEqual({});

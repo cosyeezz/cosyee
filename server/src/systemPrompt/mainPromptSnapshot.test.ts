@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { listAgents, type AgentScope } from '../delegate/agents.js';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -30,7 +31,7 @@ type Scenario = {
 
 const SCENARIOS: readonly Scenario[] = [
   { name: 'default', delegateEnabled: true },
-  { name: 'noDelegate', disabledTools: ['mcp__cosyee__delegate'], delegateEnabled: false },
+  { name: 'noDelegate', disabledTools: ['mcp__cosyee__AgentStart'], delegateEnabled: false },
   { name: 'noNotes', disabledTools: ['mcp__cosyee__record_decision'], delegateEnabled: true },
   { name: 'unattended', unattended: true, delegateEnabled: true },
   { name: 'minimal', delegateEnabled: true, noGlobal: true, noClaudeMd: true },
@@ -83,14 +84,14 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           const orig = fs.readFileSync(gPath, 'utf8');
           fs.writeFileSync(
             gPath,
-            orig.replace('不重做；不合格用 delegate_send 在原会话纠正。', '不全部重做；不合格用 delegate_send 在原会话纠正。'),
+            orig.replace('不重做；', '不全部重做；'),
           );
         }
         if (scenario.customTools) {
           fs.writeFileSync(
             path.join(delegateDir, 'tools.json'),
             JSON.stringify({
-              delegate_send: { description: 'Custom delegate_send description.' },
+              AgentAppend: { description: 'Custom AgentAppend description.' },
               request_compaction: { description: 'Custom compaction description.' },
             }),
           );
@@ -152,7 +153,6 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           engine: engine as AppToolContext['engine'],
           accountId: 'acc-1',
           onNativeId() {},
-          intent: async () => ({ outcome: 'confirmed' }),
           requestCompaction: () => undefined,
           deny: () => scenario.disabledTools ?? [],
           init: {
@@ -165,7 +165,9 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
             evolve: { enabled: true },
             decisionStore,
             decisions: createDecisionHost({ store: decisionStore }),
-            delegateJobs: scenario.delegateEnabled === false ? undefined : {},
+            delegateJobs: scenario.delegateEnabled === false ? undefined : {
+              eligibleAgents: ({ agents }: { agents: AgentScope }) => listAgents(agents),
+            },
             disabledAgents: () => ['verify'],
             pluginDir: () => pluginDir,
             cavemanLevel: () => null,
@@ -199,10 +201,10 @@ describe('七引擎 × 五场景真实启动提示词现状快照', () => {
           expect(location).toContain('<ROOT>/project/.cosyee/notes/snap-session/notes.md');
         }
         expect(prompt).toMatchSnapshot();
-        // 基线 ba6ef0f9d 生产路径未接入 tools.json 覆盖；此处按新行为断言覆盖后的工具说明进入实际清单。
+        // 同一份 tools.json 中，AgentAppend 必须保留出厂说明，request_compaction 必须应用覆盖。
         if (scenario.customTools) {
-          expect(resolved.resources.cosyeeTools.find((t) => t.name === 'delegate_send')?.description).toBe(
-            'Custom delegate_send description.',
+          expect(resolved.resources.cosyeeTools.find((t) => t.name === 'AgentAppend')?.description).toBe(
+            'Send a message to an authorized session. Returns a message ID and delivery, queue or rejection status. A request does not prove execution.',
           );
           expect(resolved.resources.cosyeeTools.find((t) => t.name === 'request_compaction')?.description).toBe(
             'Custom compaction description.',

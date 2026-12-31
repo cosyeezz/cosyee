@@ -19,14 +19,17 @@ export async function spawnVmLogin(place: Pick<Placement, 'resolve' | 'spawn' | 
 }
 
 /** 每次协议独占沙箱，后续读取资料和多条命令复用同一个 Link，不加入会话驱动池。 */
-export function loginSandbox(machine: string, sandbox: SandboxOptions | undefined, sites: LoginSiteServices,
-  adapter: (type: MainEngineId) => Promise<EngineAdapter>) {
+export function loginSandbox(machine: string, single: SandboxOptions | undefined, sites: LoginSiteServices,
+  adapter: (type: MainEngineId) => Promise<EngineAdapter>,
+  forAccount?: (ref: AccountRef) => { sandbox?: SandboxOptions }) {
   const clients = new WeakMap<ActiveLogin, Promise<{ client: SandboxClient; link: Link; site: AccountSite }>>();
   const denied = async (): Promise<never> => { throw fault('UNSUPPORTED', '登录沙箱不提供会话服务'); };
 
   async function at(type: MainEngineId, accountId: string) {
     if (!supportsVm(type)) throw fault('UNSUPPORTED', '该引擎不支持虚拟机登录');
     const ref = { machine, type, accountId };
+    // 临时账号还未入库，按登录目标选机，不经过正式会话的 routeOf。
+    const sandbox = forAccount ? forAccount(ref).sandbox : single;
     const net = sandbox?.network;
     const t = net instanceof NamespaceNetworks && net.loginTargets.lookup(ref);
     if (!t || !t.execution || t.route.place !== 'vm' || !t.namespaceId || !isIsolatedDir(t.dir, type))
@@ -37,7 +40,8 @@ export function loginSandbox(machine: string, sandbox: SandboxOptions | undefine
     };
     const open = async () => {
       if (!sandbox?.connect) throw fault('UNSUPPORTED', '虚拟机不可用');
-      const install = await (await adapter(type)).guestInstall();
+      if (forAccount && !sandbox.guestInstall) throw fault('UNSUPPORTED', '缺少登录虚拟机安装配置');
+      const install = sandbox.guestInstall ? await sandbox.guestInstall(type) : await (await adapter(type)).guestInstall();
       const site = await execution.site(t, sites);
       check();
       const handle = await sandbox.host.open({ key: `${type}:${accountId}:${t.generation}:${t.attempt}`,

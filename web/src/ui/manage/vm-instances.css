@@ -1,0 +1,37 @@
+.cz-vms-row { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.cz-vms-row .ui-btn { max-width: 100%; gap: var(--sp-2); }
+.cz-vms-name { line-height: var(--lh); overflow: hidden; text-overflow: ellipsis; }
+.cz-mg-vm > p { overflow-wrap: anywhere; }
+.cz-mg-vm .setting { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); padding-block: var(--sp-2); }
+.cz-mg-vm .setting .ui-input { max-width: 7rem; }
+.cz-vms-editor .ui-dialog__foot > .ui-btn { min-width: 0; padding-inline: var(--sp-3); }
+.cz-vms-mapping { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); }
+.cz-vms-mapping .ui-input { flex: 1 1 10rem; min-width: 0; }
+.cz-vms-scroll { display: grid; min-height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(18rem, 1fr); }
+.cz-vms-network { display: flex; min-height: 0; margin-bottom: var(--sp-3); }
+.cz-acct-mgr.cz-am:has(.cz-vms-network) { height: min(940px, calc(100dvh - 32px)); width: min(960px, calc(100vw - 32px)); }
+.cz-acct-mgr.cz-am:has(.nt-stage):not(:has(.account:nth-child(5 of .account))) { height: min(800px, calc(100dvh - 32px)); }
+.cz-vms-network .ntc[data-vm-fit]:has(.nt-view), .ntc[data-vm-fit] .nt-view { background: transparent; }
+.cz-vms-network .ntc[data-vm-fit] .nt-view { --nt-dot: color-mix(in srgb, var(--text) 8%, transparent); }
+.ntc[data-vm-fit]:has(.nt-view) .ntc-top { padding: var(--sp-1) var(--sp-3); border: 0; }
+.ntc[data-vm-fit] .nt-canvas { overflow: hidden; scrollbar-gutter: auto; padding: var(--sp-2); mask-image: linear-gradient(transparent, black 8px, black calc(100% - 8px), transparent); }
+.ntc[data-vm-fit] #graph { height: 100%; }
+.ntc[data-vm-fit] .nt-stage { position: absolute; left: 50%; top: 50%; }
+.ntc[data-vm-fit] .nt-stage button:disabled { opacity: 1; }
+.ntc[data-vm-fit] .nt-root .nt-stage { --avatar: 26px; --inner: var(--sp-2); }
+.ntc[data-vm-fit] .nt-root .heading { height: 36px; padding-inline: var(--sp-4); }
+.ntc[data-vm-fit] .nt-root .ns-title { height: 26px; }
+.ntc[data-vm-fit] .nt-root .typehead { height: 24px; --avatar: 18px; }
+.ntc[data-vm-fit] .nt-root .sub { font-size: var(--fs-xs); line-height: 1.35; }
+.ntc[data-vm-fit] .nt-root .mname { line-height: 1.2; }
+.ntc[data-vm-fit] .nt-root .sessions { height: var(--ctl-xs); padding-inline: var(--sp-1); }
+.ntc[data-vm-fit] .inline-type .typehead { height: 100%; width: 34%; }
+.ntc[data-vm-fit] .nt-root .inline-member { border-top: 0; border-left: 1px solid var(--nt-fine); }
+.ntc[data-vm-fit] .nt-root .host.below { display: flex; align-items: center; gap: var(--sp-3); text-align: left; }
+.ntc[data-vm-fit] .host.below .laptop { flex: none; width: 100%; }
+.ntc[data-vm-fit] .host.below h2 { white-space: nowrap; margin: 0; }
+.ntc[data-vm-fit] .nt-root .foot { border: none; background: transparent; min-height: var(--ctl-xl); }
+@container cz-am (max-width: 520px) {
+  .ntc[data-vm-fit] .nt-root .foot { gap: var(--sp-3); font-size: var(--fs-xs); }
+  .ntc[data-vm-fit] .nt-root .legend i { width: 18px; }
+}

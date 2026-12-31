@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { SkillScanRow, SkillSyncResult, SkillSyncSelection } from '@cosyee/shared';
+import { resolveSkillSource } from '../engine/shared/skillSource.js';
 import { digest } from './access.js';
 import { frontmatterDescription, splitFrontmatter } from './frontmatter.js';
 import { checked, descendant, guardedBytes, readState, requireSafe, safeSegment, saveState, within } from './files.js';
@@ -102,7 +103,7 @@ export function skillDocument(skill:Pick<SharedSkill,'name'|'dir'|'version'>,exe
   const {body,version}=readMain(skill.dir);
   requireSafe(version===skill.version);
   const root=executionRoot.replaceAll('\\','/');
-  return {name:skill.name,root,body:body.replace(/\$\{(?:CLAUDE_)?SKILL_DIR\}/g,()=>root)};
+  return {name:skill.name,root,body:resolveSkillSource(body,root)};
 }
 
 interface FileInfo {hash:string;mode:number;bytes:number}

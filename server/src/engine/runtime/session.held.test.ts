@@ -465,11 +465,12 @@ it.each(['正常', '启动暂停', '切显式模型'])('缺省模型的冷恢复
   const { driver } = await cold.registry.placement.driver(account);
   const start = driver.start.bind(driver);
   let allowed = true;
-  const starts = vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+  const starts = vi.fn(start).mockImplementationOnce(async (spec, emit) => {
     const live = await start(spec, emit);
     if (change === '启动暂停') allowed = false;
     return live;
   });
+  driver.start = starts;
   if (change === '切显式模型') {
     const configuring = s.configure({ model: 'two' });
     const stale = cold.registry.mailbox.recoveryPermit('s', () => s);
@@ -511,7 +512,7 @@ it.each(['driver.start', 'prompt 未开轮', 'prompt 已开轮'])('冷恢复 %s 
   const ready = new Promise<void>(resolve => { entered = resolve; });
   const close = vi.spyOn(store, 'close');
   const prompt = vi.fn();
-  vi.spyOn(driver, 'start').mockImplementationOnce(async (spec, emit) => {
+  driver.start = vi.fn(start).mockImplementationOnce(async (spec, emit) => {
     if (phase === 'driver.start') { entered(); await gate; }
     const live = await start(spec, emit);
     const send = live.prompt.bind(live);

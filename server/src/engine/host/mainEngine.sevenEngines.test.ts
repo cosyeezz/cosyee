@@ -371,15 +371,21 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 25 });
     expect(h1.getCompactCalls()).toBe(0);
 
+    // 显式零窗口是无效采样，不等于缺省；不能触发压缩。
+    s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 190_000, size: 0 } });
+    await h1.flush();
+    expect(h1.rawContexts.at(-1)).toMatchObject({ usedTokens: 50_000, percent: 25 });
+    expect(h1.getCompactCalls()).toBe(0);
+
     // 实测后不带 size：179999 不触发，180000 触发
     p1.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: MODEL });
-    s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 179_999, size: 0 } });
+    s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 179_999 } });
     await h1.flush();
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured' });
     expect(h1.getCompactCalls()).toBe(0);
 
     p1.meter = new AgyUsage({ sessionId: 'acc-1:s1', model: MODEL });
-    s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 180_000, size: 0 } });
+    s1.update('session/update', { sessionId: 's1', update: { sessionUpdate: 'usage_update', used: 180_000 } });
     await h1.flush();
     expect(h1.rawContexts.at(-1)).toMatchObject({ windowTokens: 200_000, windowSource: 'measured', percent: 90 });
     expect(h1.getCompactCalls()).toBe(1);
@@ -401,11 +407,11 @@ describe('七引擎上下文窗口与压缩触发真实链路对照（项5：真
     pInf.turn = { turnId: 't2', messages: [] };
     pInf.meter = new AgyUsage({ sessionId: 'acc-1:s2', model: 'gemini-4-hydrogen' });
     pInf.watch = pInf.settle = () => {};
-    sInf.update('session/update', { sessionId: 's2', update: { sessionUpdate: 'usage_update', used: 899_999, size: 0 } });
+    sInf.update('session/update', { sessionId: 's2', update: { sessionUpdate: 'usage_update', used: 899_999 } });
     await hInf.flush();
     expect(hInf.rawContexts.at(-1)).toMatchObject({ windowTokens: 1_000_000, windowSource: 'inferred' });
     expect(hInf.getCompactCalls()).toBe(0);
-    sInf.update('session/update', { sessionId: 's2', update: { sessionUpdate: 'usage_update', used: 900_000, size: 0 } });
+    sInf.update('session/update', { sessionId: 's2', update: { sessionUpdate: 'usage_update', used: 900_000 } });
     await hInf.flush();
     expect(hInf.rawContexts.at(-1)).toMatchObject({ windowTokens: 1_000_000, windowSource: 'inferred', percent: 90 });
     expect(hInf.getCompactCalls()).toBe(1);

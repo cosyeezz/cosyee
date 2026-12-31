@@ -464,11 +464,11 @@ const devUsage: ContextUsage = stress
       toolTokens: [
         { name: 'Bash', tokens: 12_300, estimated: true },
         { name: 'Read', tokens: 1_200, estimated: true },
-        { name: 'mcp__cosyee__delegate', tokens: 920 },
-        { name: 'mcp__cosyee__delegate_send', tokens: 680 },
-        { name: 'mcp__cosyee__delegate_stop', tokens: 260 },
-        { name: 'mcp__cosyee__delegate_result', tokens: 540 },
-        { name: 'mcp__cosyee__delegate_agents', tokens: 220, deferred: true, loaded: true },
+        { name: 'mcp__cosyee__AgentStart', tokens: 920 },
+        { name: 'mcp__cosyee__AgentAppend', tokens: 680 },
+        { name: 'mcp__cosyee__AgentCancel', tokens: 260 },
+        { name: 'mcp__cosyee__AgentResult', tokens: 540 },
+        { name: 'mcp__cosyee__AgentList', tokens: 220, deferred: true, loaded: true },
         { name: 'WebFetch', tokens: 1_850, deferred: true, estimated: true, loaded: true },
         { name: 'Monitor', tokens: 3_850, deferred: true, estimated: true },
       ],
@@ -484,8 +484,8 @@ const devUsage: ContextUsage = stress
     }
   : { ...mockContextUsage, disabledTools: ['WebSearch'] };
 const devTools = [
-  'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Monitor', 'SendMessage',
-  'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_stop', 'mcp__cosyee__delegate_result', 'mcp__cosyee__delegate_agents',
+  'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'WebFetch', 'WebSearch', 'Monitor', 'ToolSearch',
+  'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentAppend', 'mcp__cosyee__AgentCancel', 'mcp__cosyee__AgentResult', 'mcp__cosyee__AgentList',
   'CustomProbe',
 ];
 
@@ -663,7 +663,7 @@ export default function ShellDev() {
   // 点标题栏账号按钮或会话行菜单「切换账号」也会打开（devSwitch 为空串 = 不预选）
   const devSwdlg = new URLSearchParams(location.search).get('swdlg');
   const [devSwitch, setDevSwitch] = useState<string | null>(devSwdlg ? (devSwdlg === 'low' ? 'a' : '') : null);
-  // 交接框：?handoff=1 | saved | running | delegates | idle-delegates | other | background | compressing | settings
+  // 交接框：?handoff=1 | saved | running | delegates | idle-delegates | other | background | compressing | settings | long
   const devHandoffQ = new URLSearchParams(location.search).get('handoff');
   const [devHandoff, setDevHandoff] = useState(!!devHandoffQ);
   const [failHandoff, setFailHandoff] = useState(() => new URLSearchParams(location.search).get('handoffFail') === '1');
@@ -754,18 +754,18 @@ export default function ShellDev() {
       }
       main={<>{devHandoff && (
         <HandoffDialog
-          from={{ id: devAcct, label: devAccount.label }}
+          from={{ id: devAcct, label: devHandoffQ === 'long' ? '重构多工作区会话的流式加载与长标题展示，处理断线重连和跨引擎交接' : current?.title || devAccount.label }}
           accounts={[
-            { id: 'b', label: '团队 Pro', quota: devQuota(97, 40) },
+            { id: 'b', label: devHandoffQ === 'long' ? 'engineering-team-international@example.com' : '团队 Pro', quota: devQuota(97, 40) },
             { id: 'a', label: '个人 Max', quota: devQuota(42, 20) },
             { id: 'c', label: '工作账号', quota: devQuota(10, 34) },
             { id: 'e', label: 'API Key（按量）', quota: null },
             { id: 'd', label: '备用', disabled: true, note: '未登录' },
           ]}
           pref={devHandoffQ === 'saved'
-            ? { organize: { account: 'a', model: 'claude-sonnet-4-6', effort: 'low' }, target: { account: 'c', model: 'claude-opus-4-8', effort: 'high' } }
+            ? { target: { account: 'c', model: 'claude-opus-4-8', effort: 'high' } }
             : devHandoffQ === 'agy' || devHandoffQ === 'empty'
-              ? { organize: { account: 'a', model: 'claude-sonnet-4-6', effort: 'low' }, target: { account: 'g1', model: 'gemini-3-pro', effort: 'high', engine: 'agy' } }
+              ? { target: { account: 'g1', model: 'gemini-3-pro', effort: 'high', engine: 'agy' } }
               : null}
           session={{ model: 'claude-opus-4-8', effort: 'high' }}
           memory={{ c: { model: 'claude-sonnet-4-6', effort: 'high' } }}

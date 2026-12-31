@@ -30,6 +30,20 @@ const click = async (el: Element) => act(async () => void el.dispatchEvent(new M
 const buttons = () => [...host!.querySelectorAll<HTMLButtonElement>('button')];
 
 describe('StopNotice', () => {
+  it('交接设置加载中禁立即执行，失败后按钮只重读', async () => {
+    const props: StopNoticeProps = {
+      stop: { kind: 'rate_limit', state: 'waiting', attempts: 0, at: 1, reason: 'limit', retryAt: Date.now() + 60000, onReset: 'handoff' },
+      onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction: vi.fn(),
+    };
+    await mount({ ...props, handoffLoading: true });
+    expect(buttons().find(b => b.textContent === '立即执行')?.disabled).toBe(true);
+    const retry = vi.fn();
+    await act(async () => root!.render(<StopNotice {...props} onRetryPrefs={retry} />));
+    await click(buttons().find(b => b.textContent === '重试读取')!);
+    expect(retry).toHaveBeenCalledOnce();
+    expect(props.onHandoffNow).not.toHaveBeenCalled();
+  });
+
   it('账号没选网络时主按钮是去选择网络，其他原因不出现', async () => {
     const onChooseNetwork = vi.fn();
     const stop: StopInfo = { kind: 'fatal', state: 'stopped', attempts: 0, at: 1, reason: '沙箱或网络出口不可用：请先为账号选择网络' };
@@ -102,6 +116,29 @@ describe('StopNotice', () => {
     await click(btns[1]);
     expect(onRetryNow).toHaveBeenCalledTimes(1);
     expect(onRetryCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['waiting', 6000, '5 秒后自动重试（第 3 次）', ['立即重试', '取消']],
+    ['waiting', undefined, '等待自动重试（第 3 次）', ['立即重试', '取消']],
+    ['retrying', undefined, '正在自动重试（第 2 次）', []],
+    ['gave_up', undefined, '自动重试次数已用完', ['重试']],
+    ['stopped', undefined, '已取消自动重试', ['重试']],
+  ] as const)('concurrency：%s（retryAt=%s）显示并发限制及对应操作', async (state, retryAt, status, actions) => {
+    const stop: StopInfo = { kind: 'concurrency', state, retryAt, attempts: 2, at: 1000, reason: 'Too many concurrent requests' };
+    const onRetryNow = vi.fn();
+    const onRetryCancel = vi.fn();
+    await mount({ stop, now: 1000, onRetryNow, onRetryCancel });
+    expect(host!.querySelector('.cz-flow__stop-text')?.textContent).toBe(`当前账号并发已达上限 · ${status}`);
+    expect(buttons().map(b => b.textContent)).toEqual(actions);
+    if (actions.length) {
+      await click(buttons()[0]);
+      expect(onRetryNow).toHaveBeenCalledOnce();
+    }
+    if (state === 'waiting') {
+      await click(buttons()[1]);
+      expect(onRetryCancel).toHaveBeenCalledOnce();
+    }
   });
 
   it('waiting（transient）：秒级与分秒倒计时，每秒自动刷新直至即将自动重试', async () => {
@@ -509,10 +546,13 @@ describe('StopNotice 重试 / 整理到新会话执行', () => {
     expect(texts()).toEqual(['立即执行']);
   });
 
-  it('非额度的等待（请求异常重试）：文案不变，下拉不写「到点后」，保留取消', async () => {
-    const stop: StopInfo = { kind: 'transient', reason: '529', retryAt: now + 5_000, attempts: 0, state: 'waiting', at: now };
+  it.each([
+    ['transient', '请求异常中断'],
+    ['concurrency', '当前账号并发已达上限'],
+  ] as const)('非额度的等待（%s）：下拉不写「到点后」，保留取消', async (kind, label) => {
+    const stop: StopInfo = { kind, reason: '529', retryAt: now + 5_000, attempts: 0, state: 'waiting', at: now };
     await mount({ stop, onRetryNow: vi.fn(), onRetryCancel: vi.fn(), onHandoff: vi.fn(), onHandoffNow: vi.fn(), onResetAction: vi.fn(), now });
-    expect(host!.textContent).toContain('请求异常中断 · 5 秒后自动重试（第 1 次）');
+    expect(host!.textContent).toContain(`${label} · 5 秒后自动重试（第 1 次）`);
     expect(resetTrig()).toBeNull();
     expect(nextTrig()).not.toBeNull();
     expect(texts()).toEqual(['立即执行', '取消']);

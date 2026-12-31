@@ -279,6 +279,7 @@ type Harness = {
   uses: () => number;
   spawning: Map<number, number>;
   killStarted: Map<number, number>;
+  exited: Map<number, number>;
   cleanup: () => Promise<void>;
 };
 
@@ -321,6 +322,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
   // 生产的 trackStartSpawn 将此信号交给 spawnHost，同步发起停止；系统扫描进程树的时间另计。
   const spawning = new Map<number, number>();
   const killStarted = new Map<number, number>();
+  const exited = new Map<number, number>();
   const create = piAdapter.createDriver.bind(piAdapter);
   piAdapter.createDriver = ctx => create({ ...ctx, spawn(command, args, options) {
     const signal = currentStartSignal();
@@ -328,7 +330,10 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     if (proc.pid) spawning.set(proc.pid, Date.now());
     const stopped = () => { if (proc.pid) killStarted.set(proc.pid, Date.now()); };
     signal?.addEventListener('abort', stopped, { once: true });
-    void proc.exited.then(() => signal?.removeEventListener('abort', stopped));
+    void proc.exited.then(() => {
+      if (proc.pid) exited.set(proc.pid, Date.now());
+      signal?.removeEventListener('abort', stopped);
+    });
     return proc;
   } });
   let uses = 0;
@@ -362,7 +367,6 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
   const table: Record<string, any> & { codex: any; pi: any } = { claude: {}, codex: {}, pi: {}, agy: {}, codebuddy: {}, dsh: {}, kirocli: {} };
   const unbind = await bindLocalDelegates(runtime.registry, table, {
     closeWaitMs,
-    readId: async () => null,
     claude: {
       apiConfigFor: () => null,
       accountLabel: (id: string) => id,
@@ -378,6 +382,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     const orig = backend.run.bind(backend);
     backend.run = async (o: any) => {
       rec.startedAt = Date.now();
+      rec.settledAt = rec.outcome = undefined;
       rec.sessionId = undefined;
       rec.pid = undefined;
       const os = o.onSession, op = o.onPid;
@@ -427,7 +432,7 @@ async function makeHarness(closeWaitMs?: number): Promise<Harness> {
     try { fs.rmSync(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); } catch {}
   };
   return {
-    root, work, trace, control, runtime, jobs, table, rec, spawning, killStarted,
+    root, work, trace, control, runtime, jobs, table, rec, spawning, killStarted, exited,
     uses: () => uses,
     cleanup,
   };
@@ -531,12 +536,21 @@ const refOf = (type: Backend) => ({ machine: 'local', type, accountId: ACCOUNT_I
 const forbidden = /撤回|撤销|withdraw/i;
 const handshake = (h: Harness) => traceRows(h.trace).find(r => r.type === 'get_state' || r.method === 'initialize');
 const prompts = (h: Harness) => traceRows(h.trace).filter(r => r.prompt && !r.text?.includes(PROMPT + '-CONT'));
+function accepted(text: string) {
+  const receipt = JSON.parse(text);
+  expect(receipt).toMatchObject({ status: 'accepted', task_id: expect.any(String) });
+  return receipt;
+}
 async function follow(h: Harness, type: Backend, cid?: string) {
   fs.writeFileSync(h.control, 'normal');
   const start = Date.now();
-  const result = await h.jobs.callTool('delegate', {
-    conversation_id: cid, agent: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT', run_in_background: false,
-  }, ctxOf(h, type), randomUUID(), new AbortController().signal);
+  const previous = h.rec.outcome;
+  const result = await h.jobs.callTool(cid ? 'AgentAppend' : 'AgentStart', cid
+    ? { session_id: cid, message: PROMPT + '-CONT' }
+    : { type: 'general-purpose', description: '续接', prompt: PROMPT + '-CONT' },
+    ctxOf(h, type), randomUUID(), new AbortController().signal);
+  expect(result.isError, result.content[0].text).toBeFalsy();
+  expect(await waitFor(() => !!h.rec.outcome && h.rec.outcome !== previous)).toBe(true);
   expect(result.content[0].text).not.toMatch(forbidden);
   expect(h.rec.outcome).toMatchObject({ ok: true });
   return Date.now() - start;
@@ -581,7 +595,9 @@ async function checkPi(h: Harness, cell: 'A' | 'B' | 'B-open', start: number) {
   const hostMs = followMs - starts[0] - starts[1];
   expect(hostMs).toBeGreaterThanOrEqual(0);
   console.log('Pi', cell, { followMs, starts, hostMs, probeMs: probeEnd.ts - probe.ts, restartMs: session.ts - probeEnd.ts,
-    promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts });
+    promptToEofMs: eof.ts - next.ts, afterEofMs: Date.now() - eof.ts,
+    eofToExitMs: h.exited.has(next.pid) ? h.exited.get(next.pid)! - eof.ts : null,
+    eofToOutcomeMs: h.rec.settledAt! - eof.ts });
   expect(hostMs).toBeLessThanOrEqual(1000);
 }
 
@@ -590,10 +606,12 @@ it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息
   try {
     // 先正常完成第 1 轮，确保会话文件写入历史
     fs.writeFileSync(h.control, 'normal');
-    const firstRes = await h.jobs.callTool('delegate', {
-      agent: 'general-purpose', description: '首轮', prompt: 'TURN-1-HISTORY', run_in_background: false,
+    const firstRes = await h.jobs.callTool('AgentStart', {
+      type: 'general-purpose', description: '首轮', prompt: 'TURN-1-HISTORY',
     }, ctxOf(h, 'codex'), randomUUID(), new AbortController().signal);
-    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(firstRes.content[0].text)?.[1];
+    expect(firstRes.isError, firstRes.content[0].text).toBeFalsy();
+    const cid = JSON.parse(firstRes.content[0].text).session_id;
+    expect(await waitFor(() => h.rec.outcome?.ok === true)).toBe(true);
     expect(cid).toBeTruthy();
     const sid = h.rec.sessionId!;
     const firstWrapperPid = h.rec.pid!;
@@ -601,12 +619,12 @@ it('Codex C 同会话续接：独占挂起取消后 ≤1117ms 续接且旧消息
     // 第 2 轮进入 hang-prompt 并取消
     fs.writeFileSync(h.control, 'hang-prompt');
     const id = randomUUID();
-    await h.jobs.callTool('delegate', {
-      conversation_id: cid, agent: 'general-purpose', description: '取消', prompt: PROMPT, run_in_background: true,
+    const append = await h.jobs.callTool('AgentAppend', {
+      session_id: cid, message: PROMPT,
     }, ctxOf(h, 'codex'), id, new AbortController().signal);
     expect(await waitFor(() => traceRows(h.trace).some(r => r.prompt && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT')))).toBe(true);
     const firstNodePid = traceRows(h.trace).find(r => r.prompt && r.text?.includes(PROMPT) && !r.text?.includes(PROMPT + '-CONT'))!.pid;
-    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(h.jobs.stopByToolUse(id, accepted(append.content[0].text).task_id)).toBe(true);
     expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
 
     // 续接第 3 轮：须 ≤1117ms，旧进程已退，旧消息无输出无工具调用，会话文件读回完整历史
@@ -630,15 +648,16 @@ it('Codex 未开始回合取消：turn/start 宽限期后第 2 秒才应答，�
   try {
     fs.writeFileSync(h.control, 'delay-2000');
     const id = randomUUID();
-    const res = await h.jobs.callTool('delegate', {
-      agent: 'general-purpose', description: '延迟取消', prompt: PROMPT, run_in_background: true,
+    const res = await h.jobs.callTool('AgentStart', {
+      type: 'general-purpose', description: '延迟取消', prompt: PROMPT,
     }, ctxOf(h, 'codex'), id, new AbortController().signal);
-    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
+    expect(res.isError, res.content[0].text).toBeFalsy();
+    const cid = JSON.parse(res.content[0].text).session_id;
     expect(cid).toBeTruthy();
     expect(await waitFor(() => prompts(h).length === 1)).toBe(true);
     const firstPid = prompts(h)[0].pid;
     const sid = h.rec.sessionId!;
-    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(h.jobs.stopByToolUse(id, accepted(res.content[0].text).task_id)).toBe(true);
     expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
     const followMs = await follow(h, 'codex', cid);
     console.log('Codex delay-2000', { followMs, firstPid, nextPid: h.rec.pid });
@@ -657,15 +676,16 @@ it('Codex 未开始回合取消：500ms 宽限期内拿到编号照常发 turn/i
   try {
     fs.writeFileSync(h.control, 'delay-200');
     const id = randomUUID();
-    const res = await h.jobs.callTool('delegate', {
-      agent: 'general-purpose', description: '期内编号', prompt: PROMPT, run_in_background: true,
+    const res = await h.jobs.callTool('AgentStart', {
+      type: 'general-purpose', description: '期内编号', prompt: PROMPT,
     }, ctxOf(h, 'codex'), id, new AbortController().signal);
-    const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
+    expect(res.isError, res.content[0].text).toBeFalsy();
+    const cid = JSON.parse(res.content[0].text).session_id;
     expect(cid).toBeTruthy();
     expect(await waitFor(() => prompts(h).length === 1)).toBe(true);
     const firstPid = prompts(h)[0].pid;
     const sid = h.rec.sessionId!;
-    expect(h.jobs.stopByToolUse(id)).toBe(true);
+    expect(h.jobs.stopByToolUse(id, accepted(res.content[0].text).task_id)).toBe(true);
     expect(await waitFor(() => !!h.rec.settledAt, 500)).toBe(true);
     expect(await waitFor(() => traceRows(h.trace).some(r => r.method === 'turn/interrupt' && r.pid === firstPid), 2000)).toBe(true);
     const followMs = await follow(h, 'codex', cid);
@@ -813,10 +833,11 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
         expect(await waitFor(() => !!release)).toBe(true);
       }
       const id = randomUUID();
-      const res = await h.jobs.callTool('delegate', {
-        agent: 'general-purpose', description: '取消', prompt: PROMPT, run_in_background: true,
+      const res = await h.jobs.callTool('AgentStart', {
+        type: 'general-purpose', description: '取消', prompt: PROMPT,
       }, ctxOf(h, type), id, new AbortController().signal);
-      const cid = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(res.content[0].text)?.[1];
+      expect(res.isError, res.content[0].text).toBeFalsy();
+      const { session_id: cid, task_id: taskId } = accepted(res.content[0].text);
       expect(cid).toBeTruthy();
       expect(await waitFor(() => cell === 'C' ? prompts(h).length > 0 : cell === 'A' ? !!handshake(h)
         : enter.mock.calls.some(([, holder]) => holder.label === '登记会话'))).toBe(true);
@@ -824,7 +845,7 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
       if (cell === 'C') expect(backend.isBusy(sid)).toBe(true);
       if (cell === 'A') expect(gate.holders(ref).some(x => x.label === '登记会话')).toBe(true);
       const start = Date.now();
-      expect(h.jobs.stopByToolUse(id)).toBe(true);
+      expect(h.jobs.stopByToolUse(id, taskId)).toBe(true);
       const row = h.jobs.list().find(j => j.toolUseId === id);
       if (cell === 'C') expect(row?.stopEvidence).toBe('pending');
       release?.();
@@ -844,10 +865,16 @@ describe.each(['pi', 'codex', 'codebuddy'] as const)('%s 委派取消', type => 
         console.log(type, cell, { followMs });
         expect(h.rec.sessionId).toBe(sid);
         if (type === 'codex') {
-          expect(followMs).toBeLessThanOrEqual(1117);
+          // 所有时间都相对取消请求；先输出分段证据，再检查原有端到端门槛。
+          const trace = traceRows(h.trace);
           const firstPid = prompts(h)[0].pid;
+          const nextPid = trace.find(r => r.prompt && r.text?.includes(PROMPT + '-CONT'))?.pid;
+          const timeline = trace.filter(r => r.ts >= start && (r.pid === firstPid || r.pid === nextPid))
+            .map(r => `${r.pid === firstPid ? 'old' : 'new'}:${r.method ?? r.kind}@${r.ts - start}`);
+          console.log('Codex C 取消后时间线(ms)', timeline.join(' '), 'outcome@' + (h.rec.settledAt! - start));
+          expect(followMs).toBeLessThanOrEqual(1117);
           expect(alive(firstPid)).toBe(false);
-          expect(traceRows(h.trace).some(r => r.kind === 'eof' && r.pid === firstPid)).toBe(true);
+          expect(trace.some(r => r.kind === 'eof' && r.pid === firstPid)).toBe(true);
         }
         if (type === 'pi') {
           expect(followMs).toBeLessThanOrEqual(1240);

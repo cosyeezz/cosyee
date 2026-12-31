@@ -137,6 +137,8 @@ def serve(conn, port):
         return
     try:
         child = subprocess.Popen(argv, cwd='/', start_new_session=True, bufsize=0,
+                                 env={'HOME': '/root', 'LANG': 'C.UTF-8',
+                                      'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'},
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (FileNotFoundError, PermissionError) as exc:
         code = 127 if isinstance(exc, FileNotFoundError) else 126

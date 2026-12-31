@@ -33,7 +33,16 @@
 | 入口 | B | A | 证据 |
 |---|---|---|---|
 | Tailscale | 设备列表、管理、「本机」徽标、.rdp 生成 | 「远程连接」的检测、凭据、拉起客户端 | web/src/core/api.ts:825、server/src/tailnet/remote.ts:717 |
+| Tailscale 直连优化 | 发起请求、展示进度和经验列表 | 查询、启动或取消优化，管理 A 的直连经验 | web/src/core/direct.ts、client/src-tauri/src/localremote.rs、server/src/http.ts |
 | 安卓模拟器 | AVD / SDK 管理、共享授权、`-no-window` 启动 | 投屏、本机 scrcpy 检测与安装 | api.ts:857、:895、server/src/android/routes.ts:105 |
+
+### 直连优化的本机授权
+
+仅桌面主窗口、且 B 的 HTTP(S) origin（协议、主机、端口）精确匹配 A 的已登记服务器时可走桥。此前部分接口允许未登记的 Tailnet 页面，这个例外**不适用于直连优化**。登记意味着信任该页面可以启动本机网络优化、删除或清空本机经验；只登记可信服务器。登记校验针对调用页面，不是对端 `peer`。
+
+- `GET /api/tailnet/direct?peer=…` 只接受一个原样的 `100.64.0.0/10` IPv4；`GET /api/tailnet/direct/experience` 不带查询参数。GET 不带请求体。
+- `POST /api/tailnet/direct` 仅接受 `action: start` 和 `peer`，或 `action: cancel`、`peer` 和任务 `id`（小写 UUID v4）。`POST /api/tailnet/direct/experience` 的 `enable`、`disable`、`delete` 需经验 `id`（64 位小写十六进制），`clear` 仅传 `action`。POST 不带查询参数，JSON 最多 2048 字节，不接受额外字段。
+- Rust 只向 A 的 `127.0.0.1:7878` 转发，只从该回环地址的 WebView Cookie 读取 `cosyee_token_7878`，不使用 B 的会话、页面传入的请求头或代理令牌。读取失败或值非法则拒绝；无 Cookie 时不附凭据，由 A 的服务端按是否启用令牌鉴权决定，仍须通过 `fromLocal` 和 `session` 检查。桥失败不回退到 B。
 
 ## Bug
 

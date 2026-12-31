@@ -1,18 +1,19 @@
 // 纪要相关的提示语。措辞由用户定稿（docs/architecture/usage-and-context.md「提示词」），改动前先确认。
 
+import { eventText } from '../promptEngineering/catalog.js';
+
 export const TIDY_START = 2000;
 export const TIDY_STEP = 500;
-export const RECORDED_REPLY = '已记录，继续';
+export const RECORDED_REPLY = eventText('notes/recorded', 'result', 'main');
 
 /** 公共工作规则不包含会话路径；保留原装配入口的目录参数。 */
 export function notesPrompt(_dir: string): string {
-  return `【纪要】记录静默进行，不向用户提及，不算交付，完成后继续当前任务。
-用户提出要求、作出决定或有影响后续工作的进展时，用 record_decision 直接追加一句简短、独立可懂的自然语言。决定变了就写明取代了什么。不记操作流水、冗长工具输出和密钥。`;
+  return eventText('notes/rules', 'system', 'main');
 }
 
 /** 单独放在当前主会话末尾，路径不参与工具名替换。 */
 export function notesLocation(file: string): string {
-  return `【本会话纪要】仅在接手时先读完核心纪要，包括未整理的追加，长文件分段读完。结合最近有效对话和在办任务继续，不要重复委派进行中的工作。用户最新明确要求和决定优先于旧纪要，执行结果以核实后的状态为准。需要依据时按权限查阅同目录详情；应有的记录读不到，说明缺口并暂停依赖它的操作，不猜测、不跨任务查找。核心原件：${file}`;
+  return eventText('notes/location', 'system', 'main', { 'fact:file': file });
 }
 
 export function tidyReminder(count: number): string {
@@ -24,7 +25,7 @@ export const PRECOMPACT_PROMPT =
 
 /** 压缩后带回的纪要段：原文照放，空纪要返回空串 */
 export function renderNotes(raw: string): string {
-  return raw.trim() ? `【纪要】\n${raw}` : '';
+  return raw.trim() ? eventText('notes/handoff', 'resume', 'main', { 'fact:raw': raw }) : '';
 }
 
 /** 按非空白字符计字数 */
@@ -39,8 +40,8 @@ export function nextTidy(count: number, base: number): { remind: boolean; base: 
   return { remind: false, base: Math.min(base, count) };
 }
 
-export const SAVED_UNVERIFIED = '纪要追加已保存，但未能核实最新列表。不要重复追加，先核对本会话核心原件。';
-export const SAVE_UNCERTAIN = '无法确认纪要是否完整保存。不要重复追加，先核对本会话核心原件。';
+export const SAVED_UNVERIFIED = eventText('notes/saved-unverified', 'result', 'main');
+export const SAVE_UNCERTAIN = eventText('notes/save-uncertain', 'result', 'main');
 
 /** 主会话与 MCP 共用的追加声明。 */
 export const RECORD_NOTE_TOOL = {
@@ -72,7 +73,7 @@ export const ORGANIZE_NOTE_TOOL = {
   },
 } as const;
 
-export const APPEND_ONLY_ERROR = '仅支持用 text 追加新记录，不支持替换旧内容。';
+export const APPEND_ONLY_ERROR = eventText('notes/append-only', 'result', 'main');
 
 /** 保留旧导出，但不再提供文件位置或改写建议。 */
 export function editFileHint(_file: string): string {

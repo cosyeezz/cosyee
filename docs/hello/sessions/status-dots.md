@@ -4,6 +4,8 @@ paths:
   - server/src/stops.ts
   - server/src/session/coordinator/retry.ts
   - server/src/session/coordinator/retryPolicy.ts
+  - server/src/session/coordinator/concurrencyGate.ts
+  - web/src/ui/flow/StopNotice.tsx
   - shared/src/protocol.ts
   - web/src/ui/sidebar/SessionRow.tsx
   - web/src/ui/sidebar/PinnedRail.tsx
@@ -43,6 +45,7 @@ paths:
 - 状态点清除后，`Pins` 按最早的置顶到期时间排程，触发后清理已满 15 分钟的条目并更新侧栏。
 
 ## 踩坑
+- `concurrency` 是账号并发占满，不是额度耗尽。主会话按 5/10/20/30 秒加抖动重试，尊重上游最早重试时间；同协调器同账号自动重试间隔至少 2 秒。主引擎空闲时后台委派不阻塞该类续跑，前台任务、待答、交接等仍拦截。历史 `ENGINE_UNAVAILABLE` 不猜原因、不补发。
 
 - 新增 dot 取值时 `PinnedRail.tsx` 的 `STATUS` 是穷举 Record，漏写会类型报错；`SessionAvatar.tsx` 的 `labels`、状态到立绘/角标文件的映射（`portraits/<引擎>/<状态>.svg`、`portraits/mark/<状态>.svg` 与 running 的两张 beat 角标）和 `SessionAvatar.css` 的状态选择器、动效也要补齐，否则状态不可辨；漏文件会在取图时直接报错。
 - 头像动效只在 `prefers-reduced-motion: no-preference` 下播放，按会话 id 哈希错开相位；`[data-motion="reduce"]` 下全部停掉。动画只作用在 `<img>` 的 `transform` 上（`.portrait` / `.signal` / `.beat`），不驱动 SVG 内部元素逐帧布局——SVG 内部做动画会让 Chromium 每帧重排；根 span 用 grid 叠放立绘与角标，立绘显式写 `width`/`height`，角标容器 `.corner` 保持 `grid-template: 100% / 100%` 的正方形外框（旋转时角标不会偏移），空闲不动，其余状态在静止时也靠表情和角标轮廓区分。仅 28px 的 running、unread、error 角标取消 `translate` 并相对定位右移 2px，running 下移 2px，unread 下移 1px 以免弹跳峰值贴到 34px 行下沿，error 上移 1px，其他状态和 22px 角标保留百分比偏移。

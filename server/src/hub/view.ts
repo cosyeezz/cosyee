@@ -74,9 +74,9 @@ function frontText(record: FrontRecord): string {
   switch (record.state) {
     case 'answer':
     case 'clarify': return record.reply ?? '前台回复尚未核实';
-    case 'pending': return '等待发送给前台';
-    case 'accepted': return '前台已受理，等待回复';
-    case 'unknown': return '前台受理结果尚未核实';
+    case 'pending': return '消息已保存，等待发送。';
+    case 'accepted': return '管家已收到，等待回复。';
+    case 'unknown': return '正在等待管家回复，请勿重复发送。';
   }
 }
 
@@ -91,7 +91,7 @@ function timeline(entries: JournalEntry[], front: readonly FrontRecord[], merged
 
 /** 历史卡来自当时的任务，是否可操作只看当前任务。 */
 export function buildHubSnapshot(data: ReturnType<TaskStore['snapshot']>, workspaces: Workspace[], now: number,
-  front: readonly FrontRecord[] = []): HubSnapshot {
+  front: readonly FrontRecord[] = [], mergeAvailable = true): HubSnapshot {
   const projects = new Map(workspaces.map(w => [w.id, w.name]));
   const tasks = new Map(data.tasks.map(t => [t.id, t]));
   const decisions = new Map(data.tasks.flatMap(t => t.decisions.map(d => [d.key, d] as const)));
@@ -138,7 +138,8 @@ export function buildHubSnapshot(data: ReturnType<TaskStore['snapshot']>, worksp
     if (!('operation' in entry)) {
       const key = `front:${createHash('sha256').update(entry.id).digest('base64url')}`;
       flow.push({ kind: 'user', key: `${key}:user`, text: entry.text },
-        { kind: 'front', key, text: frontText(entry) });
+        { kind: 'front', key, text: frontText(entry),
+          ...(entry.state === 'answer' || entry.state === 'clarify' ? {} : { waiting: true }) });
       continue;
     }
     const { taskId: itemId, revision, task, event: raw, operation } = entry;
@@ -214,7 +215,8 @@ export function buildHubSnapshot(data: ReturnType<TaskStore['snapshot']>, worksp
           && current.contract === d.contract && isDeepStrictEqual(current.delivery, d);
         flow.push({ kind: 'deliver', key: card, itemId, summary: summary(d), alsoPushed: [], choices: [...d.choices],
           unverified: d.evidence.filter(e => e.result !== 'pass').map(e => `${e.criterion}：${results[e.result]}`),
-          ...(!active && { settled: `交付 v${d.version} · ${replies.get(card) ?? '已失效'}` }) });
+          ...(!active && { settled: `交付 v${d.version} · ${replies.get(card) ?? '已失效'}` }),
+          ...(active && !mergeAvailable && { mergeAvailable: false as const }) });
         break;
       }
       case 'deliver':

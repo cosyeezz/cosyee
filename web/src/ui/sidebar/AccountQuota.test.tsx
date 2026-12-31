@@ -7,6 +7,7 @@ import { remainPct } from '../header/SwitchAccountDialog';
 import { snapshotUsageForMeter, UsageMeter } from '../usage/UsageMeter';
 import { AccountAvailRow } from '../header/AccountAvailRow';
 import { QuotaBoard } from './QuotaBoard';
+import { accountDisplayMeta } from '../manage/client';
 import { CardQuota } from './AccountQuota';
 import { AgyCardBody, ClaudeCardBody, CodeBuddyCardBody, CodexCardBody, DshCardBody, PiCardBody } from './AccountCard';
 import { createAccountSnapshotMock } from '../../dev/accountSnapshotMock';
@@ -212,6 +213,25 @@ it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('
   const board = buildBoard({ ...snapshotDisplay([row]), now: 11, claude: [{ id: 'a', loggedIn: true } as AccountEntry],
     agy: null, codex: null, codebuddy: null, dsh: null });
   expect(board[0].rows[0].lines?.[0]).toMatchObject({ left: 58, severity: 'critical' });
+});
+
+it('DeepSeek 在看板和管理列表保留所有币种，首个钱包为空不代表账号余额不足', async () => {
+  const now = Date.now();
+  const mock = createAccountSnapshotMock(new URLSearchParams('quota=ok'), now);
+  const snapshot: AccountSnapshot = await (await mock.fetch('/api/accounts/snapshot')).json();
+  const row = snapshot.rows.find(r => r.unifiedQuota.family === 'dsh')!;
+  snapshot.rows = [row];
+  const q = row.unifiedQuota;
+  const base = q.windows[0];
+  q.windows = [{ ...base, amount: 0 }, { ...base, key: 'USD', currency: 'USD', amount: 15 },
+    { ...base, key: 'EUR', currency: 'EUR', amount: 3.25 }];
+  const groups = buildBoard({ ...snapshotDisplay([row]), now, claude: [], agy: null, codex: null,
+    codebuddy: null, dsh: accountLists(snapshot).dsh.list });
+  const text = renderText(<QuotaBoard groups={groups} loading={false} updatedAt={now} now={now} card={() => ({})} onRefresh={() => {}} empty={null} footer={null} />);
+  for (const amount of ['¥0.00', '$15.00', '3.25 EUR']) expect(text).toContain(amount);
+  expect(text).not.toContain('余额不足');
+  expect(accountDisplayMeta(row).summary).toEqual({ kind: 'money', text: '¥0.00 · $15.00 · 3.25 EUR', low: false });
+  expect(accountDisplayMeta(row).quotaWindows).toEqual([]);
 });
 
 it.each(['claude', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi'] as const)('四处最终 DOM：%s', async family => {

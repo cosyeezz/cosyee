@@ -49,6 +49,8 @@ export class ClaudeSession implements DriverSession {
   private readonly originals = new Map<string, string>();
   private readonly calls = new Map<string, { controller: AbortController; rpcId: unknown }>();
   private readonly steering = new Set<string>();
+  private promptIds?: string[];
+  private readonly assistantStarts = new Set<string>();
   private readonly tasks = new Map<string, EngineBackgroundTask>();
   private readonly taskTools = new Map<string, Json>();
   /** 子代理 assistant 消息里的 tool_use id，用于把 MCP 调用标记为 subagent。 */
@@ -279,7 +281,8 @@ export class ClaudeSession implements DriverSession {
       this.native = { kind: 'claude', id: this.spec.sessionId };
       this.emit({ kind: 'native', data: this.native });
     }
-    this.begin(turn.turnId, turn.messages.map(m => m.messageId));
+    this.promptIds = turn.messages.map(m => m.messageId);
+    this.begin(turn.turnId, this.promptIds);
   }
 
   async steer(message: DriverMessage) {
@@ -636,8 +639,15 @@ export class ClaudeSession implements DriverSession {
     if (msg.type === 'control_cancel_request') return this.drop(msg.request_id, 'cancelled');
     if (msg.type === 'command_lifecycle' || msg.isReplay) {
       const messageId = msg.command_uuid ?? msg.uuid;
-      if ((msg.state === 'started' || msg.isReplay) && this.steering.delete(messageId)) {
-        this.emit({ kind: 'steer.consumed', data: { messageId } });
+      const entered = msg.type === 'command_lifecycle' ? msg.state === 'started' : msg.type === 'user' && msg.isReplay;
+      if (entered && !msg.parent_tool_use_id && !msg.isSidechain && !msg.isMeta && !msg.isCompactSummary && this.turn && !this.compacting) {
+        if (messageId === this.promptIds?.[0] && this.promptIds) {
+          this.emit({ kind: 'input.entered', data: { messageIds: this.promptIds } });
+          this.promptIds = undefined;
+        } else if (this.steering.delete(messageId)) {
+          this.emit({ kind: 'input.entered', data: { messageIds: [messageId] } });
+          this.emit({ kind: 'steer.consumed', data: { messageId } });
+        }
       } else if (['cancelled', 'discarded', 'refused'].includes(msg.state)) {
         this.steering.delete(messageId);
       }
@@ -679,7 +689,18 @@ export class ClaudeSession implements DriverSession {
         this.emit({ kind: 'phase', data: { phase: b?.name ?? b?.type ?? null, toolUseId: b?.id } });
         if (b?.type === 'text') this.turn.text = '';
       }
-      if (e?.type === 'message_start') this.streamed = undefined;
+      if (e?.type === 'message_start') {
+        this.streamed = undefined;
+        // 完整 assistant 帧可能只是旧流收尾；只在原生 message_start 建水位。
+        const m = e.message;
+        const assistantId = m?.id;
+        if (!this.compacting && !msg.isSidechain && !msg.isApiErrorMessage && !msg.isSynthetic && !msg.isMeta &&
+            m?.role === 'assistant' && !m.model?.startsWith?.('<') && typeof assistantId === 'string' && assistantId &&
+            this.assistantStarts.size < 4096 && !this.assistantStarts.has(assistantId)) {
+          this.assistantStarts.add(assistantId);
+          this.emit({ kind: 'assistant.started', data: { assistantId } });
+        }
+      }
       if (e?.type === 'message_delta') this.finalUsage(e.usage);
       if (e?.delta?.type === 'text_delta') {
         const text = e.delta.text;
@@ -870,6 +891,8 @@ export class ClaudeSession implements DriverSession {
     this.turn = undefined;
     this.waiting = undefined;
     this.steering.clear();
+    this.promptIds = undefined;
+    this.assistantStarts.clear();
     this.taskTools.clear();
     let dropped = false;
     for (const [id, task] of this.tasks) {

@@ -1032,7 +1032,7 @@ export class Transcripts {
           linesSinceYield = 0;
           await new Promise<void>((r) => setImmediate(r));
         }
-        if (!line.includes('mcp__cosyee__session_send') && !line.includes('⟦会话间消息｜')) continue;
+        if (!line.includes('AgentAppend') && !line.includes('AgentStart') && !line.includes('⟦会话间消息｜')) continue;
         const e = parseLine(line);
         if (e && hasTalkInEntry(e)) return true;
       }

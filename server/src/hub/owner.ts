@@ -26,6 +26,10 @@ export interface OwnerGate {
   /** 仅在信箱历史完整、独占写入且无其他在途请求时证明未受理。 */
   provesAbsent?(sessionId: string, id: string): boolean;
 }
+export interface ProjectOwnerGate {
+  authorize(task: HubTask, role: Role, purpose?: 'ensure' | 'existing'): (Omit<OwnerGrant, 'engine'> & { engine: 'text' }) | undefined;
+  provesAbsent?: OwnerGate['provesAbsent'];
+}
 interface OwnerHost {
   ensure(grant: OwnerGrant): void | Promise<void>;
   submit(grant: OwnerGrant, id: string, text: string): Promise<unknown>;

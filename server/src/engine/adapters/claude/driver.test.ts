@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { bindAgentTools } from '../../shared/agentToolNames.js';
 import { Scheduler } from '../../../scheduler/index.js';
 import type { RunnerInit } from '../../../claude/runnerTypes.js';
 import { classifyStop } from '../../../stops.js';
@@ -20,7 +21,7 @@ import { FakeClaude } from './fake.js';
 import { createClaudeAdapter } from './index.js';
 import type { ClaudeIdleOptions } from './session.js';
 import { failure, quotaFrom, usageFrom } from './protocol.js';
-import { policy, type Json } from './resources.js';
+import { policy, promptText, userFrame, type Json } from './resources.js';
 
 it('模型周额度只有显示名时仍区分不同模型', () => {
   const limits = ['甲', '乙'].map(display_name => ({ kind: 'weekly_scoped', scope: { model: { display_name } } }));
@@ -157,7 +158,7 @@ it('后台委派和 CLI 常驻任务在截止点重新排期，清空后按同�
 
 async function openMain(adapter: ReturnType<typeof createClaudeAdapter>) {
   const closed = vi.fn(), stopped = vi.fn();
-  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn,
+  const registry = createHostTestRegistry([adapter], { machine: 'local', workRoot: root, spawn: cli.spawn, mcp: [],
     onEvent(_, event) { if (event.kind === 'closed') closed(event.data); } });
   const config = { model: 'sonnet', effort: 'default' } as const;
   const { sessionId } = spec;
@@ -353,6 +354,32 @@ it('等待型任务结束后继续当前轮，常驻任务完成后自行开新�
   await vi.waitFor(() => expect(order()).toEqual(['turn.start', 'ok', 'turn.start', 'ok']), { interval: 5 });
   const auto = events.filter(e => e.kind === 'turn.start').at(-1)!;
   expect(events.filter(e => e.kind === 'usage').at(-1)?.data).toMatchObject({ turnId: auto.data.turnId });
+});
+
+it('按原生批次和插话标识入场，旧流收尾、子代理和本地助手不重开水位', async () => {
+  const session = await start();
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const t = prompt();
+  t.messages.push(message('合并'));
+  await session.prompt(t);
+  const { send } = cli.processes[0];
+  const begin = (id: string) => ({ type: 'stream_event', event: { type: 'message_start', message: { role: 'assistant', id } } });
+  send({ type: 'user', uuid: t.messages[0].messageId, isReplay: true });
+  send(begin('old'));
+  const extra = message('补充');
+  await session.steer!(extra);
+  send({ type: 'command_lifecycle', state: 'started', command_uuid: extra.messageId });
+  send(begin('old'));
+  send({ ...begin('child'), parent_tool_use_id: 'tool' });
+  send({ ...begin('local'), isApiErrorMessage: true });
+  send({ type: 'assistant', message: { id: 'old', content: [{ type: 'text', text: '尾部' }] } });
+  send(begin('new'));
+  expect(events.filter(e => e.kind === 'input.entered' || e.kind === 'assistant.started').map(e => e.data)).toEqual([
+    { messageIds: t.messages.map(m => m.messageId) }, { assistantId: 'old' },
+    { messageIds: [extra.messageId] }, { assistantId: 'new' },
+  ]);
+  cli.wait('hold').release();
+  await wait('turn.end');
 });
 
 it('插话回显晚于本段 result，继续本轮且只消费一次', async () => {
@@ -680,7 +707,42 @@ it('多条输入含 Skill 点名时仅用户原文展开，保留脚本目录', 
   expect(req.skills).toEqual(['demo']);
   expect(req.systemPrompt).not.toContain('demo');
   expect(req.messages[0].content[0]).toEqual({ type: 'text', text: '/demo' });
-  expect(req.messages[0].content[1]).toMatchObject({ text: expect.stringContaining('rule ' + root) });
+  const rule = req.messages[0].content[1];
+  if (rule.type !== 'text') throw new Error('预期技能正文为文本');
+  expect(rule.text).toContain('rule ' + root.replace(/\\/g, '/'));
+  expect(rule.text).not.toContain('Base directory');
+});
+
+it('Skill 点名不重复展开，正文相对资源保留执行端目录，不扫描附带正文', async () => {
+  spec.resources.skills = ['demo', 'other'].map(name => ({ name, id: name, dir: root, source: 'project', mode: 'on' }));
+  await fs.writeFile(path.join(root, 'SKILL.md'), '参考 references/help.md 和 /other');
+  const frame = await userFrame([message('/demo /demo'), message('再试 /demo')], spec, false);
+  const [first, second] = frame.message.content;
+  expect(first.text).toContain('Base directory for this skill: ' + root.replace(/\\/g, '/'));
+  expect(first.text).toContain('参考 references/help.md');
+  expect(second.text).toBe('再试 /demo');
+  await fs.unlink(path.join(root, 'SKILL.md'));
+  expect((await userFrame([message(first.text)], spec, false)).message.content[0]).toEqual(first);
+});
+
+it('超长 Skill 不回退到文件路径，不宣称已加载', async () => {
+  spec.resources.skills = [{ name: 'demo', id: 'demo', dir: root, source: 'project', mode: 'user-invocable-only' }];
+  await fs.writeFile(path.join(root, 'SKILL.md'), 'x'.repeat(100_001));
+  const { text } = (await userFrame([message('/demo')], spec, false)).message.content[0];
+  expect(text).toContain('Skill unavailable: demo');
+  expect(text).not.toMatch(/SKILL\.md|Skill: demo|Base directory|full instructions/i);
+});
+
+it('仅启动提供 Skill 工具时用公开名称，否则保留原生读取入口', () => {
+  spec.resources.skills = [{ name: 'public', id: 'private', dir: root, source: 'project', mode: 'on' }];
+  expect(promptText(spec)).toContain(path.join(root, 'SKILL.md'));
+  spec.resources.cosyeeTools = [{ name: 'Skill', category: 'other', description: '', inputSchema: { type: 'object' } }];
+  expect(promptText(spec)).toContain('mcp__cosyee__Skill');
+  expect(promptText(spec)).toContain('Skill: public');
+  expect(promptText(spec)).not.toContain(root);
+  spec.resources.tools.only = ['Read'];
+  expect(promptText(spec)).toContain(path.join(root, 'SKILL.md'));
+  expect(policy(spec).allows('Read')).toBe(true);
 });
 
 it('仅临时无人值守的一次性调用接受菜单外别名并隔离记忆和思考设置', async () => {
@@ -735,9 +797,9 @@ it('锁定工具不受按名和按类别禁用，only 仍可排除，无人值�
   }
 });
 
-it('only 可排除锁定的 Cosyee SDK 工具，模型清单和 SDK 调用都看不到它', async () => {
+it('only 可排除 Cosyee SDK 工具，模型清单和 SDK 调用都看不到它', async () => {
   spec.resources.cosyeeTools.push(
-    { name: 'delegate', category: 'agent', description: '委派', inputSchema: {} },
+    { name: 'AgentStart', category: 'agent', description: '委派', inputSchema: {} },
     { name: 'query', category: 'read', description: '读取', inputSchema: {} },
   );
   spec.resources.tools.only = ['Read', 'mcp__cosyee__query'];
@@ -747,10 +809,10 @@ it('only 可排除锁定的 Cosyee SDK 工具，模型清单和 SDK 调用都看
   await wait('turn.end');
   expect(cli.requests[0].tools).toContain('Read');
   expect(cli.requests[0].tools).toContain('mcp__cosyee__query');
-  expect(cli.requests[0].tools).not.toContain('mcp__cosyee__delegate');
+  expect(cli.requests[0].tools).not.toContain('mcp__cosyee__AgentStart');
   p.send({ type: 'control_request', request_id: 'delegate', request: {
     subtype: 'mcp_message', server_name: 'cosyee',
-    message: { id: 'delegate', method: 'tools/call', params: { name: 'delegate', arguments: {} } },
+    message: { id: 'delegate', method: 'tools/call', params: { name: 'AgentStart', arguments: {} } },
   } });
   await cli.wait('delegate').entered;
   expect(ctx.host.callTool).not.toHaveBeenCalled();
@@ -876,11 +938,12 @@ it('MCP initialize 返回 protocolVersion、tools 能力与 cosyee serverInfo', 
 
 it('MCP notifications/cancelled 按 requestId 中止在途工具调用并返回取消应答', async () => {
   spec.resources.cosyeeTools.push({
-    name: 'delegate',
-    category: 'delegate',
+    name: 'AgentStart',
+    category: 'agent',
     description: '委派子代理',
     inputSchema: { type: 'object', properties: {} },
   });
+  spec.resources.agentBinding = bindAgentTools('claude', spec.resources.cosyeeTools, 'mcp-cancel');
   let entered!: () => void;
   const enteredPromise = new Promise<void>(resolve => { entered = resolve; });
   let aborted = false;
@@ -899,7 +962,7 @@ it('MCP notifications/cancelled 按 requestId 中止在途工具调用并返回�
     request: {
       subtype: 'mcp_message',
       server_name: 'cosyee',
-      message: { jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'delegate', arguments: {} } },
+      message: { jsonrpc: '2.0', id: 42, method: 'tools/call', params: { name: 'AgentStart', arguments: {} } },
     },
   });
   await enteredPromise;

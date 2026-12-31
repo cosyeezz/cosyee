@@ -20,6 +20,8 @@ interface Hit {
 
 const SEG_ID_MAP: Readonly<Record<string, string>> = {
   'main:reply': 'app:reply',
+  'main:delivery': 'app:delivery',
+  'main:ultra': 'app:ultra',
   'main:work': 'app:work',
   'main:delegate': 'app:guidance',
   'main:global': 'user:global',

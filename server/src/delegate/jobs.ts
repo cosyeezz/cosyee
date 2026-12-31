@@ -1,9 +1,8 @@
 // 委派任务（delegate 系列工具）的状态机：每个 Claude 会话一个 DelegateJobs，由 Manager 持有，
 // 比 runner / CLI 进程活得久（CLI 重启后后台任务照常运行，结束时仍能通知）。
-// 任务按自有 conversationId（dlg_...，兼容旧会话 id）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
+// 任务按自有 conversationId（dlg_...）计；toolUseId 是界面上对应的那次 delegate 调用，所有进度事件都挂在它下面。
 import path from 'node:path';
 import {
-  isUnfinishedDelegate,
   type DelegateJobInfo,
   type DelegateNotification,
   type DelegateSendMode,
@@ -24,9 +23,8 @@ import {
 import type { RunFn } from './mcp.js';
 import { AcpProgress } from './progress.js';
 import { type DelegateIdRecord, type DelegateIndexEntry, type PersistedJob, type PersistedJobs } from './record.js';
-import type { ArchiveProof, DelegateCommit } from './store.js';
+import type { DelegateCommit } from './store.js';
 import { evolveConfig } from './texts.js';
-import { formatOutcome } from './format.js';
 import { DelegateFinish } from './finish.js';
 import { DelegateResume } from './resume.js';
 import { DelegateNotifications, type NoticeRef, resolveNotices } from './notifications.js';
@@ -40,6 +38,7 @@ import { DelegateRouting, type RoutingOptions } from './routing.js';
 import { JobTable, fullPartial, statsOf } from './job.js';
 import { DelegateExecution } from './execute.js';
 import { DelegateTools } from './tools.js';
+import type { DelegateAgent } from './agents.js';
 
 export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   /** 管家任务表在恢复前即锁定；租约未签发时禁止按普通会话执行。 */
@@ -51,7 +50,7 @@ export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   git?: GitRunner;
   /** 任务列表变化（状态 / 排队数立即发，尾部输出按 tailThrottleMs 节流），给完整快照 */
   onChange?: (jobs: DelegateJobInfo[]) => void;
-  /** 后台任务结束（done/error），或被用户停止时调用；模型主动停止、abortAll、前台任务不调用 */
+  /** 任务结束或被用户、模型停止时调用；abortAll 静默关闭不调用。 */
   onFinish?: (n: DelegateNotification, opts?: { fromRestart?: boolean }) => void;
   /** 后台任务超过 token / 时间阈值时的进度提醒（每次运行每档一次，不打断任务）；text 直接注入主会话 */
   onProgress?: (n: DelegateProgressNotice) => void;
@@ -61,23 +60,24 @@ export interface DelegateJobsOptions extends SkillOptions, RoutingOptions {
   warnAfterMs?: number;
   /** 内存里没有的结果从这里读（只读得到本会话和分支来源的）；结果由 persist.save 写入 */
   results?: { readResult(id: string): Promise<string | null> };
-  /** conversation_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
+  /** 子会话 session_id -> 后端会话映射的落盘（服务重启后仍能续聊）；不传只存内存 */
   ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
   /** 会话任务表与未送达通知的落盘（服务重启恢复），commit 与快照同一事务；upsertIndex 写不淘汰的会话级索引 */
   persist?: {
+    atomicBindings?: true;
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
     transferScope?: object;
     transfer?(target: string, data: PersistedJobs): boolean;
     receivedFrom?(source: string): boolean;
-    checkArchives?(refs: readonly NoticeRef[]): Promise<ArchiveProof> | undefined;
-    hasResult?(id: string, conversation: string, proof?: ArchiveProof): boolean;
-    transferred?(target: string, notices: readonly NoticeRef[], proof?: ArchiveProof): boolean;
+    hasResult?(id: string, conversation: string): boolean;
+    canReadResult?(id: string, conversation?: string, expectedBody?: string): boolean;
+    transferred?(target: string, notices: readonly NoticeRef[]): boolean;
     upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
   /** 服务重启恢复 running 任务时，按持久化信息构造执行上下文；返回 null 则退回标 error */
   resolveResumeCtx?: (job: PersistedJob) => Promise<DelegateCtx | null> | DelegateCtx | null;
-  /** 查询跨机信箱里是否有未出结果的发起方任务（有则重启后以 attach 模式恢复为运行中） */
+  /** 发起方可接回的最新轮（含尚未消费的结果）；有待发新指令时不能直接当作本轮。 */
   getPendingRemoteTask?: (conversationId: string) => { peer: string; sessionId: string | null } | null;
   /** transient / rate_limit 同账号重试退避序列（默认 [5000, 20000, 60000]，测试可注入缩短） */
   retryDelaysMs?: readonly number[];
@@ -333,12 +333,8 @@ class DelegateRuntime {
       addAlias: (job, id) => this.table.addAlias(job, id),
       start: (...args) => this.execution.start(...args),
       noteStart: (job, gen, prompt) => this.o.monitor?.noteDelegateStart(this.o.sessionId ?? '', gen.jobId, prompt, job.agent.name, job.conversationId),
-      changed: () => this.changed(),
       stopJob: (job, by) => this.finish.stopJob(job, by),
-      format: result => formatOutcome(result, helloMismatchNote),
       append: (job, text, mode) => this.updates.append(job, text, mode),
-      fullPartial,
-      statsOf,
       helloMismatchNote,
     });
     this.resume = new DelegateResume({ ...o, get resolveResumeCtx() { return o.resolveResumeCtx; },
@@ -401,7 +397,6 @@ export class DelegateJobs {
       throw new Error('委派交接目标已占用');
     }
     const data = this.persistence.snapshotPersisted();
-    for (const job of data.jobs) if (isUnfinishedDelegate(job.state)) job.background = true;
     if (this.o.persist || target.o.persist) {
       if (!this.o.persist?.transfer || !target.o.persist?.receivedFrom ||
           this.o.persist.transferScope !== target.o.persist.transferScope) throw new Error('委派归属存储不可用');
@@ -410,7 +405,6 @@ export class DelegateJobs {
     this.persistence.retainTransferred(data);
     const wrapping = this.wrapping;
     this.endWrapUp();
-    for (const job of this.table.all) if (isUnfinishedDelegate(job.state)) job.background = true;
     target.forget();
     target.runtime = this.runtime;
     target.receivedFrom = from;
@@ -429,33 +423,51 @@ export class DelegateJobs {
   }
 
   delegateStatus(): string {
-    return this.controlled ? '' : this.notifications.delegateStatus(this.table.all);
+    return this.controlled ? '' : this.notifications.delegateStatus(this.table.all, this.o.persist?.canReadResult);
+  }
+
+  private authorized(ctx: DelegateCtx): boolean {
+    return (!this.controlled && !ctx.assignment) || (!!this.assignment && ctx.assignment?.authority === this.assignment && ctx.assignment.valid());
+  }
+
+  eligibleAgents(ctx: DelegateCtx): DelegateAgent[] {
+    return this.authorized(ctx) ? this.runtime.tools.eligible(ctx).map(row => row.agent) : [];
   }
 
   /** MCP tools/call：name 不带前缀；返回 MCP 工具结果 */
   async callTool(name: string, args: Json, ctx: DelegateCtx, toolUseId: string, signal: AbortSignal): Promise<Json> {
-    if ((this.controlled || ctx.assignment) && (!this.assignment
-      || ctx.assignment?.authority !== this.assignment || !ctx.assignment.valid())) {
+    if (!this.authorized(ctx)) {
       return { isError: true, content: [{ type: 'text', text: '委派未获授权' }] };
     }
     return this.runtime.tools.callTool(name, args, ctx, toolUseId, signal);
   }
 
   /** 界面上用户点停止 */
-  stopByToolUse(toolUseId: string): boolean {
-    if (!toolUseId) return false;
-    const job = this.table.runningByToolUse(toolUseId);
-    if (this.controlled) return false;
-    return job ? this.finish.stopJob(job, 'user') : false;
+  stopByToolUse(toolUseId: string, taskId: string): boolean {
+    if (!toolUseId || this.controlled || this.runtime.disposed || this.finish.isClosing) return false;
+    const job = this.table.runningByToolUse(toolUseId, taskId);
+    if (!job) return false;
+    return this.finish.stopJob(job, 'user');
   }
 
-  /** 界面上用户追加消息（默认 steer）；只对运行中的任务有效 */
-  sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer'): boolean {
-    if (this.wrapping || !toolUseId || !text.trim()) return false;
-    const job = this.table.runningByToolUse(toolUseId);
+  /** 同步返回是否已入内存队列；向界面确认还需等待原运行体保存。 */
+  sendByToolUse(toolUseId: string, text: string, mode: DelegateSendMode = 'steer', taskId: string): boolean {
+    if (!toolUseId || !text.trim() || this.controlled || this.wrapping || this.runtime.disposed ||
+        this.finish.isClosing || this.runtime.drainControl.active || this.handoffPending()) return false;
+    const job = this.table.runningByToolUse(toolUseId, taskId);
     if (!job) return false;
-    if (this.controlled) return false;
     this.runtime.updates.append(job, text, mode);
+    return true;
+  }
+
+  async sendByToolUseConfirmed(toolUseId: string, text: string, mode: DelegateSendMode | undefined, taskId: string): Promise<boolean> {
+    const persistence = this.persistence;
+    if (!this.sendByToolUse(toolUseId, text, mode, taskId)) return false;
+    try {
+      await persistence.flushPersist(true);
+    } catch {
+      throw new Error('委派消息保存未确认，可能已在执行，请先核对状态，不要重复提交。');
+    }
     return true;
   }
 
@@ -483,12 +495,19 @@ export class DelegateJobs {
     this.notifications.endWrapUp();
   }
 
-  /** 汇总待投通知与本次等待的前台委派结果，全文仍由 delegate_result 读取。 */
-  handoffDigest(): { text: string; notifications: DelegateNotification[] } | null {
-    return this.controlled ? null : this.notifications.handoffDigest();
+  /** 断点补投必须确认持久化正文仍可由当前主会话读取，不能凭通知摘要代替正文。 */
+  async canRedeliver(n: DelegateNotification): Promise<boolean> {
+    if (!this.hasPendingNotification(n)) return false;
+    const storage = this.o.results;
+    const body = storage ? await storage.readResult(n.resultId) : await this.persistence.readResult(n.resultId);
+    return body !== null && storage === this.o.results && this.hasPendingNotification(n);
   }
 
   /** 尚未成功送达主会话的通知列表快照 */
+  readBeforeAck(n: DelegateNotification): boolean {
+    return this.notifications.readBeforeAck.has(n);
+  }
+
   pendingNotifications(): PendingNotification[] {
     return this.notifications.pendingNotifications();
   }
@@ -498,8 +517,8 @@ export class DelegateJobs {
   }
 
   /** 通知成功 r.inject() 后调用：移出待送达队列并立即落盘。交接时带上目标会话，让它也能读这些结果 */
-  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string, proof?: ArchiveProof): void {
-    if (!this.controlled) this.notifications.ackNotification(notification, target, proof);
+  ackNotification(notification: DelegateNotification | readonly DelegateNotification[], target?: string): void {
+    if (!this.controlled) this.notifications.ackNotification(notification, target);
   }
 
   /** 仅供所属主会话压缩后恢复取结果入口，不重发通知、不改变已读状态。 */
@@ -507,22 +526,18 @@ export class DelegateJobs {
     return this.notifications.unreadResultIds(sessionId);
   }
 
-  checkHandoffArchives(refs: readonly NoticeRef[]) {
-    return this.o.persist?.checkArchives?.(refs);
-  }
-
   /** 仅用于 delivered → done。纯内存宿主只签收原编号仍在队列的通知；缺席不证明已授权。 */
-  deliveredNotices(target: string, refs: readonly NoticeRef[], proof?: ArchiveProof): DelegateNotification[] | null {
-    if (this.o.persist) return this.handoffRemaining(target, refs, proof);
+  deliveredNotices(target: string, refs: readonly NoticeRef[]): DelegateNotification[] | null {
+    if (this.o.persist) return this.handoffRemaining(target, refs);
     const live = resolveNotices(refs, this.pendingNotifications().map(p => p.n));
-    if (!live || refs.some((ref, i) => !ref.resultId && !live[i])) return null;
+    if (!live || live.some(n => !n)) return null;
     return live.filter((n): n is DelegateNotification => !!n);
   }
 
   /** 两份队列按原引用逐项对应。已出队项须有精确授权；仍在队列的项即使已有授权也要签收。 */
-  handoffRemaining(target: string, refs: readonly NoticeRef[], proof?: ArchiveProof): DelegateNotification[] | null {
+  handoffRemaining(target: string, refs: readonly NoticeRef[]): DelegateNotification[] | null {
     if (!refs.length) return [];
-    if (proof && (this.runtime.disposed || this.finish.isClosing || !proof.valid())) return null;
+    if (this.runtime.disposed || this.finish.isClosing) return null;
     const persist = this.o.persist;
     const live = resolveNotices(refs, this.pendingNotifications().map(p => p.n));
     if (!live) return null;
@@ -535,16 +550,16 @@ export class DelegateJobs {
       if (!!notice !== !!saved[i]) return null;
       if (!notice) completed.push(ref);
       else {
-        if (ref.resultId && persist?.hasResult?.(ref.resultId, ref.conversationId, proof) === false) return null;
+        if (persist?.hasResult?.(ref.resultId, ref.conversationId) === false) return null;
         remaining.push(notice);
       }
     }
-    if (completed.length && !persist?.transferred?.(target, completed, proof)) return null;
+    if (completed.length && !persist?.transferred?.(target, completed)) return null;
     return remaining;
   }
 
-  handoffSaved(target: string, notices: readonly NoticeRef[], proof?: ArchiveProof): boolean {
-    return notices.length > 0 && this.handoffRemaining(target, notices, proof)?.length === 0;
+  handoffSaved(target: string, notices: readonly NoticeRef[]): boolean {
+    return notices.length > 0 && this.handoffRemaining(target, notices)?.length === 0;
   }
 
   handoffPending(): boolean { return this.persistence.hasPendingHandoff(); }
@@ -567,17 +582,17 @@ export class DelegateJobs {
   }
 
   /** 全部停掉，不发通知，也不覆写内存与磁盘上的 running 状态（服务端关闭：下次启动据此续跑或报告中断） */
-  abortAll(): void {
+  abortAll(mode: 'shutdown' | 'forget' = 'shutdown'): void {
     this.beginClosing();
     this.runtime.drainControl.cancel('closing');
     this.runtime.orphans.cancelAll();
-    for (const j of this.table.all) this.finish.stopJob(j, 'abort', true);
+    for (const j of this.table.all) this.finish.stopJob(j, 'abort', true, mode);
   }
 
   /** 会话永久删除：静默停掉任务、清空待送达通知并取消落盘定时器 */
   forget(): void {
     this.notifications.clear();
-    this.abortAll();
+    this.abortAll('forget');
     this.runtime.disposed = true;
     this.persistence.dispose();
   }

@@ -3,6 +3,7 @@
 //   <root>/.factory.json           每个文件（键 <dir>/<rel>）的 { baseHash, upstreamPending? }
 //   <root>/.factory/<dir>/<rel>    上次同步时的出厂原文（三方合并底稿）
 //   <root>/.factory/next/<dir>/<rel>  用户改过、出厂也变了时的新出厂版本（等待合并）
+import { isUtf8 } from 'node:buffer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -327,13 +328,36 @@ export function pendingUpstream(): { file: string; base: string; next: string }[
   return out.sort((a, b) => a.file.localeCompare(b.file));
 }
 
+/** 仅供已核准的单文件合并读取；不触发同步，不用空字符串代替缺失的底稿。 */
+export function readMergeSnapshot(file: string) {
+  const { dir, rel } = splitFile(file);
+  const r = requireRoot();
+  const rec = readState(r)[file];
+  if (!rec?.upstreamPending) return null;
+  const src = factoryDir(dir);
+  const next = readOrNull(nextPath(r, file));
+  const user = readOrNull(userPath(r, file));
+  if (!src || !next || !user || !readOrNull(join(src, rel))?.equals(next)) return null;
+  if ([user, next].some((buf) => !isUtf8(buf) || buf.includes(0))) return null;
+  const base = readOrNull(basePath(r, file));
+  const baseHash = base && hashOf(base);
+  const nextHash = hashOf(next);
+  const revision = hashOf(Buffer.from(JSON.stringify([file, rec.baseHash, baseHash, hashOf(user), nextHash])));
+  return {
+    revision, nextHash,
+    base: base && baseHash === rec.baseHash && isUtf8(base) && !base.includes(0) ? textOf(base) : null,
+    user: textOf(user)!, next: textOf(next)!,
+  };
+}
+
 /** 合并完成（合并结果已写进用户副本）：待合并版本提升为底稿；用户副本不动。没有待合并版本时抛错 */
-export function markMerged(file: string): void {
+export function markMerged(file: string, expectedNextHash?: string): void {
   splitFile(file);
   const r = requireRoot();
   const state = readState(r);
   const next = state[file]?.upstreamPending ? readOrNull(nextPath(r, file)) : null;
   if (!next) throw new Error(`没有待合并的出厂更新: ${file}`);
+  if (expectedNextHash !== undefined && hashOf(next) !== expectedNextHash) throw new Error(`待合并版本已变化: ${file}`);
   setBase(r, state, file, next);
   writeState(r, state);
 }

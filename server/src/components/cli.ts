@@ -21,7 +21,7 @@ import { KiroEngine } from '../kiro/engine.js';
 import { officesPack } from '../offices/pack.js';
 import { createPackAdapter } from '../pack/adapter.js';
 import { PackManager } from '../pack/manager.js';
-import { cosyeeHome } from '../paths.js';
+import { builtinResourceRoot, cosyeeHome } from '../paths.js';
 import { toolkitPack } from '../toolkit/pack.js';
 import { FfmpegEngine } from '../video/ffmpegEngine.js';
 import { YtdlpEngine } from '../video/ytdlpEngine.js';
@@ -65,14 +65,14 @@ export function standaloneAdapters(home: () => string = cosyeeHome): ComponentAd
       new PackManager({
         def: officesPack,
         root: () => path.join(home(), 'offices'),
-        packsDir: () => path.join(home(), 'claude-plugin', 'packs', 'offices'),
+        packsDir: () => path.join(builtinResourceRoot(home()), 'packs', 'offices'),
       }),
     ),
     createPackAdapter(
       new PackManager({
         def: toolkitPack,
         root: () => path.join(home(), 'toolkit'),
-        packsDir: () => path.join(home(), 'claude-plugin', 'packs', 'toolkit'),
+        packsDir: () => path.join(builtinResourceRoot(home()), 'packs', 'toolkit'),
       }),
     ),
     createBrowserAdapter(new BrowserInstall({ rootDir: () => path.join(home(), 'agent-browser') }), {

@@ -13,20 +13,13 @@ const COSYEE_KIT_BARE_TOOLS = new Set([
 const COSYEE_BRIDGE_BARE_TOOLS = new Set([
   'AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult',
   'CapabilitySearch',
-  'confirm_intent',
   'record_decision',
   'organize_decision',
-  'session_send',
   'tool_result_search',
   'vault_save',
   'vault_search',
   'vault_get',
   'vault_request_secret',
-  'delegate',
-  'delegate_send',
-  'delegate_stop',
-  'delegate_result',
-  'delegate_agents',
   'request_compaction',
 ]);
 
@@ -34,7 +27,7 @@ const COSYEE_PREFIX_RE = /^(?:mcp__cosyee__|mcp_cosyee_|cosyee__|cosyee[.:/])+/;
 
 /**
  * 归一化 Cosyee 桥工具名：
- * - `mcp_cosyee_<x>` 或桥裸名（confirm_intent / vault_* / delegate* / request_compaction 等）→ `mcp__cosyee__<x>`
+ * - `mcp_cosyee_<x>` 或桥裸名（record_decision / vault_* / Agent* / request_compaction 等）→ `mcp__cosyee__<x>`
  * - `Skill / AskUserQuestion`（及带 Cosyee 前缀的形式）→ 裸名
  * - 其余原生工具或外部 MCP（`mcp__<other>__<tool>`）原样返回
  */
@@ -47,22 +40,9 @@ export function canonicalCosyeeToolName(name: string): string {
   return name;
 }
 
-/** 委派从属辅助工具（归一化名，跟随 delegate 锁定） */
-const DELEGATE_AUX_CANONICAL = new Set([
-  'mcp__cosyee__delegate_send',
-  'mcp__cosyee__delegate_stop',
-  'mcp__cosyee__delegate_result',
-  'mcp__cosyee__delegate_agents',
-]);
-
 /** 全引擎通用的宿主桥锁定工具（归一化名） */
 export const COMMON_LOCKED_BRIDGE_TOOLS: readonly string[] = [
   'Skill',
-  'mcp__cosyee__delegate',
-  'mcp__cosyee__delegate_send',
-  'mcp__cosyee__delegate_stop',
-  'mcp__cosyee__delegate_result',
-  'mcp__cosyee__delegate_agents',
   'mcp__cosyee__request_compaction',
 ];
 
@@ -81,7 +61,6 @@ export const LOCKED_TOOLS: readonly string[] = [
   'TaskStop',
   'WebFetch',
   'WebSearch',
-  'mcp__cosyee__delegate',
   'mcp__cosyee__request_compaction',
 ];
 
@@ -140,10 +119,8 @@ export const HOST_BLOCKED_TOOLS: readonly string[] = Object.values(HOST_BLOCKED_
 
 /** 全引擎通用的可选宿主桥工具（归一化名） */
 const UNIVERSAL_OPTIONAL_BRIDGE_TOOLS = new Set([
-  'mcp__cosyee__confirm_intent',
   'mcp__cosyee__record_decision',
   'mcp__cosyee__organize_decision',
-  'mcp__cosyee__session_send',
   'mcp__cosyee__vault_save',
   'mcp__cosyee__vault_search',
   'mcp__cosyee__vault_get',
@@ -247,7 +224,7 @@ export function isToolApplicableToEngine(
 
 /**
  * 按目标引擎归一化、去重并过滤 disabledTools：
- * 剔除锁定工具、宿主永久封禁工具、委派辅助工具以及不适用于该引擎的跨引擎无关项。
+ * 剔除锁定工具、宿主永久封禁工具以及不适用于该引擎的跨引擎无关项。
  */
 export function filterDisabledToolsForEngine(
   disabled: readonly string[],
@@ -258,13 +235,10 @@ export function filterDisabledToolsForEngine(
   const seen = new Set<string>();
   for (const raw of disabled) {
     if (typeof raw !== 'string' || !raw) continue;
-    const canon = canonicalCosyeeToolName(raw);
-    if (seen.has(canon)) continue;
-    if (isLockedTool(canon, engine) || isHostBlockedTool(canon, engine)) continue;
-    if (DELEGATE_AUX_CANONICAL.has(canon)) continue;
-    if (!isToolApplicableToEngine(canon, engine, knownTools)) continue;
-    seen.add(canon);
-    out.push(canon);
+    const name = canonicalCosyeeToolName(raw);
+    if (seen.has(name) || !isToolApplicableToEngine(name, engine, knownTools)) continue;
+    seen.add(name);
+    out.push(name);
   }
   return out;
 }

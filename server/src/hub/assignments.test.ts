@@ -31,10 +31,10 @@ beforeEach(() => {
   task = store.create({ id: 'create', fingerprint: 'fp', actor: { role: 'user' }, at: 1 }, 'w', '修复');
   advance({ phase: 'build', requirement: 1, baseline: { goal: '修复', criteria: ['验证'], scope: ['模块'],
     rationale: '不改接口', simpleFix: true, singleModule: true, unchangedContract: true } });
-  grant = { taskId: task.id, ownerId: task.owners.architect, conversationId: 'dlg_a', revision: task.revision,
+  grant = { taskId: task.id, ownerId: task.owners.architect, conversationId: 'dlg_' + 'a'.repeat(24), revision: task.revision,
     requirement: 1, contract: 0, scope: ['resource-b', 'resource-a'] };
-  jobs = [{ conversationId: 'dlg_a', state: 'paused' }];
-  notice = { conversationId: 'dlg_a', toolUseId: 'turn', resultId: 'result', status: 'done', result: '', description: '' };
+  jobs = [{ conversationId: 'dlg_' + 'a'.repeat(24), state: 'paused' }];
+  notice = { conversationId: 'dlg_' + 'a'.repeat(24), taskId: 'task_' + '1'.repeat(32), toolUseId: 'turn', resultId: 'res_' + '1'.repeat(32), status: 'done', result: '', description: '' };
   let pending = true;
   ack.mockReset().mockImplementation((n: DelegateNotification) => {
     if (!pending || n !== notice) return false;
@@ -68,7 +68,7 @@ it('原编号只绑定一次；范围按集合核对，不能换父或扩权', (
   ledger.checkResume(grant);
   port.permits = () => false;
   expect(() => ledger.checkResume(grant)).toThrow();
-  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_b' })).toThrow();
+  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_' + 'b'.repeat(24) })).toThrow();
 });
 
 it('A 查到原号后换成没有任务的 B，不得用 B 的权限续跑', () => {
@@ -89,7 +89,7 @@ it('授权返回前换实例，即使新实例也有同号，续跑和登记均�
   expect(() => ledger.checkResume(grant)).toThrow();
   expect(port.permits).toHaveBeenCalledWith(task, expect.objectContaining({ conversationId: grant.conversationId }), a.jobs);
   port.lookup = () => a;
-  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_b' })).toThrow();
+  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_' + 'b'.repeat(24) })).toThrow();
   expect(ledger.reconcile(grant.ownerId)).toHaveLength(1);
 });
 
@@ -103,7 +103,7 @@ it('重开只核对原父的真实编号，不按暂停、缺失、结束状态�
   expect(ledger.reconcile(grant.ownerId)).toEqual([{ assignment, state: 'paused' }]);
   expect(ledger.reconcile(grant.ownerId, grant.conversationId)).toEqual([]);
   expect(ledger.reconcile(task.owners.analyst)).toEqual([]);
-  jobs = [{ conversationId: 'dlg_b', state: 'running' }];
+  jobs = [{ conversationId: 'dlg_' + 'b'.repeat(24), state: 'running' }];
   expect(ledger.reconcile(grant.ownerId)).toEqual([{ assignment, state: 'unknown' }]);
   expect(() => ledger.checkResume(grant)).toThrow();
   jobs = [{ conversationId: grant.conversationId, state: 'done' }];
@@ -120,16 +120,16 @@ it('未答决定和缺复审均不授权；不能把旧委派刷成新许可', (
     { id: 'a', label: '甲', effect: '一' }, { id: 'b', label: '乙', effect: '二' },
   ] }] });
   expect(() => ledger.checkResume(grant)).toThrow();
-  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_b', revision: task.revision })).toThrow();
+  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_' + 'b'.repeat(24), revision: task.revision })).toThrow();
   const proposal = { requirement: 1, version: 1, artifact: { ref: 'file', digest: 'hash' }, wiring: ['入口'] };
   advance({ decisions: [], contract: 1, proposal });
-  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_b', contract: 1, revision: task.revision })).toThrow();
+  expect(() => ledger.bind({ ...grant, conversationId: 'dlg_' + 'b'.repeat(24), contract: 1, revision: task.revision })).toThrow();
   advance({ reviewed: proposal });
   const current = { ...grant, contract: 1, revision: task.revision };
   expect(() => ledger.checkResume(grant)).toThrow();
   expect(() => ledger.checkResume(current)).toThrow();
   expect(() => ledger.bind(current)).toThrow();
-  expect(ledger.bind({ ...current, conversationId: 'dlg_b' })).toBe('created');
+  expect(ledger.bind({ ...current, conversationId: 'dlg_' + 'b'.repeat(24) })).toBe('created');
 });
 
 it('迟到通知仅回原父且不改任务；冒名、复制和未知受理均不签收', async () => {
@@ -142,7 +142,7 @@ it('迟到通知仅回原父且不改任务；冒名、复制和未知受理均�
   expect(await ledger.notify(grant.ownerId, notice)).toBe(false);
   expect(ack).not.toHaveBeenCalled();
   expect(await ledger.notify(grant.ownerId, notice)).toBe(true);
-  expect(port.notifyParent).toHaveBeenCalledWith({ ...grant, scope: ['resource-a', 'resource-b'] }, 'result', 'done');
+  expect(port.notifyParent).toHaveBeenCalledWith({ ...grant, scope: ['resource-a', 'resource-b'] }, 'res_' + '1'.repeat(32), 'done');
   expect(ack).toHaveBeenCalledWith(notice);
   expect(store.get(task.id)).toEqual(task);
   expect(store.letters(task.id)).toHaveLength(1);
@@ -192,7 +192,7 @@ it('实际工作树闸门先于续跑、读结果、停止和通知；恢复使�
   const result = 'res_' + 'a'.repeat(32);
   const n = { ...notice, conversationId: id, resultId: result };
   const table = new DelegateJobs({ controlled: true, sessionId: grant.ownerId, persist: {
-    load: () => ({ jobs: [{ conversationId: id, toolUseId: 'turn', agent: 'research', description: '委派',
+    load: () => ({ jobs: [{ conversationId: id, taskId: n.taskId, toolUseId: 'turn', agent: 'research', description: '委派',
       startedAt: 1, endedAt: 2, background: true, state: 'done' }], pendingNotifications: [n] }), save: async () => {},
   } });
   const binding = { taskId: task.id, ownerId: grant.ownerId, revision: task.revision, tree: Symbol() };
@@ -230,15 +230,24 @@ it('实际工作树闸门先于续跑、读结果、停止和通知；恢复使�
     auth.result(id, result);
     expect(auth.restore(id, ctx, cwd, 'claude', undefined, 'research', 'session')?.readOnly).toBe(true);
     expect(auth.check({ step: 'resume', conversationId: id, cwd, readOnly: false })).toBe(false);
-    const invoke = (name: string) => call('req', name, { jobs: table, ctx }, name === 'delegate_result'
-      ? { result_id: result } : { conversation_id: id }, 'use', new AbortController().signal, () => true);
+    const invoke = (name: string, args: Record<string, unknown>) => call('req', name, { jobs: table, ctx }, args,
+      'use', new AbortController().signal, () => true);
     const native = vi.spyOn(table, 'callTool').mockResolvedValue({ content: [] });
-    await expect(call('req', 'delegate_stop', { jobs: table, ctx }, { conversation_id: 'foreign' },
-      'use', new AbortController().signal, () => true)).rejects.toThrow();
-    await expect(call('req', 'delegate_result', { jobs: table, ctx }, { result_id: 'foreign' },
-      'use', new AbortController().signal, () => true)).rejects.toThrow();
+    const start = { type: 'research', description: '委派', prompt: '查证' };
+    for (const extra of [{ mode: 'independent' }, { cwd }, { account_id: 'other' }, { session_id: id }, { unknown_field: id }]) {
+      await expect(invoke('AgentStart', { ...start, ...extra })).rejects.toThrow();
+    }
+    await expect(invoke('AgentAppend', { session_id: id, task_id: ' ', message: 'test' })).rejects.toThrow();
+    for (const session_id of ['foreign', 'dlg_' + 'b'.repeat(24)]) {
+      await expect(invoke('AgentAppend', { session_id, message: '追加' })).rejects.toThrow();
+    }
+    await expect(invoke('AgentCancel', { session_id: id })).rejects.toThrow();
+    await expect(invoke('AgentCancel', { session_id: 'foreign', task_id: 'task' })).rejects.toThrow();
+    await expect(invoke('AgentResult', { result_id: 'foreign' })).rejects.toThrow();
+    const actions = { AgentAppend: { session_id: id, message: '追加', mode: 'queue', task_id: 'task' },
+      AgentResult: { result_id: result, offset: 10 }, AgentCancel: { session_id: id, task_id: 'task' } };
     allowed = false;
-    for (const name of ['delegate_send', 'delegate_result', 'delegate_stop']) await expect(invoke(name)).rejects.toThrow();
+    for (const [name, args] of Object.entries(actions)) await expect(invoke(name, args)).rejects.toThrow();
     expect(native).not.toHaveBeenCalled();
     expect(await auth.notify(n)).toBe(false);
     allowed = true;
@@ -246,10 +255,16 @@ it('实际工作树闸门先于续跑、读结果、停止和通知；恢复使�
     expect(await auth.notify(n)).toBe(false);
     expect(submit).not.toHaveBeenCalled();
     open = true;
-    for (const name of ['delegate_send', 'delegate_result', 'delegate_stop']) await invoke(name);
-    expect(native.mock.calls[0][2].readOnly).toBe(true);
+    for (const [name, args] of Object.entries(actions)) {
+      await invoke(name, args);
+      expect(native).toHaveBeenLastCalledWith(name, args, expect.objectContaining({ readOnly: true }), 'use', expect.anything());
+    }
+    await invoke('AgentList', {});
+    await invoke('AgentStart', start);
+    await invoke('AgentStart', { ...start, mode: 'delegate' });
+    expect(native).toHaveBeenCalledTimes(6);
     table.ackNotification(n, 'other');
-    expect(table.handoffDigest()).toBeNull();
+    expect(table.delegateStatus()).toBe('');
     expect(table.hasPendingNotification(n)).toBe(true);
     submit.mockImplementationOnce(async () => { await Promise.resolve(); accepted = true; resourceLive = false; });
     expect(await auth.notify(n)).toBe(false);
@@ -257,6 +272,11 @@ it('实际工作树闸门先于续跑、读结果、停止和通知；恢复使�
     resourceLive = true;
     expect(await auth.notify(n)).toBe(true);
     expect(submit).toHaveBeenCalledOnce();
+    advance({ phase: 'abandoned' });
+    await expect(invoke('AgentList', {})).rejects.toThrow();
+    await expect(invoke('AgentStart', start)).rejects.toThrow();
+    await expect(invoke('AgentAppend', actions.AgentAppend)).rejects.toThrow();
+    expect(native).toHaveBeenCalledTimes(6);
   } finally {
     runtime.close();
     await table.flushPersist();

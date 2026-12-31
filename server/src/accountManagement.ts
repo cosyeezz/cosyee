@@ -16,6 +16,7 @@ type Sources = Parameters<typeof createManagerAdapterDeps>[0] & {
 
 export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeResolver' | 'vmLifecycle' | 'onDelegateDefaultChanged'> & {
   topology: TopologyService | undefined;
+  forceRemove?(ref: import('@cosyee/shared').AccountRef): Promise<void>;
   sources: Sources;
   boundSessionCount(id: string): number;
   broadcast(msg: ServerMsg): void;
@@ -30,6 +31,7 @@ export function assembleAccountManagement(o: Pick<AccountFacadeBaseDeps, 'routeR
     adapterDeps: createManagerAdapterDeps(sources), management: createManagementSources(sources),
     checkUsage: key => readAccountUsage(usage, db, key, o.boundSessionCount),
     updateLimit: (key, limit) => delegateLimiter.updateLimit(accountLimiterKey(key.family, key.id), limit),
+    forceRemove: o.forceRemove,
     purgeAccount: request => accountSnapshots.purge(request),
     onLoginEvent: event => o.broadcast(loginPush(event)),
   });

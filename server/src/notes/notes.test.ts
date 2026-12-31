@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { countNoteChars, nextTidy, notesPrompt, renderNotes } from './prompts.js';
+import { countNoteChars, nextTidy, notesLocation, notesPrompt, renderNotes } from './prompts.js';
 import { appendBullets, parseDecisionsMarkdown } from './markdown.js';
 import { NotesStore } from './store.js';
 import { publishedFixture } from './publishedFixture.js';
@@ -569,6 +569,13 @@ describe('整理提醒与提示语', () => {
   it('压缩后带回的纪要不改首尾空白，空纪要不带', () => {
     expect(renderNotes('\n  - 决定一\n\n')).toBe('【纪要】\n\n  - 决定一\n\n');
     expect(renderNotes(' \n')).toBe('');
+  });
+
+  it('纪要原文和私有路径只插入一次，不解释模板或替换字符', () => {
+    const raw = '\n  {{fact:file}} $& {{tool:record_decision}}\r\n';
+    const file = 'D:/{{fact:raw}}/$&/record_decision/notes.md';
+    expect(renderNotes(raw)).toBe(`【纪要】\n${raw}`);
+    expect(notesLocation(file).endsWith(`核心原件：${file}`)).toBe(true);
   });
 
   it('主会话公共纪要规则不带私有目录，也不要求改写文件', () => {

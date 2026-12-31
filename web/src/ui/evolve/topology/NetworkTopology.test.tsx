@@ -3,10 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, useRef, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import {
-  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, type EngineVmStatus, type TopologyImpact, type TopologyMemberInfo,
+  DIRECT_NAMESPACE_ID, TOPOLOGY_ROUTES, type TopologyImpact, type TopologyMemberInfo,
   type TopologyNode, type TopologyView,
 } from '@cosyee/shared';
 import { NetworkTopology } from './NetworkTopology';
+import { buildLayout } from './layout';
 import { parseNodeInput } from './AddNodeDialog';
 import { useDismiss } from '../../sidebar/useDismiss';
 
@@ -318,6 +319,80 @@ function pointerEvent(type: string, el: EventTarget, x: number, y: number) {
   act(() => { el.dispatchEvent(e); });
 }
 describe('NetworkTopology 主视图', () => {
+  function instanceView() {
+    const view = makeView();
+    view.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+    view.members.push({
+      member: { kind: 'account', type: 'codex', accountId: 'a5' }, label: '直连号', groupLabel: 'Codex',
+      icon: 'codex', namespaceId: DIRECT_NAMESPACE_ID, active: 0,
+    });
+    return view;
+  }
+
+  it.each([[900, 360, false], [670, 420, true], [430, 460, true]] as const)(
+    '实例图 %i×%i 按账号和分组连线，停机后所有路径熄灭', (w, h, upright) => {
+      const view = instanceView();
+      for (const count of [1, 2]) {
+        if (count === 2) view.members.push({
+          member: { kind: 'account', type: 'codex', accountId: 'a6' }, label: '另一直连号', groupLabel: 'Codex',
+          icon: 'codex', namespaceId: DIRECT_NAMESPACE_ID, active: 1,
+        });
+        const graph = buildLayout(view, w, h, {}, true, upright);
+        const edges = graph.paths.map(p => p.id);
+        expect(graph.direct).toHaveLength(count + 2); // 另有一个未选账号和一个未绑定的浏览器身份
+        expect(graph.direct.filter(row => row.info.namespaceId === DIRECT_NAMESPACE_ID)).toHaveLength(count);
+        for (const row of graph.direct) {
+          expect(edges.includes(`direct-${row.index}`)).toBe(row.info.namespaceId === DIRECT_NAMESPACE_ID);
+          expect(edges).not.toContain(`account-${row.index}`);
+        }
+        expect(graph.groups.map(z => z.ns.id).sort()).toEqual(['ns-1', 'ns-2', 'ns-3']);
+        expect(graph.groups.flatMap(z => z.rows)).toHaveLength(3);
+        for (const z of graph.groups) {
+          for (const row of z.rows) {
+            expect(row.info.namespaceId).toBe(z.ns.id);
+            expect(edges).toContain(`account-${row.index}`);
+          }
+          expect(edges).toContain(`namespace-${z.n}`);
+          expect(graph.nodes.some(node => node.node.id === z.ns.nodeId && node.owners.includes(z.n))).toBe(true);
+        }
+        expect(graph.paths.some(p => p.active)).toBe(true);
+        const stopped = buildLayout({ ...view, vm: { ...view.vm, state: 'stopped' } }, w, h, {}, true, upright);
+        expect(stopped.paths.some(p => p.active)).toBe(false);
+      }
+    },
+  );
+
+  it('实例图只读账号，线路配置与请求限定到这台机器', async () => {
+    const view = instanceView();
+    const { host, calls } = await mount(true, view, () => reply(200, view), <NetworkTopology active vmId="a/b" />);
+    expect(calls.map(call => call.url)).toEqual([`${TOPOLOGY_ROUTES.view}?vmId=a%2Fb`]);
+    expect(host.querySelector('[data-account]')).not.toBeNull();
+    expect(host.querySelector('[data-account] button, [id^="pick-"], .system')).toBeNull();
+
+    expect(host.querySelector('.frame.native')).not.toBeNull();
+    expect(host.querySelector('.frame.proxy')).not.toBeNull();
+    for (const id of ['ns-1', 'ns-2', 'ns-3']) {
+      expect(host.querySelectorAll(`[data-ns-id="${id}"]`)).toHaveLength(1);
+    }
+    for (const key of ['codex:a1', 'claude:a2', 'codex:a3', 'agy:a4', 'codex:a5']) {
+      expect(host.querySelectorAll(`[data-account="account:${key}"]`)).toHaveLength(1);
+    }
+    expect(q('[data-account="account:codex:a1"]').parentElement).toBe(q('[data-ns-id="ns-1"]').parentElement);
+
+    const node = q('#node-n-us');
+    expect(node.querySelector('.flag')).not.toBeNull();
+    expect(node.querySelector('.city')).not.toBeNull();
+    expect(node.querySelector('.country')?.textContent).toContain('旧金山');
+    pointerEvent('pointerover', node, 0, 0);
+    expect(q('#graph > [role="tooltip"]').textContent).toBe('旧金山节点 · ss');
+    pointerEvent('pointerout', node, 0, 0);
+    expect(host.querySelector('[role="tooltip"]')).toBeNull();
+    click(host.querySelector('.ntc-top button')!);
+    expect(host.querySelector('#ntc-accounts')).toBeNull();
+    expect(host.querySelector('[data-group]')).not.toBeNull();
+    expect(host.querySelector('.ntc-vm')).toBeNull();
+  });
+
   it('普通重绘保留连线动画，节点丢失时补建', async () => {
     const length = vi.fn(() => 120);
     Object.defineProperty(SVGElement.prototype, 'getTotalLength', { configurable: true, value: length });

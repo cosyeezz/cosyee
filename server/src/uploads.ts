@@ -6,7 +6,7 @@ import type { IncomingMessage } from 'node:http';
 import path from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { type PasteKind, sniffImage } from './pastes.js';
+import { type PasteKind, rememberPasteDigest, sniffImage } from './pastes.js';
 import { sniffMedia } from './files.js';
 import { cosyeeHome } from './paths.js';
 import { scheduler } from './scheduler/index.js';
@@ -80,12 +80,16 @@ export async function saveUpload(req: IncomingMessage, rawName: string): Promise
   const dir = path.join(root, `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`);
   await fs.promises.mkdir(dir, { mode: 0o700 });
   const file = path.join(dir, safeName(rawName));
+  const hash = crypto.createHash('sha256');
   let got = 0;
   const count = new Transform({
     transform(chunk: Buffer, _e, cb) {
       got += chunk.length;
       if (got > limit) cb(new HttpError(413, tooBig));
-      else cb(null, chunk);
+      else {
+        hash.update(chunk);
+        cb(null, chunk);
+      }
     },
   });
   try {
@@ -94,6 +98,7 @@ export async function saveUpload(req: IncomingMessage, rawName: string): Promise
     await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
     throw e instanceof HttpError ? e : new HttpError(400, '上传中断');
   }
+  await rememberPasteDigest(file, hash.digest('hex'), got);
   return file;
 }
 

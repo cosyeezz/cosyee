@@ -38,9 +38,7 @@ async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
 
 function extractConvId(res: Json): string {
   const text: string = res?.content?.[0]?.text ?? '';
-  const m = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text);
-  if (!m) throw new Error(`未找到 conversation_id: ${text}`);
-  return m[1]!;
+  return JSON.parse(text).session_id;
 }
 
 let usageSeq = 0;
@@ -155,7 +153,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
     });
 
     const ac = new AbortController();
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '完成大任务', run_in_background: true }, makeCtx(backend, '/my-proj'), 'tu-c1', ac.signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '完成大任务', description: '压缩' }, makeCtx(backend, '/my-proj'), 'tu-c1', ac.signal);
     const cid = extractConvId(res);
     await waitUntil(() => turn1Opts !== null);
 
@@ -180,8 +178,8 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
     expect(compactStateDuringRun).toBe('running');
 
     // 最终结果包含前半段（带压缩打断后缀）与后半段，不含交接笔记
-    const resultRes = await jobs.callTool('delegate_result', { result_id: finished[0]!.resultId! }, makeCtx(backend), 'tu-res', ac.signal);
-    const resultText: string = resultRes.content[0].text;
+    const resultRes = await jobs.callTool('AgentResult', { result_id: finished[0]!.resultId! }, makeCtx(backend), 'tu-res', ac.signal);
+    const resultText: string = JSON.parse(resultRes.content[0].text).body;
     expect(resultText).toContain('已完成前半段');
     expect(resultText).toContain('(interrupted for context compaction)');
     expect(resultText).toContain('后半段全部完成');
@@ -228,13 +226,13 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
     const ac = new AbortController();
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '测试抛错分支', run_in_background: true }, makeCtx(backend), 'tu-c2', ac.signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '测试抛错分支', description: '抛错' }, makeCtx(backend), 'tu-c2', ac.signal);
     await waitUntil(() => finished.length === 1);
 
     expect(finished[0]!.status).toBe('done');
     expect(compactFn).toHaveBeenCalledTimes(1);
-    const resultRes = await jobs.callTool('delegate_result', { result_id: finished[0]!.resultId! }, makeCtx(backend), 'tu-res2', ac.signal);
-    const text: string = resultRes.content[0].text;
+    const resultRes = await jobs.callTool('AgentResult', { result_id: finished[0]!.resultId! }, makeCtx(backend), 'tu-res2', ac.signal);
+    const text: string = JSON.parse(resultRes.content[0].text).body;
     expect(text).toContain('先输出一点');
     expect(text).toContain('(interrupted for context compaction)');
     expect(text).toContain('恢复后完成');
@@ -270,7 +268,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onEvents: (evs) => events.push(...evs), onFinish: (n) => finished.push(n) });
     const ac = new AbortController();
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '测试回放', run_in_background: true }, makeCtx(backend), 'tu-replay', ac.signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '测试回放', description: '回放' }, makeCtx(backend), 'tu-replay', ac.signal);
     await waitUntil(() => finished.length === 1);
 
     expect(finished[0]!.status).toBe('done');
@@ -305,7 +303,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
         compact: compactFn,
       });
       const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
-      await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-da', new AbortController().signal);
+      await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-da', new AbortController().signal);
       await waitUntil(() => finished.length === 1);
       expect(compactFn).toHaveBeenCalledTimes(1);
       expect(turns).toBe(3);
@@ -346,7 +344,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
         compact: compactFn,
       });
       const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
-      await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-db', new AbortController().signal);
+      await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-db', new AbortController().signal);
       await waitUntil(() => finished.length === 1);
       expect(compactFn).toHaveBeenCalledTimes(2);
       expect(turns).toBe(5);
@@ -390,7 +388,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
         onEvents: (evs) => events.push(...evs),
         onFinish: (n) => finished.push(n),
       });
-      await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), `tu-f-${mode}`, new AbortController().signal);
+      await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), `tu-f-${mode}`, new AbortController().signal);
       await waitUntil(() => finished.length === 1);
 
       expect(finished[0]!.status).toBe('done');
@@ -429,7 +427,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
       onEvents: (evs) => events.push(...evs),
       onFinish: (n) => finished.push(n),
     });
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-herr', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-herr', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
 
     expect(finished[0]!.status).toBe('error');
@@ -456,7 +454,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
       compact: async () => ({ ok: true }),
     });
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (note) => finished.push(note) });
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-ret', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-ret', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
     expect(finished[0]!.status).toBe('done');
     expect(finished[0]!.result).toMatch(/返回值里的前半段\s+\(interrupted for context compaction\)/);
@@ -484,7 +482,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
       onEvents: (evs) => events.push(...evs),
       onFinish: (n) => finished.push(n),
     });
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-nc', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-nc', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
 
     expect(turns).toBe(1);
@@ -517,14 +515,14 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
     const ac = new AbortController();
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-stop', ac.signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-stop', ac.signal);
     const cid = extractConvId(res);
 
     await waitUntil(() => compactSignal !== null);
     expect(jobs.list().find((j) => j.conversationId === cid)?.state).toBe('running');
 
     // 用户停止任务
-    expect(jobs.stopByToolUse('tu-stop')).toBe(true);
+    expect(jobs.stopByToolUse('tu-stop', JSON.parse(res.content[0].text).task_id)).toBe(true);
     expect(compactSignal!.aborted).toBe(true);
     await waitUntil(() => finished.length === 1);
 
@@ -561,7 +559,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
     });
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
-    await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-env', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-env', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
 
     expect(compactFn).toHaveBeenCalledTimes(1);
@@ -598,12 +596,12 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
     const ac = new AbortController();
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: '原任务', run_in_background: true }, makeCtx(backend), 'tu-prio', ac.signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: '原任务', description: '压缩' }, makeCtx(backend), 'tu-prio', ac.signal);
     const cid = extractConvId(res);
     await waitUntil(() => turn1Opts !== null);
 
     // 工具进行中时用户发 steer 消息
-    await jobs.callTool('delegate_send', { conversation_id: cid, message: '用户的插话', mode: 'steer' }, makeCtx(backend), 'tu-send', ac.signal);
+    await jobs.callTool('AgentAppend', { session_id: cid, task_id: JSON.parse(res.content[0].text).task_id, message: '用户的插话', mode: 'steer' }, makeCtx(backend), 'tu-send', ac.signal);
     expect(turn1Opts!.signal.aborted).toBe(false);
 
     // 工具结束 → 压缩优先于 steer
@@ -643,7 +641,7 @@ describe('DelegateJobs 宿主自动压缩编排', () => {
     });
 
     const jobs = new DelegateJobs({ git: noGit, limiter: new WorkspaceLimiter(), onFinish: (n) => finished.push(n) });
-    const res = await jobs.callTool('delegate', { agent: 'general-purpose', prompt: 'p', run_in_background: true }, makeCtx(backend), 'tu-drain', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { type: 'general-purpose', prompt: 'p', description: '压缩' }, makeCtx(backend), 'tu-drain', new AbortController().signal);
     const cid = extractConvId(res);
     await waitUntil(() => compactSignal !== null);
 

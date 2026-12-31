@@ -9,7 +9,6 @@ import {
   type ActivitySessionMsg,
   type ActivitySkill,
   type ActivitySubagent,
-  DELEGATE_BG_MARKER,
   type DelegateJobState,
   type SessionActivity,
   type SkillContent,
@@ -45,8 +44,8 @@ interface NativeSubagentCacheEntry {
 const nativeSubagentCache = new Map<string, NativeSubagentCacheEntry>();
 
 const COSYEE_TOOL_PREFIX = 'mcp__cosyee__';
-const DELEGATE_TOOL = 'mcp__cosyee__delegate';
-const SESSION_SEND_TOOL = 'mcp__cosyee__session_send';
+const AGENT_START = 'mcp__cosyee__AgentStart';
+const AGENT_APPEND = 'mcp__cosyee__AgentAppend';
 const INTERRUPT_PREFIX = '[Request interrupted by user';
 const CMD_NAME_RE = /<command-name>\s*([^<]*?)\s*<\/command-name>/;
 const SKILL_BODY_RE = /^Base directory for this skill:[ \t]*([^\r\n]*)(?:\r?\n\r?\n?|$)([\s\S]*)$/;
@@ -59,7 +58,6 @@ const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
 const isCosyeeTool = (name: string): boolean => name.startsWith(COSYEE_TOOL_PREFIX);
 const isAgentName = (name: string): boolean => name === 'Agent' || name === 'Task';
-const isSubagentTool = (name: string): boolean => isAgentName(name) || name === DELEGATE_TOOL;
 
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -94,11 +92,6 @@ function isAsyncLaunch(content: unknown, meta: unknown): boolean {
   );
 }
 
-/** 与前端 web/src/core/reducer/delegate.ts parseDelegateStop 一致 */
-function parseDelegateStopToolUseId(text: string): string | null {
-  if (!/^Stopped delegate [\w-]+\./.test(text)) return null;
-  return /\n\[tool_use_id: ([\w-]+)\]\s*$/.exec(text)?.[1] ?? null;
-}
 
 /** 与前端 web/src/ui/flow/mcp.ts parseMcpName 一致 */
 export function parseMcpName(name: string, known: readonly string[] = []): { server: string; tool: string } | null {
@@ -251,23 +244,26 @@ export async function readNativeSubagentData(subDir: string, agentId: string): P
   return data;
 }
 
-function mapDelegateState(state: DelegateJobState): { status: 'running' | 'done' | 'error'; delegateState?: 'resuming' | 'paused' } {
-  if (state === 'running') return { status: 'running' };
-  if (state === 'resuming' || state === 'paused') return { status: 'running', delegateState: state };
-  if (state === 'error') return { status: 'error' };
-  return { status: 'done' };
+function setDelegateState(sub: ActivitySubagent, state: DelegateJobState, taskId?: string, endedAt?: number, error?: string): void {
+  const changed = taskId && sub.taskId && taskId !== sub.taskId;
+  if (taskId) sub.taskId = taskId;
+  sub.status = state === 'stopped' ? 'done' : state === 'paused' || state === 'resuming' ? 'running' : state;
+  if (state === 'paused' || state === 'resuming' || state === 'stopped') sub.delegateState = state;
+  else delete sub.delegateState;
+  if (state === 'error' && error) sub.error = error;
+  else if (state !== 'error' || changed) delete sub.error;
+  if (sub.status === 'running' || changed) delete sub.endedAt;
+  if (sub.status !== 'running' && endedAt !== undefined) sub.endedAt = endedAt;
+  if (changed) delete sub.startedAt;
 }
 
 function applyDelegateEntry(sub: ActivitySubagent, entry: DelegateIndexEntry): ActivitySubagent {
-  const mapped = mapDelegateState(entry.state);
   const next: ActivitySubagent = {
     ...sub,
     title: sub.title || entry.description || entry.agent || 'Agent',
     ...(sub.subagentType || entry.agent ? { subagentType: sub.subagentType || entry.agent } : {}),
-    status: mapped.status,
   };
-  if (mapped.delegateState) next.delegateState = mapped.delegateState;
-  else delete next.delegateState;
+  setDelegateState(next, entry.state, entry.taskId, entry.endedAt, entry.error);
 
   if (entry.background || sub.background) next.background = true;
   const route = entry.route ?? sub.route;
@@ -277,11 +273,6 @@ function applyDelegateEntry(sub: ActivitySubagent, entry: DelegateIndexEntry): A
     if (route.effort) next.effort = route.effort;
   }
   if (entry.startedAt > 0) next.startedAt = entry.startedAt;
-  if (mapped.status === 'running') {
-    delete next.endedAt;
-  } else if (entry.endedAt !== undefined) {
-    next.endedAt = entry.endedAt;
-  }
   return next;
 }
 
@@ -306,6 +297,14 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
 
   const subagents: ActivitySubagent[] = [];
   const subByToolId = new Map<string, ActivitySubagent>();
+  const delegateBySession = new Map<string, ActivitySubagent>();
+  const appendSessions = new Map<string, string>();
+  const settleDelegate = (note: NonNullable<ReturnType<typeof parseDelegateNotification>>, at: number): void => {
+    const sub = subByToolId.get(note.toolUseId);
+    if (!sub?.delegate || (sub.taskId && note.taskId && sub.taskId !== note.taskId)) return;
+    delegateBySession.set(note.conversationId, sub);
+    setDelegateState(sub, note.status, note.taskId, at > 0 ? at : undefined, note.error);
+  };
   const skills: ActivitySkill[] = [];
   const skillByToolId = new Map<string, ActivitySkill>();
   function rememberBody(skill: ActivitySkill, id: string, text: string) {
@@ -358,7 +357,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
   let curTurnSubs: ActivitySubagent[] = [];
   /** 原生后台任务通知（taskId → status），用于补齐异步原生子代理的结束状态 */
   const nativeTaskStatus = new Map<string, { status: 'done' | 'error'; at?: number }>();
-  /** 会话间消息：开轮消息里收到的 + session_send 发出的，按出现顺序 */
+  /** 会话间消息：开轮消息里收到的 + AgentStart / AgentAppend 发出的，按出现顺序 */
   const sessionMsgs: ActivitySessionMsg[] = [];
   const sendByToolId = new Map<string, ActivitySessionMsg>();
   const sendByMsgId = new Map<string, ActivitySessionMsg>();
@@ -427,11 +426,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
         if (text !== null && text.includes('delegate-notification')) {
           const note = parseDelegateNotification(text);
           if (note) {
-            const target = subByToolId.get(note.toolUseId);
-            if (target && target.delegate) {
-              target.status = note.status === 'error' ? 'error' : 'done';
-              if (at > 0) target.endedAt = at;
-            }
+            settleDelegate(note, at);
             break;
           }
         }
@@ -479,7 +474,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
             if (!id) continue;
             const isError = b.is_error === true;
 
-            // session_send 结果：成功拿到消息 id，失败记原因；新建会话时对方是返回文本里的新会话 id
+            // 普通会话投递结果：成功拿到消息 id，失败记原因；新建会话时对方是返回文本里的新会话 id
             const send = sendByToolId.get(id);
             if (send) {
               const rt = textOf(b.content);
@@ -503,6 +498,26 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
 
             // 子代理 tool_result
             const sub = subByToolId.get(id);
+            const appendSession = appendSessions.get(id);
+            if (!isError && (sub?.delegate || appendSession)) {
+              const receipt = parseLine(textOf(b.content));
+              if (receipt?.status === 'accepted') {
+                const session = str(receipt.session_id).trim();
+                const task = str(receipt.task_id).trim();
+                if (sub && session) {
+                  delegateBySession.set(session, sub);
+                  if (task && !sub.taskId) sub.taskId = task;
+                } else if (session === appendSession && task) {
+                  // accepted 是续接新工作；queued / steer_requested 不换代。
+                  const target = delegateBySession.get(session);
+                  if (target && task !== target.taskId) {
+                    setDelegateState(target, 'running', task);
+                    if (at > 0) target.startedAt = at;
+                  }
+                }
+              }
+              continue;
+            }
             if (sub) {
               if (!sub.delegate) {
                 const agentId = AGENT_ID_RE.exec(textOf(b.content))?.[1] ?? (isObj(raw.toolUseResult) ? str(raw.toolUseResult.agentId) : '');
@@ -511,25 +526,15 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
                   sub.background = true;
                   continue;
                 }
-              } else if (!isError && textOf(b.content).startsWith(DELEGATE_BG_MARKER)) {
-                sub.background = true;
-                continue;
+              } else {
+                const error = textOf(b.content).trim();
+                if (error) sub.error = error;
               }
               sub.status = isError ? 'error' : 'done';
               if (at > 0) sub.endedAt = at;
             }
 
-            // delegate_stop 结果落定对应委派
-            if (!isError) {
-              const stoppedId = parseDelegateStopToolUseId(textOf(b.content));
-              if (stoppedId) {
-                const target = subByToolId.get(stoppedId);
-                if (target && target.delegate) {
-                  target.status = 'done';
-                  if (at > 0) target.endedAt = at;
-                }
-              }
-            }
+
           }
           break;
         }
@@ -545,13 +550,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
         if (!isObj(a) || a.type !== 'queued_command' || a.commandMode !== 'prompt') break;
         const prompt = typeof a.prompt === 'string' ? a.prompt : userText(a.prompt);
         const note = prompt ? parseDelegateNotification(prompt) : null;
-        if (note) {
-          const target = subByToolId.get(note.toolUseId);
-          if (target && target.delegate) {
-            target.status = note.status === 'error' ? 'error' : 'done';
-            if (at > 0) target.endedAt = at;
-          }
-        }
+        if (note) settleDelegate(note, at);
         break;
       }
 
@@ -571,10 +570,12 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
           seenTools.add(id);
 
           const input = isObj(b.input) ? b.input : {};
-          if (isSubagentTool(name)) {
-            const delegate = name === DELEGATE_TOOL;
-            addToolCall(delegate ? DELEGATE_TOOL : 'Agent', 'main');
-            const subagentType = (delegate ? str(input.agent) : str(input.subagent_type)) || undefined;
+          const start = name === AGENT_START || name === 'AgentStart';
+          const independent = start && input.mode === 'independent';
+          const delegate = start && !independent;
+          if (delegate || isAgentName(name)) {
+            addToolCall(delegate ? name : 'Agent', 'main');
+            const subagentType = str(start ? input.type : input.subagent_type) || undefined;
             const title = str(input.description) || subagentType || 'Agent';
             const model = str(input.model) || undefined;
             const effort = str(input.effort) || undefined;
@@ -583,6 +584,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
               title,
               ...(subagentType ? { subagentType } : {}),
               ...(delegate ? { delegate: true } : {}),
+              ...(start ? { background: true } : {}),
               status: 'running',
               ...(model ? { model } : {}),
               ...(effort ? { effort } : {}),
@@ -598,7 +600,9 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
           addToolCall(name, 'main');
           recordMcp(name);
 
-          if (name === SESSION_SEND_TOOL) {
+          const append = name === AGENT_APPEND || name === 'AgentAppend';
+          if (append && str(input.session_id).trim().startsWith('dlg_')) appendSessions.set(id, str(input.session_id).trim());
+          if (independent || (append && str(input.session_id).trim() && !str(input.session_id).trim().startsWith('dlg_'))) {
             // 不传 session_id = 新建会话：对方 id 在工具结果里，结果到达时补上（见下方 result 处理）
             const peer = str(input.session_id).trim();
             const machine = str(input.machine).trim();
@@ -607,7 +611,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
               dir: 'out',
               peer,
               ...(machine ? { machine } : {}),
-              text: str(input.message),
+              text: str(independent ? input.prompt : input.message),
               mode,
               status: 'sending',
               toolUseId: id,
@@ -696,7 +700,6 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
   // 合并委派子代理索引（先落盘索引，再叠加内存实时任务表）
   const delegateByToolId = new Map<string, DelegateIndexEntry>();
   for (const e of opts.delegateIndex ?? []) delegateByToolId.set(e.toolUseId, e);
-  for (const e of opts.liveDelegates ?? []) delegateByToolId.set(e.toolUseId, e);
 
   for (let i = 0; i < subagents.length; i++) {
     const sub = subagents[i]!;
@@ -714,7 +717,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
     }
   }
 
-  return {
+  return overlayLiveDelegates({
     version: opts.version,
     subagents,
     skills,
@@ -722,7 +725,7 @@ export function computeSessionActivity(parsed: ParsedHistory, opts: ComputeActiv
     toolCalls,
     skillCalls,
     sessionMsgs,
-  };
+  }, opts.liveDelegates ?? []);
 }
 
 /** 将内存 Manager 的实时委派状态叠加到缓存的 SessionActivity 上（无变化时直接返回原对象） */
@@ -895,7 +898,7 @@ export class SessionActivityService {
       const nativeSubagents = await mapLimit(nativeTargets, CONCURRENCY, ({ subDir, agentId }) =>
         readNativeSubagentData(subDir, agentId),
       );
-      // 若 readIndex 刚刚触发了旧会话的一次性回填，重取 indexMtime 确保下次请求直接命中缓存
+      // 读取后刷新 indexMtime， 确保下次请求直接命中缓存
       const finalIndexSig = await this.indexMtimeSig(chain);
       const finalCacheKey = `${historyVersion}|${finalIndexSig}`;
       const version = `${historyVersion}.${finalIndexSig}`;

@@ -15,12 +15,13 @@ paths:
 
 ## 概要
 
+- Pi 的 `PiModelsDialog` 单独维护模型范围和勾选集合。相对初始值有变化时取消、关闭或 Esc 均需确认；查询、预览不算修改，保存失败留在编辑器。
 - 来源抽象：`accounts/model-map-source.ts` 的 `ModelMapSource { id, label, autoUpdates, match(cfg), list(accountId), restore(accountId) }`。`server.ts` 里用 `accounts.registerModelMapSource` 注册两个：`kiro`（label kiro.rs，autoUpdates=true，list = `kiro.modelList`，restore = `kiro.refreshModels`）、`codebuddy`（label CodeBuddy 网关，autoUpdates=false，list = `codebuddyGateway.modelList()` 的 id，restore = `accounts.replaceModelMap(id, DEFAULT_CODEBUDDY_MODEL_MAP)`）。
 - 接口（`http.ts` accountRoutes）：`GET /api/accounts/model-map?account=` → `{ source: { label, autoUpdates }, models }`（账号不存在 404、无匹配来源 400）；`POST /api/accounts/model-map` `{ account, models: ApiModelMap | null }`，null = 恢复自动/默认。
 - 账号层 `Accounts.saveModelMap`：校验来源、运行中会话拒绝 409、停空闲进程、写 `modelsCustom: true`；null 时先清标记再调 `source.restore`。`replaceModelMap` 写映射但不设标记。
 - `models` 与 `modelsCustom` 存在 SQLite。停进程后复核原代次、运行数和私有来源再提交。Kiro 自动刷新和 CodeBuddy 恢复默认不覆盖已单独配置的映射。
 - 下发：`AccountEntry.modelMap?: { custom, autoUpdates, source }`，有匹配来源的账号才带；前端按钮显隐、卡片标签都只看它。
-- 前端：`ModelMapDialog`（通用，props `{ account: { id, title, models, custom }, onClose, onDone }`），经 `api.modelMapOptions / api.saveModelMap`；文案按 `source.label` 与 `autoUpdates` 拼，按钮「恢复自动 / 恢复默认」。`AccountManager` 的 `onEditModelMap`，条件 `a.modelMap && usable`；「编辑」按钮仍排除 CodeBuddy 主账号。
+- 管理页 `AccountTools → MappingEditor` 按动作能力进入，账号映射来自快照，跟随分组时不预填共享值。候选发现只是辅助，虚拟机 API 账号手填，发现失败可重试或直接编辑；晚到候选不覆盖输入。保存调用 `runAction(kind,id,'model-map',{models})`，恢复传 null；共享映射另经 `groupModelMap`、影响确认和 `saveGroupModelMap`。
 - CodeBuddy 默认映射常量 `DEFAULT_CODEBUDDY_MODEL_MAP`（`codebuddy/anthropic.ts`），创建主账号与恢复默认共用；网关 `resolveModel` 会剥掉末尾 `[1m]` 再匹配。
 
 ## 关键变更

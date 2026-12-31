@@ -175,7 +175,7 @@ try {
   const table = {
     claude: {} as any, codex: {} as any, pi: {} as any, agy: {} as any, codebuddy: {} as any,
   } as Record<string, GenericDelegateBackend>;
-  const unbind = await bindLocalDelegates(runtime.registry, table as any, { readId: async () => null });
+  const unbind = await bindLocalDelegates(runtime.registry, table as any);
   cleanups.push(async () => {
     try { unbind(); } catch { /* ignore */ }
     await runtime.dispose().catch(() => {});

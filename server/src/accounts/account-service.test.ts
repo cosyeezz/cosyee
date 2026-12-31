@@ -286,7 +286,7 @@ it('Agy、Dsh、CodeBuddy 实际本地入口补种；换号、无凭据和不可
   for (const { family, id } of keys) {
     const dir = path.join(home, family, id);
     fs.mkdirSync(dir, { recursive: true });
-    db.write([{ op: 'add', family, account: { id, dir, label: '', createdAt: 1 } }]);
+    db.write([{ op: 'add', family, place: 'host', account: { id, dir, label: '', createdAt: 1 } }]);
   }
   const token = (name: string) => put(db.get(keys[0])!.dir!, 'antigravity-oauth-token',
     { refresh_token: fake, id_token_email: `${name}@example.invalid` });
@@ -346,7 +346,7 @@ it('实际服务按族查生效默认和委派：跳过停用与未登录，同�
   const [first, disabled, unknown, last, duplicate] = ['same', 'skip', 'none', 'last', 'copy']
     .map(id => ({ family: 'codex' as const, id }));
   for (const key of [first, disabled, unknown, last, duplicate]) {
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, dir: path.join(home, 'cx', key.id),
+    db.write([{ op: 'add', family: key.family, place: 'host', directoryPlace: 'host', account: { id: key.id, dir: path.join(home, 'cx', key.id),
       label: '', createdAt: 1, ...((key === first || key === duplicate) && { identityHash: 'a'.repeat(64) }) } }]);
     if (key !== unknown) db.write([{ op: 'observe', key, generation: 1, value: { at: 1, login: { status: 'loggedIn' } } }]);
   }
@@ -1272,7 +1272,7 @@ it('候选通知在广播后发布，重建恢复只发布一次，停机不再�
   deps.onPublished = published;
   const service = open();
   const key = { family: 'agy', id: 'target' } as const;
-  db.write([{ op: 'add', family: key.family, account: { id: key.id, dir: path.join(home, key.id), label: '原名', createdAt: 1 } }]);
+  db.write([{ op: 'add', family: key.family, place: 'host', directoryPlace: 'host', account: { id: key.id, dir: path.join(home, key.id), label: '原名', createdAt: 1 } }]);
   expect(published).toHaveReturnedWith(db.revision);
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(db, 'readCommit').mockImplementationOnce(() => { throw new Error('模拟缺口'); });
@@ -1399,6 +1399,13 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
   const engines = await import('../translate/engine.js');
   const { TranslateEngine } = engines;
   const auto = await mockAutoWork();
+  // 保留真实后端和首轮绑定，隔离账号变化触发的后台模型预热，避免混入公开状态的读探针。
+  const delegates = await import('../engine/host/bindLocalDelegates.js');
+  const bind = delegates.bindLocalDelegates;
+  vi.spyOn(delegates, 'bindLocalDelegates').mockImplementation((registry, table, options) => {
+    const watch = vi.spyOn(registry, 'watch').mockReturnValueOnce(() => {});
+    try { return bind(registry, table, options); } finally { watch.mockRestore(); }
+  });
   let clock = Date.now();
   const updater = vi.spyOn(components, 'ComponentUpdater').mockImplementation(opts => new ComponentUpdater({ ...opts, now: () => clock }));
   const componentStart = vi.spyOn(ComponentUpdater.prototype, 'start');
@@ -1629,19 +1636,21 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     server.store.recordDelegateProbe('codex', '0.190.0');
     const target = { family: 'agy', id: 'second' } as const;
     for (const id of ['first', target.id]) {
-      db.write([{ op: 'add', family: 'agy', account: { id, label: id, createdAt: 1, dir: path.join(home, id) } },
+      db.write([{ op: 'add', family: 'agy', place: 'host', directoryPlace: 'host', account: { id, label: id, createdAt: 1, dir: path.join(home, id) } },
         { op: 'observe', key: { family: 'agy', id }, generation: 1, value: { at: 1, login: { status: 'loggedIn' } } }]);
     }
     await tick();
     // 默认账号的本地播种可能还在等待 lstat；其发布不属于下方改名的计数窗口。
     await vi.waitFor(() => expect([claude, codex].map(key => accountUseCount(db, key, 'collection'))).toEqual([0, 0]));
+    expect(sourceAccounts().accounts.filter(a => a.group === 'agy').map(a => a.id)).toEqual(['first', target.id]);
     const full = vi.spyOn(server.manager, 'notifySubagents');
     const partial = vi.spyOn(server.manager, 'notifySubagentAccounts');
     const patchFrames: Extract<ServerMsg, { t: 'subagents.changed' }>[] = [];
     const client: import('../claude/manager.js').Client = { send(msg) { if (msg.t === 'subagents.changed') patchFrames.push(msg); } };
     server.manager.addClient(client);
-    // 先让 Node 加载首次 HTTP 请求依赖，不预热公共委派状态。
+    // 预热 GET 和 POST 的 HTTP/1 依赖，不预热公共委派状态。
     await (await fetch(`${base}/snapshot`)).json();
+    await (await fetch(`${base}/snapshot`, { method: 'POST', body: '{}' })).arrayBuffer();
     const cliCalls = [childProcess.spawn, childProcess.execFile, childProcess.spawnSync, childProcess.execFileSync].map(fn => vi.mocked(fn).mockClear());
     const backendCalls = DELEGATE_BACKEND_IDS.flatMap(id => {
       const backend = managerCtor.mock.calls[0][0].delegateBackends![id]!;
@@ -1658,20 +1667,27 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     const cliProbes = [componentList, componentStatus, ...versionReads, nodeError, peekInfo];
     for (const spy of [...probes, ...cliProbes]) spy.mockClear();
     const post = async (path: string, data: object) => {
+      // 写门面返回默认配置读一次快照，停启用前后查活动记录并生成回执共三次。
+      expect(db.snapshot).not.toHaveBeenCalled();
       const res = await fetch(`http://127.0.0.1:${port}/api/${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
       expect(res.status).toBe(200);
       await res.json();
+      expect(db.snapshot).toHaveBeenCalledTimes(path === 'manage/delegate-default' ? 1 : 3);
+      vi.mocked(db.snapshot).mockClear();
       await tick();
     };
-    const publicReads = [vi.spyOn(db, 'get'), vi.spyOn(Main.prototype, 'currentUsageGeneration'), vi.spyOn(Agy.prototype, 'captureAccount')];
+    const generationRead = vi.spyOn(db, 'get');
+    const publicReads = [vi.spyOn(Main.prototype, 'currentUsageGeneration'), vi.spyOn(Agy.prototype, 'captureAccount')];
     const state: SubagentState = await (await fetch(`http://127.0.0.1:${port}/api/subagents`)).json();
     const models = { models: [], current: null, at: 1 };
-    const agyBackend = managerOptions.delegateBackends!.agy!;
-    const agyCachedSpy = vi.spyOn(agyBackend as { cachedModels: NonNullable<typeof agyBackend.cachedModels> }, 'cachedModels').mockReturnValueOnce(models);
+    expect(generationRead).not.toHaveBeenCalled();
+    const agyCachedSpy = vi.spyOn(db, 'modelCatalog').mockReturnValueOnce(models);
     expect(cachedModels('agy', target.id)).toBe(models);
-    expect(agyCachedSpy.mock.calls).toEqual([[target.id]]);
+    expect(agyCachedSpy.mock.calls).toEqual([[target, 'agy']]);
     for (const backend of ['codebuddy', 'codex', 'dsh', 'pi', 'claude', 'kirocli'] as const) expect(cachedModels(backend, target.id)).toBeNull();
     expect(agyCachedSpy).toHaveBeenCalledOnce();
+    expect(generationRead.mock.calls).toEqual([[target]]);
+    generationRead.mockRestore();
     for (const spy of publicReads) { expect(spy.mock.calls.length, spy.getMockName()).toBe(0); spy.mockRestore(); }
     expect(state.accountOptionsRevision).toBe(0);
     expect(state.accounts.filter(a => a.group === 'agy').map(a => a.id)).toEqual(['first', target.id]);
@@ -1696,7 +1712,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     await post(`manage/accounts/agy/${target.id}/disabled`, { disabled: false });
     expect(patchFrames[3]?.accountPatch?.upserts).toMatchObject([{ account: { group: 'agy', id: target.id } }]);
     expect(cachedModels('agy', target.id)).toBeNull();
-    expect(agyCachedSpy).toHaveBeenLastCalledWith(target.id);
+    expect(agyCachedSpy).toHaveBeenLastCalledWith(target, 'agy');
     agyCachedSpy.mockRestore();
     db.write([{ op: 'observe', key: target, generation: db.get(target)!.generation,
       value: { at: Date.now(), resetProbe: { enabled: false, state: 'idle', window: '5h' } } }]);
@@ -1773,12 +1789,13 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     };
     for (let i = 0; i < 3; i++) await verifyDiscovery(false);
     const discoveryAt = Date.now();
-    db.write([{ op: 'add', family: key.family, account: { id: key.id, label: 'API', dir, createdAt: 1 }, api: { kind: 'api' } },
+    db.write([{ op: 'add', family: key.family, place: 'host', directoryPlace: 'host', account: { id: key.id, label: 'API', dir, createdAt: 1 }, api: { kind: 'api' } },
       { op: 'observe', key, generation: 1, value: { at: discoveryAt, login: { status: 'loggedIn' } } }]);
     await tick();
     expect(db.get(key)?.observation?.login.status).toBe('loggedIn');
     expect(row(await snapshot(), key)?.active).toBe(true);
     await verifyDiscovery(true); // 未显式指定，按内存登录观察自动选中。
+    db.write([{ op: 'place', key: claude, place: 'host' }, { op: 'place', key: codex, place: 'host' }]);
     const localGeneration = db.get(claude)!.generation;
     db.write([{ op: 'observe', key: claude, generation: localGeneration, value: { at: discoveryAt + 1, login: { status: 'loggedIn' } } }]);
     expect(row(await snapshot(), claude)?.active).toBe(true);
@@ -1826,7 +1843,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     expect(cachedModels('claude', key.id)).toMatchObject({ at: 0, current: null, models: [{ value: 'extra-api', displayName: 'API 模型' }] });
     expect(cachedModels('agy', key.id)).toBeNull();
     expect(readModels).not.toHaveBeenCalled();
-    expect(getDir).not.toHaveBeenCalled();
+    expect(getDir.mock.calls).toEqual([[key]]);
     expect(oldDir).not.toHaveBeenCalled();
     expect(credentials).not.toHaveBeenCalled();
     readModels.mockRestore(); oldDir.mockRestore(); credentials.mockRestore(); getDir.mockRestore();
@@ -1842,6 +1859,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
       for (const id of ['', 'absent', '../outside']) expect(engineAccount(backend, id)).toBeNull();
       if (backend !== 'codex') expect(engineAccount(backend, 'default')).toBeNull();
     }
+    put(path.join(process.env.COSYEE_CODEX_ACCOUNTS_DIR!, 'default'), 'auth.json', { OPENAI_API_KEY: fake });
     expect(engineAccount('codex')?.id).toBe('default');
     expect(engineAccount('agy')?.id).toBe('first');
     vi.spyOn(Agy.prototype, 'isLoggingIn').mockReturnValueOnce(true);
@@ -1931,16 +1949,18 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     const buddyDir = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, buddy.id);
     const file = credFileIn(buddyDir);
     put(path.dirname(file), path.basename(file), { account: { uid: 'first' }, auth: { accessToken: fake } });
-    db.write([{ op: 'add', family: buddy.family, account: { id: buddy.id, label: '', dir: buddyDir, createdAt: 1,
+    db.write([{ op: 'add', family: buddy.family, place: 'host', directoryPlace: 'host', account: { id: buddy.id, label: '', dir: buddyDir, createdAt: 1,
       identityHash: hashUid('first')! } }]);
     const verify = gatewayCtor.mock.calls[0][0].verifySource!;
     expect(verify(buddy.id, 'first')).toBe(true);
     expect(verify(buddy.id, 'other')).toBe(false);
     const balanceGeneration = checkinCtor.mock.calls[0][0].balanceGeneration!;
     const readFile = vi.spyOn(fs, 'readFileSync');
-    expect(balanceGeneration(buddy.id)).toBe(1);
     expect(balanceGeneration('absent')).toBeUndefined();
     expect(readFile).not.toHaveBeenCalled();
+    // 余额代次必须与当前凭据身份一致，只核对目标账号的合成凭据。
+    expect(balanceGeneration(buddy.id)).toBe(1);
+    expect(readFile.mock.calls.map(([path]) => path)).toEqual([file]);
     readFile.mockRestore();
     vi.spyOn(CodeBuddyAccounts.prototype, 'isLoggingIn').mockReturnValueOnce(true);
     expect(balanceGeneration(buddy.id)).toBeUndefined();
@@ -1953,15 +1973,14 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     getRow.mockImplementationOnce(() => { throw new Error('模拟读取失败'); });
     expect(balanceGeneration(buddy.id)).toBeUndefined();
     getRow.mockRestore();
-    const buddyBackend = managerOptions.delegateBackends!.codebuddy!;
-    const buddyCachedSpy = vi.spyOn(buddyBackend as { cachedModels: NonNullable<typeof buddyBackend.cachedModels> }, 'cachedModels').mockReturnValueOnce(models);
+    const buddyCachedSpy = vi.spyOn(db, 'modelCatalog').mockReturnValueOnce(models);
     expect(cachedModels('codebuddy', buddy.id)).toBe(models);
-    expect(buddyCachedSpy.mock.calls).toEqual([[buddy.id]]);
+    expect(buddyCachedSpy.mock.calls).toEqual([[buddy, 'codebuddy']]);
     buddyCachedSpy.mockRestore();
     const proxyKey = { family: 'claude', id: 'buddyproxy' } as const;
     const proxyDir = path.join(process.env.COSYEE_ACCOUNTS_DIR!, proxyKey.id);
     put(proxyDir, 'marker', {});
-    db.write([{ op: 'add', family: 'claude', account: { id: proxyKey.id, dir: proxyDir, label: '', createdAt: 1 },
+    db.write([{ op: 'add', family: 'claude', place: 'host', directoryPlace: 'host', account: { id: proxyKey.id, dir: proxyDir, label: '', createdAt: 1 },
       api: { kind: 'codebuddy', codebuddyAccountId: buddy.id, models: apiModels } },
       { op: 'observe', key: buddy, generation: 1, value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
     expect(cachedModels('claude', proxyKey.id)).toMatchObject({ current: null, models: [{ value: 'extra-api' }] });
@@ -2049,7 +2068,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     for (const id of ['alpha', 'beta']) {
       const dir = path.join(process.env.COSYEE_CODEX_ACCOUNTS_DIR!, id);
       put(dir, 'marker', {});
-      db.write([{ op: 'add', family: 'codex', account: { id, dir, label: '', createdAt: 1 } },
+      db.write([{ op: 'add', family: 'codex', place: 'host', directoryPlace: 'host', account: { id, dir, label: '', createdAt: 1 } },
         { op: 'remove', key: { family: 'codex', id }, at: 2 }]);
     }
     purgeRunning.mockImplementation((type, id) => (type === 'codex' && id === 'alpha' ? 1 : 0));
@@ -2153,9 +2172,18 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     for (const spy of unsafe) { expect(spy).not.toHaveBeenCalled(); spy.mockRestore(); }
     const beforeClose = await versions();
     partial.mockClear();
-    runtimeChanged();
-    agyCtor.mock.calls[0][0].onChanged?.();
+    // stop 先异步排空管家和账号门面；在快照服务真正停止时验证排队通知与迟到回调。
+    const stopSnapshots = Service.prototype.stop;
+    let detached!: () => void;
+    const stopped = new Promise<void>(resolve => { detached = resolve; });
+    vi.spyOn(Service.prototype, 'stop').mockImplementationOnce(function (this: InstanceType<typeof Service>) {
+      runtimeChanged();
+      agyCtor.mock.calls[0][0].onChanged?.();
+      stopSnapshots.call(this);
+      detached();
+    });
     const closing = server.stop();
+    await Promise.race([stopped, closing.then(() => { throw new Error('关停未停止账号快照'); })]);
     update('claude');
     peekInfo.mockClear();
     onProbed!('agy', info('3.0.0'));
@@ -2179,6 +2207,7 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
     expect(tokenDeps.accountDir(kiro.id)).toBeNull();
     expect(tokenDeps.generation!(kiro.id)).toBeUndefined();
     expect(cachedModels('agy', target.id)).toBeNull();
+    expect(note).toHaveBeenCalledTimes(2);
     buddyHost.observeQuota!(buddyRef, buddyWindow, 1);
     expect(record).toHaveBeenCalledTimes(3);
     expect(note).toHaveBeenCalledTimes(2);
@@ -2190,5 +2219,5 @@ it('仅临时回环：六族快照不含登录进度，HTTP 变更与 WS 一致�
   }
   expect(generation?.(claude.id)).toBeUndefined();
   expect(() => server.store.accountDb).toThrow();
-});
+}, 60_000);
 

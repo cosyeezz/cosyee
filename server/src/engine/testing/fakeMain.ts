@@ -262,7 +262,6 @@ export class FakeMain implements V2MainEngine {
   compactContext() { return null; }
   toolGate() { return null; }
   toolBatch() { return null; }
-  readonly intent = (() => Promise.reject(new Error('未提供确认卡'))) as unknown as V2MainEngine['intent'];
   readonly compactChoice = (() => Promise.reject(new Error('未提供压缩卡'))) as unknown as V2MainEngine['compactChoice'];
   cancelIntent() { return false; }
 

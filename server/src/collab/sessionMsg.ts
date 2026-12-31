@@ -1,67 +1,24 @@
-// 会话间消息（session_send）：会话 A 把一段文字发给本机或其他机器上的会话 B，立即返回消息 id，不等结果。
+// 独立启动和普通会话追加：会话 A 把一段文字发给本机或其他机器上的会话 B，立即返回消息 id，不等结果。
 // 经持久化信箱（mail_out / mail_in）保证送达：本机直接走入箱逻辑，跨机走发件箱 → 对端 POST /api/collab/mail。
 // 接收方分发 session.msg：先写 local_turn，再经 Manager 投递，投递成功才标已处理；永久失败给发送方会话插入失败通知。
 import { createHash, randomUUID } from 'node:crypto';
+import { eventText } from '../promptEngineering/catalog.js';
 import { isAbsolute, posix, win32 } from 'node:path';
-import type { NoteFile } from '../notes/index.js';
-import { appendSessionMsgFooter, isMainEffort, isMainEngineId, sanitizeSessionMsgTitle, type Effort, type HandoffChoice } from '@cosyee/shared';
+import { appendSessionMsgFooter, sanitizeSessionMsgTitle, type HandoffChoice } from '@cosyee/shared';
 import { isSafeId, isSessionUuid } from '../engine/shared/pathIds.js';
 import type { CollabDb, MailInRow } from './db.js';
 import type { Mailbox, MailOutcome } from './mailbox.js';
 
-export const SESSION_SEND_TOOL_NAME = 'session_send';
-export const SESSION_SEND_FULL_NAME = 'mcp__cosyee__session_send';
-
-/** 直接加载，不经 ToolSearch */
-const ALWAYS_LOAD = { 'anthropic/alwaysLoad': true };
-
-export const SESSION_SEND_TOOL = {
-  name: SESSION_SEND_TOOL_NAME,
-  description:
-    '把一条消息发给另一个 Cosyee 会话（本机或其他机器），立即返回消息 id，不等对方处理。不传 session_id 时新建一个会话并把这句作为它的第一条消息，返回文本里会给出新会话 id。',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      session_id: {
-        type: 'string',
-        description: '目标会话的 sessionId；不填则新建一个会话，新会话 id 在返回文本里给出',
-      },
-      machine: { type: 'string', description: '目标机器名，本机可省略；显式绑定新建时本机也必填' },
-      account_id: { type: 'string', description: '显式新建 Pi 会话的目标机器账号 ID，须同时给 machine、绝对路径 cwd 和 model，不能传 session_id 或 handoff。入箱后另发受理或失败通知。' },
-      model: { type: 'string', description: '显式新建时该账号的模型 ID，须与 account_id 一起指定' },
-      engine: { type: 'string', enum: ['pi'], description: '仅显式新建时可指定，默认 pi' },
-      cwd: {
-        type: 'string',
-        description:
-          '新建会话的工作目录（绝对路径）；不填时本机目标用你当前的工作目录，跨机目标用对端的协作工作空间。目标会话已存在时忽略',
-      },
-      message: {
-        type: 'string',
-        description: '要发给对方的完整内容。对方看不到本会话的上下文，结论和要求要写全。',
-      },
-      mode: {
-        type: 'string',
-        enum: ['steer', 'queue'],
-        description:
-          'steer（默认）：对方正在执行时插入当前这一轮，用于纠正或补充对方手上的任务；queue：对方当前任务结束后再执行，用于交给对方一件独立的事。',
-      },
-    },
-    required: ['message'],
-  },
-  _meta: ALWAYS_LOAD,
-};
-
 export type SessionMsgMode = 'steer' | 'queue';
 
 export type SessionSendResult =
-  | { ok: true; msgId: string; sessionId: string; created?: boolean; bound?: boolean }
+  | { ok: true; msgId: string; sessionId: string; created?: boolean; bound?: boolean; status?: 'queued'; mode?: SessionMsgMode }
   | { ok: false; error: string };
 
-/** 工具成功返回的文本：已有会话只给消息 id；新建时一并给出新会话 id */
-export function sessionSendOkText(r: { msgId: string; sessionId: string; created?: boolean; bound?: boolean }): string {
-  if (r.bound) return `消息 id：${r.msgId}；新建请求已入信箱，预分配 sessionId：${r.sessionId}，请等待受理或失败通知`;
-  if (r.created) return `消息 id：${r.msgId}；已新建会话，sessionId：${r.sessionId}`;
-  return `消息 id：${r.msgId}`;
+/** created 只表示新建意图；本机和跨机都只同步确认信箱落盘。 */
+export function sessionSendOkText(r: Omit<Extract<SessionSendResult, { ok: true }>, 'ok'>): string {
+  if (r.created || r.bound) return `消息 id：${r.msgId}；新建请求已入信箱，预分配 sessionId：${r.sessionId}，不代表目标已受理或执行`;
+  return `消息 id：${r.msgId}；目标 sessionId：${r.sessionId}；追加请求（${r.mode ?? 'steer'}）已入信箱，不代表目标已接收或执行`;
 }
 
 /** 送达失败时插入发送方会话的通知 */
@@ -81,13 +38,12 @@ export interface SessionMsgPayload {
   toSession: string;
   /** true = 新建会话（发送方已生成 toSession），false / 缺省 = 发给已有会话 */
   create?: boolean;
+  /** 普通独立启动请求受理通知；历史信件不补发。 */
+  requestAcceptance?: boolean;
   /** 新建会话的目录；缺省时本机目标用发送方会话目录、跨机目标用对端协作工作空间（发送方解析后写入） */
   cwd?: string;
   bound?: SessionBinding;
-  /** 旧版本机交接信件携带的新会话设置 */
-  handoff?: HandoffChoice;
   text: string;
-  notesBundle?: NoteFile[];
   mode: SessionMsgMode;
 }
 
@@ -101,7 +57,6 @@ export interface SessionMsgFailedPayload {
 
 export interface SessionMsgDelivery {
   trigger?: import('../session/types.js').Trigger;
-  notesBundle?: NoteFile[];
   toId: string;
   text: string;
   msgId: string;
@@ -144,7 +99,7 @@ export interface SessionMessengerOptions {
   titleOf: (sessionId: string) => string;
   /** 本机协作工作空间：跨机新建会话且 payload 未给 cwd 时使用 */
   collabWorkspace: () => string;
-  /** 其他机器经 session_send 新建会话成功时的回调（记录来源机器名） */
+  /** 其他机器经信箱新建会话成功时的回调（记录来源机器名） */
   onRemoteSessionCreated?: (sessionId: string, fromMachine: string) => void;
   log?: (msg: string) => void;
 }
@@ -155,18 +110,6 @@ function isObj(v: unknown): v is Record<string, unknown> {
 
 function asStr(v: unknown): string {
   return typeof v === 'string' ? v : '';
-}
-
-/** payload.handoff 解析：账号和模型须是非空字符串，思考程度不合法时丢弃（后续由 Manager 再校验账号 / 模型） */
-function parseHandoff(v: unknown): HandoffChoice | null {
-  if (!isObj(v)) return null;
-  const account = asStr(v.account);
-  const model = asStr(v.model);
-  if (!account || !model) return null;
-  const out: HandoffChoice = { account, model };
-  if (isMainEngineId(v.engine)) out.engine = v.engine;
-  if (isMainEffort(out.engine ?? 'claude', v.effort)) out.effort = v.effort;
-  return out;
 }
 
 function parseBinding(v: unknown): SessionBinding | undefined {
@@ -199,7 +142,7 @@ export class SessionMessenger {
     this.titleOf = opts.titleOf;
     this.collabWorkspace = opts.collabWorkspace;
     this.onRemoteSessionCreated = opts.onRemoteSessionCreated;
-    this.log = opts.log ?? ((m) => console.warn(`[session_send] ${m}`));
+    this.log = opts.log ?? ((m) => console.warn(`[session.msg] ${m}`));
     this.mailbox.registerHandler('session.msg', (mail, payload) => this.handleMsg(mail, payload));
     this.mailbox.registerHandler('session.create.bound', (mail, payload) => this.handleMsg(mail, payload));
     this.mailbox.registerHandler('session.create.accepted', (mail, payload) => this.handleReceipt(mail, payload));
@@ -209,9 +152,6 @@ export class SessionMessenger {
   dispose(): void {
     this.unsubFailed();
   }
-
-  /** 只处理升级前已入箱的交接。 */
-  legacyFailure?: (id: string, msgId: string, toId: string, error: unknown) => boolean;
 
   handoffText(id: string, text: string, toId: string, msgId: string) {
     const origin = { title: sanitizeSessionMsgTitle(this.titleOf(id) ?? ''), machine: this.peers.selfName(), sessionId: id };
@@ -228,8 +168,11 @@ export class SessionMessenger {
   /** 工具入口：同步校验通过并写盘成功后立即返回消息 id，不等对方处理 */
   async send(fromSessionId: string, args: Record<string, unknown>): Promise<SessionSendResult> {
     const fail = (error: string): SessionSendResult => ({ ok: false, error });
-    const toSession = typeof args.session_id === 'string' ? args.session_id.trim() : '';
-    if (toSession && !isSafeId(toSession)) return fail('session_id 不合法');
+    if (!isSafeId(fromSessionId) || /^dlg_/i.test(fromSessionId)) return fail('发送方不是普通会话');
+    const toSession = asStr(args.session_id).trim();
+    if (args.session_id !== undefined && (!isSafeId(toSession) || /^dlg_/i.test(toSession))) return fail('session_id 不合法');
+    if (args.machine !== undefined && !asStr(args.machine).trim()) return fail('machine 不合法');
+    if (args.cwd !== undefined && !asStr(args.cwd).trim()) return fail('cwd 不合法');
     const message = typeof args.message === 'string' ? args.message : '';
     if (!message.trim()) return fail('message 不能为空');
     const modeRaw = args.mode;
@@ -287,6 +230,7 @@ export class SessionMessenger {
       fromTitle: sanitizeSessionMsgTitle(this.titleOf(fromSessionId) ?? ''),
       toSession: newSessionId,
       ...(creating ? { create: true } : {}),
+      ...(creating && !bound ? { requestAcceptance: true } : {}),
       ...(cwd ? { cwd } : {}),
       ...(bound ? { bound } : {}),
       text: message,
@@ -299,10 +243,11 @@ export class SessionMessenger {
     } catch (e) {
       return fail(`消息写入信箱失败：${errMsg(e)}`);
     }
-    if (bound) return { ok: true, msgId, sessionId: newSessionId, created: true, bound: true };
-    return creating
-      ? { ok: true, msgId, sessionId: newSessionId, created: true }
-      : { ok: true, msgId, sessionId: toSession };
+    return {
+      ok: true, msgId, sessionId: newSessionId, status: 'queued',
+      ...(creating ? { created: true } : { mode }),
+      ...(bound ? { bound: true } : {}),
+    };
   }
 
   /** 接收方分发 session.msg */
@@ -327,10 +272,10 @@ export class SessionMessenger {
     // 普通新建会话时缺 cwd = 对方用协作工作空间；给了就按它建，不可用则永久失败，不悄悄换目录
     const cwd = creating ? rawCwd || this.collabWorkspace() : rawCwd;
     const isSelf = this.mailbox.isSelfPeer(fromMachine);
-    // 交接设置只信本机发来的，显式绑定走独立信封。
-    const handoff = creating && isSelf ? parseHandoff(raw.handoff) : null;
-
-    if (!isSessionUuid(msgId) || !isSafeId(toSession) || !text.trim()) {
+    const independent = creating && raw.requestAcceptance === true;
+    if (/^dlg_/i.test(toSession) || /^dlg_/i.test(fromSession)) return { error: '普通信箱不接受子会话收发' };
+    if (!isSessionUuid(msgId) || !isSafeId(toSession) || !text.trim() ||
+        (independent && (msgId !== mail.id || mail.task_id !== msgId || mail.turn !== 1 || !isSessionUuid(toSession) || !isSafeId(fromSession)))) {
       const reason = '消息格式无效';
       await this.reportFailure(mail, { msgId, toSession, reason, fromSession });
       return { error: reason };
@@ -348,24 +293,16 @@ export class SessionMessenger {
     try {
       outcome = await this.manager.entries.session({
         toId: toSession,
-        text: appendSessionMsgFooter(text, { title: fromTitle, machine: fromMachine, sessionId: fromSession }, handoff ? { handoff: true } : {}),
+        text: appendSessionMsgFooter(text, { title: fromTitle, machine: fromMachine, sessionId: fromSession }),
         msgId,
         mode: mode === 'queue' ? 'later' : 'next',
         source: 'peer',
         trigger: isSelf ? { by: 'tool', sessionId: fromSession } : { by: 'peer', machine: fromMachine },
         ...(creating ? { createCwd: cwd } : {}),
-        ...(creating && !isSelf && Array.isArray(raw.notesBundle) ? { notesBundle: raw.notesBundle } : {}),
         ...(bound ? { bound } : {}),
-        ...(handoff ? { handoff } : {}),
-        ...(creating && isSelf && isSafeId(fromSession)
-          ? (handoff ? { handoffFrom: fromSession } : { sendFrom: fromSession })
-          : {}),
+        ...(creating && isSelf && isSafeId(fromSession) ? { sendFrom: fromSession } : {}),
       });
     } catch (e) {
-      if (handoff && this.legacyFailure?.(fromSession, msgId, toSession, e)) {
-        await this.reportFailure(mail, { msgId, toSession, reason: errMsg(e), fromSession });
-        return { error: errMsg(e) };
-      }
       this.log(`投递给 ${toSession} 暂时失败，稍后重试：${errMsg(e)}`);
       return 'retry';
     }
@@ -375,8 +312,8 @@ export class SessionMessenger {
           this.onRemoteSessionCreated?.(toSession, fromMachine);
         } catch { /* 记录来源失败不影响消息投递 */ }
       }
-      if (bound) {
-        if (isSelf) return this.notifyAccepted(fromSession, msgId, toSession);
+      if (bound || independent) {
+        if (isSelf) return this.notifyAccepted(fromSession, msgId, toSession, explicit);
         // 回执写盘失败让来信重放；同号再受理由来源会话按稳定通知编号去重。
         this.mailbox.enqueue(fromMachine, 'session.create.accepted', msgId, 1, { msgId });
       }
@@ -396,7 +333,7 @@ export class SessionMessenger {
     const local = this.mailbox.isSelfPeer(mail.peer);
     const invalid = { error: '会话回执与原信不符' };
     if (!sent || sent.task_id !== msgId || mail.task_id !== sent.task_id || sent.turn !== 1 || mail.turn !== sent.turn) return invalid;
-    if (sent.type !== 'session.create.bound' && (accepted || sent.type !== 'session.msg')) return invalid;
+    if (sent.type !== 'session.create.bound' && sent.type !== 'session.msg') return invalid;
     // 只有本机发件箱能为已永久失败的原信生成失败通知。远端回执可能先于 HTTP 确认到达。
     if (local) {
       if (accepted || sent.failed_at === null) return invalid;
@@ -407,13 +344,17 @@ export class SessionMessenger {
     const { fromSession, toSession } = original;
     if ((raw.fromSession !== undefined && raw.fromSession !== fromSession) ||
         (raw.toSession !== undefined && raw.toSession !== toSession)) return invalid;
-    if (accepted) return this.notifyAccepted(fromSession, msgId, toSession);
+    if (accepted) {
+      const explicit = sent.type === 'session.create.bound';
+      if (!explicit && (original.create !== true || original.requestAcceptance !== true)) return invalid;
+      return this.notifyAccepted(fromSession, msgId, toSession, explicit);
+    }
     const reason = (local ? sent.last_error : asStr(raw.reason)) || '未知原因';
     if (await this.notifySender(fromSession, { msgId, toSession, reason }) === 'retry') return 'retry';
   }
 
-  private async notifyAccepted(fromSession: string, msgId: string, toSession: string): Promise<MailOutcome> {
-    const result = await this.notifySender(fromSession, { msgId, toSession });
+  private async notifyAccepted(fromSession: string, msgId: string, toSession: string, explicit: boolean): Promise<MailOutcome> {
+    const result = await this.notifySender(fromSession, { msgId, toSession, explicit });
     if (result === 'retry') return 'retry';
   }
 
@@ -428,17 +369,12 @@ export class SessionMessenger {
       if (mail.type === 'session.create.bound' && result === 'retry') throw new Error('显式新建失败通知待重试');
       return;
     }
-    try {
-      this.mailbox.enqueue(mail.peer, 'session.msg.failed', f.msgId, 1, { ...f });
-    } catch (e) {
-      if (mail.type === 'session.create.bound') throw e;
-      this.log(`回发送达失败回执给 ${mail.peer} 失败：${errMsg(e)}`);
-    }
+    this.mailbox.enqueue(mail.peer, 'session.msg.failed', f.msgId, 1, { ...f });
   }
 
   private async notifySender(
     fromSession: string,
-    n: { msgId: string; toSession: string; reason?: string },
+    n: { msgId: string; toSession: string; reason?: string; explicit?: boolean },
   ): Promise<'done' | 'retry'> {
     try {
       // 通知受理后、来信标记前断电，重放必须沿用同一编号。
@@ -447,7 +383,8 @@ export class SessionMessenger {
       const res = await this.manager.entries.session({
         toId: fromSession,
         text: n.reason === undefined
-          ? `⟦Pi 新建会话请求已受理｜消息 id: ${n.msgId}｜目标 sessionId: ${n.toSession}｜仅确认首条消息已受理，不代表运行成功⟧`
+          ? eventText(n.explicit ? 'collaboration/pi-accepted' : 'collaboration/accepted', 'notice', 'main',
+            { 'fact:message': n.msgId, 'fact:session': n.toSession })
           : buildSessionMsgFailedNotice({ ...n, reason: n.reason }),
         msgId: `${key.slice(0, 8)}-${key.slice(8, 12)}-5${key.slice(13, 16)}-8${key.slice(17, 20)}-${key.slice(20, 32)}`,
         mode: 'next',

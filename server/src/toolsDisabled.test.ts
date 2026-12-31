@@ -6,9 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type SubagentConfig, type SubagentState } from '@cosyee/shared';
+import type { Client } from './claude/manager.js';
+import * as cliProcess from './cli/process.js';
 import { DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { type RunningServer, startServer } from './server.js';
 
+const fixedDeny = [...NATIVE_SUBAGENT_TOOLS, 'EnterPlanMode', 'ExitPlanMode'];
 let tmp: string;
 let srv: RunningServer;
 let stateFile: string;
@@ -19,6 +22,12 @@ const saved: Record<string, string | undefined> = {};
 const FAKE = String.raw`
 const fs = require('fs');
 const argv = process.argv.slice(2);
+if (argv.includes('--version')) { console.log('2.1.351'); process.exit(0); }
+// --settings 可能指向临时文件，在 CLI 退出前记录实际内容。
+const idx = argv.indexOf('--settings');
+if (idx >= 0 && !argv[idx + 1].startsWith('{')) argv[idx + 1] = fs.readFileSync(argv[idx + 1], 'utf8');
+const models = ['default', 'haiku', 'sonnet', 'opus'].map(value => ({ value, displayName: value,
+  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'], contextWindow: 200000 }));
 const sidIdx = argv.indexOf('--session-id') >= 0 ? argv.indexOf('--session-id') : argv.indexOf('--resume');
 const sid = sidIdx >= 0 ? argv[sidIdx + 1] : '';
 fs.appendFileSync(process.env.FAKE_LOG, 'ARGS ' + JSON.stringify(argv) + '\n');
@@ -37,12 +46,20 @@ process.stdin.on('data', (d) => {
     const sub = m.request.subtype;
     fs.appendFileSync(process.env.FAKE_LOG, 'CTRL ' + sub + ' ' + JSON.stringify(m.request.settings || null) + '\n');
     fs.appendFileSync(process.env.FAKE_LOG, 'SCTRL ' + sid + ' ' + sub + ' ' + JSON.stringify(m.request.settings || null) + '\n');
-    let body = {};
-    if (sub === 'get_context_usage') body = { categories: [], totalTokens: 10, maxTokens: 100, percentage: 10 };
+    let body = sub === 'initialize' ? { models } : sub === 'mcp_status' ? { mcpServers: [] } : {};
+    if (sub === 'get_context_usage') body = { categories: [], systemTools: [], totalTokens: 10, maxTokens: 200000, percentage: 10 };
     process.stdout.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: body } }) + '\n');
   }
 });
 `;
+
+function seedClaude(server: RunningServer) {
+  const db = server.store.accountDb;
+  const key = { family: 'claude', id: 'default' } as const;
+  db.seedPlaces([{ key, place: 'host' }]);
+  db.write([{ op: 'observe', key, generation: db.get(key)!.generation,
+    value: { at: Date.now(), login: { status: 'loggedIn' } } }]);
+}
 
 beforeAll(async () => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-tools-'));
@@ -65,6 +82,10 @@ beforeAll(async () => {
   fs.writeFileSync(js, FAKE);
   if (process.platform === 'win32') {
     const cmd = path.join(tmp, 'fake.cmd');
+    // 委派提示词可能超过 cmd.exe 的命令行上限。只为假 CLI 改用 Node 直启，完整保留实参。
+    const spawnSpec = cliProcess.spawnSpec;
+    vi.spyOn(cliProcess, 'spawnSpec').mockImplementation((exe, args) =>
+      exe === cmd ? spawnSpec(process.execPath, [js, ...args]) : spawnSpec(exe, args));
     fs.writeFileSync(cmd, `@"${process.execPath}" "${js}" %*\r\n`);
     process.env.COSYEE_CLAUDE = cmd;
   } else {
@@ -79,11 +100,13 @@ beforeAll(async () => {
   fs.writeFileSync(path.join(agyDir, 'antigravity-oauth-token'), '{}');
   fs.writeFileSync(stateFile, JSON.stringify({ agyAccounts: { list: [{ id: 'abcd1234', label: '', dir: agyDir, createdAt: 1 }], active: 'abcd1234' } }));
   srv = await startServer({ port: 0, webDist: null, stateFile });
+  seedClaude(srv);
   srv.workspaces.add(cwd);
 });
 
 afterAll(async () => {
   await srv.stop();
+  vi.restoreAllMocks();
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -104,6 +127,34 @@ const SID = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a11';
 
 const live = (patch: unknown) => post('/api/tool-profile', { apply: 'live', patch });
 
+// 新宿主只在实际发送后启动 CLI；订阅该会话以等待本轮结束。
+async function sendAndWaitIdle(sid: string, isNew: boolean, server = srv, dir = cwd) {
+  let running = false;
+  let idle = false;
+  let failure: string | undefined;
+  const client: Client = {
+    send: (msg) => {
+      if (msg.t === 'error') failure = msg.message;
+      if (msg.t === 'send.rejected' && msg.sessionId === sid) failure = msg.t;
+      if (msg.t !== 'status' || msg.sessionId !== sid) return;
+      if (msg.status === 'running') running = true;
+      if (running && msg.status === 'idle') idle = true;
+    },
+  };
+  try {
+    server.manager.addClient(client);
+    server.manager.handle(client, { t: 'subscribe', sessionId: sid });
+    server.manager.handle(client, {
+      t: 'send', id: randomUUID(), sessionId: sid, cwd: dir, text: 'hello', isNew,
+      ...(isNew ? { config: { model: 'sonnet', effort: 'medium' } as const } : {}),
+    });
+    await vi.waitFor(() => expect(idle || !!failure).toBe(true), { timeout: 10_000 });
+    expect(failure).toBeUndefined();
+  } finally {
+    server.manager.removeClient(client);
+  }
+}
+
 describe('工具开关', () => {
   it('校验：非法工具名与非布尔 enabled 返回 400，不落盘', async () => {
     expect((await live({ tools: { mcp__bad: false } })).status).toBe(400);
@@ -114,7 +165,7 @@ describe('工具开关', () => {
   });
 
   it('锁定工具不允许停用：POST /api/tool-profile 返回 400 且不落盘', async () => {
-    for (const name of ['Bash', 'Read', 'WebFetch', 'mcp__cosyee__delegate']) {
+    for (const name of ['Bash', 'Read', 'WebFetch']) {
       const r = await live({ tools: { [name]: false } });
       expect(r.status).toBe(400);
       const body = (await r.json()) as { error?: string };
@@ -132,10 +183,11 @@ describe('工具开关', () => {
 
     const ctx = (await (await post(`/api/context/${SID}/refresh`, { cwd, draft: true })).json()) as { disabledTools?: string[] };
     expect(ctx.disabledTools).toEqual(['NotebookEdit']);
+    await sendAndWaitIdle(SID, true);
     const args = log().filter((l) => l.startsWith('ARGS ')).pop()!;
     const argv = JSON.parse(args.slice(5)) as string[];
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
-    expect(settings.permissions?.deny).toEqual(['NotebookEdit', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(settings.permissions?.deny).toEqual(['NotebookEdit', ...fixedDeny]);
   }, 30_000);
 
   it('运行中的进程立即收到完整名单（整体替换）；重新启用后名单收缩，清空时只剩固定委派停用的原生子代理工具', async () => {
@@ -143,11 +195,11 @@ describe('工具开关', () => {
       log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).map((l) => JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } });
     const before = applies().length;
     await live({ tools: { LSP: false } });
-    expect(applies().slice(before).pop()?.permissions.deny).toEqual(['NotebookEdit', 'LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(applies().slice(before).pop()?.permissions.deny).toEqual(['NotebookEdit', 'LSP', ...fixedDeny]);
     await live({ tools: { NotebookEdit: true } });
-    expect(applies().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(applies().pop()?.permissions.deny).toEqual(['LSP', ...fixedDeny]);
     await live({ tools: { LSP: true } });
-    expect(applies().pop()?.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(applies().pop()?.permissions.deny).toEqual(fixedDeny);
     await savedTools([]);
     // 本来就是启用状态：不再下发
     const n = applies().length;
@@ -155,11 +207,20 @@ describe('工具开关', () => {
     expect(applies().length).toBe(n);
   }, 30_000);
 
-  it('委派辅助工具不允许单独停用；固定委派下忽略对辅助工具的历史残留 deny，且重新启用 delegate 时清理残留', async () => {
-    for (const aux of DELEGATE_TOOL_NAMES.slice(1)) {
-      expect((await live({ tools: { [aux]: false } })).status).toBe(400);
+  it('代理工具独立启停，启用 AgentStart 不解除其他工具的限制', async () => {
+    const before = [...srv.store.state.disabledTools];
+    for (const name of DELEGATE_TOOL_NAMES) {
+      const disabled = await live({ tools: { [name]: false } });
+      expect(disabled.status).toBe(200);
+      expect(await disabled.json()).toMatchObject({ disabledTools: [...before, name] });
+      if (name !== 'mcp__cosyee__AgentStart') {
+        expect(await (await live({ tools: { AgentStart: true } })).json()).toMatchObject({ disabledTools: [...before, name] });
+      }
+      expect(await (await live({ tools: { [name]: true } })).json()).toMatchObject({ disabledTools: before });
     }
+  });
 
+  it('运行中进程只收到被停用的 AgentResult，不影响 AgentStart', async () => {
     try {
       // 写一份委派配置并起一个新会话
       await live({ subagents: {
@@ -167,11 +228,10 @@ describe('工具开关', () => {
         delegate: { default: { backend: 'claude', group: 'claude', model: null, effort: null } },
       } });
       const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a91';
-      await post(`/api/context/${dlgSid}/refresh`, { cwd, draft: true });
+      await sendAndWaitIdle(dlgSid, true);
 
-      // 模拟历史 state.json 中残留了单独停用的 delegate_result
-      srv.store.state.toolProfiles[srv.store.state.currentProfile]!.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
-      srv.store.state.disabledTools = ['mcp__cosyee__delegate_result', 'NotebookEdit'];
+      const change = await live({ tools: { AgentResult: false, NotebookEdit: false } });
+      expect(change.status, await change.text()).toBe(200);
       const r = await live({ tools: { NotebookEdit: true } });
       expect(r.status).toBe(200);
       const lastForDlg = JSON.parse(
@@ -180,15 +240,10 @@ describe('工具开关', () => {
           .pop()!
           .slice(`SCTRL ${dlgSid} apply_flag_settings `.length),
       ) as { permissions: { deny: string[] } };
-      // 固定委派下辅助工具跟随 delegate 一起放行，不被 deny；原生子代理工具始终被停用
-      expect(lastForDlg.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
-      expect(lastForDlg.permissions.deny).not.toContain('mcp__cosyee__delegate_result');
-
-      // 重新启用 delegate 时顺手清理残留的辅助工具停用项
-      const cleaned = (await (await live({ tools: { mcp__cosyee__delegate: true } })).json()) as { disabledTools: string[] };
-      expect(cleaned.disabledTools).toEqual([]);
+      expect(lastForDlg.permissions.deny).toEqual(expect.arrayContaining([...fixedDeny, 'mcp__cosyee__AgentResult']));
+      expect(lastForDlg.permissions.deny).not.toContain('mcp__cosyee__AgentStart');
     } finally {
-      await live({ subagents: structuredClone(DEFAULT_SUBAGENTS) });
+      await live({ subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { AgentResult: true, NotebookEdit: true } });
     }
   }, 30_000);
 
@@ -219,7 +274,7 @@ describe('智能体开关', () => {
     expect(rDel.status).toBe(200);
     expect(((await rDel.json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
     // 委派角色名单不进入 permissions.deny 的 Agent(x)
-    expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...fixedDeny]);
 
     const appliesBeforeOld = appliesForSid().length;
     const r = await live({ agents: { native: { Explore: false } } });
@@ -232,19 +287,20 @@ describe('智能体开关', () => {
     });
 
     const sid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a13';
-    const ctx = (await (await post(`/api/context/${sid}/refresh`, { cwd, draft: true })).json()) as { disabledAgents?: string[] };
+    await sendAndWaitIdle(sid, true);
+    const ctx = (await (await post(`/api/context/${sid}/refresh`, { cwd })).json()) as { disabledAgents?: string[] };
     expect(ctx.disabledAgents).toEqual(['Plan']);
     const args = log().filter((l) => l.startsWith('ARGS ')).pop()!;
     const argv = JSON.parse(args.slice(5)) as string[];
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
-    expect(settings.permissions?.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(settings.permissions?.deny).toEqual(['LSP', ...fixedDeny]);
 
     await live({ agents: { Plan: true } });
     expect(((await (await live({ agents: { Plan: false } })).json()) as { disabledAgents: string[] }).disabledAgents).toEqual(['Plan']);
     await live({ agents: { Plan: true } });
-    expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(['LSP', ...fixedDeny]);
     await live({ tools: { LSP: true } });
-    expect(appliesForSid().pop()?.permissions.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(appliesForSid().pop()?.permissions.deny).toEqual(fixedDeny);
   }, 30_000);
 });
 
@@ -281,13 +337,15 @@ describe('子代理配置', () => {
     expect('fallbackReason' in body.state).toBe(false);
     await savedSub('claude');
 
-    const ctx = await refresh('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a15');
+    const sid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a15';
+    const ctx = await refresh(sid);
+    await sendAndWaitIdle(sid, true);
     expect('nativeAgents' in ctx).toBe(false);
     expect(ctx.disabledTools).toEqual([]);
     expect(ctx.disabledAgents).toEqual([]);
     const argv = JSON.parse(log().filter((l) => l.startsWith('ARGS ')).pop()!.slice(5)) as string[];
     const settings = JSON.parse(argv[argv.indexOf('--settings') + 1]!) as { permissions?: { deny?: string[] } };
-    expect(settings.permissions?.deny).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(settings.permissions?.deny).toEqual(fixedDeny);
 
     await live({ subagents: delegateCfg('agy') });
     await savedSub('agy');
@@ -299,12 +357,12 @@ describe('子代理配置', () => {
     expect(ctxBack.disabledAgents).toEqual([]);
   }, 30_000);
 
-  it('不能经接口停用锁定的 delegate：返回 400 且运行中进程 deny 不变', async () => {
+  it('不能经接口停用锁定的 Read：返回 400 且运行中进程 deny 不变', async () => {
     await live({ subagents: delegateCfg('claude') });
     const dlgSid = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a92';
-    await refresh(dlgSid);
+    await sendAndWaitIdle(dlgSid, true);
     const beforeCtrl = log().filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `)).length;
-    const r = await live({ tools: { mcp__cosyee__delegate: false } });
+    const r = await live({ tools: { Read: false } });
     expect(r.status).toBe(400);
     expect('effective' in srv.manager.subagentState()).toBe(false);
     expect(log().filter((l) => l.startsWith(`SCTRL ${dlgSid} apply_flag_settings `)).length).toBe(beforeCtrl);
@@ -321,9 +379,9 @@ describe('子代理配置', () => {
         ) as { permissions: { deny: string[] } }
       ).permissions.deny;
     expect(lastForDlg()).toContain('LSP');
-    expect(lastForDlg()).not.toContain('mcp__cosyee__delegate');
+    expect(lastForDlg()).not.toContain('Read');
     await live({ tools: { LSP: true } });
-    expect(lastForDlg()).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+    expect(lastForDlg()).toEqual(fixedDeny);
     await live({ subagents: defaultCfg() });
   }, 30_000);
 
@@ -342,10 +400,10 @@ describe('子代理配置', () => {
 
     // 在第二个工作区也拉起一个运行中进程
     const sid2 = '0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a20';
-    await post(`/api/context/${sid2}/refresh`, { cwd: cwd2, draft: true });
+    await sendAndWaitIdle(sid2, true, srv, cwd2);
 
     const beforeApplies = log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).length;
-    await live({ subagents: delegateCfg('claude') });
+    await live({ subagents: delegateCfg('claude'), tools: { LSP: false } });
     const afterClaude = log()
       .filter((l) => l.startsWith('CTRL apply_flag_settings '))
       .slice(beforeApplies)
@@ -353,18 +411,20 @@ describe('子代理配置', () => {
     // 多个运行中进程都立即收到 apply_flag_settings，且无重复项（各进程按启动时模式保持互斥）
     expect(afterClaude.length).toBeGreaterThanOrEqual(2);
     for (const d of afterClaude) {
+      expect(d).toEqual(['LSP', ...fixedDeny]);
       expect(new Set(d).size).toBe(d.length);
     }
 
     // 换到 agy：同样推送且无重复
     const beforeAgy = log().filter((l) => l.startsWith('CTRL apply_flag_settings ')).length;
-    await live({ subagents: delegateCfg('agy') });
+    await live({ subagents: delegateCfg('agy'), tools: { LSP: true } });
     const afterAgy = log()
       .filter((l) => l.startsWith('CTRL apply_flag_settings '))
       .slice(beforeAgy)
       .map((l) => (JSON.parse(l.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } }).permissions.deny);
     expect(afterAgy.length).toBeGreaterThanOrEqual(2);
     for (const d of afterAgy) {
+      expect(d).toEqual(fixedDeny);
       expect(new Set(d).size).toBe(d.length);
     }
 
@@ -396,6 +456,7 @@ describe('子代理配置', () => {
     try {
       const ws = path.join(tmp2, 'ws');
       fs.mkdirSync(ws, { recursive: true });
+      seedClaude(srv2);
       srv2.workspaces.add(ws);
       const post2 = (p: string, body: unknown) =>
         fetch(`http://127.0.0.1:${srv2.port}${p}`, {
@@ -404,9 +465,10 @@ describe('子代理配置', () => {
           body: JSON.stringify(body),
         });
       // 拉起运行中进程
-      await post2('/api/context/0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a21/refresh', { cwd: ws, draft: true });
+      await sendAndWaitIdle('0b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a21', true, srv2, ws);
+      expect((await post2('/api/tool-profile', { apply: 'live', patch: { tools: { LSP: false } } })).status).toBe(200);
       // 尝试切到不可用的 agy -> 仍保存配置，routeStatus 报告不可用原因
-      const r = await post2('/api/tool-profile', { apply: 'live', patch: { subagents: delegateCfg('agy', 'abcd1234') } });
+      const r = await post2('/api/tool-profile', { apply: 'live', patch: { subagents: delegateCfg('agy', 'abcd1234'), tools: { LSP: true } } });
       expect(r.status).toBe(200);
       const body = (await r.json()) as { ok: boolean; state: SubagentState };
       expect(body.state.config.delegate.default?.backend).toBe('agy');
@@ -416,8 +478,8 @@ describe('子代理配置', () => {
       expect(body.state.routeStatus?.default?.reason).toBeTruthy();
       // 运行中进程收到的 deny 仍固定停用原生子代理工具
       const lines = fs.readFileSync(log2, 'utf8').split('\n').filter((l) => l.startsWith('CTRL apply_flag_settings '));
-      const last = (JSON.parse(lines.pop()!.slice('CTRL apply_flag_settings '.length)) as { permissions: { deny: string[] } }).permissions.deny;
-      expect(last).toEqual([...NATIVE_SUBAGENT_TOOLS]);
+      const denies = lines.map(line => JSON.parse(line.slice('CTRL apply_flag_settings '.length)).permissions.deny);
+      expect(denies.slice(-2)).toEqual([['LSP', ...fixedDeny], fixedDeny]);
     } finally {
       await srv2.stop();
       if (prevAgy === undefined) delete process.env.COSYEE_AGY;
@@ -451,25 +513,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
     const s = JSON.parse(argv[idx + 1]!) as { permissions?: { deny?: string[] } };
     return s.permissions?.deny ?? [];
   };
-  const sendAndWaitIdle = async (sid: string, isNew: boolean) => {
-    let idle = false;
-    const client = {
-      send: (msg: { t: string; sessionId?: string; status?: string }) => {
-        if (msg.t === 'status' && msg.sessionId === sid && msg.status === 'idle') idle = true;
-      },
-    };
-    srv.manager.handle(client, {
-      t: 'send',
-      id: randomUUID(),
-      sessionId: sid,
-      cwd,
-      text: 'hello',
-      isNew,
-      config: { model: 'sonnet', effort: 'medium' },
-    });
-    await vi.waitFor(() => expect(idle).toBe(true), { timeout: 10_000 });
-    srv.manager.removeClient(client);
-  };
+
 
   it('补丁里停用锁定工具返回 400 且不改变现有配置', async () => {
     const before = [...srv.store.state.disabledTools];
@@ -480,9 +524,18 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
     expect(srv.store.state.disabledTools).toEqual(before);
   });
 
+  // 各用例独立准备首发快照，不向前面用例留下的运行中进程广播配置。
+  const prepareProfile = async (notebookEdit: boolean) => {
+    const response = await post('/api/tool-profile', { apply: 'new', patch: {
+      subagents: structuredClone(DEFAULT_SUBAGENTS), agents: { Explore: true },
+      tools: { NotebookEdit: notebookEdit, LSP: true, TodoWrite: true, CronCreate: true },
+    } });
+    expect(response.status).toBe(200);
+    expect((await response.json()).disabledTools).toEqual(notebookEdit ? [] : ['NotebookEdit']);
+  };
+
   it('new 生效：已有会话保持旧 deny 并标 sessionStale / profileStale，新草稿使用新 deny 且不标 stale', async () => {
-    // 先把全局清干净
-    await post('/api/tool-profile', { patch: { subagents: structuredClone(DEFAULT_SUBAGENTS), tools: { NotebookEdit: true, LSP: true, TodoWrite: true, CronCreate: true }, agents: { Explore: true } }, apply: 'live' });
+    await prepareProfile(true);
 
     const oldSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a01';
     const newDraft = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a02';
@@ -512,35 +565,36 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
     const ctxNew = (await (await post(`/api/context/${newDraft}/refresh`, { cwd, draft: true })).json()) as { disabledTools?: string[]; profileStale?: boolean };
     expect(ctxNew.disabledTools).toEqual(['NotebookEdit']);
     expect(ctxNew.profileStale).toBeUndefined();
+    await sendAndWaitIdle(newDraft, true);
     expect(denyFromArgv(argsFor(newDraft).pop()!)).toContain('NotebookEdit');
     const subNew = (await (await get(`/api/subagents?sessionId=${newDraft}`)).json()) as SubagentState;
     expect(subNew.sessionStale).toBeUndefined();
   }, 30_000);
 
-  it('草稿探测进程在 new 变更后发送首条消息会因 profileId 不一致重建；live 生效更新 profileId 后发送不重建', async () => {
+  it('草稿不预启动，首发使用 new 变更后的快照；live 生效后发送不重建', async () => {
     const draftSid = '1b7f5d0e-1c1e-4e0a-9d49-6b1f3a0c9a03';
+    await prepareProfile(false);
     // 先探测草稿（当前快照有 NotebookEdit）
-    await post(`/api/context/${draftSid}/refresh`, { cwd, draft: true });
-    expect(argsFor(draftSid)).toHaveLength(1);
-    expect(denyFromArgv(argsFor(draftSid)[0]!)).toContain('NotebookEdit');
-    expect(denyFromArgv(argsFor(draftSid)[0]!)).not.toContain('LSP');
+    const draft = await (await post(`/api/context/${draftSid}/refresh`, { cwd, draft: true })).json();
+    expect(draft.disabledTools).toEqual(['NotebookEdit']);
+    expect(argsFor(draftSid)).toHaveLength(0);
 
     // new 生效再停用 LSP → 草稿未发过消息，解析到的快照已变化
     await post('/api/tool-profile', { patch: { tools: { LSP: false } }, apply: 'new' });
-    // 首条发送触发空闲进程重建，新进程带上 LSP
+    // 首条发送才创建进程，新进程带上 LSP
     await sendAndWaitIdle(draftSid, true);
-    expect(argsFor(draftSid)).toHaveLength(2);
-    expect(denyFromArgv(argsFor(draftSid)[1]!)).toEqual(['NotebookEdit', 'LSP', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(argsFor(draftSid)).toHaveLength(1);
+    expect(denyFromArgv(argsFor(draftSid)[0]!)).toEqual(['NotebookEdit', 'LSP', ...fixedDeny]);
 
     // live 生效停用 TodoWrite → 推送给所有存活进程并同步更新 r.profileId
     const beforeLive = sctrls(draftSid).length;
     await post('/api/tool-profile', { patch: { tools: { TodoWrite: false } }, apply: 'live' });
     expect(sctrls(draftSid).length).toBe(beforeLive + 1);
-    expect(sctrls(draftSid).pop()!.permissions.deny).toEqual(['NotebookEdit', 'LSP', 'TodoWrite', ...NATIVE_SUBAGENT_TOOLS]);
+    expect(sctrls(draftSid).pop()!.permissions.deny).toEqual(['NotebookEdit', 'LSP', 'TodoWrite', ...fixedDeny]);
 
-    // 再次发送：r.profileId 已与最新快照一致，不触发重建（ARGS 仍为 2 次）
+    // 再次发送：r.profileId 已与最新快照一致，不触发重建（ARGS 仍为 1 次）
     await sendAndWaitIdle(draftSid, false);
-    expect(argsFor(draftSid)).toHaveLength(2);
+    expect(argsFor(draftSid)).toHaveLength(1);
   }, 30_000);
 
   it('session 生效仅推送给目标会话并消除其 stale 标记，其它会话保持原状', async () => {
@@ -586,7 +640,7 @@ describe('POST /api/tool-profile 与按会话快照解析', () => {
     // fork 出的会话继承 srcSid 的旧快照 → sessionStale 为 true，且探测启动参数不含 CronCreate
     const subFork = (await (await get(`/api/subagents?sessionId=${forkedId}`)).json()) as SubagentState;
     expect(subFork.sessionStale).toBe(true);
-    await post(`/api/context/${forkedId}/refresh`, { cwd });
+    await sendAndWaitIdle(forkedId, false);
     const forkDeny = denyFromArgv(argsFor(forkedId).pop()!);
     expect(forkDeny).toContain('NotebookEdit');
     expect(forkDeny).not.toContain('CronCreate');

@@ -109,12 +109,12 @@ it('超限整轮关闭，不通过淘汰早期冲突重新登记', () => {
   expect(bind(req, new AbortController().signal)).toBeUndefined();
 });
 
-it('主回合证明只接纳四个委派名且随回合关闭', () => {
-  for (const name of ['delegate', 'delegate_send', 'delegate_result', 'delegate_stop', 'delegate_agents']) {
+it('主回合证明只接纳五个代理工具名且随回合关闭', () => {
+  for (const name of ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult', 'CapabilitySearch', 'AgentUnknown']) {
     const { observe, bind, change } = setup();
     observe({ ...assistant, message: { content: [{ ...block, name: 'mcp__cosyee__' + name }] } });
     const read = bind({ ...req, message: { ...req.message, params: { name } } }, new AbortController().signal);
-    if (name === 'delegate_agents') expect(read).toBeUndefined();
+    if (name === 'CapabilitySearch' || name === 'AgentUnknown') expect(read).toBeUndefined();
     else expect(read?.()?.name).toBe(name);
     change();
     expect(read?.()).toBeUndefined();

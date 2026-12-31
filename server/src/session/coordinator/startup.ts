@@ -108,6 +108,8 @@ export class Startup extends Recovery {
     const routes = this.startupRoutes, permits = this.startupPermits;
     const savedHandoffs = new Set<string>();
     if (mailbox.gateClosed) {
+      void this.p.dual.local.recoverOutputEvidence?.(() => !this.closed)
+        .catch(error => console.warn('[delivery] 启动核对输出失败，保留待确认', error));
       // 先快照编号，不跨异步历史读取持有 SQLite 游标。
       const candidates = new Set(Object.keys(this.p.dots.allInflight?.() ?? {}));
       for (const { sessionId } of store.inflight() ?? []) candidates.add(sessionId);
@@ -251,7 +253,12 @@ export class Startup extends Recovery {
         continue;
       }
       // 错峰和占用只延后投递，不延后发现损坏的批次。
-      if (!this.guarded(id, () => store.receipts.blocked(id).length)) continue;
+      if (!this.guarded(id, () => {
+        const blocked = store.receipts.blocked(id);
+        const old = p.stops?.get(id)?.undelivered;
+        if (old && this.noticeHead(id, blocked)?.item.messageId === old) p.stops?.clear(id);
+        return blocked.length;
+      })) continue;
       if (!this.busy(id)) this.guarded(id, () => { void this.checkDelivery(id, 'restart', resumeAt(0, index++)); });
     }
     // 无输入、开场、回执或旧在途，不进普通泵，也不借用启动时签发的队尾许可。

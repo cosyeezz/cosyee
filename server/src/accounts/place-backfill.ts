@@ -1,5 +1,5 @@
 import {
-  ACCOUNT_KIND_ENGINE, ACCOUNT_KINDS, DIRECT_NAMESPACE_ID, MAIN_ENGINE_IDS, familyForBackend, hasImplicitHostDefault,
+  ACCOUNT_KIND_ENGINE, ACCOUNT_KINDS, DIRECT_NAMESPACE_ID, MAIN_ENGINE_IDS, familyForBackend, supportsVm,
   type AccountFamily, type AccountKind, type AccountRef,
 } from '@cosyee/shared';
 import { fault, type EgressBindings } from '../engine/contract.js';
@@ -26,7 +26,9 @@ export interface BackfillPlacesOptions {
   db: AccountDatabase;
   /** 网络拓扑绑定；配置损坏读不出时传 undefined，不猜测非隔离账号为本机 */
   bindings?: Pick<EgressBindings, 'namespaceOf'>;
-  /** 历史全局运行位置设置：'direct'、'wsl2' 或无记录（undefined） */
+  /** 仅由原单机登记结果提供，不取列表首项；bindings 必须来自同一台旧实例。 */
+  legacyVmId?: string;
+  /** 兼容旧装配，不据此推断账号位置。 */
   oldPlacement?: 'direct' | 'wsl2';
   /** 仅按类型和数量输出一行摘要日志，不含账号编号 */
   log?: (line: string) => void;
@@ -46,7 +48,6 @@ function bindingTypes(family: AccountFamily, category: BackfillCategory) {
 }
 
 type BindingState = 'none' | 'direct' | 'node' | 'unreadable';
-type PlaceDecision = AccountPlace | 'unset' | 'unreadable';
 
 function bindingStateOf(
   row: AccountRecord,
@@ -56,38 +57,20 @@ function bindingStateOf(
 ): BindingState {
   if (!bindings) return 'unreadable';
   const types = bindingTypes(row.family, category);
-  let sawDirect = false;
+  let selected: string | undefined;
   for (const type of types) {
     let ns: string | null;
     try {
       ns = bindings.namespaceOf({ machine: 'local', type, accountId: row.id });
     } catch {
-      log(`[accounts] 首次填充读取网络绑定失败，暂留空: type=${type} id=${row.id}`);
+      log(`[accounts] 首次填充读取网络绑定失败，暂留空: type=${type}`);
       return 'unreadable';
     }
-    if (ns && ns !== DIRECT_NAMESPACE_ID) return 'node';
-    if (ns === DIRECT_NAMESPACE_ID) sawDirect = true;
+    if (!ns) continue;
+    if (!ns.trim() || (selected && selected !== ns)) return 'none';
+    selected = ns;
   }
-  return sawDirect ? 'direct' : 'none';
-}
-
-function decidePlace(
-  row: AccountRecord,
-  category: BackfillCategory,
-  bindings: Pick<EgressBindings, 'namespaceOf'> | undefined,
-  oldPlacement: 'direct' | 'wsl2' | undefined,
-  log: (line: string) => void,
-): PlaceDecision {
-  if (row.directoryPlace === 'vm') return 'vm';
-  // 其余目录检查是否绑了节点或读不出，避免暴露本机网络。
-  const binding = bindingStateOf(row, category, bindings, log);
-  if (binding === 'unreadable') return 'unreadable';
-  if (binding === 'node') return 'unset';
-  if (binding === 'direct') return 'host';
-  // 无绑定：默认 Claude 账号按本机处理；原来 wsl2 模式下未选网络的账号本来就不能运行，留空。
-  if (row.id === 'default' && hasImplicitHostDefault(row.family)) return 'host';
-  if (oldPlacement === 'wsl2') return 'unset';
-  return 'host';
+  return selected === DIRECT_NAMESPACE_ID ? 'direct' : selected ? 'node' : 'none';
 }
 
 /**
@@ -116,41 +99,37 @@ export function createNodeBindingChecker(
 }
 
 /**
- * 首次填充历史账号的运行位置（place）。
- * - 账号库打开后、任何 resolve 之前调用；
- * - 仅填补 place 为空的未移除账号，经 AccountDatabase.seedPlaces 保证幂等、不改用户已选值；
- * - 汇总日志仅按类型和数量统计（把读不出与未设置分开计数），单个账号读绑定抛错时单记一条仅含类型与编号的日志。
+ * 只迁移已选 VM 且有确定旧出口的活跃账号。目录、全局模式和默认账号均不是选择依据。
  */
 export function backfillAccountPlaces(options: BackfillPlacesOptions): BackfillSummary {
-  const { db, bindings, oldPlacement, log = line => console.info(line) } = options;
+  const { db, bindings, legacyVmId, log = line => console.info(line) } = options;
   const byCategory = Object.fromEntries(
     CATEGORIES.map(c => [c, { host: 0, vm: 0, unset: 0, unreadable: 0, skipped: 0 }]),
   ) as Record<BackfillCategory, BackfillCounts>;
 
-  const entries: { key: AccountKey; place: AccountPlace }[] = [];
+  const keys: AccountKey[] = [];
   for (const row of db.snapshot().accounts) {
     if (row.removedAt !== null) continue;
     const category = categoryOf(row);
     const counts = byCategory[category];
-    if (row.place !== undefined) {
+    if (row.id === 'default' || row.place === 'host' || row.vmId) {
       counts.skipped += 1;
       continue;
     }
-    const decided = decidePlace(row, category, bindings, oldPlacement, log);
-    if (decided === 'unreadable') {
-      counts.unreadable += 1;
-      continue;
-    }
-    if (decided === 'unset') {
+    if (row.place !== 'vm' || !legacyVmId || !supportsVm(ACCOUNT_KIND_ENGINE[category]) || row.api?.kind === 'codebuddy') {
       counts.unset += 1;
       continue;
     }
-    entries.push({ key: { family: row.family, id: row.id }, place: decided });
-    if (decided === 'host') counts.host += 1;
-    else counts.vm += 1;
+    const binding = bindingStateOf(row, category, bindings, log);
+    if (binding === 'unreadable') counts.unreadable += 1;
+    else if (binding === 'none') counts.unset += 1;
+    else {
+      keys.push({ family: row.family, id: row.id });
+      counts.vm += 1;
+    }
   }
 
-  const commit = entries.length ? db.seedPlaces(entries) : null;
+  const commit = keys.length && legacyVmId ? db.write([{ op: 'bindLegacyVm', keys, vmId: legacyVmId }]) : null;
   const updated = commit?.places?.length ?? 0;
 
   const parts: string[] = [];
@@ -184,6 +163,7 @@ export function accountPlacesSource(
   machine = 'local',
 ): {
   placeOf(ref: AccountRef): AccountPlace | null | undefined;
+  vmIdOf(ref: AccountRef): string | undefined;
   onPlaceChange(cb: (refs: AccountRef[]) => void): () => void;
   attach(): void;
 } {
@@ -219,25 +199,21 @@ export function accountPlacesSource(
     });
   }
 
+  function read<T>(ref: AccountRef, lookup: (db: AccountDatabase, key: AccountKey) => T): T | undefined {
+    if (ref.machine !== machine) return undefined;
+    const family = accountFamilyOfRefType(ref.type);
+    try {
+      const db = getDb();
+      if (db) return lookup(db, { family, id: ref.accountId });
+    } catch (err) {
+      throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
+    }
+    throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出');
+  }
+
   return {
-    placeOf(ref) {
-      if (ref.machine !== machine) return undefined;
-      const family = accountFamilyOfRefType(ref.type);
-      let db: AccountDatabase | null | undefined;
-      try {
-        db = getDb();
-      } catch (err) {
-        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
-      }
-      if (!db) {
-        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出');
-      }
-      try {
-        return db.placeOf({ family, id: ref.accountId });
-      } catch (err) {
-        throw fault('ACCOUNT_UNAVAILABLE', '账号位置暂时读不出', { cause: err });
-      }
-    },
+    placeOf: ref => read(ref, (db, key) => db.placeOf(key)),
+    vmIdOf: ref => read(ref, (db, key) => db.vmIdOf(key)),
     onPlaceChange(cb) {
       listeners.add(cb);
       attach();

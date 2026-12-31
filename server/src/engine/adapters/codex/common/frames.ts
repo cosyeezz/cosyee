@@ -8,9 +8,9 @@ export type EditDiff = { type?: 'diff'; path: string; oldText?: string | null; n
 
 export type EngineEvent =
   | { type: 'turnStart'; model?: string; tools?: string[]; skills?: string[] }
-  | { type: 'textDelta'; text: string; itemId?: string }
-  | { type: 'thinkingDelta'; text: string; estimatedTokens?: number }
-  | { type: 'toolStart'; id: string; name: string; input: Record<string, unknown>; bridge?: boolean }
+  | { type: 'textDelta'; text: string; itemId?: string; synthetic?: boolean }
+  | { type: 'thinkingDelta'; text: string; estimatedTokens?: number; itemId?: string; synthetic?: boolean }
+  | { type: 'toolStart'; id: string; name: string; input: Record<string, unknown>; bridge?: boolean; itemId?: string; synthetic?: boolean }
   | { type: 'toolInputDelta'; id: string; delta: string }
   | { type: 'toolEnd'; id: string; output: string | unknown[]; isError: boolean; diff?: EditDiff | EditDiff[] }
   | { type: 'usage'; input: number; output: number; cacheRead: number; cacheWrite: number; contextUsed: number; contextWindow: number; costUSD?: number }
@@ -152,6 +152,7 @@ export class CcShaper {
   private block?: Json;
   private assistantId?: string;
   private assistantStart = 0;
+  private synthetic = false;
   private start?: Start;
   private partial = '';
   private usage: Json = {};
@@ -170,7 +171,7 @@ export class CcShaper {
       uuid: randomUUID(), session_id: this.options.sessionId, parent_tool_use_id: this.parent, ...msg,
     });
     const stream = (event: Json) => emit({ type: 'stream_event', api_message_id: this.id, event,
-      ...(this.assistantId && { assistant_id: this.assistantId }) });
+      ...(this.synthetic && { isSynthetic: true }), ...(this.assistantId && { assistant_id: this.assistantId }) });
     const message = (content: Json[]) => ({
       type: 'message', id: this.id, role: 'assistant', model: this.model, content,
       stop_reason: null, stop_sequence: null, usage: this.usage,
@@ -210,10 +211,11 @@ export class CcShaper {
         this.partial = '';
       }
       stream({ type: 'content_block_stop', index: this.index++ });
-      emit({ type: 'assistant', message: message([block]),
+      emit({ type: 'assistant', message: message([block]), ...(this.synthetic && { isSynthetic: true }),
         ...(this.assistantId && { assistant_id: this.assistantId, assistant_start: this.assistantStart }) });
       this.assistantId = undefined;
       this.assistantStart = 0;
+      this.synthetic = false;
       this.block = undefined;
     };
     const finish = () => {
@@ -241,12 +243,14 @@ export class CcShaper {
       case 'thinkingDelta': {
         const thinking = e.type === 'thinkingDelta';
         const key = thinking ? 'thinking' : 'text';
-        if (this.block?.type !== key) {
+        if (this.block?.type !== key || this.synthetic !== !!e.synthetic || (thinking && this.assistantId !== e.itemId)) {
           close();
+          this.synthetic = !!e.synthetic;
+          this.assistantId = e.itemId;
           open({ type: key, [key]: '' });
         }
         // 不按 item 拆显示块；为投影保留最后一条原生消息在当前块中的起点。
-        if (!thinking && e.itemId && this.assistantId !== e.itemId) {
+        if (!thinking && this.assistantId !== e.itemId) {
           this.assistantId = e.itemId;
           this.assistantStart = this.block![key].length;
         }
@@ -278,7 +282,7 @@ export class CcShaper {
           };
           this.tools.set(e.id, updated);
           emit({
-            type: 'assistant',
+            type: 'assistant', isSynthetic: true,
             message: {
               type: 'message', id: 'msg_' + randomUUID(), role: 'assistant', model: this.model,
               content: [updated], stop_reason: null, stop_sequence: null, usage: {},
@@ -288,6 +292,8 @@ export class CcShaper {
         }
         close();
         this.start = e;
+        this.assistantId = e.itemId;
+        this.synthetic = !!e.synthetic;
         open({
           type: 'tool_use',
           id: e.id,

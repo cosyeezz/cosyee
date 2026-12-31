@@ -10,6 +10,7 @@ if (process.env.COSYEE_ENGINE_CONFORMANCE === '1') runEngineConformance('agy', (
 import { fixture, mcp, message, prompt } from '../codex/common/fixture.js';
 import { createAgyAdapter } from '../../host/codexFamily.js';
 import { AgyUsage } from './usage.js';
+import { bindInvocation } from '../../resources/invocation.js';
 import { quota, responseError } from './protocol.js';
 
 async function agentOf(f: Awaited<ReturnType<typeof fixture>>) {
@@ -45,6 +46,29 @@ it('按策略生成并启动自定义 Agent 白名单，桥按策略裁剪，hoo
   expect(await readdir(path.join(f.spec.cwd, 'config', 'cosyee-main-hooks'))).toEqual([]);
 });
 
+it.each([false, true])('委派外部工具按原始 ID 过滤列表、hook 与直调，放行=%s', async allowed => {
+  const id = 'mcp__demo__lookup';
+  const options = { retryMs: [5], delegateAllow: [allowed ? id : 'alias'] };
+  const f = await fixture('agy', {}, options);
+  const invoke = vi.fn(async () => ({ content: [{ type: 'text' as const, text: 'bound' }] }));
+  const resources = bindInvocation({ ...f.spec.resources, cosyeeTools: [...f.spec.resources.cosyeeTools,
+    { name: 'alias', category: 'other', description: '', inputSchema: { type: 'object' } }] }, invoke, new Map([['alias', id]]));
+  const s = await f.start({ kind: 'delegate', resources });
+  const url = (await f.wire()).find(l => l.method === 'session/new')!.params.mcpServers[0].url;
+  const names = (await mcp(url, 'tools/list')).tools.map((t: { name: string }) => t.name);
+  expect(names).toContain('Read');
+  expect(names.includes('alias')).toBe(allowed);
+  await s.prompt(prompt('pretool {"name":"call_mcp_tool","args":{"ServerName":"cosyee","ToolName":"alias"}}'));
+  expect((await f.wait('turn.end')).outcome).toBe(allowed ? 'ok' : 'error');
+  await s.prompt(play('direct', [{ hold: true }]));
+  await f.wait('turn.start', 2);
+  const result = await mcp(url, 'tools/call', { name: 'alias' });
+  expect(result).toMatchObject(allowed ? { content: [{ text: 'bound' }] } : { isError: true });
+  expect(invoke).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  await s.interrupt();
+  await s.close();
+});
+
 it('委派仅放行白名单，重载保留提示并丢弃历史，空闲回收', async () => {
   const f = await fixture('agy');
   const s = await f.start({ kind: 'delegate' });
@@ -69,6 +93,9 @@ it('并发 prompt 插话合并收尾，保留多份 usage，提问选项还原�
   await s.prompt(prompt('wait-model'));
   await s.steer!(message('steer'));
   expect(await f.wait('turn.end')).toMatchObject({ text: 'second', outcome: 'ok' });
+  expect(f.events.filter(e => e.kind === 'input.entered').map(e => e.data)).toEqual([{ messageIds: ['wait-model'] }]);
+  const { assistantId } = await f.wait('assistant.started');
+  expect(f.events.some(e => e.kind === 'message' && (e.data as { assistant_id?: string }).assistant_id === assistantId)).toBe(true);
   expect(await f.wait('usage')).toMatchObject({ turnId: 'wait-model', input: 34, output: 6, cacheRead: null });
   await s.prompt(prompt('ask'));
   const q = await f.wait('request');
@@ -775,6 +802,9 @@ it.each([['quota', 3 * 3600], ['quota-no-reset', undefined]])('额度提示分�
   await s.prompt(prompt(text));
   const { outcome, error } = await f.wait('turn.end');
   expect({ outcome, code: error?.code }).toEqual({ outcome: 'error', code: 'QUOTA_EXCEEDED' });
+  expect(f.events.some(e => e.kind === 'assistant.started')).toBe(false);
+  const frames = f.events.filter(e => e.kind === 'message').map(e => e.data as { type: string; isSynthetic?: boolean });
+  expect(frames.some(frame => frame.type === 'assistant' && !frame.isSynthetic)).toBe(false);
   if (seconds === undefined) expect(error?.retryAt).toBeUndefined();
   else {
     expect(error!.retryAt! - from).toBeGreaterThanOrEqual(seconds * 1000);

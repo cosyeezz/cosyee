@@ -467,7 +467,7 @@ function domRect(top: number, height = 0): DOMRect {
 }
 
 it('按工具编号更新停止证据，不把宿主停止当作引擎中断', () => {
-  const runs = [mkItem('one', { delegate: true }), mkItem('two', { delegate: true })];
+  const runs = [mkItem('one', { delegate: true, taskId: 't1' }), mkItem('two', { delegate: true, taskId: 't2' })];
   const job = { conversationId: 'c', description: 'test', background: false,
     state: 'stopped' as const, startedAt: 1, pending: 0, tail: '' };
   for (const [stopEvidence, label] of [
@@ -476,7 +476,7 @@ it('按工具编号更新停止证据，不把宿主停止当作引擎中断', (
   ] as const) {
     render(
       <FlowMetaContext.Provider value={{ mcpServers: [], loadSkill: defaultSkillLoader, delegates: [
-        { ...job, toolUseId: 'two', conversationId: 'd' }, { ...job, toolUseId: 'one', stopEvidence },
+        { ...job, toolUseId: 'two', taskId: 't2', conversationId: 'd' }, { ...job, toolUseId: 'one', taskId: 't1', stopEvidence },
       ] }}>
         <SubagentList runs={runs} />
       </FlowMetaContext.Provider>,

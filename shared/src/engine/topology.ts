@@ -120,6 +120,16 @@ export interface VmPolicyView extends VmPolicy {
   activeUses: number;
 }
 
+export interface VmDirectory { host: string; guest: string; readOnly: boolean }
+export interface VmInstance { id: string; name: string; distro: string; directories: VmDirectory[] }
+export interface VmInstanceView extends VmInstance {
+  status: EngineVmStatus;
+  manuallyStopped: boolean;
+  uses: { kind: string; id: string }[];
+  accounts: { type: string; accountId: string; name?: string }[];
+}
+export const VM_INSTANCES_ROUTE = '/api/engine/instances';
+
 export interface TopologyView {
   machine: string;
   /** 运行 Cosyee 的电脑名，用于说明管理员确认窗口弹在哪台电脑 */
@@ -133,6 +143,8 @@ export interface TopologyView {
   vm: EngineVmStatus;
   /** 虚拟机中持有驱动租约的主会话及委派数，不含本机和浏览器。旧对端缺此字段表示未知，停机仍需确认。 */
   vmSessions?: number;
+  manuallyStopped?: boolean;
+  vmUses?: { kind: string; id: string }[];
   namespaces: TopologyNamespace[];
   nodes: TopologyNode[];
   subscriptions: TopologySubscription[];
@@ -214,7 +226,7 @@ export const TOPOLOGY_ROUTES = {
   /** POST { nodeId } → TopologyNode；只测连通和出口，不改配置 */
   test: '/api/engine/topology/test',
   /**
-   * POST { action: 'install' | 'start' | 'stop' } → EngineVmStatus；进度看推送。
+   * POST { action: 'install' | 'start' | 'sleep' | 'stop', force?: boolean } → EngineVmStatus；进度看推送。
    * 虚拟机生命周期操作不经拓扑预览与令牌；停止可能中断会话，调用方需先确认。
    */
   vm: '/api/engine/vm',

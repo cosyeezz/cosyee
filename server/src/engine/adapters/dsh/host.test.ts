@@ -59,12 +59,10 @@ it('定位给出 Node、入口脚本和版本；没装返回空，Node 不够新
   expect(() => locateDsh({ ...process.env, COSYEE_DSH: root })).toThrowError(/Node/);
 });
 
-it('旧会话、账号变化和沙箱安装由宿主注入', async () => {
+it('账号变化和沙箱安装由宿主注入', async () => {
   const off = () => {};
-  const { host } = setup([entry('a')], { watch: () => off,
-    legacy: id => id === 's' ? { accountId: 'a', cwd: dir, nativeId: 's' } : undefined });
+  const { host } = setup([entry('a')], { watch: () => off });
   const engine = createDshAdapter(host);
-  expect(await engine.adopt!('s')).toEqual({ native: { kind: 'acp', id: 's' }, accountId: 'a', cwd: dir, kind: 'delegate' });
   expect(await engine.adopt!('x')).toBeNull();
   expect(engine.watchAccounts!(() => {})).toBe(off);
   await expect(engine.guestInstall()).rejects.toMatchObject({ code: 'ENGINE_UNAVAILABLE' });

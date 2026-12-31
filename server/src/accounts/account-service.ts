@@ -79,7 +79,7 @@ type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 
   verified?: object;
   sampledAt?: number | null;
   binding?: string;
-  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'directoryPlace'>;
+  origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'vmId' | 'directoryPlace'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
 };
 type Sample = { kind: 'claude'; info: UsageInfo } | { kind: 'kiro'; info: KiroBalance };
@@ -243,11 +243,15 @@ export class AccountService implements AccountSnapshots {
     if (!this.open()) throw new Error('账号快照暂不可用');
     return this.deps.db.placeOf(key);
   }
-  setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
+  vmIdOf(key: AccountKey): string | undefined {
     if (!this.open()) throw new Error('账号快照暂不可用');
-    return this.deps.db.setPlace(key, place);
+    return this.deps.db.vmIdOf(key);
   }
-  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }>): AccountCommit | null {
+  setPlace(key: AccountKey, place: AccountPlace, vmId?: string): AccountCommit | null {
+    if (!this.open()) throw new Error('账号快照暂不可用');
+    return this.deps.db.setPlace(key, place, vmId);
+  }
+  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace; vmId?: string }>): AccountCommit | null {
     if (!this.open()) throw new Error('账号快照暂不可用');
     return this.deps.db.seedPlaces(entries);
   }
@@ -300,9 +304,9 @@ export class AccountService implements AccountSnapshots {
     const old = this.targets.get(tag);
     // 同代改名、分组及观测提交不触发登录读取或重新检查 CLI。
     const binding = row.observation?.quotaBinding;
-    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place, directoryPlace: row.directoryPlace } : undefined;
+    const origin = binding ? { family, id, dir: row.dir, api: row.api, place: row.place, vmId: row.vmId, directoryPlace: row.directoryPlace } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled && old.directoryPlace === row.directoryPlace) {
-      if (old.binding !== binding || old.sampledAt !== row.observation?.quota.fullAt) old.checking = old.verified = undefined;
+      if (old.binding !== binding || old.origin?.vmId !== origin?.vmId || old.sampledAt !== row.observation?.quota.fullAt) old.checking = old.verified = undefined;
       old.sampledAt = row.observation?.quota.fullAt;
       old.binding = binding;
       old.origin = origin;
@@ -361,7 +365,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     const origin = target?.origin;
     const binding = target?.binding;
-    if (!target || origin?.place !== 'vm' || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
+    if (!target || origin?.place !== 'vm' || !origin.vmId || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
     if (!fresh && target.checking) return target.checking;
     target.verified = undefined;
     const check: Promise<object | undefined> = isolatedBinding(origin.dir, target.identityHash).then(current => {
@@ -679,7 +683,7 @@ export class AccountService implements AccountSnapshots {
     if (!quota && isolated) return null;
     if (vmDir && (binding !== await isolatedBinding(vmDir, row.identityHash) || signal.aborted)) return null;
     const current = this.current(id, generation);
-    if (!current || current.directoryPlace || current.place !== row.place || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
+    if (!current || current.directoryPlace || current.place !== row.place || current.vmId !== row.vmId || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
     if (!vmDir && binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
     if (row.api ? current.api?.kind !== 'kiro' : !isolated && !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;

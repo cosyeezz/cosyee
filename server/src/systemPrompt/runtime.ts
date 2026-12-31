@@ -4,7 +4,9 @@ import type { PromptSegment, SkillMode, ToolPolicy } from '@cosyee/shared';
 import { discoveryPrompt, searchTool } from '../capabilities/bridge.js';
 import type { CapabilitySession } from '../capabilities/session.js';
 import { reportPrompt } from '../claude/runnerTypes.js';
+import { agentRoles, listAgents, roleFacts, type DelegateAgent } from '../delegate/agents.js';
 import { guidanceTemplate } from '../delegate/texts.js';
+import { delegateTools } from '../promptEngineering/delegateGuidance.js';
 import { toolAllowed, toolCategory } from '../engine/resources/tools.js';
 import { adapterPolicy } from '../engine/adapters/declarations.js';
 import type { EngineId } from '../engine/types.js';
@@ -14,13 +16,13 @@ import { baseClaudeHome } from '../paths.js';
 import type { CavemanLevel } from '../toolkit/caveman.js';
 import {
   assembleMainPrompt,
-  enabledDelegateCoreAgents,
   joinPromptSegments,
   type MainPromptOptions,
 } from './assemble.js';
 
 export interface MainPromptInput {
   engine: EngineId;
+  executionMode?: MainPromptOptions['executionMode'];
   ephemeral?: boolean;
   /** 有效工具策略（与真实启动口径一致） */
   toolsPolicy: ToolPolicy;
@@ -29,9 +31,12 @@ export interface MainPromptInput {
    * 缺省时按 toolsPolicy 与工具分类判定。
    */
   toolAllowed?: (name: string) => boolean;
+  agentBinding?: import('../engine/shared/agentToolNames.js').AgentBinding;
   /** 纪要目录或惰性获取回调；仅在 record_decision 允许时才求值 */
   notesDir?: string | (() => string | undefined);
   disabledAgents?: readonly string[];
+  /** Authorized role snapshot used to build AgentStart.type. */
+  agents?: readonly DelegateAgent[];
   peer?: string;
   caveman?: CavemanLevel | null;
   evolveEnabled?: boolean;
@@ -81,17 +86,26 @@ export function composeMainPrompt(input: MainPromptInput): MainPromptResult {
   if (input.ephemeral) return { segments: [], text: '' };
 
   const allowed = input.toolAllowed ?? ((name: string) => toolAllowed(input.toolsPolicy, name, toolCategory(name)));
-  const intentTools = allowed('confirm_intent') && allowed('record_decision');
+  const decisionTool = allowed('record_decision');
   const notesDir = allowed('record_decision')
     ? (typeof input.notesDir === 'function' ? input.notesDir() : input.notesDir)
     : undefined;
 
+  const disabled = input.disabledAgents ?? [];
+  const tools = input.agentBinding ? Object.fromEntries(input.agentBinding.entries.flatMap(e =>
+    e.available && e.actual && allowed(e.logical) ? [[e.logical, e.actual]] : [])) : delegateTools(input.engine, allowed);
+  const roles = tools.AgentStart && tools.AgentList
+    ? agentRoles(input.agents ?? listAgents({ configDir: input.configDir ?? '', cwd: input.cwd ?? '', disabled }))
+      .filter(a => !disabled.includes(a.name))
+    : [];
   const options: MainPromptOptions = {
     engine: input.engine,
-    intentTools,
+    executionMode: input.executionMode ?? 'standard',
+    decisionTool,
+    interactionAllowed: allowed,
     notesPrompt: notesDir ? notesPrompt(notesDir) : undefined,
-    delegate: allowed('delegate')
-      ? { enabled: enabledDelegateCoreAgents(input.disabledAgents), template: guidanceTemplate() }
+    delegate: roles.length
+      ? { enabled: new Map(roles.map(a => [a.name, roleFacts(a)])), template: guidanceTemplate(), tools }
       : null,
     global: readGlobalInjection('main'),
     caveman: input.caveman ?? null,

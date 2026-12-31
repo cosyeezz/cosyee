@@ -25,8 +25,8 @@ function TargetPicker({ live, busy, target, items, workspaces, onTarget, onManag
   const pick = (t: SendTarget) => { onTarget(t); setOpen(false); };
   const task = target.kind === 'task' ? items.find((i) => i.id === target.itemId) : undefined;
   const ws = target.kind === 'new' ? workspaces.find((w) => w.id === target.workspaceId && !w.disabled) : undefined;
-  const autoLabel = live ? '问答' : '自动匹配';
   const usable = workspaces.filter((w) => !w.disabled);
+  const autoLabel = live ? (usable.length ? '自动识别' : '问答') : '自动匹配';
   return (
     <div className="cz-hub-target">
       <Popover open={open} onOpenChange={setOpen}>
@@ -41,7 +41,7 @@ function TargetPicker({ live, busy, target, items, workspaces, onTarget, onManag
           <button type="button" className="cz-hub-pick__row" aria-pressed={target.kind === 'auto'} onClick={() => pick(AUTO)}>
             <Icon name="funnel" size={13} />
             <span className="cz-hub-pick__name">{autoLabel}</span>
-            <span className="cz-hub-pick__meta">{live ? '不新建任务' : '判断该交给哪个任务'}</span>
+            <span className="cz-hub-pick__meta">{live ? (usable.length ? '问答、新建或补充' : '不新建任务') : '判断该交给哪个任务'}</span>
           </button>
           {items.length > 0 && <div className="cz-hub-group__label">回复任务</div>}
           {sortItems(items).slice(0, 6).map((i) => (
@@ -93,7 +93,7 @@ export function HubComposer({ live, busy, error, failedText, onSend, target = AU
   useEffect(() => {
     if (!auto) input.current?.focus({ preventScroll: true });
   }, [auto, target]);
-  const placeholder = !ready ? (live ? '等待读取管家…' : '管家尚未接入') : target.kind === 'task' ? '直接回复这个任务…' : target.kind === 'new' ? '要做什么…' : live ? '直接提问，或从左下角选择工作空间新建任务…' : '交代一件事，或者接着说…';
+  const placeholder = !ready ? (live ? (error ? '已暂停提交' : '等待读取管家…') : '管家尚未接入') : target.kind === 'task' ? '直接回复这个任务…' : target.kind === 'new' ? '要做什么…' : live ? (workspaces.some(w => !w.disabled) ? '直接提问，或描述要新建、补充的任务…' : '直接提问…') : '交代一件事，或者接着说…';
   return (
     <div className="cz-hub-composer">
       {error && <div className="cz-hub-notice is-warn" role="alert"><Icon name="alert" size={13} />{error}</div>}

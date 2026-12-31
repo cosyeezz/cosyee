@@ -1,6 +1,10 @@
 ---
 paths:
   - web/src/ui/servers/
+  - web/src/core/direct.ts
+  - web/src/ui/evolve/DirectExperiences.tsx
+  - web/src/ui/evolve/NetworkTab.tsx
+  - web/src/dev/server-menu.tsx
   - web/src/ui/icons/ServerActionIcon.tsx
   - client/src-tauri/src/titlebar.js
   - client/src-tauri/src/localremote.rs
@@ -26,6 +30,8 @@ paths:
 - **行尾「远程连接」图标 + 「⋯」**：
   - 远程连接图标（`ServerActionIcon` 的 `remote`）在「⋯」前面，只在非本机、在线、有 `nodeId` 的行显示（含当前选中行），需要 `onRemoteSetup` 回调（`MainApp` 传 `openTailnetRemote`）。
   - 点击先 `remoteCheck`：`ready` 就 `remoteConnect`，结果用下拉内 toast 提示；不 ready 或 connect 返回 `guide: 'accessibility'` 时关下拉，经 `onRemoteSetup` 打开 Tailscale 面板，`TailnetPanel` 的 `remoteRequest` 展开那台机器的远程连接卡片（带 guide 时直接显示授权引导，不再 check）。
+  - 「优化直连」在地址下方，仅真实加载后的在线中继对端显示。`DirectAction` 按单个 peer 查 `/api/tailnet/direct`，可开始、按任务 id 取消、查看步骤与重试。展开且任务活跃时每 1.5 秒查一次，后台标签暂停，收起不取消。成功更新行首链路和延迟，仅 `saved` 提示保存。`core/direct.ts` 只允许本机回环或桌面本机桥 `reqRemote`，远程浏览器不回退页面服务器，桥不支持时提示切回本机。
+  - 自我优化 → 网络 → Tailscale → 我的直连经验：`DirectExperiences` 使用本机 `/api/tailnet/direct/experience`，区分自动复验与仅供参考，支持启停、确认删除和清空。`?dev=server-menu&scene=local` 展开 office-pc 及 `scene=experience` 用独立内存数据，不请求真实直连接口。
   - 「⋯」展开 IP / 域名 / 地址三行复制。安卓、发文件、改名、密钥过期、删除设备不在下拉里：安卓和文件传输从工具箱进（工具箱管选中机器，文件传输可选发送方），设备管理在 Tailscale 面板。
 - **行内会话指标徽标**（`web/src/ui/remote/SessionStatsBadge.tsx`）：
   - 下拉打开期间每 2 秒调 `remoteOutgoing()`（`GET /api/remote/outgoing`，只有本机能用），按 `nodeId` 或 IP 匹配到行；有当前会话的行在行尾「远程连接」图标前显示质量点 +「60 fps · 2.4 ms」。

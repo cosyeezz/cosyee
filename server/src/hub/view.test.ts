@@ -56,7 +56,7 @@ it('前台按请求时间混排，结果变化不换键、不泄露操作号或�
   ];
   const before = snapshot(2000, undefined, front);
   expect(before.flow.slice(2)).toMatchObject([
-    { kind: 'user', text: '原话' }, { kind: 'front', text: expect.stringContaining('尚未核实') },
+    { kind: 'user', text: '原话' }, { kind: 'front', waiting: true, text: expect.stringContaining('等待管家回复') },
     { kind: 'user', text: '任务补充' }, { kind: 'user', text: '再问' }, { kind: 'front', text: '指哪个项目？' },
   ]);
   expect(JSON.stringify(before)).not.toMatch(/private-|9811[23]/);
@@ -67,8 +67,9 @@ it('前台按请求时间混排，结果变化不换键、不泄露操作号或�
     { ...front[0], state: 'accepted' }, { ...front[1], state: 'pending' },
   ]);
   expect(only.items).toEqual([]);
-  expect(only.flow[1]).toMatchObject({ text: '等待发送给前台' });
-  expect(only.flow[3]).toMatchObject({ text: '前台已受理，等待回复' });
+  expect(after.flow[3]).not.toHaveProperty('waiting');
+  expect(only.flow[1]).toMatchObject({ waiting: true, text: '消息已保存，等待发送。' });
+  expect(only.flow[3]).toMatchObject({ waiting: true, text: '管家已收到，等待回复。' });
   expect(JSON.stringify(only)).not.toMatch(/receipts|开工|已建单/);
 });
 

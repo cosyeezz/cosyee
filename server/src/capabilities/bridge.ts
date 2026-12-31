@@ -1,10 +1,10 @@
 import type { CapabilityQuery } from '@cosyee/shared';
-import type { CosyeeToolSpec } from '../engine/contract.js';
+import type { CapabilityToolSpec } from '../engine/contract.js';
 import { requireSafe } from './files.js';
 import type { CapabilitySession } from './session.js';
 
 /** Catalog metadata only. There is no parameter accepting a command, URL, server configuration or file path. */
-export const searchTool: CosyeeToolSpec = {
+export const searchTool: CapabilityToolSpec = {
   name: 'CapabilitySearch', category: 'read',
   description: '用自然语言查找获准工具或技能。返回少量候选和用法，不执行工具或加载正文。',
   inputSchema: {
@@ -27,18 +27,19 @@ export async function searchText(session: CapabilitySession, input: unknown, sig
   requireSafe(typeof value.query === 'string');
   const response = await session.search({ query: value.query, type: value.type as CapabilityQuery['type'] }, signal, activate);
   signal?.throwIfAborted();
-  return JSON.stringify(response.hits);
+  // Management hits also contain private identity and routing metadata. Never spread them into model output.
+  return JSON.stringify(response.hits.map(({kind, name, description, use}) => ({kind, name, description, use})));
 }
 export function documentText(session: CapabilitySession, input: unknown) {
   const value = args(input, ['skill','args']);
   requireSafe(typeof value.skill === 'string' && (!('args' in value) || typeof value.args === 'string'));
-  const doc = session.load(value.skill);
-  return 'Skill: ' + doc.name + '\nBase directory for this skill: ' + doc.root + '\n'
-    + '按需从此目录读取参考文件。读取或运行脚本仍需按原有权限使用 Read 或 Shell。\n\n' + doc.body;
+  // Native Read/Shell still resolve relative paths from the project, not the skill.
+  // Do not redirect a bound script to an untrusted project-local file.
+  return session.load(value.skill).body;
 }
 export function discoveryPrompt(session: CapabilitySession, enabled: boolean) {
   if (!enabled) return '';
   const summary = session.summary();
-  return '查找未列出的能力可用 mcp__cosyee__CapabilitySearch，支持自然语言，按返回的使用方式操作。'
+  return `查找未列出的能力可用 ${searchTool.name}，支持自然语言，按返回的使用方式操作。`
     + (summary ? '\n能力类别和关键词：' + summary : '');
 }

@@ -431,20 +431,13 @@ describe('routes.ts 额度不可用', () => {
     },
   };
 
-  it('自己的路线所在额度池用完 → resolveRoute 走默认并带原因与原路线；别的池不受影响', () => {
+  it('指定模型所在额度池用完 → resolveRoute 不改走默认；别的池不受影响', () => {
     const { q, deps } = mk();
     q.record({ backend: 'agy', accountId: 'a', pool: 'third-party', resetsAt: T0 + 4 * H + 32 * M });
     expect(ownRouteAvailability(cfg.delegate.agents!.Explore, deps)).toEqual({ ok: false, reason: 'Claude 等第三方模型额度已用完，约 4h32m 后重置' });
     // routeAvailability 不看额度
     expect(routeAvailability(cfg.delegate.agents!.Explore, deps)).toEqual({ ok: true });
-    expect(resolveRoute(cfg, 'Explore', deps)).toMatchObject({
-      backend: claude,
-      accountId: 'b',
-      route: cfg.delegate.default,
-      own: false,
-      fallbackReason: 'Claude 等第三方模型额度已用完，约 4h32m 后重置',
-      fallbackFrom: cfg.delegate.agents!.Explore,
-    });
+    expect(resolveRoute(cfg, 'Explore', deps)).toBeNull();
     expect(resolveRoute(cfg, 'Plan', deps)).toMatchObject({ backend: agy, accountId: 'a', own: true });
     expect(resolveRoute(cfg, 'Plan', deps)?.fallbackReason).toBeUndefined();
     const gDeps = { ...deps, accountsForGroup: (g: string) => (g === 'agy' ? ['a'] : g === 'claude' ? ['b'] : []) };
@@ -461,14 +454,13 @@ describe('routes.ts 额度不可用', () => {
     expect(routeFallbacks(cfg, deps).Statusline).toBeUndefined();
   });
 
-  it('fallbackRoute：自己的路线刚因额度失败（已记下）→ 仍回退到默认路线；一开始就跳过的 → 同账号默认模型', () => {
+  it('fallbackRoute：指定模型因额度或账号失败均不隐式回退', () => {
     const { q, deps } = mk();
     q.record({ backend: 'agy', accountId: 'a', pool: 'third-party', resetsAt: T0 + H });
-    expect(fallbackRoute(cfg, 'Explore', deps)).toMatchObject({ accountId: 'b', route: { backend: 'claude', group: 'claude', model: 'opus' }, accountDefault: false });
-    expect(fallbackRoute(cfg, 'Explore', deps, { onDefault: true })).toMatchObject({ accountId: 'b', route: { backend: 'claude', group: 'claude', model: null }, accountDefault: true });
-    // 自己的路线是账号不可用（不是额度）→ 照旧按默认路线算
+    expect(fallbackRoute(cfg, 'Explore', deps)).toBeNull();
+    expect(fallbackRoute(cfg, 'Explore', deps, { onDefault: true })).toBeNull();
     const gDeps = { ...deps, accountsForGroup: (g: string) => (g === 'agy' ? ['a'] : g === 'claude' ? ['b'] : []) };
-    expect(fallbackRoute(cfg, 'general-purpose', gDeps)).toMatchObject({ route: { model: null }, accountDefault: true });
+    expect(fallbackRoute(cfg, 'general-purpose', gDeps)).toBeNull();
   });
 
   it('额度检查抛错 → 当作没有记录', () => {

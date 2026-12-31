@@ -12,14 +12,16 @@ import type { PiStoredAccount, StoredAccount } from '../workspaces.js';
 import type { ApiGroupMaps } from './api-config.js';
 import { mergeObservation, type AccountObservation, type ObservationSample } from './account-observation.js';
 import {
-  accountId, apiProjection, check, directory, directoryKey, emptyFields, groupTag, hash,
+  accountId, accountVmId, apiProjection, check, directory, directoryKey, emptyFields, groupTag, hash,
   listField, localFamilies, modelMap, natural, panelKey, prepareLegacy, projectFields, rollbackBindings, runs, stored, text,
   type AccountApi, type AccountFields, type AccountLegacy, type AccountRollback, type LocalFamily,
 } from './account-migration.js';
-import { initialVmPlace, resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
+import { resolveDirectoryPlace, type DirectoryPlace } from './isolated.js';
 import { delegatePoolFor } from './sources/claude.js';
 import { accountSource, canHideLocal } from './sources/index.js';
 import { kindOfRecord } from './record-kind.js';
+import { modelSchema, ModelCatalogStore } from './modelCatalogStore.js';
+import type { DelegateModelList } from '@cosyee/shared';
 export type { AccountApi, AccountFields, AccountLegacy, AccountRollback } from './account-migration.js';
 
 export interface AccountDatabaseOptions {
@@ -54,6 +56,7 @@ export interface AccountRecord extends AccountKey {
   shown: boolean;
   displayGroup?: string;
   place?: AccountPlace;
+  vmId?: string;
   movedTo?: string;
   api?: AccountApi;
   observation?: AccountObservation;
@@ -80,13 +83,14 @@ export interface AccountPatch {
   maxRuns?: number | null;
   displayGroup?: string | null;
   place?: AccountPlace;
+  vmId?: string;
 }
 export type AccountChange =
-  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace; directoryPlace?: DirectoryPlace }
+  | { op: 'add'; family: AccountFamily; account: StoredAccount | PiStoredAccount; api?: AccountApi; place?: AccountPlace; vmId?: string; directoryPlace?: DirectoryPlace }
   | { op: 'patch'; key: AccountKey; patch: AccountPatch }
   | { op: 'remove'; key: AccountKey; at: number }
   /** 恢复已软移除的账号行，或解除隐藏的本机默认账号行（用于换位置复用目标处尚有效的旧登录目录）。 */
-  | { op: 'restore'; key: AccountKey; directoryPlace?: DirectoryPlace; place?: AccountPlace; label?: string; identityHash?: string | null }
+  | { op: 'restore'; key: AccountKey; directoryPlace?: DirectoryPlace; place?: AccountPlace; vmId?: string; label?: string; identityHash?: string | null }
   /** 单事务将 from 软移除（或对支持隐藏的本机默认账号设为隐藏）并指向 to，同时迁移默认、委派默认与（可选）属性。 */
   | {
     op: 'replaceMoved';
@@ -115,9 +119,9 @@ export type AccountChange =
   | { op: 'invalidateProjection'; key: AccountKey; generation: number; families?: never }
   | { op: 'invalidateProjection'; families: readonly AccountFamily[]; key?: never; generation?: never }
   | { op: 'observe'; key: AccountKey; generation: number; value: ObservationSample }
-  | { op: 'place'; key: AccountKey; place: AccountPlace }
-  /** 只填补 place 为 NULL 的未移除账号，已设值保持不变（幂等）。 */
-  | { op: 'seedPlaces'; entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }> };
+  | { op: 'place'; key: AccountKey; place: AccountPlace; vmId?: string }
+  | { op: 'seedPlaces'; entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace; vmId?: string }> }
+  | { op: 'bindLegacyVm'; keys: readonly AccountKey[]; vmId: string };
 export interface AccountCommit {
   revision: number;
   keys: AccountKey[];
@@ -153,7 +157,7 @@ const SCHEMA = `
     family TEXT NOT NULL, id TEXT NOT NULL, dir TEXT, dir_key TEXT, label TEXT NOT NULL, created INTEGER NOT NULL,
     position INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, removed INTEGER, identity_hash TEXT,
     source TEXT, provider TEXT, auth_type TEXT, origin TEXT, hidden TEXT, disabled INTEGER NOT NULL DEFAULT 0,
-    max_runs INTEGER, display_group TEXT, directory_place TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
+    max_runs INTEGER, display_group TEXT, directory_place TEXT, vm_id TEXT, place TEXT CHECK(place IS NULL OR place IN ('host','vm')),
     moved_to TEXT,
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
@@ -172,6 +176,7 @@ const SCHEMA = `
     FOREIGN KEY(family,id) REFERENCES accounts) STRICT;
   -- 旧面板允许留有已移除账号的 key，不因迁移丢失；首次设置时区分显式空与全部显示。
   CREATE TABLE panel (key TEXT PRIMARY KEY) STRICT;
+  ${modelSchema}
   CREATE TABLE group_models (tag TEXT PRIMARY KEY, models TEXT NOT NULL CHECK(json_valid(models))) STRICT;
   -- 每键仅当前观测，唯一写入口为 mergeObservation 的白名单投影。
   CREATE TABLE observations (family TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL CHECK(json_valid(value)),
@@ -215,6 +220,11 @@ function bool(value: unknown) { check(typeof value === 'boolean'); return Number
 function placeValue(value: unknown): AccountPlace { check(value === 'host' || value === 'vm'); return value; }
 function groupId(id: string) { check(/^[a-zA-Z0-9_-]+$/.test(text(id, 64))); return id; }
 function decodeMap(value: string | number | null) { return modelMap(JSON.parse(value as string)); }
+function placementVmId(place: AccountPlace | undefined, vmId: unknown): string | null {
+  if (place === 'vm') return accountVmId(vmId);
+  check(vmId === undefined);
+  return null;
+}
 function directoryBlock(r: Row): AccountRecord['directoryPlace'] {
   if (r.id === 'default') return;
   if (r.directory_place == null || r.directory_place === 'inferred') return 'pending';
@@ -237,6 +247,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.hidden !== null) a.hiddenIdentity = r.hidden as string;
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
+  if (r.place === 'vm' && r.vm_id != null) a.vmId = accountVmId(r.vm_id);
   const block = directoryBlock(r);
   if (block) a.directoryPlace = block;
   if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
@@ -276,13 +287,15 @@ export function accountFields(snapshot: AccountSnapshot): AccountFields {
 function rollbackOf(snapshot: AccountSnapshot): AccountRollback {
   const api: AccountRollback['api'] = [];
   const places: Record<string, AccountPlace> = {};
+  let vmIds: Record<string, string> | undefined;
   for (const a of snapshot.accounts) {
     if (a.removedAt !== null) continue;
     if (a.api) api.push({ id: a.id, config: a.api });
     if (a.place) places[keyOf(a)] = a.place;
+    if (a.vmId) (vmIds ??= {})[keyOf(a)] = a.vmId;
   }
   return Object.keys(places).length
-    ? { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups, places }
+    ? { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups, places, ...(vmIds ? { vmIds } : {}) }
     : { version: 1, fields: accountFields(snapshot), api, groups: snapshot.groups };
 }
 
@@ -336,13 +349,10 @@ export class AccountDatabase {
   private closed = false;
   private rollbackBatch?: RollbackBatch;
   private readonly listeners = new Set<(event: AccountCommit) => void>();
-  private nodeBindingCheck?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus;
   readonly migrationId: string;
 
-  /** 注册节点绑定检查器：新增非隔离账号且未显式指定 place 时，仅明确为 'none' 才写 host，'node' 与 'unreadable' 均保持 place 为空。 */
-  setNodeBindingCheck(checkFn?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus): void {
-    this.nodeBindingCheck = checkFn;
-  }
+  /** @deprecated 旧装配兼容。新增行不再根据网络绑定推断位置。 */
+  setNodeBindingCheck(_checkFn?: (family: AccountFamily, id: string, apiKind?: string) => NodeBindingStatus): void {}
 
   constructor({ file, legacy, requireMigrated, expectedMigrationId }: AccountDatabaseOptions) {
     let db: DatabaseSync | undefined;
@@ -408,10 +418,18 @@ export class AccountDatabase {
             check(expectedMigrationId === this.migrationId);
             this.db.exec(index.sql);
           }
+          if (!this.one("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='account_models'")) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec(modelSchema);
+          }
           const columns = new Set(this.all('PRAGMA table_info(accounts)').map(r => r.name));
           if (!columns.has('place')) {
             check(expectedMigrationId === this.migrationId);
             this.db.exec("ALTER TABLE accounts ADD COLUMN place TEXT CHECK(place IS NULL OR place IN ('host','vm'))");
+          }
+          if (!columns.has('vm_id')) {
+            check(expectedMigrationId === this.migrationId);
+            this.db.exec('ALTER TABLE accounts ADD COLUMN vm_id TEXT');
           }
           if (!columns.has('directory_place')) {
             check(expectedMigrationId === this.migrationId);
@@ -424,7 +442,7 @@ export class AccountDatabase {
         });
       }
       for (const raw of this.all(SELECT_ACCOUNT + " WHERE a.removed IS NULL AND (a.directory_place IS NULL OR a.directory_place IN ('invalid','inferred')) AND a.dir IS NOT NULL")) {
-        this.verifyDirectory(rowAccount(raw), raw.directory_place === 'inferred' || !raw.place);
+        this.verifyDirectory(rowAccount(raw));
       }
     } catch {
       db?.close();
@@ -456,7 +474,7 @@ export class AccountDatabase {
     const row = this.get(key);
     if (!row?.dir || !row.directoryPlace || row.removedAt !== null) return false;
     this.triggered.set(token, now);
-    this.verifyDirectory(row, !row.place);
+    this.verifyDirectory(row);
     this.notifyDirectory(key);
     return true;
   }
@@ -475,7 +493,7 @@ export class AccountDatabase {
     }
   }
 
-  private verifyDirectory(row: AccountRecord, inferred: boolean) {
+  private verifyDirectory(row: AccountRecord) {
     const { family, id, dir } = row;
     if (!dir || id === 'default' || row.removedAt !== null) return;
     const key = { family, id }, token = keyOf(key), owner = {};
@@ -490,13 +508,10 @@ export class AccountDatabase {
       else this.states.delete(token);
       try {
         this.commit([], undefined, affected => {
-          const current = this.one('SELECT place,directory_place FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL', family, id, dir);
+          const current = this.one('SELECT 1 FROM accounts WHERE family=? AND id=? AND dir=? AND removed IS NULL', family, id, dir);
           if (!current) return;
           if (actual !== 'invalid') {
-            const auto = String(current.directory_place).startsWith('inferred') || (inferred && !current.place);
-            if (auto && (actual === 'vm' || current.place || !this.nodeBindingCheck) && current.place !== actual)
-              this.apply({ op: 'place', key, place: actual }, affected);
-            this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?', auto ? 'inferred:' + actual : actual, family, id);
+            this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?', actual, family, id);
           }
           affected.touch(key);
           affected.touchPlace(key);
@@ -558,6 +573,18 @@ export class AccountDatabase {
       throw new Error(write ? '账号事务失败，未提交' : '账号快照读取失败');
     }
   }
+  modelCatalog(key: AccountKey, backend: string = key.family) {
+    return new ModelCatalogStore(this.db).read(key, backend);
+  }
+  modelAliases(key: AccountKey, backend: string = key.family) {
+    return new ModelCatalogStore(this.db).aliases(key, backend);
+  }
+  saveModelCatalog(key: AccountKey, list: DelegateModelList, generation: number, backend: string = key.family) {
+    return this.transaction(true, () => new ModelCatalogStore(this.db).save(key, list, generation, backend));
+  }
+  setModelAlias(key: AccountKey, model: string, alias: string, backend: string = key.family) {
+    return this.transaction(true, () => new ModelCatalogStore(this.db).rename(key, model, alias, backend));
+  }
   get revision(): number { return natural(this.one('SELECT revision FROM metadata WHERE singleton=1')?.revision); }
   subscribe(listener: (event: AccountCommit) => void): () => void {
     check(!this.closed);
@@ -596,8 +623,8 @@ export class AccountDatabase {
     for (const [tag, v] of Object.entries(seed.groups)) this.run('INSERT INTO group_models VALUES(?,?)', tag, JSON.stringify(v.models));
     for (const [key, value] of Object.entries(seed.places ?? {})) {
       const [family, id] = key.split(':');
-      check(family && id && this.run('UPDATE accounts SET place=? WHERE family=? AND id=? AND removed IS NULL',
-        placeValue(value), family, id));
+      check(family && id && this.run('UPDATE accounts SET place=?,vm_id=? WHERE family=? AND id=? AND removed IS NULL',
+        placeValue(value), seed.vmIds?.[key] ?? null, family, id));
     }
     check(!this.one('PRAGMA foreign_key_check') && isDeepStrictEqual(rollbackOf(this.readSnapshot()), seed));
     this.run('UPDATE metadata SET migration=? WHERE singleton=1', this.migrationId);
@@ -648,21 +675,26 @@ export class AccountDatabase {
 
   readable(key: AccountKey) {
     const row = this.get(key);
-    return row && row.removedAt === null && !row.directoryPlace && (row.place || row.id === 'default') ? row : undefined;
+    return row && row.removedAt === null && !row.directoryPlace && (row.place === 'host' || (row.place === 'vm' && row.vmId)) ? row : undefined;
   }
 
   placeOf(key: AccountKey): AccountPlace | null | undefined {
     const { family, id } = validKey(key);
-    const row = this.one('SELECT id,place,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
+    const row = this.one('SELECT id,place,vm_id,directory_place FROM accounts WHERE family=? AND id=? AND removed IS NULL', family, id);
     if (!row) return undefined;
     if (this.states.has(keyOf(key)) || directoryBlock(row)) return null;
-    return row.place === 'host' || row.place === 'vm' ? row.place : null;
+    return row.place === 'host' || (row.place === 'vm' && row.vm_id) ? row.place : null;
   }
-  setPlace(key: AccountKey, place: AccountPlace): AccountCommit | null {
-    return this.write([{ op: 'place', key, place }]);
+  vmIdOf(key: AccountKey): string | undefined {
+    const { family, id } = validKey(key);
+    const value = this.one("SELECT vm_id FROM accounts WHERE family=? AND id=? AND removed IS NULL AND place='vm'", family, id)?.vm_id;
+    return value == null ? undefined : accountVmId(value);
+  }
+  setPlace(key: AccountKey, place: AccountPlace, vmId?: string): AccountCommit | null {
+    return this.write([{ op: 'place', key, place, vmId }]);
   }
   /** 首次补齐历史账号的运行位置；只填补 NULL，已设值保持不变。 */
-  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace }>): AccountCommit | null {
+  seedPlaces(entries: ReadonlyArray<{ key: AccountKey; place: AccountPlace; vmId?: string }>): AccountCommit | null {
     return this.write([{ op: 'seedPlaces', entries }]);
   }
   hasReservedId(key: AccountKey): boolean {
@@ -880,7 +912,7 @@ export class AccountDatabase {
       }
       if ((change.op === 'restore' || change.op === 'add') && !change.directoryPlace) {
         const row = this.readAccounts(change.op === 'restore' ? change.key : { family: change.family, id: change.account.id })[0];
-        if (row) this.verifyDirectory(row, change.place === undefined && change.op === 'add');
+        if (row) this.verifyDirectory(row);
       }
     }
     if (event) for (const fn of [...this.listeners]) {
@@ -936,27 +968,11 @@ export class AccountDatabase {
         check(!this.hasReservedId({ family, id: a.id }));
         const pos = this.one('SELECT max(position) AS last FROM accounts WHERE family=? AND removed IS NULL', family);
         this.insert(family, a, natural(Number(pos?.last ?? 0) + 1));
-        this.run('UPDATE accounts SET directory_place=? WHERE family=? AND id=?',
-          change.directoryPlace && change.directoryPlace !== 'invalid'
-            ? (change.place ? change.directoryPlace : 'inferred:' + change.directoryPlace)
-            : (change.place === undefined ? 'inferred' : null), family, a.id);
-        if (change.place !== undefined) {
-          const place = placeValue(change.place);
-          this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', place, family, a.id);
-          affected.touchPlace({ family, id: a.id });
-        } else {
-          let resolved: AccountPlace | null;
-          if (change.directoryPlace ? change.directoryPlace === 'vm' : initialVmPlace(kindOfRecord(change), a.dir)) {
-            resolved = 'vm';
-          } else {
-            const bindingStatus: NodeBindingStatus = this.nodeBindingCheck?.(family, a.id, change.api?.kind) ?? 'none';
-            resolved = bindingStatus === 'none' ? 'host' : null;
-          }
-          if (resolved !== null) {
-            this.run('UPDATE accounts SET place=? WHERE family=? AND id=?', resolved, family, a.id);
-            affected.touchPlace({ family, id: a.id });
-          }
-        }
+        const place = change.place === undefined ? null : placeValue(change.place);
+        this.run('UPDATE accounts SET directory_place=?,place=?,vm_id=? WHERE family=? AND id=?',
+          change.directoryPlace === 'invalid' ? null : change.directoryPlace ?? null,
+          place, placementVmId(change.place, change.vmId), family, a.id);
+        if (place) affected.touchPlace({ family, id: a.id });
         if (change.api) {
           check(family === ACCOUNT_KIND_FAMILY.api);
           this.setApi(a.id, apiProjection(change.api));
@@ -978,12 +994,14 @@ export class AccountDatabase {
           ? ['hidden=NULL', 'moved_to=NULL', 'generation=generation+1']
           : ['removed=NULL', 'moved_to=NULL', 'directory_place=?', 'generation=generation+1'];
         const values: SQLInputValue[] = isDefault ? [] : [change.directoryPlace === 'invalid' ? null : change.directoryPlace ?? null];
+        const vmId = placementVmId(change.place, change.vmId);
         if (change.place !== undefined) {
           const place = placeValue(change.place);
-          fields.push('place=?');
-          values.push(place);
-          if (old.place !== place) affected.touchPlace(key);
+          fields.push('place=?', 'vm_id=?');
+          values.push(place, vmId);
+          if (old.place !== place || old.vm_id !== vmId) affected.touchPlace(key);
         }
+        if (!isDefault && old.place) affected.touchPlace(key);
         if (!isDefault && change.label !== undefined) {
           fields.push('label=?');
           values.push(text(change.label, 40));
@@ -1095,6 +1113,7 @@ export class AccountDatabase {
           );
         }
         this.invalidate(from);
+        if (fromRow.place) affected.touchPlace(from);
         affected.touch(from);
         affected.touch(to);
         return;
@@ -1177,14 +1196,26 @@ export class AccountDatabase {
         affected.touch(key);
         return;
       }
+      case 'bindLegacyVm': {
+        const vmId = accountVmId(change.vmId);
+        for (const key of change.keys) {
+          const { family, id } = validKey(key);
+          if (this.run(`UPDATE accounts SET vm_id=? WHERE family=? AND id=? AND removed IS NULL
+            AND place='vm' AND vm_id IS NULL AND id!='default'`, vmId, family, id)) {
+            affected.touch(key);
+            affected.touchPlace(key);
+          }
+        }
+        return;
+      }
       case 'seedPlaces': {
         check(Array.isArray(change.entries));
         for (const entry of change.entries) {
           const key = validKey(entry.key);
           const place = placeValue(entry.place);
-          if (this.run(`UPDATE accounts SET place=?,directory_place=COALESCE(directory_place,'inferred')
+          if (this.run(`UPDATE accounts SET place=?,vm_id=?
             WHERE family=? AND id=? AND removed IS NULL AND place IS NULL`,
-            place, key.family, key.id)) {
+            place, placementVmId(place, entry.vmId), key.family, key.id)) {
             affected.touch(key);
             affected.touchPlace(key);
           }
@@ -1235,15 +1266,17 @@ export class AccountDatabase {
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
         this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
         this.run('DELETE FROM panel WHERE key=?', keyOf(key));
+        if (row.place) affected.touchPlace(key);
         this.invalidate(key);
         break;
       }
       case 'invalidate': this.invalidate(key); break;
       case 'place': {
         const place = placeValue(change.place);
-        if (row.place === place && !String(row.directory_place).startsWith('inferred')) return;
-        this.run(`UPDATE accounts SET place=?,directory_place=CASE WHEN directory_place='inferred' THEN NULL WHEN directory_place LIKE 'inferred:%' THEN substr(directory_place,10) ELSE directory_place END
-          WHERE family=? AND id=?`, place, ...args);
+        const vmId = placementVmId(place, change.vmId);
+        if (row.place === place && row.vm_id === vmId && !String(row.directory_place).startsWith('inferred')) return;
+        this.run(`UPDATE accounts SET place=?,vm_id=?,directory_place=CASE WHEN directory_place='inferred' THEN NULL WHEN directory_place LIKE 'inferred:%' THEN substr(directory_place,10) ELSE directory_place END
+          WHERE family=? AND id=?`, place, vmId, ...args);
         affected.touchPlace(key);
         break;
       }
@@ -1274,7 +1307,11 @@ export class AccountDatabase {
           set('origin', source.patchOrigin(p.baseUrl));
         }
         if (p.displayGroup !== undefined) set('display_group', p.displayGroup === null ? null : groupId(p.displayGroup));
-        if (p.place !== undefined) set('place', placeValue(p.place));
+        const vmId = placementVmId(p.place, p.vmId);
+        if (p.place !== undefined) {
+          set('place', placeValue(p.place));
+          set('vm_id', vmId);
+        }
         if (p.disabled !== undefined) set('disabled', bool(p.disabled));
         if (!fields.length) return;
         if (p.disabled && !row.disabled) {
@@ -1285,7 +1322,7 @@ export class AccountDatabase {
           if (row.display_group) affected.group(key.family, String(row.display_group));
           if (p.displayGroup) affected.group(key.family, p.displayGroup);
         }
-        if (p.place !== undefined && p.place !== row.place) affected.touchPlace(key);
+        if (p.place !== undefined && (p.place !== row.place || vmId !== row.vm_id)) affected.touchPlace(key);
         this.run(`UPDATE accounts SET ${fields.join(',')} WHERE family=? AND id=?`, ...values, ...args);
         if (p.identityHash !== undefined && p.identityHash !== row.identity_hash) this.invalidate(key);
         else if (p.disabled !== undefined && Number(p.disabled) !== row.disabled) {

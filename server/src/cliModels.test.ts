@@ -248,6 +248,7 @@ describe('独立 Claude 账号模型（隔离守卫与虚拟机桥接）', () =>
     const running = makeBridge();
     const res = await fetchIsolatedClaudeModels(running.bridge, 'iso1');
     expect(res?.models.map(m => m.value)).toEqual(['sonnet']);
+    expect(running.vmRunning).toHaveBeenCalledWith({ machine: 'local', type: 'claude', accountId: 'iso1' });
     expect(running.models).toHaveBeenCalledTimes(1);
   });
 });

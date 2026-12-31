@@ -3,6 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import {
   DEFAULT_SUBAGENTS,
+  canonicalCosyeeToolName,
   normalizeDisabledAgents,
   type SubagentConfig,
   type ToolProfile,
@@ -11,14 +12,10 @@ import {
 } from '@cosyee/shared';
 import type { PersistedState } from './workspaces.js';
 
-// 与 delegate/mcp.ts 保持一致；不直接 import delegate/mcp.ts 以免形成 workspaces -> toolProfiles -> mcp -> agents -> skillsDisk -> workspaces 循环依赖
-const DELEGATE_TOOL_NAME = 'mcp__cosyee__delegate';
-const DELEGATE_AUX_TOOL_NAMES: readonly string[] = [
-  'mcp__cosyee__delegate_send',
-  'mcp__cosyee__delegate_stop',
-  'mcp__cosyee__delegate_result',
-  'mcp__cosyee__delegate_agents',
-];
+// 只迁移禁止项。合并工具的任何一项旧禁止都保留，不能因重新启用 AgentStart 而清掉。
+function disabledNames(names: readonly string[]): string[] {
+  return dedupe(names.map(canonicalCosyeeToolName));
+}
 
 export type ToolProfileState = Pick<
   PersistedState,
@@ -72,21 +69,18 @@ function sameSet(a: readonly string[], b: readonly string[]): boolean {
 
 /**
  * 把补丁叠加到一份快照上，返回新快照（不修改入参）。
- * - 委派辅助工具跟随 delegate，单独禁用（enabled=false）会被忽略；
- * - 重新启用 delegate 时顺手清除历史残留的委派辅助工具停用项；
+ * - 五个代理工具分别启停，旧名不能用于授权；
  * - disabledTools / disabledAgents 保持原有顺序，新停用项追加在末尾并去重。
  */
 export function applyToolPatch(p: ToolProfile, patch: ToolProfilePatch): ToolProfile {
   const subagents: SubagentConfig = structuredClone(patch.subagents ?? p.subagents);
 
-  let disabledTools = dedupe(p.disabledTools);
+  let disabledTools = disabledNames(p.disabledTools);
   if (patch.tools) {
-    for (const [name, enabled] of Object.entries(patch.tools)) {
-      if (DELEGATE_AUX_TOOL_NAMES.includes(name) && !enabled) continue;
+    for (const [raw, enabled] of Object.entries(patch.tools)) {
+      const name = canonicalCosyeeToolName(raw);
       if (enabled) {
-        disabledTools = disabledTools.filter(
-          (n) => n !== name && !(name === DELEGATE_TOOL_NAME && DELEGATE_AUX_TOOL_NAMES.includes(n)),
-        );
+        disabledTools = disabledTools.filter(n => n !== name);
       } else if (!disabledTools.includes(name)) {
         disabledTools.push(name);
       }
@@ -292,16 +286,11 @@ export class ToolProfiles {
     legacy: {
       subagents?: SubagentConfig;
       disabledTools?: string[];
-      disabledAgents?: string[] | { delegate?: string[]; native?: string[] };
+      disabledAgents?: string[];
     },
     existing?: Partial<ToolProfileState>,
   ): ToolProfileState {
-    const normalizeAgents = (raw: unknown): string[] =>
-      dedupe(
-        normalizeDisabledAgents(
-          raw as string[] | { delegate?: string[]; native?: string[] } | null | undefined,
-        ).filter((x): x is string => typeof x === 'string'),
-      );
+    const normalizeAgents = (raw: unknown): string[] => dedupe(normalizeDisabledAgents(raw));
 
     if (
       existing?.toolProfiles &&
@@ -313,8 +302,8 @@ export class ToolProfiles {
         if (!prof || typeof prof !== 'object') continue;
         toolProfiles[id] = {
           subagents: structuredClone(prof.subagents ?? DEFAULT_SUBAGENTS),
-          disabledTools: dedupe(Array.isArray(prof.disabledTools) ? prof.disabledTools : []),
-          disabledAgents: normalizeAgents((prof as { disabledAgents?: unknown }).disabledAgents),
+          disabledTools: disabledNames(Array.isArray(prof.disabledTools) ? prof.disabledTools : []),
+          disabledAgents: normalizeAgents(prof.disabledAgents),
         };
       }
       const currentProfile = existing.currentProfile;
@@ -335,7 +324,7 @@ export class ToolProfiles {
 
     const p0: ToolProfile = {
       subagents: structuredClone(legacy.subagents ?? DEFAULT_SUBAGENTS),
-      disabledTools: dedupe(legacy.disabledTools ?? []),
+      disabledTools: disabledNames(legacy.disabledTools ?? []),
       disabledAgents: normalizeAgents(legacy.disabledAgents),
     };
     return {

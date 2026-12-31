@@ -11,7 +11,7 @@ import { useVaultCards } from '../../core/vaultCards';
 import { TurnCardsContext, TurnVaultCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
-import { CompressionStatus } from './CompressionStatus';
+import { CompressionHeading, CompressionStatus } from './CompressionStatus';
 import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
@@ -32,6 +32,8 @@ export interface StopHandoff extends Pick<StopNoticeProps, 'compactAccounts' | '
   onOpen: () => void;
   /** 按交接设置立即整理到新会话执行；失败时 reject */
   onRunNow?: () => Promise<void>;
+  handoffLoading?: boolean;
+  onRetryPrefs?: () => void;
   /** 打开切换账号框（传了才出现「切换账号执行」选项） */
   onSwitchNow?: () => void;
   /** 额度等待中改「到点后」的动作 */
@@ -195,9 +197,8 @@ const TurnItem = memo(function TurnItem({
   if (compacting) {
     return (
       <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
-        <div className="cz-flow__divider cz-flow__divider--compacting" role="status" data-kind="compacting">
-          <span className="cz-flow__compact-dot" aria-hidden="true" />
-          <span>{compactTurnLabel(turn)}</span>
+        <div className="cz-flow__compression" data-kind="compacting">
+          <CompressionHeading label={compactTurnLabel(turn)} />
         </div>
       </section>
     );
@@ -251,6 +252,8 @@ const TurnItem = memo(function TurnItem({
           onNeedCompactModels={stopHandoff?.onNeedCompactModels}
           onHandoff={stopHandoff?.onOpen}
           onHandoffNow={stopHandoff?.onRunNow}
+          handoffLoading={stopHandoff?.handoffLoading}
+          onRetryPrefs={stopHandoff?.onRetryPrefs}
           onSwitchNow={stopHandoff?.onSwitchNow}
           onResetAction={stopHandoff?.onResetAction}
           handoffSummary={stopHandoff?.summary}

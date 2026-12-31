@@ -15,7 +15,7 @@ afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 function setup() {
   const job = new JobTable(vi.fn()).restore({
-    toolUseId: 'call', conversationId: 'conv', description: '任务', agent: 'agent', background: true, state: 'running', startedAt: 1,
+    toolUseId: 'call', conversationId: `dlg_${'a'.repeat(24)}`, taskId: `task_${'1'.repeat(32)}`, description: '任务', agent: 'agent', background: true, state: 'running', startedAt: 1,
   }, true, true, undefined);
   job.state = 'running';
   job.queue = [{ text: '追加', steer: false }];
@@ -49,7 +49,6 @@ function setup() {
 
 it.each(['paused', 'forced'] as const)('%s 旧代永久失效，恢复等待中仍可停止、检查孤儿并通知', bucket => {
   const { job, events, finish } = setup();
-  job.background = false;
   finish.pauseJob(job, job.gen, bucket);
   job.state = 'resuming';
   events.length = 0;
@@ -81,16 +80,16 @@ function expectQueueCleared(job: Job) {
   expect(vi.getTimerCount()).toBe(0);
 }
 
-it.each(['done', 'error'] as const)('%s 同步可见终态、清排队和计时，按次序落盘上报通知', state => {
+it.each(['done', 'error'] as const)('%s 同步可见终态、清排队和计时，通过通知落盘后再上报', state => {
   const { job, events, finish } = setup();
   job.gen.hadCancelledOrBackgrounded = true;
   finish.endGen(job, job.gen, { state, response: 'output', conv: 'conv' });
   expectQueueCleared(job);
   expect(job.endedAt).toBe(40);
-  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', `resolve:${state}:${state}:0`, 'snapshot', 'save', 'change', 'settled', 'result', 'notify']);
+  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', `resolve:${state}:${state}:0`, 'notify', 'snapshot', 'change', 'settled', 'result']);
 });
 
-it.each(['user', 'model', 'timeout'] as const)('%s 停止先写终态再依次中断，延迟释放一次，清排队后通知', by => {
+it.each(['user', 'model', 'timeout'] as const)('%s 停止先通过通知保存终态再依次中断，延迟释放一次', by => {
   const { job, events, finish, host } = setup();
   const state = by === 'timeout' ? 'error' : 'stopped';
   expect(finish.stopJob(job, by)).toBe(true);
@@ -98,8 +97,24 @@ it.each(['user', 'model', 'timeout'] as const)('%s 停止先写终态再依次�
   expectQueueCleared(job);
   expect(job.error).toBe(by === 'timeout' ? '超时' : undefined);
   expect(host.routing.releaseAfterGrace).toHaveBeenCalledWith(job, 17);
-  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', 'snapshot', `cur:${state}`, `slotAbort:${state}`, `retryAbort:${state}`,
-    'grace', `resolve:${state}:${state}:0`, 'save', 'change', 'settled', ...(by === 'user' ? [] : ['result']), ...(by === 'model' ? [] : ['notify'])]);
+  expect(events).toEqual(['exclusive', 'cancelOpen', 'monitor:running', 'snapshot', 'notify', `cur:${state}`, `slotAbort:${state}`, `retryAbort:${state}`,
+    'grace', `resolve:${state}:${state}:0`, 'change', 'settled', ...(by === 'user' ? [] : ['result'])]);
+});
+
+it.each(['signal', 'abort'] as const)('%s 停止不发通知，仍立即保存终态', by => {
+  const { job, events, finish, host } = setup();
+  expect(finish.stopJob(job, by)).toBe(true);
+  expect(host.persistence.schedulePersist.mock.calls).toEqual([[true]]);
+  expect(events).not.toContain('notify');
+  expect(events.indexOf('save')).toBeLessThan(events.indexOf('cur:stopped'));
+});
+
+it('缺少任务编号的旧任务结束仍保存终态', () => {
+  const { job, events, finish, host } = setup();
+  delete job.taskId;
+  finish.endGen(job, job.gen, { state: 'done', response: 'output', conv: job.conversationId });
+  expect(host.persistence.schedulePersist.mock.calls).toEqual([[true]]);
+  expect(events).not.toContain('notify');
 });
 
 it('先刷盘再关闭，静默停止同一代只一次，迟到收尾不落盘、不检查、不通知', () => {
@@ -115,12 +130,10 @@ it('先刷盘再关闭，静默停止同一代只一次，迟到收尾不落盘�
   expectQueueCleared(job);
 });
 
-it.each(['paused', 'forced'] as const)('%s 保留前台标识，不通知，只有强停才延迟释放', bucket => {
+it.each(['paused', 'forced'] as const)('%s 暂停不通知，只有强停才延迟释放', bucket => {
   const { job, events, finish, host } = setup();
-  job.background = false;
   finish.pauseJob(job, job.gen, bucket);
   finish.pauseJob(job, job.gen, bucket);
-  expect(job.wasForeground).toBe(true);
   expect(host.drainControl.settled).toHaveBeenCalledWith(job, bucket);
   expect(events).toEqual([...(bucket === 'forced' ? ['cur:paused', 'slotAbort:paused'] : []), 'retryAbort:paused',
     ...(bucket === 'forced' ? ['grace'] : []), 'resolve:paused:paused:1', 'save', 'change', 'settled']);
@@ -154,7 +167,6 @@ it.each(['完成', '出错', '停止', '暂停', '关闭'])('%s：运行退场�
   const leases: Array<ReturnType<typeof vi.fn>> = [];
   const releaseBrowser = vi.fn();
   const cid = 'dlg_' + 'a'.repeat(24);
-  const caller = browserCallerOf(cid);
   let exit!: () => void;
   const hold = new Promise<void>(r => { exit = r; });
   let started!: () => void;
@@ -182,13 +194,14 @@ it.each(['完成', '出错', '停止', '暂停', '关闭'])('%s：运行退场�
   });
   setBrowserCallerReleaser(releaseBrowser);
   try {
-    const result = jobs.callTool('delegate', { conversation_id: cid, prompt: '继续', run_in_background: false }, ctx, 'call', new AbortController().signal);
+    const result = jobs.callTool('AgentAppend', { session_id: cid, message: '继续' }, ctx, 'call', new AbortController().signal);
     await running;
     const job = jobs['table'].all[0]!;
+    const caller = browserCallerOf(job.taskId!);
     expect(browserCallerInfo(caller)).toBeTruthy();
     expect(limiter.activeCount(key)).toBe(1);
     expect(job.watchdogObservation).toBeTruthy();
-    if (mode === '停止') jobs.stopByToolUse('call');
+    if (mode === '停止') jobs.stopByToolUse('call', job.taskId!);
     if (mode === '关闭') jobs.abortAll();
     if (mode === '暂停') {
       const drained = jobs.drain({ timeoutMs: 1 });

@@ -129,13 +129,15 @@ function boxStyle(x: number, y: number, w?: number, h?: number): CSSProperties {
 const hits = (b: DOMRect, x: number, y: number, slack = 0) =>
   x >= b.left - slack && x <= b.right + slack && y >= b.top - slack && y <= b.bottom + slack;
 
-export function NetworkTopology({ active, focusMember, connectedModel }: {
+export function NetworkTopology({ active, focusMember, connectedModel, vmId }: {
+  vmId?: string;
   active: boolean;
   connectedModel?: TopologyModel;
   /** 直接打开配置页并定位到这个账号（topologyMemberKey） */
   focusMember?: string;
 }) {
-  const [model] = useState(() => connectedModel ?? new TopologyModel());
+  const [model] = useState(() => connectedModel ?? new TopologyModel(vmId));
+  const linesOnly = !!vmId || !!connectedModel;
   const snapshot = useSyncExternalStore(model.subscribe, model.snapshot);
   const { view, review, busy, error } = snapshot;
 
@@ -173,16 +175,18 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
   // ---- 画布尺寸 ----
   const canvasRef = useRef<HTMLDivElement>(null);
   const graphRef = useRef<HTMLElement>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [size, setSize] = useState({ width: 0, height: 0, upright: false });
+  const [hoveredNode, setHoveredNode] = useState<string>();
   const viewRef = useRef<TopologyView | undefined>(view);
   viewRef.current = view;
   const measure = useCallback(() => {
     const canvas = canvasRef.current;
     const width = graphRef.current?.clientWidth;
     if (!canvas || !width) return;
-    const height = canvas.clientHeight;
-    setSize(prev => (prev.width === width && prev.height === height ? prev : { width, height }));
-  }, []);
+    const height = vmId ? graphRef.current!.clientHeight : canvas.clientHeight;
+    const upright = window.innerHeight > window.innerWidth;
+    setSize(prev => (prev.width === width && prev.height === height && prev.upright === upright ? prev : { width, height, upright }));
+  }, [vmId]);
   useLayoutEffect(() => {
     if (activated && active && !config) measure();
   }, [activated, active, config, measure]);
@@ -191,8 +195,12 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     if (!activated || !canvas || typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
     observer.observe(canvas);
-    return () => observer.disconnect();
-  }, [activated, measure]);
+    if (vmId) window.addEventListener('resize', measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [activated, measure, config, vmId]);
 
   // ---- toast ----
   const [toast, setToast] = useState('');
@@ -530,8 +538,9 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     if (dragRef.current || e.button || e.isPrimary === false) return;
     const current = model.snapshot().view;
     const source = (e.target as Element).closest<HTMLElement>('.jack,.identity');
-    if (!current || !source) return;
+    if (!current || !source || vmId) return;
     const wire = source.matches('.jack');
+    if (!wire && linesOnly) return;
     // 手指划账号是滚动，换分组用点的
     if (e.pointerType === 'touch' && !wire) return;
     const id = wire ? source.dataset.nsId : source.dataset.memberKey;
@@ -551,7 +560,9 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
 
   // ---- 电流动效 ----
   const [motion, setMotion] = useState(() => !(typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches));
-  const layout = view ? buildLayout(view, size.width || 1100, size.height || 700, localTypes) : undefined;
+  const layout = view ? buildLayout(view, size.width || 1100, size.height || 700, localTypes, !!vmId, size.upright) : undefined;
+  const previewNode = vmId && hoveredNode ? layout?.nodes.find(item => item.uid === hoveredNode) : undefined;
+  const fit = vmId && layout && size.width && size.height ? Math.min(1, size.width / layout.W, size.height / layout.full) : 1;
   const engines = view ? engineTypes(view) : [];
   const trailId = 'trail' + useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const small = !!layout?.small;
@@ -600,7 +611,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
 
   if (!activated) return null;
 
-  const readOnly = !!view?.readOnly;
+  const readOnly = !!view?.readOnly || !!vmId;
   const root = `nt-root nt-view${layout?.small ? ' is-small' : layout?.mid ? ' is-mid' : ''}${
     dragView ? ' dragging' : ''}${dragView?.denied ? ' is-denied' : ''}`;
   const targetClass = (kind: DragView['kind'], id: string, current: boolean) => {
@@ -611,15 +622,16 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
 
   const renderAccount = (member: LayoutMember) => {
     const { info } = member;
-    const { label, locked } = info;
+    const { label } = info;
+    const locked = linesOnly ? true : info.locked;
     const key = topologyMemberKey(info.member);
     const direct = member.variant === 'direct';
     const unbindOnly = !!info.unbindOnly && info.namespaceId !== null;
     const unit = isBrowser(info) ? '页签' : '会话';
     const status = info.active > 0 ? '运行中' : '空闲';
     // 网络配置只读，锁定和“虚拟机里还不能运行”都与当前无关，不逐个写
-    const why = readOnly && !info.missing ? undefined : info.unsupported ?? locked;
-    const sub = why ? plainText(why) : !direct ? '' : readOnly ? groupLabelOf(info)
+    const why = readOnly && !info.missing ? undefined : info.unsupported ?? info.locked;
+    const sub = why ? plainText(why) : !direct ? '' : vmId && !isDirect(info) ? '未选择出口' : readOnly ? groupLabelOf(info)
       : `${isDirect(info) ? '直连' : '还没选网络'} · ${groupLabelOf(info)}`;
     const content = (
       <>
@@ -635,7 +647,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     return (
       <div
         key={key} data-account={key} style={boxStyle(member.x, member.y, member.w, member.h)}
-        className={`account${direct ? '' : ' member'}${info.active > 0 ? ' lit' : ''}${dragView?.member === key ? ' is-source' : ''}`}
+        className={`account${direct ? '' : ' member'}${vmId && !direct && member.x !== layout?.ax ? ' inline-member' : ''}${info.active > 0 ? ' lit' : ''}${dragView?.member === key ? ' is-source' : ''}`}
       >
         {locked ? <div className="identity" {...shared}>{content}</div> : (
           <button
@@ -647,7 +659,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
         )}
         <span className="status"><i className="led" />{status}</span>
         <span className="sessions" title={`${status}，${info.active} 个${unit}`}><b>{info.active}</b> {unit}</span>
-        {unbindOnly && (
+        {!linesOnly && unbindOnly && (
           <button
             type="button" id={`unbind-${member.index}`} className="mini" aria-label={`${label}，解除绑定`}
             onClick={() => { void submitChanges([{ op: 'bind', member: info.member, namespaceId: null }], `${label} 已解除绑定`); }}
@@ -661,7 +673,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     if (!layout || !view) return null;
     const waiting = view.members.filter(info => info.namespaceId === null && !info.unsupported).length;
     const directBad = view.namespaces.find(ns => ns.kind === 'direct' && (ns.state === 'blocked' || ns.state === 'fault'));
-    const note = view.blocked ? '这次不能运行，不能联网' : native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
+    const note = vmId ? '' : view.blocked ? '这次不能运行，不能联网' : native ? (readOnly ? '直接走本机网络' : directBad ? plainText(directBad.reason ?? '直连已断网')
       : waiting ? `${waiting} 个还没选网络` : '')
       : readOnly ? '网络配置只读'
         : view.vm.state !== 'running' ? '虚拟机没有运行，暂时不能联网' : '';
@@ -671,14 +683,14 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
     const vmText = `Linux VM · ${vmUnavailable(view.vm) ? '不可用' : vmStateLabel(view.vm)}${pct}`;
     return (
       <section
-        key={side} aria-label={native ? '本机' : '代理'}
+        key={side} aria-label={native ? (vmId ? '虚拟机直连' : '本机') : '代理'}
         className={`frame ${side}${dragView?.denied === side ? ' denied' : ''}`}
         style={boxStyle(0, native ? 0 : layout.proxyY, layout.fw, native ? layout.nativeH : layout.proxyH)}
       >
         <div className="heading">
           <ProtoIcon name={native ? 'terminal' : 'cube'} />
-          <h2>{native ? '本机' : '代理'}</h2>
-          {!native && (
+          <h2>{native ? (vmId ? '虚拟机直连' : '本机') : '代理'}</h2>
+          {!native && !linesOnly && (
             <button
               type="button" className="system ntc-vm" aria-haspopup="dialog" aria-label={`虚拟机，${vmText}`}
               title={vmUnavailable(view.vm) ? vmUnavailableReason(view.vm) : view.vm.reason ? `${vmText} · ${view.vm.reason}` : vmText}
@@ -710,7 +722,9 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
       <button
         type="button" id={`node-${safeId(item.uid)}`} data-node={node.id} disabled={readOnly}
         className={`node${targetClass('wire', node.id, current)}`} aria-haspopup="dialog"
-        title={`${node.name} · ${item.location}`} aria-label={`${owners.map(ns => ns.name).join('、')}的节点 ${node.name}，换节点`}
+        onPointerEnter={vmId ? () => setHoveredNode(item.uid) : undefined}
+        onPointerLeave={vmId ? () => setHoveredNode(undefined) : undefined}
+        title={vmId ? undefined : `${node.name} · ${item.location} · ${node.protocol}`} aria-label={`${owners.map(ns => ns.name).join('、')}的节点 ${node.name}，换节点`}
         style={boxStyle(item.x, item.y, item.w, item.h)}
         onClick={e => openPop(owners.length === 1
           ? { kind: 'node', nsId: owners[0].id, anchor: e.currentTarget }
@@ -748,7 +762,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
             {state && <span className="ns-state" data-state={ns.state} title={state}>{state}</span>}
           </span>
           {!readOnly && <>
-            {more.length > 0 && (
+            {!linesOnly && more.length > 0 && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <button type="button" className="mini" id={`add-${z.n}`} aria-label={`给 ${ns.name} 添加类型`}><ProtoIcon name="plus" /><span>添加类型</span></button>
@@ -776,11 +790,11 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
         </div>
       </section>,
       ...z.types.map(type => (
-        <div className="typebox" key={`type:${ns.id}:${type.key}`} style={boxStyle(type.x, type.y, type.w, type.height)}>
+        <div className={type.cap ? 'typebox' : 'typebox inline-type'} key={`type:${ns.id}:${type.key}`} style={boxStyle(type.x, type.y, type.w, type.height)}>
           <div className="typehead">
             <AppLogo {...memberProps(type.sample)} />
             <span className="tname">{type.label}</span>
-            {!readOnly && (
+            {!linesOnly && !readOnly && (
               <button
                 type="button" className="mini" id={`pick-${z.n}-${safeId(type.key)}`} aria-label={`给 ${ns.name} 选择 ${type.label} 账号`}
                 onClick={e => openDialog({ kind: 'pick', nsId: ns.id, groupKey: type.key, groupLabel: type.label }, e.currentTarget)}
@@ -928,16 +942,19 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
   );
 
   return (
-    <div className="ntc" hidden={!active} ref={rootRef}>
+    <div className="ntc" data-vm-fit={vmId || undefined} hidden={!active} ref={rootRef}>
       <header className="ntc-top">
         {config && <Button ref={backRef} variant="ghost" className="ntc-back" onClick={() => setPage('graph')}><Icon name="chevron-left" size={14} />返回拓扑图</Button>}
+        {vmId && !config && <strong>网络拓扑</strong>}
         <span className="ntc-gap" />
-        {config ? vmButton : (
+        {config ? !linesOnly && vmButton : vmId ? (
+          <Button size="sm" ref={gearRef} onClick={() => setPage('config')}>管理线路</Button>
+        ) : (
           <IconButton ref={gearRef} aria-label="编辑配置" onClick={() => setPage('config')}><Icon name="settings" size={16} /></IconButton>
         )}
       </header>
       {config && (
-        <ConfigPage
+        <ConfigPage linesOnly={linesOnly}
           view={view} focusMember={focusMember} busy={busy} testing={snapshot.testing} error={activeKey ? undefined : error}
           onSubmit={(changes, message) => { void submitChanges(changes, message); }}
           onTest={ids => { void model.testNodes(ids); }} onStopTest={model.stopTests}
@@ -957,7 +974,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
                 <div className="graph-state" role="alert"><span>{error}</span><Button onClick={() => { void model.reload(); }}>重试</Button></div>
               ) : <div className="graph-state" role="status">正在加载…</div>
             ) : layout && (
-              <div className="nt-stage" ref={stageRef} style={{ height: layout.full }}>
+              <div className="nt-stage" ref={stageRef} style={vmId ? { height: layout.full, width: layout.W, transform: `translate(-50%, -50%) scale(${fit})` } : { height: layout.full }}>
                 {renderFrame(true)}
                 {layout.direct.map(renderAccount)}
                 {layout.directText && !layout.small && (
@@ -968,12 +985,12 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
                 {layout.groups.map(renderGroup)}
                 {!layout.groups.length && (
                   <div className="blank nt-slot is-text nt-first" style={boxStyle(layout.ax, layout.proxyY + layout.head, layout.fw - 2 * layout.ax, 96)}>
-                    <span>{view.blocked ? plainText(view.blocked) : readOnly ? '网络配置当前只读。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
+                    <span>{view.blocked ? plainText(view.blocked) : vmId ? '还没有代理分组' : readOnly ? '网络配置当前只读。' : '还没有分组。新建一个并选好节点，放进去的账号就从这个节点联网。'}</span>
                     {!readOnly && <Button id="create" onClick={e => openEditor({ kind: 'namespace.create' }, e.currentTarget)}><Icon name="plus" size={14} />新建分组</Button>}
                   </div>
                 )}
                 {layout.nodes.map(renderNode)}
-                <section className="host" style={boxStyle(layout.hx, layout.hy, layout.hw)} aria-label="本地宿主机" title={view.hostName}>
+                <section className={vmId && layout.hy >= layout.proxyY + layout.proxyH ? 'host below' : 'host'} style={boxStyle(layout.hx, layout.hy, layout.hw)} aria-label="本地宿主机" title={view.hostName}>
                   <Computer active={layout.live} />
                   <div><h2>本地宿主机</h2><p><ProtoIcon name="globe" />共用出口</p></div>
                 </section>
@@ -992,6 +1009,9 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
                 </svg>
               </div>
             )}
+            {previewNode && layout && <span role="tooltip" className={`nt-node-preview${previewNode.cy < layout.full / 2 ? ' is-bottom' : ''}`}>
+              {previewNode.node.name} · {previewNode.node.protocol}
+            </span>}
           </section>
         </div>
         {view && error && !activeKey && (
@@ -1001,7 +1021,7 @@ export function NetworkTopology({ active, focusMember, connectedModel }: {
           <span className="legend is-native"><i />直连</span>
           <span className="legend is-proxy"><i />代理</span>
           <span className="legend"><i />空闲</span>
-          {!readOnly && <span className="hint">点账号换分组或改直连，也可以拖到另一个分组；点节点换节点</span>}
+          {!linesOnly && !readOnly && <span className="hint">点账号换分组或改直连，也可以拖到另一个分组；点节点换节点</span>}
           <label className="motion">电流动效<Switch size="sm" id="motion" aria-label="电流动效" checked={motion} onCheckedChange={setMotion} /></label>
         </footer>}
         {dragView?.kind === 'account' && (

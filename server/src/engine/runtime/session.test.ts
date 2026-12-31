@@ -662,6 +662,28 @@ it('原生历史按消息 ID 批量合并 prompt 与 steer 的元数据，无关
   } finally { await registry.dispose(); }
 });
 
+it('压缩插话只在原生历史投影还原原文，保留图片、原生缓存和未标记文本', async () => {
+  const image = { type: 'image', source: 'fixture' };
+  const entries = [
+    { type: 'user', uuid: 'p', message: { role: 'user', content: [{ type: 'text', text: '内部提醒' }, image, { type: 'text', text: '原文' }] } },
+    { type: 'attachment', attachment: { type: 'queued_command', source_uuid: 'q', prompt: '内部提醒\n插话' } },
+    { type: 'user', uuid: 'other', message: { role: 'user', content: '内部提醒' } },
+  ];
+  const { adapter, registry } = nativeAdapter(entries);
+  try {
+    const s = await (await registry.get(adapter.type)).open({ cwd: tmpdir() });
+    await s.send({ messageId: 'p', content: [{ type: 'text', text: '原文' }], meta: { displayText: '原文', compactDisplayOriginal: true } });
+    await s.send({ messageId: 'q', mode: 'steer', content: [{ type: 'text', text: '插话' }], meta: { displayText: '插话', compactDisplayOriginal: true } });
+    await s.close();
+    const page = await s.history({ turns: 'all' });
+    expect(page.entries[0]).toMatchObject({ message: { content: [{ type: 'text', text: '原文' }, image] } });
+    expect(page.entries[1]).toMatchObject({ attachment: { prompt: '插话' } });
+    expect(page.entries[2]).toEqual(entries[2]);
+    expect(entries[0].message?.content).toHaveLength(3);
+    expect(entries[1].attachment?.prompt).toBe('内部提醒\n插话');
+  } finally { await registry.dispose(); }
+});
+
 it('原生历史合并元数据时未命中条目保持原对象身份', async () => {
   const entries = [
     { type: 'user', uuid: 'prompt-1', message: { role: 'user', content: '提问' } },

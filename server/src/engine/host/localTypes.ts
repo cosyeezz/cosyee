@@ -8,7 +8,7 @@ import type { CodexAccounts } from '../../accounts/codex.js';
 import type { CodexAccountInfo } from '../adapters/codex/protocol.js';
 import type { RunnerInit } from '../../claude/runnerTypes.js';
 import type { ToolResults } from '../../toolResults/index.js';
-import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall, VmHost } from '../contract.js';
+import type { AccountGate, DriverProcess, EngineSession, EngineAdapter, GuestInstall, VmHost, VmStatus } from '../contract.js';
 import type { RuntimeRegistry, RegistryOptions } from '../runtime/index.js';
 import type { MailboxDeps } from '../../session/mailbox.js';
 import type { LocalMainEngine, V2MainEngine } from './mainEngine.js';
@@ -93,8 +93,12 @@ export interface LocalDualOptions {
   codexGuest?: GuestInstall;
   claudeGuest?: GuestInstall;
   /** 只订阅已有虚拟机，不获得启动权限。包含尚未建会话行的绑定。 */
-  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string, openingOf: OpeningLookup): boolean };
-  routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox'> & { gate: AccountGate };
+  mailboxVm?: { host: Pick<VmHost, 'status' | 'onState'>; usesVm(sessionId: string, openingOf: OpeningLookup): boolean } | {
+    vmIdOf(sessionId: string, openingOf: OpeningLookup): string | undefined;
+    lifecycle(vmId: string): { status(): VmStatus; onStatus(cb: (status: VmStatus) => void): () => void } | undefined;
+    onChange(cb: () => void): () => void;
+  };
+  routing?: Pick<RegistryOptions, 'machine' | 'bindings' | 'route' | 'sandbox' | 'forAccount' | 'forVm'> & { gate: AccountGate };
   /** 引擎事件的旁路，用来记账。不影响事件交付 */
   onEvent?: RegistryOptions['onEvent'];
   onProcessesIdle?: RegistryOptions['onProcessesIdle'];
@@ -117,6 +121,7 @@ export interface LocalDualRuntime {
   nativeId(sessionId: string): string | undefined;
   /** 在引擎自己的历史里查一组消息是否已写入 */
   evidence(sessionId: string, messageIds: readonly string[]): Promise<Evidence>;
+  recoverOutputEvidence?(active: () => boolean): Promise<void>;
   release(sessionId: string, expected?: EngineSession): Promise<void>;
   /** restore：换号失败退回时，把会话记录里的模型和强度一并还原 */
   switchAccount(sessionId: string, from: string, to: string, restore?: Pick<RecordData, 'model' | 'effort'>): Promise<void>;

@@ -7,7 +7,7 @@ import { WorkspaceLimiter } from './limiter.js';
 import type { DelegateIdRecord } from './record.js';
 
 const cid = 'dlg_0123456789abcdef01234567';
-const resume = { conversation_id: cid, prompt: '继续' };
+const resume = { session_id: cid, message: '继续' };
 const active: DelegateJobs[] = [];
 
 afterEach(() => {
@@ -38,7 +38,7 @@ function setup() {
   });
   active.push(jobs);
   const ctl = new AbortController();
-  const delegate = (args: Json) => jobs.callTool('delegate', args, ctx, 'first', ctl.signal);
+  const delegate = (args: Json) => jobs.callTool('AgentAppend', args, ctx, 'first', ctl.signal);
   return { jobs, ctx, ctl, delegate, readId, release };
 }
 
@@ -56,45 +56,47 @@ it.each([
   release();
   const result = await pending;
   expect(result.content[0].text).toBe(expected);
-  expect(result.isError).toBe(state === '取消' ? true : undefined);
+  expect(result.isError).toBe(true);
   expect(jobs.list()).toEqual([]);
 });
 
 it('delegate 读盘期间另一个调用已续跑：拒绝重复启动', async () => {
   const { jobs, ctx, ctl, delegate, release } = setup();
   const pending = delegate(resume);
-  const second = await jobs.callTool('delegate', resume, ctx, 'second', ctl.signal);
+  const second = await jobs.callTool('AgentAppend', resume, ctx, 'second', ctl.signal);
   expect(second.isError).toBeUndefined();
   release();
   const result = await pending;
   expect(result.isError).toBe(true);
-  expect(result.content[0].text).toContain(`Conversation ${cid} is still running.`);
+  expect(result.content[0].text).toContain('工作已变更');
   expect(jobs.list()).toMatchObject([{ toolUseId: 'second', state: 'running' }]);
 });
 
-it('delegate 多项参数不合法：类型先于取消，账号先于续聊互斥，互斥先于角色解析', async () => {
-  const { jobs, ctl, delegate, readId } = setup();
-  const invalid = { ...resume, agent: 'missing-agent', cwd: 'dir', account_id: ' ' };
-  expect((await delegate(invalid)).content[0].text).toBe('参数错误：account_id 必须是非空字符串');
-  expect((await delegate({ ...invalid, account_id: 'a' })).content[0].text)
-    .toBe('参数错误：account_id 只能用于新建本地委派，不能用于续聊');
-  expect((await delegate({ ...invalid, account_id: undefined })).content[0].text)
-    .toBe('参数错误：cwd 只能用于新建委派，续聊请沿用原目录（开新会话才能换目录）');
-  ctl.abort();
-  expect((await delegate(invalid)).content[0].text).toBe('已取消');
-  expect((await delegate({ ...invalid, description: 1, agent: 2 })).content[0].text).toBe('参数错误：description 必须是字符串');
+it.each(['agent', 'cwd', 'account_id', 'description', 'prompt'])('AgentAppend 不允许覆盖 %s', async key => {
+  const { jobs, delegate, readId } = setup();
+  expect((await delegate({ ...resume, [key]: 'x' })).isError).toBe(true);
   expect(readId).not.toHaveBeenCalled();
   expect(jobs.list()).toEqual([]);
 });
 
-it('只读授权下显式指定 Explore 也不能续聊记录中的 implement', async () => {
+it('仅内存宿主的启动和追加不等待持久化屏障', async () => {
+  const { jobs, ctx, ctl } = setup();
+  const flush = vi.spyOn(jobs['persistence'], 'flushPersist');
+  const start = await jobs.callTool('AgentStart', { type: 'implement', description: '任务', prompt: '开始' }, ctx, 'start', ctl.signal);
+  const { session_id, task_id } = JSON.parse(start.content[0].text);
+  const appended = await jobs.callTool('AgentAppend', { session_id, task_id, message: '追加', mode: 'queue' }, ctx, 'append', ctl.signal);
+  expect(appended.isError).toBeUndefined();
+  expect(flush).not.toHaveBeenCalled();
+});
+
+it('只读授权下不能续聊记录中的 implement', async () => {
   const { jobs, ctx, delegate, release } = setup();
   ctx.readOnly = true;
   ctx.assignment = { requestId: 'req', valid: () => true,
     authority: { instanceId: 'lease', check: () => true, restore: () => undefined,
       started: vi.fn(), result: vi.fn(), notify: async () => false } };
   release();
-  const result = await delegate({ ...resume, agent: 'Explore' });
+  const result = await delegate(resume);
   expect(result.isError).toBe(true);
   expect(result.content[0].text).toContain('委派未获授权');
   expect(jobs.list()).toEqual([]);

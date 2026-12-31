@@ -59,7 +59,16 @@ it('开发请求也只接收澄清，不解读指令为开工', async () => {
   expect(await createFrontTextPort(db, deps).answer({ ...request, text: '帮我改一下' })).toEqual({ id: 'one', ...clarify });
 });
 
-it.each(['', 'ok', '{"kind":"create","text":"开工"}', '{"kind":"answer","text":" "}',
+it.each([['new', '未创建开发任务'], ['supplement', '没有发给负责人']])('无执行入口时 %s 不产生任务回执，重开沿用原答复', async (kind, notice) => {
+  const { deps, run } = setup();
+  run.mockResolvedValue({ text: JSON.stringify({ kind }) });
+  const result = await createFrontTextPort(db, deps).answer(request);
+  expect(result).toEqual({ id: request.id, kind: 'answer', intent: kind, text: expect.stringContaining(notice) });
+  expect(await createFrontTextPort(db, deps).inspect(request)).toEqual(result);
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it.each(['', 'ok', '{"kind":"new","workspaceId":"local"}', '{"kind":"supplement","itemId":1}', '{"kind":"create","text":"开工"}', '{"kind":"answer","text":" "}',
   '{"kind":"answer","text":"ok","id":"two"}'])('无效输出不作答也不重试：%s', async text => {
   const { deps, run } = setup();
   run.mockResolvedValue({ text });

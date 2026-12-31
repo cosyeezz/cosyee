@@ -202,6 +202,7 @@ try {
         : targetTool === 'Glob'
           ? 'Glob with pattern "*.json"'
           : 'Grep with pattern "smoke"';
+  const hasAgentTools = (wire: ReadonlySet<string>) => ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'].every(name => wire.has(`mcp__cosyee__${name}`));
   const hasNative1 = init1Tools.has('Agent') || init1Tools.has('Task');
   const rBefore = getRunner(sid2);
   const pidBefore = rBefore?.pid;
@@ -210,13 +211,13 @@ try {
     !hasNative1 &&
     init1Tools.has(targetTool) &&
     init1Tools.has('mcp__cosyee__request_compaction') &&
-    init1Tools.has('mcp__cosyee__delegate');
+    hasAgentTools(init1Tools);
   check(
-    `chain 1: 首轮完成且 wire 含 ${targetTool}、request_compaction、delegate，不含 Agent/Task`,
+    `chain 1: 首轮完成且 wire 含 ${targetTool}、request_compaction、Agent 五工具，不含 Agent/Task`,
     c1Ok,
     c1Ok
       ? `pid=${pidBefore} tools=${init1Tools.size} target=${targetTool}`
-      : `pid=${pidBefore} hasNative=${hasNative1} hasTarget=${init1Tools.has(targetTool)} hasReqCompact=${init1Tools.has('mcp__cosyee__request_compaction')} hasDelegate=${init1Tools.has('mcp__cosyee__delegate')} tools=[${[...init1Tools].join(',')}]`,
+      : `pid=${pidBefore} hasNative=${hasNative1} hasTarget=${init1Tools.has(targetTool)} hasReqCompact=${init1Tools.has('mcp__cosyee__request_compaction')} hasDelegate=${hasAgentTools(init1Tools)} tools=[${[...init1Tools].join(',')}]`,
   );
 
   // 8.2 实时停用目标内置工具 -> resetPending=true -> 下一轮通知 + PreToolUse 拦截理由
@@ -312,9 +313,9 @@ try {
     // 8.4 重建后校验 wireTools、resetPending 与 ContextUsage
     const wireAfter: Set<string> = rAfter?.wireTools ?? new Set<string>(Array.isArray(initAfterBoundary?.tools) ? initAfterBoundary.tools : []);
     check(
-      `chain 4: 重建后 wireTools 不含 ${targetTool}/Agent/Task 且含 mcp__cosyee__delegate`,
-      wireAfter.size > 0 && !wireAfter.has(targetTool) && !wireAfter.has('Agent') && !wireAfter.has('Task') && wireAfter.has('mcp__cosyee__delegate'),
-      `${targetTool}=${wireAfter.has(targetTool)} Agent=${wireAfter.has('Agent')} Task=${wireAfter.has('Task')} delegate=${wireAfter.has('mcp__cosyee__delegate')}`,
+      `chain 4: 重建后 wireTools 不含 ${targetTool}/Agent/Task 且含 Agent 五工具`,
+      wireAfter.size > 0 && !wireAfter.has(targetTool) && !wireAfter.has('Agent') && !wireAfter.has('Task') && hasAgentTools(wireAfter),
+      `${targetTool}=${wireAfter.has(targetTool)} Agent=${wireAfter.has('Agent')} Task=${wireAfter.has('Task')} delegate=${hasAgentTools(wireAfter)}`,
     );
     check('chain 4: 重建后 runner.resetPending 为 false', rAfter?.resetPending === false, `resetPending=${rAfter?.resetPending}`);
 

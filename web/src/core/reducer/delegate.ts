@@ -1,6 +1,6 @@
 // 后台委派的收尾：委派任务快照（delegates）与完成通知（delegate-notification）。
 // 后台委派不随主轮结束，它的最终状态只来自这两处。同一个 delegate 调用在多轮里可能有多份副本
-// （resolveRun 把旧轮的子代理复制进当前轮），所以按 toolUseId 更新所有轮里的同名运行。
+// （resolveRun 把旧轮的子代理复制进当前轮），所以按 toolUseId 和本次 taskId 更新所有同代副本。
 // 对外函数都是不可变更新：没变化的轮 / 运行保持原引用。
 
 import type { CachePoint, DelegateJobInfo, DelegateJobState, DelegateNotification, SubagentRun, Turn } from '@cosyee/shared';
@@ -10,8 +10,29 @@ import { mergeCachePoints } from './cacheHit';
 
 /** 停止的任务：回答为空时给尾部加这个前缀，让人看出不是正常做完 */
 export const STOPPED_PREFIX = '（已停止）';
-/** 服务端快照里已经没有这个后台任务（例如服务端重启）：不会再有结果了 */
-export const LOST_TEXT = '任务已丢失（服务端重启？）';
+
+function matches(run: SubagentRun, source: { toolUseId: string; taskId?: string; conversationId?: string }, known: boolean): boolean {
+  return run.delegate === true && run.toolUseId === source.toolUseId && !!source.taskId &&
+    (!run.conversationId || !source.conversationId || run.conversationId === source.conversationId) &&
+    (run.taskId === source.taskId || (!known && !run.taskId && !run.background && run.status === 'running'));
+}
+
+// 同一调用号可能被后续请求复用；已归属旧轮的任务不能抢先绑定新请求。
+function knownTasks(turns: Turn[]): Set<string> {
+  const ids = new Set<string>();
+  for (const t of turns) for (const r of t.subagents) if (r.delegate && r.taskId) ids.add(r.taskId);
+  return ids;
+}
+
+function unconfirmed(run: SubagentRun): SubagentRun {
+  if (!run.background || run.status !== 'running') return run;
+  const turn = { ...run.turn, status: 'unconfirmed' as const };
+  delete turn.endedAt;
+  delete turn.reason;
+  const next: SubagentRun = { ...run, status: 'unconfirmed', turn };
+  delete next.delegateState;
+  return next;
+}
 
 interface Settle {
   status: 'done' | 'error';
@@ -34,20 +55,20 @@ function settleOf(state: 'done' | 'error' | 'stopped', text: string, error?: str
   return { status: 'done', answer: text };
 }
 
-/** 在克隆出来的运行上落定结果（原地修改，调用方保证传入的是副本）。overwrite：用 answer 覆盖已有回答（完成通知的最终结果优先） */
-function settle(run: SubagentRun, st: Settle, now: number, overwrite: boolean): void {
+/** 仅在草稿上落定；通知没有正文，不能覆盖流式回答。 */
+function settle(run: SubagentRun, st: Settle, now: number): void {
   run.status = st.status;
   if (st.delegateState) run.delegateState = st.delegateState;
   else delete run.delegateState;
-  if (st.answer && (overwrite || !run.turn.answer.trim())) run.turn.answer = st.answer;
+  if (st.answer && !run.turn.answer.trim()) run.turn.answer = st.answer;
   finishTurn(run.turn, st.status, now, st.status === 'error' ? st.reason : undefined);
 }
 
 /** 运行是否已经处在目标状态（避免无谓的克隆 / 重复刷新） */
-function settled(run: SubagentRun, st: Settle, overwrite: boolean): boolean {
+function settled(run: SubagentRun, st: Settle): boolean {
   if (run.status !== st.status || run.turn.status !== st.status) return false;
-  if (run.delegateState !== st.delegateState) return false;
-  return !(st.answer && (overwrite || !run.turn.answer.trim()) && run.turn.answer !== st.answer);
+  if (run.delegateState !== st.delegateState || run.turn.reason !== st.reason) return false;
+  return !(st.answer && !run.turn.answer.trim() && run.turn.answer !== st.answer);
 }
 
 /**
@@ -83,28 +104,33 @@ function mapTurns(turns: Turn[], fn: (r: SubagentRun) => SubagentRun): Turn[] {
 /**
  * 应用委派任务快照（ServerMsg.delegates，完整快照）：
  * - 快照里有的：标记 background；running → 运行中；done / stopped → done；error → error，回答为空时用 tail 补；
- * - 快照里没有、仍是 running 的后台委派 → error「任务已丢失」。
- * 调用方只应在确认快照有效（订阅后收到过 delegates 消息）之后调用，否则「丢失」判断会误伤刚加载的历史。
+ * - 近期表可能淘汰历史任务，缺项只标为状态未确认，不生成错误或结束时间。
+ * 只在本次订阅已收到 delegates 消息之后调用。
  */
 export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: number = Date.now()): ConvState {
-  const byId = new Map(jobs.map((j) => [j.toolUseId, j]));
+  const known = knownTasks(s.turns);
+  const byId = new Map<string, DelegateJobInfo[]>();
+  for (const job of jobs) {
+    const rows = byId.get(job.toolUseId);
+    if (rows) rows.push(job);
+    else byId.set(job.toolUseId, [job]);
+  }
   const turns = mapTurns(s.turns, (run) => {
     if (!isDelegate(run)) return run;
-    const job = byId.get(run.toolUseId);
-    if (!job) {
-      // 快照里没有：只有「后台且仍在运行」的才算丢失；前台调用的结果由 tool_result 收尾
-      if (!(run.background && run.status === 'running')) return run;
-      const c: SubagentRun = { ...run, turn: cloneTurn(run.turn) };
-      settle(c, { status: 'error', answer: LOST_TEXT, reason: LOST_TEXT }, now, true);
-      return c;
-    }
+    const rows = byId.get(run.toolUseId);
+    if (!rows) return unconfirmed(run);
+    const candidates = rows.filter(j => matches(run, j, !!j.taskId && known.has(j.taskId)));
+    if (candidates.length !== 1) return run;
+    const job = candidates[0]!;
     const bg = job.background && !run.background;
+    const bind = job.taskId && !run.taskId ? { taskId: job.taskId, conversationId: run.conversationId ?? job.conversationId } : null;
     if (job.state === 'running' || job.state === 'resuming' || job.state === 'paused') {
-      // 前台调用不「复活」（主轮中断时它已被收尾为出错）；后台任务（含 delegate_send 续跑）才回到未结束态
+      // 前台调用不「复活」（主轮中断时它已被收尾为出错）；后台任务（含 AgentAppend 续跑）才回到未结束态
       if (!job.background && run.status !== 'running') return run;
       const nextDelegateState: DelegateJobState | undefined = job.state === 'running' ? undefined : job.state;
-      if (run.status === 'running' && run.delegateState === nextDelegateState && !bg) return run;
-      const c: SubagentRun = { ...run, background: job.background || run.background, turn: cloneTurn(run.turn) };
+      if (run.status === 'done' || run.status === 'error') return run;
+      if (run.status === 'running' && run.delegateState === nextDelegateState && !bg && !bind) return run;
+      const c: SubagentRun = { ...run, ...bind, background: job.background || run.background, turn: cloneTurn(run.turn) };
       c.status = 'running';
       if (nextDelegateState) c.delegateState = nextDelegateState;
       else delete c.delegateState;
@@ -114,9 +140,9 @@ export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: numbe
       return c;
     }
     const st = settleOf(job.state, job.tail, job.error, true);
-    if (!bg && settled(run, st, false)) return run;
-    const c: SubagentRun = { ...run, ...(job.background ? { background: true } : {}), turn: cloneTurn(run.turn) };
-    settle(c, st, job.endedAt ?? now, false);
+    if (!bg && !bind && settled(run, st)) return run;
+    const c: SubagentRun = { ...run, ...bind, ...(job.background ? { background: true } : {}), turn: cloneTurn(run.turn) };
+    settle(c, st, job.endedAt ?? now);
     return c;
   });
   return refreshWaiting(s, turns, now);
@@ -124,31 +150,21 @@ export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: numbe
 
 /** 现在的通知没有正文，出错时只有一行原因 */
 function settleNote(n: DelegateNotification, fill = false): Settle {
-  return n.status === 'error' ? settleOf('error', n.result || n.error || '', n.error || n.result, fill) : settleOf(n.status, n.result, undefined, fill);
+  return settleOf(n.status, '', n.error, fill);
 }
 
-/** 一次后台委派完成通知：找到所有轮里 toolUseId 相同的运行，落定状态（回答保留流式收到的；旧通知带正文才覆盖） */
+/** 一次后台委派完成通知：找到所有轮里 toolUseId 相同的运行，落定状态（保留流式收到的回答） */
 export function applyDelegateNotification(s: ConvState, n: DelegateNotification, now: number = Date.now()): ConvState {
   const st = settleNote(n);
+  const known = knownTasks(s.turns).has(n.taskId);
   const turns = mapTurns(s.turns, (run) => {
-    if (run.toolUseId !== n.toolUseId || !isDelegate(run)) return run;
-    if (settled(run, st, true)) return run;
-    const c: SubagentRun = { ...run, turn: cloneTurn(run.turn) };
-    settle(c, st, now, true);
+    if (!matches(run, n, known)) return run;
+    if (run.taskId && settled(run, st)) return run;
+    const c: SubagentRun = { ...run, taskId: n.taskId, conversationId: n.conversationId, turn: cloneTurn(run.turn) };
+    settle(c, st, now);
     return c;
   });
   return refreshWaiting(s, turns, now);
-}
-
-/**
- * 模型自己用 delegate_stop 停掉的任务不发完成通知，记录里只有这个工具的结果：取出其中的 tool_use_id 与部分输出。
- * 不是停止结果返回 null。
- */
-export function parseDelegateStop(text: string): { toolUseId: string; result: string } | null {
-  if (!/^Stopped delegate [\w-]+\./.test(text)) return null;
-  const id = /\n\[tool_use_id: ([\w-]+)\]\s*$/.exec(text)?.[1];
-  if (!id) return null;
-  return { toolUseId: id, result: /\nPartial output \(tail\):\n([\s\S]*)\n\n\[conversation_id: /.exec(text)?.[1] ?? '' };
 }
 
 /** 一轮里有多少过程：先比步骤数，再比文字量 */
@@ -196,7 +212,12 @@ function withMoreTurns(
   const all = [...recPrev, rec];
   const firstText = (run.prevTurns?.[0] ?? run.turn).userText;
   all[0] = { ...all[0]!, userText: firstText || all[0]!.userText };
-  if (run.status === 'error') {
+  if (run.status === 'unconfirmed') {
+    const last: Turn = { ...rec, status: 'unconfirmed' };
+    delete last.reason;
+    delete last.endedAt;
+    all[all.length - 1] = last;
+  } else if (run.status === 'error') {
     const last = all[all.length - 1]!;
     all[all.length - 1] = { ...last, status: 'error', ...(run.turn.endedAt !== undefined ? { endedAt: run.turn.endedAt } : {}), ...(run.turn.reason !== undefined ? { reason: run.turn.reason } : {}) };
   }
@@ -255,9 +276,13 @@ function finalAnswer(run: SubagentRun, rec: string): string {
 /** 历史回放用：原地更新（turns 是正在构建的、没人持有引用的数组） */
 export function settleFromNotification(turns: Turn[], n: DelegateNotification, at: number): void {
   const st = settleNote(n, true);
+  const known = knownTasks(turns).has(n.taskId);
   for (const t of turns) {
     for (const run of t.subagents) {
-      if (run.toolUseId === n.toolUseId && isDelegate(run)) settle(run, st, at, true);
+      if (!matches(run, n, known)) continue;
+      run.taskId = n.taskId;
+      run.conversationId = n.conversationId;
+      settle(run, st, at);
     }
   }
 }

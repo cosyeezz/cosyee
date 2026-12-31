@@ -6,7 +6,7 @@ import { frontmatterDescription, splitFrontmatter } from '../capabilities/frontm
 import { sharedRoot } from '../capabilities/skills.js';
 import { engineTools } from '@cosyee/shared';
 import type { EngineMcpInfo, EngineSkillInfo, EngineToolInfo, EngineType, ResourcePolicy } from '@cosyee/shared';
-import { fault, type CosyeeToolSpec, type ResourceRequest } from './contract.js';
+import { fault, type CapabilityToolSpec, type ResourceRequest } from './contract.js';
 import { buildSessionSpec } from './spec.js';
 import { resolveSkills } from './resources/applicationSkills.js';
 import { toolCatalog } from './resources/catalog.js';
@@ -21,7 +21,7 @@ export interface DefaultInventoryScope {
   cwd: string;
   sessionId?: never;
   policy: ResourcePolicy;
-  definitions: readonly CosyeeToolSpec[];
+  definitions: readonly CapabilityToolSpec[];
   pluginDir?: string | null;
   defaultAccount?: { id: string; claudeJsonPath?: string };
 }

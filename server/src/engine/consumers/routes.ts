@@ -62,7 +62,7 @@ function httpStatus({ code }: EngineError) {
     case 'SESSION_NOT_FOUND': case 'ACCOUNT_NOT_FOUND': return 404;
     case 'CONFLICT': case 'SESSION_CLOSED': case 'ACCOUNT_UNAVAILABLE': return 409;
     case 'UNSUPPORTED': case 'MODEL_UNAVAILABLE': return 422;
-    case 'QUOTA_EXCEEDED': case 'RATE_LIMITED': return 429;
+    case 'QUOTA_EXCEEDED': case 'RATE_LIMITED': case 'CONCURRENCY_LIMITED': return 429;
     case 'TRANSPORT_LOST': case 'ENGINE_UNAVAILABLE': return 503;
     case 'TIMEOUT': return 504;
     default: return 500;

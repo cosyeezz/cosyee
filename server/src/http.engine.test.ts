@@ -94,10 +94,9 @@ it('旧草稿、委派组、跨引擎同族账号及刷新鉴权顺序', async (
   expect(DELEGATE_ACCOUNT_GROUPS).toEqual(['claude', 'api', 'kiro', 'agy', 'codex', 'codebuddy', 'dsh', 'pi', 'kirocli']);
   expect(backendForGroup('kiro')).toBe('claude');
   expect(backendForGroup('api')).toBe('claude');
-  const organize = { account: 'shared01', model: 'sonnet', effort: 'medium' };
-  const target = { ...organize, engine: 'kirocli', effort: 'default' };
-  expect((await request('/api/handoff-prefs/shared01', { organize, target }, 'PUT')).status).toBe(200);
-  expect(calls.splice(0)).toEqual(['validate:claude', 'validate:kirocli', 'shared01']);
+  const target = { account: 'shared01', model: 'sonnet', engine: 'kirocli', effort: 'default' };
+  expect((await request('/api/handoff-prefs/shared01', { target }, 'PUT')).status).toBe(200);
+  expect(calls.splice(0)).toEqual(['validate:kirocli', 'shared01']);
   expect(await request('/api/defaults', { engine: 'kirocli', model: 'm', effort: 'high', account: 42 })).toEqual({ status: 400, result: { error: 'effort 不合法' } });
   expect(calls).toEqual([]);
   for (const suffix of ['', '&engine=bad&engine=pi']) {

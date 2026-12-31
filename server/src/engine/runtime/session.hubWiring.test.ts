@@ -1,19 +1,19 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { HubChannelRegistry } from '../../hub/channelRegistry.js';
 import type { MainCallBindingDeps } from '../../hub/mainCallBinding.js';
-import type { CosyeeToolSpec } from '../contract.js';
+import type { CapabilityToolSpec } from '../contract.js';
 import { createAppTools, runnerTools, type AssignmentInput, type AppHubTools } from '../host/appTools.js';
 import { mainCalls, type BoundStart, type MainCalls } from '../shared/mainCalls.js';
 import { fixture } from './fake-adapter.js';
 
 const sessionId = 'synthetic', accountId = 'a', name = 'hub_expand';
-const spec: CosyeeToolSpec = { name, category: 'task', description: '测试', inputSchema: { type: 'object', properties: {} } };
+const spec: CapabilityToolSpec = { name, category: 'task', description: '测试', inputSchema: { type: 'object', properties: {} } };
 const reply = { content: [{ type: 'text' as const, text: 'ok' }] };
 const discovery = { accountConfig: false, skills: false, externalMcp: false };
 
 async function setup(revision = 1, assignment?: Awaited<ReturnType<typeof assignmentFixture>>) {
-  const sessionId = assignment?.owner ?? 'synthetic', name = assignment ? 'delegate_result' : 'hub_expand';
-  const f = fixture(true, { database: ':memory:', skills: [], mcp: [] });
+  const sessionId = assignment?.owner ?? 'synthetic', name = assignment ? 'AgentResult' : 'hub_expand';
+  const f = fixture(true, { database: ':memory:', skills: [], mcp: [] }, 'claude');
   const cwd = assignment?.cwd ?? f.cwd;
   const engine = await f.registry.get(f.type);
   const s = f.registry.add(engine, { sessionId, cwd, kind: 'chat', model: 'one',
@@ -70,7 +70,9 @@ async function setup(revision = 1, assignment?: Awaited<ReturnType<typeof assign
     if (assignment) expect(hub.definitions(sessionId).map(t => t.name)).toContain(name);
     else expect(hub.definitions(sessionId)).toEqual([spec]);
     expect(hub.authorize(ref())).toBeUndefined();
-    return tools.resources.resolve({ ...request, type: 'claude' });
+    // 用真实宿主注册表解析时，资源请求与 SessionSpec 必须指向同一个引擎。
+    expect(request.spec.account.type).toBe('claude');
+    return tools.resources.resolve(request);
   };
   const { driver } = await f.registry.placement.driver(s.record.account);
   const start = driver.start;
@@ -339,7 +341,7 @@ async function assignmentFixture() {
   const conversationId = 'dlg_' + 'a'.repeat(24), result = 'res_' + 'a'.repeat(32);
   const readResult = vi.fn(async () => '受控正文');
   const jobs = new DelegateJobs({ controlled: true, sessionId: owner, results: { readResult }, persist: {
-    load: () => ({ jobs: [{ conversationId, toolUseId: 'old', description: '测试', agent: 'general-purpose',
+    load: () => ({ jobs: [{ conversationId, taskId: 'task_' + 'a'.repeat(32), toolUseId: 'seed', description: '测试', agent: 'research',
       state: 'done', background: true, startedAt: 1, endedAt: 2 }], pendingNotifications: [] }), save: async () => {},
   } });
   const { normalizeDir } = await import('../../paths.js');
@@ -381,7 +383,13 @@ it('真实主回合经 hubAttempt、租约、装配和角色通道将原任务�
   await h.s.start();
   assignment.seed();
   await h.send('first');
-  expect(await h.call(h.dispatch)).toMatchObject({ content: [{ type: 'text', text: '受控正文' }] });
+  const calls = vi.spyOn(assignment.jobs, 'callTool');
+  const response = await h.call(h.dispatch);
+  expect(calls).toHaveBeenCalledOnce();
+  expect(response).toMatchObject({ content: [{ type: 'text' }] });
+  expect(JSON.parse((response!.content[0] as { text: string }).text)).toEqual({
+    result_id: assignment.result, body: '受控正文', offset: null, eof: true,
+  });
   expect(assignment.readResult).toHaveBeenCalledWith(assignment.result);
   h.retired.abort();
   expect(await h.call(h.dispatch)).toBeUndefined();

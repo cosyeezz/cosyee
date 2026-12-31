@@ -24,7 +24,7 @@ export function loginDeps<K extends Exclude<AccountKind, 'api'>>(kind: K, manage
 export function occupyIdentity(db: AccountDatabase, key: AccountKey) {
   const row = db.get(key)!;
   const id = 'occupied1';
-  db.write([{ op: 'add', family: key.family, place: 'vm', api: row.api, account: {
+  db.write([{ op: 'add', family: key.family, place: 'vm', vmId: 'legacy', directoryPlace: 'vm', api: row.api, account: {
     id, dir: row.dir + '-occupied', label: 'other', createdAt: 1, identityHash: row.identityHash,
     ...(row.provider && { provider: row.provider, authType: row.authType }),
   } }]);
@@ -43,7 +43,7 @@ export function loginFacade<K extends Exclude<AccountKind, 'api'>>(
   const adapter = adapters[kind](loginDeps(kind, manager, db) as never);
   const facade = createAccountFacade({
     db, loginTargets: new LoginTargets(() => {}), adapters: { [kind]: adapter } as Record<AccountKind, AccountAdapter>,
-    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: adapter.family, id: ref.accountId }), nodeIdOfNamespace: () => null }),
+    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: adapter.family, id: ref.accountId }), vmIdOf: ref => db.vmIdOf({ family: adapter.family, id: ref.accountId }), nodeIdOfNamespace: () => null }),
     vmLifecycle: { acquire: async () => { throw new Error('本机登录不应占用虚拟机'); } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 0, isDefault: false, delegateDefault: [] }),
     management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),

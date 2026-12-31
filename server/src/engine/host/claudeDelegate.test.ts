@@ -10,7 +10,6 @@ import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
 import type { BackendRunOptions } from '../../delegate/backend.js';
 import type { ApiConfig } from '../../accounts/api-config.js';
-import { subagentAccountDir } from '../../paths.js';
 import { encodeCwd } from '../shared/pathIds.js';
 import type { Json } from '../shared/jsonLines.js';
 import { createAppTools } from './appTools.js';
@@ -110,7 +109,6 @@ let claudeWatchers: Set<() => void>;
 const toolResults = { toolResult: vi.fn(), recall: vi.fn() };
 let jobsList: DelegateJobs[];
 const configs = new Map<string, ApiConfig>();
-const legacy = new Map<string, { backend: string; sessionId: string; accountId: string; cwd: string }>();
 const events: Json[] = [];
 const finished: DelegateNotification[] = [];
 
@@ -157,7 +155,7 @@ beforeEach(async () => {
   toolResults.toolResult.mockReset().mockResolvedValue({ content: [{ type: 'text', text: '截短版' }] });
   toolResults.recall.mockReset().mockResolvedValue({ content: [{ type: 'text', text: '回查命中' }] });
   jobsList = [];
-  for (const store of [configs, legacy]) store.clear();
+  configs.clear();
   events.length = finished.length = 0;
   const accounts = {
     listAsync: async () => ({ list: accountIds.map(id => ({ id, label: id.toUpperCase(), loggedIn: true, active: id === 'a', api: configs.has(id) })) }),
@@ -169,7 +167,7 @@ beforeEach(async () => {
     watchClaudeAccounts(cb: () => void) { claudeWatchers.add(cb); return () => { claudeWatchers.delete(cb); }; },
     codexAccounts: { list: () => ({ list: [] }), accountFor: () => null } } as unknown as LocalDualOptions);
   const table = {} as Parameters<typeof bindLocalDelegates>[1];
-  const options: DelegateBackendsOptions = { readId: async id => legacy.get(id) ?? null, claude: {
+  const options: DelegateBackendsOptions = { claude: {
     apiConfigFor: id => configs.get(id) ?? null, accountLabel: id => id.toUpperCase(), subagentAccountId: () => 'a',
     claudeGeneration: () => generation,
     useAccount(id) {
@@ -190,7 +188,8 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   expect(path.dirname(root)).toBe(fs.realpathSync.native(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^cosyee-claude-delegate-/);
-  fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  // Windows 下等待子进程的 close 回调释放目录句柄，重试期间不要阻塞事件循环。
+  await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 });
 
 function useJobs(more: Partial<DelegateJobsOptions> = {}) {
@@ -211,20 +210,21 @@ function useJobs(more: Partial<DelegateJobsOptions> = {}) {
     return String(res.content?.[0]?.text ?? '');
   };
   return { jobs, call, async start(prompt: string) {
-    const text = await call('delegate', { agent: 'general-purpose', description: '测试', prompt, run_in_background: true });
-    return /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text)![1];
+    const text = await call('AgentStart', { type: 'implement', description: '测试', prompt });
+    const { session_id, task_id } = JSON.parse(text);
+    return { session_id, task_id };
   } };
 }
 
 describe('Claude 委派接入新引擎：任务层', () => {
   it('新开、完成通知、续接同一会话', async () => {
     const { call, start } = useJobs();
-    const id = await start('第一步');
+    const { session_id: id, task_id } = await start('第一步');
     await until(() => finished.length === 1);
     expect(finished[0]).toMatchObject({ status: 'done' });
     expect(finished[0].result).toContain('第一步');
-    expect(last().env).toMatchObject({ COSYEE_TASK_ID: id, COSYEE_SESSION_ID: 'parent' });
-    await call('delegate_send', { conversation_id: id, message: '第二步', run_in_background: true });
+    expect(last().env).toMatchObject({ COSYEE_TASK_ID: task_id, COSYEE_SESSION_ID: 'parent' });
+    await call('AgentAppend', { session_id: id, message: '第二步' });
     await until(() => finished.length === 2);
     expect(finished[1].result).toContain('第二步');
     const [first, second] = sessions();
@@ -237,8 +237,8 @@ describe('Claude 委派接入新引擎：任务层', () => {
     const { call, start } = useJobs();
     const id = await start('CASE_HOLD');
     await until(() => sessions().length === 1 && fs.existsSync(historyFile(last().id)) && fs.readFileSync(historyFile(last().id), 'utf8').includes('等待中'));
-    await call('delegate_send', { conversation_id: id, message: '排队内容', mode: 'queue' });
-    await call('delegate_send', { conversation_id: id, message: '插话内容', mode: 'steer' });
+    await call('AgentAppend', { ...id, message: '排队内容', mode: 'queue' });
+    await call('AgentAppend', { ...id, message: '插话内容', mode: 'steer' });
     const replies = () => fs.readFileSync(historyFile(last().id), 'utf8').split('\n').filter(l => l.includes('回复:'));
     await until(() => finished.length > 0 && replies().some(l => l.includes('排队内容')));
     expect(replies().findIndex(l => l.includes('插话内容'))).toBe(0);
@@ -250,7 +250,7 @@ describe('Claude 委派接入新引擎：任务层', () => {
     const id = await start('CASE_HOLD');
     await until(() => backend.runningCount('a') === 1 && sessions().length === 1);
     const { pid } = last();
-    await call('delegate_stop', { conversation_id: id });
+    await call('AgentCancel', id);
     await until(() => !alive(pid) && backend.runningCount() === 0 && leases.get('a') === 0);
   });
 });
@@ -397,7 +397,7 @@ describe('Claude 委派接入新引擎：进程与失败', () => {
   });
 });
 
-describe('Claude 委派接入新引擎：旧会话与压缩', () => {
+describe('Claude 委派接入新引擎：会话与压缩', () => {
   it('引擎内插话进当前轮', async () => {
     const { id, result } = await hold();
     expect(await backend.steer(id, '补一句')).toBeTruthy();
@@ -413,24 +413,6 @@ describe('Claude 委派接入新引擎：旧会话与压缩', () => {
     expect(runs()).toEqual([]);
     expect(backend.cachedModels('a')).toMatchObject({ current: { model: 'sonnet', effort: null } });
     expect(await backend.models({ cwd, accountId: 'a' })).toMatchObject({ current: { model: 'sonnet' } });
-  });
-
-  it('旧独立目录里的会话可续接，原文件不变；归属不符不认领', async () => {
-    const id = crypto.randomUUID();
-    const file = historyFile(id, subagentAccountDir('a'));
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), parentUuid: null, sessionId: id, cwd,
-      message: { role: 'user', content: '旧内容' } }) + '\n');
-    const before = fs.readFileSync(file, 'utf8');
-    await expect(run({ sessionId: id, accountId: 'a' })).rejects.toThrow();
-    legacy.set('dlg_1', { backend: 'claude', sessionId: id, accountId: 'b', cwd });
-    await expect(run({ sessionId: id, accountId: 'a' })).rejects.toThrow();
-    expect(sessions()).toEqual([]);
-    legacy.set('dlg_1', { backend: 'claude', sessionId: id, accountId: 'a', cwd });
-    expect(await run({ sessionId: id, accountId: 'a', prompt: '接着做' })).toMatchObject({ sessionId: id, accountId: 'a' });
-    expect(arg(last(), '--resume')).toBe(id);
-    expect(last().history).toBe(true);
-    expect(fs.readFileSync(file, 'utf8')).toBe(before);
   });
 
   it('分支续接：Claude 进程使用本次来源，换号和压缩不改变持久归属', async () => {

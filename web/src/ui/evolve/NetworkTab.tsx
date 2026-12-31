@@ -10,6 +10,7 @@ import { startVisibleInterval } from '../../core/visibility';
 import { Icon } from '../icons/Icon';
 import { formatAbsoluteTime } from '../sidebar/formatTime';
 import { Switch } from '../kit';
+import { DirectExperiences } from './DirectExperiences';
 import { CopyButton } from '../files/PathActions';
 
 const POLL_MS = 15_000;
@@ -239,6 +240,7 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           <div className="cz-evolve-state__desc">{st.reason || '没有找到 tailscale 命令行'}</div>
           <button type="button" className="cz-evolve-btn" onClick={load}>重新检测</button>
         </div>
+        {active && <DirectExperiences kick={kick} />}
       </div>
     );
   }
@@ -414,6 +416,8 @@ export function NetworkTab({ active, kick, onNotice, onFix }: NetworkTabProps) {
           </div>
         )}
       </section>
+
+      {active && <DirectExperiences kick={kick} />}
 
       {self.bypassTun === null && self.os.toLowerCase() === 'windows' && (
         <div>绕开代理 TUN · 组件待升级</div>

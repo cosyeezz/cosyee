@@ -26,7 +26,7 @@ paths:
 - 文件与恢复：Agent 文件按规范化策略 sha256 命名，复用、内容相同不重写、只增不删；原生会话 `extra.agent` 记录 Agent 名。恢复时 `session/load` 的 `--agent` 被静默忽略且沿用旧会话快照，记录缺失或不一致时 `driver.ts` 的 `migrateLegacy` 回放旧会话、用空工具摘要 Agent 生成摘要并新建原生会话（§2.5、§5.8）。
 - 压缩与观测：自定义 Agent 无 `/compact`（§2.6），手动压缩由 `driver.ts` 在原会话发宿主摘要请求后换新原生会话并回注摘要；agy 自带自动压缩照常工作，阈值经 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 传给进程（§5.7）；同一原生会话内 `usage_update.used` 回落 ≥50% 时发 `compaction` 事件 `{ phase:'done', trigger:'auto', beforeTokens, afterTokens }`（契约无来源字段）。
 - 回退检测与兜底：每进程 `--log-file` 写 Cosyee 管理目录，`protocol.ts` 扫描日志，出现 `Agent "..." not found, falling back to default` 或空回合伴 `unknown component` 立即报错终止；写入前按 15 个已知原生工具校验；`hooks.ts` 保留为执行时兜底。
-- 外部 MCP：`agyMcpServers` 只支持整服保留/移除（`only` 覆盖整服全部工具、HTTP 预枚举；`disableCategories` 含 `other` 整服移除；按名 `disable`、部分 `only`、stdio `only` 返回 `UNSUPPORTED`），不使用全局 `mcp_config.json`（§2.3、§5.5）。
+- 外部 MCP：统一桥的委派工具按私有原始 ID 过滤清单，钩子和实际调用再次复核，不继承内置工具例外。旧直连路径的 `agyMcpServers` 只支持整服保留/移除（`only` 覆盖整服全部工具、HTTP 预枚举；`disableCategories` 含 `other` 整服移除；按名 `disable`、部分 `only`、stdio `only` 返回 `UNSUPPORTED`），不使用全局 `mcp_config.json`（§2.3、§5.5）。
 - 提问：交互会话 `initialize` 声明 `elicitation.form`，`ask_question` 走 `elicitation/create`；`common/resources.ts` 的 `Bridge.elicit` 按 5.10 节映射选项回 `q<n>` 的 const、自由文本只回 `q<n>_other`、选项+补充文本两者都回、多题部分作答只传已答字段、取消/跳过回 `cancel`（§5.6、§5.10）。关键文件还有 `compact.ts`、`usage.ts`、`protocol.ts`、`driver.test.ts`、`fake.mjs`。
 
 ## 踩坑

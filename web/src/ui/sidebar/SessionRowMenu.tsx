@@ -61,7 +61,7 @@ export function sessionRowMenu({
   // 复制标题（新会话还没有标题时不出现）
   const title = s.title.trim();
   if (title) items.push({ key: 'copy-title', icon: 'copy', label: '复制标题', onSelect: () => { void copyText(title); } });
-  // 复制会话 ID（给 session_send 等需要 sessionId 的场合）
+  // 复制会话 ID（给 AgentAppend 等需要 sessionId 的场合）
   items.push({ key: 'copy-id', icon: 'copy', label: '复制会话 ID', onSelect: () => { void copyText(s.id); } });
   items.push({ kind: 'sep', key: 'sep:del' });
   if (running) {

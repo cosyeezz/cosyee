@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { HandoffPref } from '@cosyee/shared';
-import { HANDOFF_INSTRUCTION } from '../../session/coordinator/handoffInstruction.js';
 import { DRAIN_STOP_REASONS } from '../../claude/runnerTypes.js';
 import { crashFixture, SID, until } from './crashFixture.js';
 
@@ -12,7 +11,7 @@ beforeEach(() => { f = crashFixture(); });
 afterEach(() => f.dispose());
 
 const M = (n: number) => `${n}0000000-0000-4000-8000-000000000000`;
-const REQ: HandoffPref = { organize: { account: 'a', model: 'sonnet', effort: 'low' }, target: { account: 'b', model: 'sonnet', effort: 'low' } };
+const REQ: HandoffPref = { target: { account: 'b', model: 'sonnet', effort: 'low' } };
 
 async function working(options?: Parameters<typeof f.boot>[1]) {
   const h = f.boot(undefined, options);
@@ -49,9 +48,15 @@ it('交接：并行工具仍在执行时拒绝新工具，不停掉正在执行�
   expect(f.policies()).toEqual([DRAIN_STOP_REASONS.handoff]);
   await new Promise(r => setTimeout(r, 200));
   expect(f.interrupts()).toBe(0);
+  expect(f.received()).toEqual(['TOOL 进行中']);
+  expect(f.starts()).toHaveLength(1);
   f.release();
-  await until(() => f.received().some(text => text.startsWith(HANDOFF_INSTRUCTION)), '没有开始整理');
+  await until(() => f.received()[1]?.startsWith('【直接交接】'), '新会话没有收到直接交接');
   expect(f.interrupts()).toBe(1);
+  const target = f.starts()[1]!.start!;
+  expect(target).not.toBe(SID);
+  expect(h.store.get(target)!.account.accountId).toBe(REQ.target.account);
+  f.release(target);
 });
 
 describe('命令改写', () => {
@@ -103,7 +108,7 @@ it('主代理连续查找三轮提醒一次委派，子代理的不算，委派�
   const look = (extra?: Record<string, unknown>) => f.toolBatch(['Read'], extra);
   expect([await look(), await look({ agent_id: 'sub' }), await look()]).toEqual([null, null, null]);
   expect(await look()).toContain('已连续查找 3 轮、3 次');
-  expect([await look(), await look(), await f.toolBatch(['mcp__cosyee__delegate']), await look(), await look()])
+  expect([await look(), await look(), await f.toolBatch(['mcp__cosyee__AgentStart']), await look(), await look()])
     .toEqual([null, null, null, null, null]);
   h.send('换个话题');
   await until(() => h.manager['runners'].get(SID)!.queueItems().length === 1);

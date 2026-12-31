@@ -25,7 +25,8 @@ const rejectEnd = `
 async function open(deferStart = false) {
   const database = join(process.env.COSYEE_HOME!, randomUUID() + '.sqlite');
   const events: EngineEvent[] = [];
-  const f = fixture(true, { database, onEvent(_, event) { events.push(event); } });
+  // 退出帧由外层直接注入，不启动无关的 demo MCP 连接。
+  const f = fixture(true, { database, mcp: [], onEvent(_, event) { events.push(event); } });
   let db!: InstanceType<typeof DatabaseSync>;
   const restore = () => db.exec('DROP TRIGGER IF EXISTS reject_exit');
   const dispose = async () => {

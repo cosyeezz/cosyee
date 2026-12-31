@@ -12,6 +12,7 @@ import { Chevron } from '../context/Fold';
 import { resolveSubagentBilling } from '../context/cost';
 import { UsageBoard } from '../context/UsageBoard';
 import { resolveSubagentContextWindow } from '../context/usageStats';
+import { useRunModel } from './useRunModel';
 import { effortText, formatDuration, prettyModel, runParams } from './format';
 import './SubagentStatsDock.css';
 
@@ -159,18 +160,18 @@ export function SubagentStatsDock({
   const fallback = resolveSubagentFallback({ run, subagentAccounts });
   const startedAt = job?.startedAt ?? (run.turn.startedAt > 0 ? run.turn.startedAt : undefined);
   const endedAt = job?.endedAt ?? run.turn.endedAt;
-  const durationMs = startedAt != null ? (unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
+  const durationMs = state !== 'unconfirmed' && startedAt != null ? (unfinished ? Math.max(0, now - startedAt) : endedAt != null ? Math.max(0, endedAt - startedAt) : null) : null;
 
   const metaItems = [
-    prettyModel(params.model),
+    useRunModel(run.route, params.model),
     effortText(params.effort),
     accountText,
     `${points.length} 次请求`,
     durationMs !== null ? formatDuration(durationMs) : '',
-    DELEGATE_STATE_LABEL[state],
+    state === 'unconfirmed' ? '' : DELEGATE_STATE_LABEL[state],
     run.subagentType,
     run.background && unfinished ? '后台' : '',
-    job && job.pending > 0 ? `排队 ${job.pending} 条` : '',
+    state !== 'unconfirmed' && job && job.pending > 0 ? `排队 ${job.pending} 条` : '',
   ].filter(Boolean);
 
   const summary = metaItems.join(' · ');
@@ -183,7 +184,7 @@ export function SubagentStatsDock({
         aria-expanded={open}
         aria-controls={bodyId}
         onClick={() => setOpen((v) => !v)}
-        title={summary}
+        title={params.model && params.model !== metaItems[0] ? `${summary}\n${params.model}` : summary}
       >
         <Chevron open={open} size={13} />
         <span className="cz-subdock__meta">

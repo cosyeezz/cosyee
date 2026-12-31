@@ -52,6 +52,22 @@ const reply = { kind: 'task', itemId: 2 };
 const expand = { type: 'expand', reason: '扩大范围' } as const;
 
 describe('本机管家入口', () => {
+  it('合并器停用后仍可原号重放已受理批准，但不同内容冲突，新批准不写入', () => {
+    const { action, deps, store, notify, transition } = setup();
+    const approval = { type: 'deliver', key: 'delivery-1', op: 'merge' };
+    expect(action(approval, 'approved').status).toBe(200);
+    const offline = new HubApi({ ...deps, mergeAvailable: false });
+    const post = (clientId: string, key: string) => offline.handle('POST', '/api/hub/action', {
+      clientId, action: { ...approval, key },
+    });
+    expect(post('approved', approval.key)).toMatchObject({ status: 200, body: { revision: 1 } });
+    expect(post('approved', 'delivery-2').status).toBe(409);
+    expect(post('new', 'delivery-2').status).toBe(503);
+    expect(transition).toHaveBeenCalledTimes(1);
+    expect(store.commit).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledTimes(1);
+  });
+
   it('只返回展示快照；通知报错不撤销建单，刷新重试不再通知', () => {
     const { api, send, store, notify } = setup();
     const empty = { revision: 0, items: [], flow: [], workspaces: [] };

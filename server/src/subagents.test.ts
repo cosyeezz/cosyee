@@ -16,7 +16,7 @@ import { createHandler, type HttpDeps } from './http.js';
 import { Manager } from './claude/manager.js';
 import { DotState } from './state.js';
 import { testSessions } from './session/sessionFixture.js';
-import { StateStore, Workspaces, migrateSubagents, parseSubagents, sanitizeSubagents } from './workspaces.js';
+import { StateStore, Workspaces, parseSubagents, sanitizeSubagents } from './workspaces.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
 
 const stores = new TestStores();
@@ -44,7 +44,7 @@ const routeOf = (
 const delegateCfg = (backend: 'claude' | 'agy'): SubagentConfig =>
   ({ ...structuredClone(DEFAULT_SUBAGENTS), delegate: { ...structuredClone(DEFAULT_SUBAGENTS.delegate), default: routeOf(backend) } });
 
-describe('StateStore 老配置迁移与健壮性', () => {
+describe('StateStore 子代理配置与健壮性', () => {
   it('只有 agentModels：旧原生模型设置被丢弃，不丢其它状态', async () => {
     const dir = mkTmp();
     const file = path.join(dir, 'state.json');
@@ -63,7 +63,7 @@ describe('StateStore 老配置迁移与健壮性', () => {
     );
 
     const store = stores.track(new StateStore(file));
-    expect(store.state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
+    expect(store.state.subagents).toEqual(DEFAULT_SUBAGENTS);
     // 其它用户数据完整保留
     expect(store.state.workspaces).toEqual([{ path: dir, name: 'ws' }]);
     expect(store.state.current).toBe(dir);
@@ -84,138 +84,18 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(reloaded.state.subagents).toEqual(store.state.subagents);
   });
 
-  it('出厂预设迁移：只补缺少的键、保留已有路线、只跑一次（删掉后不再补回）', async () => {
-    const dir = mkTmp();
-    const file = path.join(dir, 'presets.json');
-    const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        toolProfiles: {
-          p0: {
-            subagents: {
-              mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: 'opus', effort: 'low' } } },
-              delegate: {
-                default: routeOf('claude'),
-                agents: { research: customResearch, custom: routeOf('agy', 'gemini-4-pro', 'high') },
-              },
-            },
-            disabledTools: [],
-            disabledAgents: { native: [], delegate: [] },
-          },
-        },
-        currentProfile: 'p0',
-      }),
-    );
-
-    const store = stores.track(new StateStore(file));
-    expect(store.state.subagentPresets).toBe(2);
-    const p0 = store.state.toolProfiles.p0!.subagents;
-    // 已有的键保持原样，缺少的键补齐；旧 native 字段被丢弃
-    expect('native' in p0).toBe(false);
-    expect('mode' in p0).toBe(false);
-    expect(p0.delegate.agents).toEqual({
-      research: customResearch,
-      custom: routeOf('agy', 'gemini-4-pro', 'high'),
-      verify: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'high' },
-      implement: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'high' },
-      'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
-    });
-    // 删除一条预设并落盘后，再次加载不会补回
-    delete p0.delegate.agents!.verify;
-    store.state.subagents = structuredClone(p0);
-    store.save();
-    await stores.close();
-
-    const reloaded = stores.track(new StateStore(file));
-    expect(reloaded.state.subagentPresets).toBe(2);
-    expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.verify).toBeUndefined();
-    expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.implement).toEqual({
-      backend: 'claude',
-      group: 'claude',
-      model: 'sonnet',
-      effort: 'high',
-    });
-  });
-
-  it('预设迁移 v1 -> v2：仅补齐缺失的 ui-review，保留自定义路线与已删旧预设，版本号升为 2', async () => {
-    const dir = mkTmp();
-    // 新建空状态默认版本 2 且包含 ui-review
-    const fresh = stores.track(new StateStore(path.join(dir, 'fresh.json')));
+  it('新状态有出厂预设，已有快照不补缺失的预设', async () => {
+    const fresh = stores.track(new StateStore(path.join(mkTmp(), 'fresh.json')));
     await fresh.load();
-    expect(fresh.state.subagentPresets).toBe(2);
-    expect(fresh.state.subagents.delegate.agents?.['ui-review']).toEqual({
-      backend: 'claude',
-      group: 'claude',
-      model: 'opus',
-      effort: 'high',
-    });
-
-    // 老状态 presets=1：p0 有自定义 research 且删掉了 verify/Plan；p1 已手配 ui-review 与旧的自定义键
-    const file = path.join(mkTmp(), 'v1.json');
-    const customResearch = { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } as const;
-    const customUiReview = { backend: 'agy', group: 'agy', model: 'gemini-4-pro', effort: 'medium' } as const;
-    fs.writeFileSync(
-      file,
-      JSON.stringify({
-        subagentPresets: 1,
-        toolProfiles: {
-          p0: {
-            subagents: {
-              mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium', agents: { Explore: { model: 'haiku', effort: 'xhigh' } } },
-              delegate: {
-                default: routeOf('claude'),
-                agents: { research: customResearch },
-              },
-            },
-            disabledTools: [],
-            disabledAgents: { native: [], delegate: [] },
-          },
-          p1: {
-            subagents: {
-              mode: 'delegate',
-              native: { model: 'sonnet', effort: 'medium' },
-              delegate: {
-                default: routeOf('claude'),
-                agents: { 'ui-review': customUiReview },
-              },
-            },
-            disabledTools: [],
-            disabledAgents: { native: [], delegate: [] },
-          },
-        },
-        currentProfile: 'p0',
-      }),
-    );
-
+    expect(fresh.state.subagents).toEqual(DEFAULT_SUBAGENTS);
+    const file = path.join(mkTmp(), 'state.json');
+    const subagents = { delegate: { default: routeOf('claude'), agents: { research: routeOf('agy') } } };
+    fs.writeFileSync(file, JSON.stringify({ toolProfiles: { p0: { subagents } }, currentProfile: 'p0' }));
     const store = stores.track(new StateStore(file));
-    expect(store.state.subagentPresets).toBe(2);
-    const p0 = store.state.toolProfiles.p0!.subagents;
-    // p0：补上 ui-review，research 不变，已删的 verify / implement / Plan 不补回
-    expect('native' in p0).toBe(false);
-    expect(p0.delegate.agents).toEqual({
-      research: customResearch,
-      'ui-review': { backend: 'claude', group: 'claude', model: 'opus', effort: 'high' },
-    });
-    expect(store.state.subagents.delegate.agents).toEqual(p0.delegate.agents);
-
-    // p1：已手配的 ui-review 不被覆盖
-    expect(store.state.toolProfiles.p1!.subagents.delegate.agents).toEqual({
-      'ui-review': customUiReview,
-    });
-
-    // 落盘后删掉 ui-review 再重载：版本已是 2，不再补回
-    delete p0.delegate.agents!['ui-review'];
-    store.state.subagents = structuredClone(p0);
+    expect(store.state.subagents).toEqual(subagents);
     store.save();
     await stores.close();
-
-    const reloaded = stores.track(new StateStore(file));
-    expect(reloaded.state.subagentPresets).toBe(2);
-    expect(reloaded.state.toolProfiles.p0!.subagents.delegate.agents?.['ui-review']).toBeUndefined();
-    expect(reloaded.state.toolProfiles.p1!.subagents.delegate.agents?.['ui-review']).toEqual(customUiReview);
+    expect(stores.track(new StateStore(file)).state.toolProfiles.p0.subagents).toEqual(subagents);
   });
 
   it('旧 state.json 自动迁移出 toolProfiles，已有 toolProfiles 时保留并镜像到旧字段', async () => {
@@ -261,9 +141,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(s2.state.sessionProfiles).toEqual({ [sid]: 'p0' });
     expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
     expect(s2.state.toolProfiles.p0?.disabledAgents).toEqual(['Explore']);
-    expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual(['Plan']);
+    expect(s2.state.toolProfiles.p1?.disabledAgents).toEqual([]);
     expect(s2.state.disabledTools).toEqual(['LSP']);
-    expect(s2.state.disabledAgents).toEqual(['Plan']);
+    expect(s2.state.disabledAgents).toEqual([]);
     expect(s2.state.subagents).toEqual(delegateCfg('claude'));
   });
 
@@ -273,12 +153,12 @@ describe('StateStore 老配置迁移与健壮性', () => {
     fs.writeFileSync(
       legacyFile,
       JSON.stringify({
-        disabledTools: ['Bash', 'WebFetch', 'NotebookEdit', 'mcp__cosyee__delegate'],
+        disabledTools: ['Bash', 'WebFetch', 'NotebookEdit', 'mcp__cosyee__AgentStart'],
       }),
     );
     const s1 = stores.track(new StateStore(legacyFile));
-    expect(s1.state.disabledTools).toEqual(['NotebookEdit']);
-    expect(s1.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
+    expect(s1.state.disabledTools).toEqual(['NotebookEdit', 'mcp__cosyee__AgentStart']);
+    expect(s1.state.toolProfiles.p0?.disabledTools).toEqual(s1.state.disabledTools);
 
     const v2File = path.join(mkTmp(), 'locked-profiles.json');
     fs.writeFileSync(
@@ -286,19 +166,19 @@ describe('StateStore 老配置迁移与健壮性', () => {
       JSON.stringify({
         disabledTools: ['Read', 'LSP'],
         toolProfiles: {
-          p0: { subagents: delegateCfg('claude'), disabledTools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__delegate'], disabledAgents: [] },
+          p0: { subagents: delegateCfg('claude'), disabledTools: ['Bash', 'Read', 'NotebookEdit', 'mcp__cosyee__AgentResult'], disabledAgents: [] },
           p1: { subagents: delegateCfg('claude'), disabledTools: ['WebSearch', 'Glob', 'LSP', 'TodoWrite'], disabledAgents: [] },
         },
         currentProfile: 'p1',
       }),
     );
     const s2 = stores.track(new StateStore(v2File));
-    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit']);
+    expect(s2.state.toolProfiles.p0?.disabledTools).toEqual(['NotebookEdit', 'mcp__cosyee__AgentResult']);
     expect(s2.state.toolProfiles.p1?.disabledTools).toEqual(['LSP', 'TodoWrite']);
     expect(s2.state.disabledTools).toEqual(['LSP', 'TodoWrite']);
   });
 
-  it('只有旧 nativeAgents：有 agy 账号时迁移出 agy 默认路线，无账号时为空委派配置（不再有 native 模式）', async () => {
+  it('旧 nativeAgents 不生成默认路线或默认账号', async () => {
     const dir = mkTmp();
     const f1 = path.join(dir, 's1.json');
     fs.writeFileSync(
@@ -309,55 +189,20 @@ describe('StateStore 老配置迁移与健壮性', () => {
       }),
     );
     const s1 = stores.track(new StateStore(f1));
-    expect(s1.state.subagents).toEqual(delegateCfg('agy'));
+    expect(s1.state.subagents).toEqual(DEFAULT_SUBAGENTS);
     await stores.close();
-    expect(stores.track(new StateStore(f1)).state.delegateDefaultAccounts.agy).toBe('agy1');
+    expect(stores.track(new StateStore(f1)).state.delegateDefaultAccounts.agy).toBeUndefined();
 
     for (const nativeAgents of [true, false]) {
       const file = path.join(mkTmp(), 'state.json');
       fs.writeFileSync(file, JSON.stringify({ nativeAgents }));
       const store = stores.track(new StateStore(file));
       await store.load();
-      expect(store.state.subagents).toEqual(structuredClone(DEFAULT_SUBAGENTS));
+      expect(store.state.subagents).toEqual(DEFAULT_SUBAGENTS);
     }
   });
 
-  it('agentModels 与 nativeAgents 同时存在时，只迁移旧 agy 路线，旧原生模型设置丢弃', () => {
-    // nativeAgents=false（启用 agy）且有 agy 账号，建 agy 默认路线；旧 agentModels.claude 不再进入配置
-    expect(
-      migrateSubagents({
-        nativeAgents: false,
-        agyAccounts: { list: [{ id: 'agy1', label: 'A', dir: '/tmp/agy1', createdAt: 1 }], active: 'agy1' },
-        agentModels: { claude: { model: 'haiku', effort: 'xhigh' } },
-      }),
-    ).toEqual({
-      delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
-    });
-
-    // nativeAgents=true：不生成 delegate 路线
-    expect(
-      migrateSubagents({
-        nativeAgents: true,
-        agentModels: { agy: { model: 'provider/model:tag', effort: 'max' } },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
-  });
-
-  it('字段缺失、类型错误、损坏 JSON、顶层数组均安全降级为默认值且不抛错', () => {
-    // 部分字段缺失：合法字段保留，缺失/非法字段落回默认
-    expect(
-      migrateSubagents({
-        nativeAgents: 'false', // 非布尔，按非 false 处理 -> native
-        agentModels: {
-          claude: { model: 'opus' }, // 缺 effort
-          agy: { model: 'bad model with space', effort: 'high' },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
+  it('损坏 JSON、顶层数组均安全降级为默认值且不抛错', () => {
 
     // 损坏 JSON / 顶层数组 / 顶层原始值
     for (const [name, content] of [
@@ -422,10 +267,9 @@ describe('StateStore 老配置迁移与健壮性', () => {
     expect(parseSubagents([])).toBeNull();
     expect(parseSubagents('claude')).toBeNull();
     expect(parseSubagents({ ...base, mode: 123 })).toBeNull();
-    // 旧 mode='native' 写请求拒绝（避免旧全量表单重置现有 delegate 配置 / hiddenAgents）；旧 delegate 请求兼容
     expect(parseSubagents({ ...base, mode: 'native', native: [] })).toBeNull();
     expect(parseSubagents({ ...base, mode: 'native' })).toBeNull();
-    expect(parseSubagents({ ...base, mode: 'delegate', native: { model: 'opus', effort: 'high' } })).toEqual(base);
+    expect(parseSubagents({ ...base, mode: 'delegate' })).toBeNull();
     expect(parseSubagents({ ...base, delegate: null })).toBeNull();
     expect(parseSubagents({ ...base, delegate: 'x' })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { default: { backend: 'unknown', accountId: 'default', model: null, effort: null } } })).toBeNull();
@@ -548,8 +392,10 @@ describe('固定委派：委派后端不可用时也不退回原生', () => {
     const s4 = manager.subagentState();
     expect(s4.routeStatus?.default?.ok).toBe(true);
 
-    // 5. mcp__cosyee__delegate 已锁定，不能经接口停用
-    await expect(manager.applyToolProfile({ tools: { mcp__cosyee__delegate: false } }, 'live')).rejects.toMatchObject({ status: 400 });
+    // 5. 停用、启用 AgentStart 只修改该工具的权限
+    await manager.applyToolProfile({ tools: { AgentStart: false } }, 'live');
+    expect(store.state.disabledTools).toEqual(['mcp__cosyee__AgentStart']);
+    await manager.applyToolProfile({ tools: { AgentStart: true } }, 'live');
     expect(store.state.disabledTools).toEqual([]);
 
     await store.idle();
@@ -638,10 +484,10 @@ describe('POST /api/tool-profile', () => {
       { tools: { NotebookEdit: false }, agents: { native: {}, delegate: { Plan: false } } },
       { subagents: { ...delegateCfg('agy'), mode: 'native' } }, { subagents: { delegate: { default: { backend: 'bad' } } } },
     ]) expect((await live(patch)).status, JSON.stringify(patch)).toBe(400);
-    for (const name of ['Bash', 'Read', 'WebFetch', ...DELEGATE_TOOL_NAMES]) {
+    for (const name of ['Bash', 'Read', 'WebFetch']) {
       const r = await live({ tools: { NotebookEdit: false, [name]: false } });
       expect(r.status).toBe(400);
-      expect(r.body.error).toMatch(/锁定|辅助工具/);
+      expect(r.body.error).toContain('锁定');
     }
     expect(commit).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ t: 'subagents.changed' }));
@@ -720,17 +566,17 @@ describe('POST /api/tool-profile', () => {
     expect((await request('/api/subagents?sessionId=one')).body.sessionStale).toBeFalsy();
     expect((await request('/api/subagents?sessionId=two')).body.sessionStale).toBe(true);
     expect(saved.toolProfiles[saved.currentProfile].disabledTools).toEqual(['NotebookEdit', 'LSP']);
-    expect(one).toHaveBeenCalledWith(['NotebookEdit', 'LSP'], saved.currentProfile);
+    expect(one).toHaveBeenCalledWith(['NotebookEdit', 'LSP'], saved.currentProfile, expect.any(Function));
     expect(two).not.toHaveBeenCalled();
     expect((await live({ tools: { NotebookEdit: true } })).status).toBe(200);
     const aligned = await disk();
     expect(aligned).toMatchObject({ legacyProfile: null, disabledTools: ['LSP'] });
     expect(aligned.sessionProfiles).toEqual({});
-    for (const push of [one, two]) expect(push).toHaveBeenLastCalledWith(['LSP'], profiles.current().id);
+    for (const push of [one, two]) expect(push).toHaveBeenLastCalledWith(['LSP'], profiles.current().id, undefined);
     expect((await live({ tools: { LSP: false } })).body.disabledTools).toEqual(['LSP']);
     expect(two).toHaveBeenCalledTimes(1);
     expect((await live({ tools: { LSP: true } })).body.disabledTools).toEqual([]);
-    expect(two).toHaveBeenLastCalledWith([], profiles.current().id);
+    expect(two).toHaveBeenLastCalledWith([], profiles.current().id, undefined);
   });
 
   it('DELEGATE_TOOL_NAMES 与 Agent 互斥集合非空且无重叠', () => {

@@ -8,7 +8,7 @@ const GROUPS: [string, string[]][] = [
   ['交互', ['AskUserQuestion', 'SetGoal']],
   ['文件与代码', ['LS', 'LSP']],
   ['后台命令', ['BashOutput', 'KillShell', 'Monitor', 'Sleep']],
-  ['子代理与协作', ['ListPeers', 'SubagentHandback', 'Workflow', 'TeamCreate']],
+  ['子代理与协作', ['mcp__cosyee__AgentStart', 'mcp__cosyee__AgentList', 'mcp__cosyee__AgentAppend', 'mcp__cosyee__AgentCancel', 'mcp__cosyee__AgentResult', 'Workflow', 'TeamCreate']],
   ['skill / 插件', ['SlashCommand', 'ListSkills', 'SearchSkills', 'ListPlugins']],
   ['MCP', ['WaitForMcpServers', 'McpTaskCheck', 'ListMcpResourcesTool', 'ReadMcpResourceTool']],
   ['和你沟通', ['SendUserMessage', 'SendUserFile', 'SendFeedback', 'EndConversation']],

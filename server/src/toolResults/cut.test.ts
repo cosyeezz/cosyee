@@ -144,7 +144,7 @@ describe('工具类别', () => {
     ['Grep', 'search'], ['find_by_name', 'search'], ['ls', 'search'], ['WebFetch', 'web'], ['search_web', 'web'], ['mcp__github__list', 'mcp'],
     ['call_mcp_tool', 'mcp'], ['update_steps', 'other'],
   ])('%s → %s', (name, kind) => { expect(toolKind(name)).toBe(kind); });
-  it.each(['Skill', 'Task', 'Agent', 'AgentResult', 'delegate_result', 'mcp__cosyee__vault_get', 'vault_get', 'mcp_cosyee_delegate', 'mcp__cosyee__tool_result_search'])(
+  it.each(['Skill', 'Task', 'Agent', 'AgentResult', 'mcp__cosyee__vault_get', 'vault_get', 'mcp_cosyee_AgentResult', 'mcp__cosyee__tool_result_search'])(
     '%s 不截短', name => { expect(toolKind(name)).toBeNull(); });
 });
 

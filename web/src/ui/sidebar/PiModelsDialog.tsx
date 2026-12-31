@@ -14,12 +14,22 @@ export function PiModelsDialog({ id, title, onClose, load }: { id: string; title
   const [catalog, setCatalog] = useState<string[]>();
   const [local, setLocal] = useState<string[]>([]);
   const [selected, setSelected] = useState(() => new Set<string>());
+  const [initial, setInitial] = useState<{ range: Catalog['range']; selected: Set<string> }>();
   const [query, setQuery] = useState('');
   const [limit, setLimit] = useState(pageSize);
   const [pending, setPending] = useState<'read' | 'preview' | 'save' | null>('read');
   const [error, setError] = useState('');
   const specified = range === 'specified';
   const saving = pending === 'save';
+  // 只比较会提交的配置；搜索、预览和勾选顺序不改变配置。
+  const dirty = useMemo(() => {
+    if (!initial) return false;
+    if (range !== initial.range) return true;
+    if (!specified || selected === initial.selected) return false;
+    if (selected.size !== initial.selected.size) return true;
+    for (const model of selected) if (!initial.selected.has(model)) return true;
+    return false;
+  }, [initial, range, selected, specified]);
 
   const request = useCallback(async (body: Parameters<Load>[0]) => {
     setPending(body.action);
@@ -32,8 +42,10 @@ export function PiModelsDialog({ id, title, onClose, load }: { id: string; title
         notifyPiModelsSaved(id);
         dialog.current?.leave();
       } else if (body.action === 'read') {
+        const models = new Set(result.models);
+        setInitial({ range: result.range, selected: models });
         setRange(result.range);
-        setSelected(new Set(result.models));
+        setSelected(models);
         setLocal(result.models);
         if (result.range === 'auto') setCatalog(result.models);
       } else {
@@ -71,6 +83,7 @@ export function PiModelsDialog({ id, title, onClose, load }: { id: string; title
   const save = () => void request({ id, action: 'save', range, ...(specified ? { models: [...selected] } : {}) });
 
   return <Dialog ref={dialog} title={`管理模型：${title}`} size="lg" dismiss="form" busy={saving} onClose={onClose}
+    guard={dirty ? { text: '放弃未保存的修改？', discard: '放弃修改', keep: '继续编辑' } : null}
     footer={({ close }) => <>
       <Button disabled={saving} onClick={close}>取消</Button>
       {range ? <Button variant="primary" disabled={!!pending || (specified && !selected.size)} onClick={save}>

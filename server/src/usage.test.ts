@@ -126,6 +126,7 @@ describe('独立 Claude 账号额度（隔离守卫与虚拟机桥接）', () =>
     const okRes = await fetchIsolatedClaudeQuota(schedOk.bridge, 'iso1', false);
     expect(okRes?.limits).toHaveLength(1);
     expect(okRes?.limits[0]).toMatchObject({ kind: 'session', percent: 30, resetsAt: 9000 });
+    expect(schedOk.vmRunning).toHaveBeenCalledWith({ machine: 'local', type: 'claude', accountId: 'iso1' });
     expect(schedOk.quota).toHaveBeenCalledTimes(1);
 
     const manualStopped = makeBridge({

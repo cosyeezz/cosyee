@@ -160,11 +160,11 @@ describe('classifyTools 兜底顺序', () => {
 
     // 有实时记录：启用工具以实时记录为准（含原本不在静态表里的 BrandNewDeferred，以及不在 deferred 里的 CustomResident）
     const res1 = classifyTools({
-      enabled: ['Bash', 'WebFetch', 'BrandNewDeferred', 'CustomResident', 'mcp__cosyee__delegate'],
+      enabled: ['Bash', 'WebFetch', 'BrandNewDeferred', 'CustomResident', 'mcp__cosyee__AgentStart'],
       disabled: ['CachedOnlyTool', 'WebSearch', 'Read', 'TotallyUnknownDisabled'],
       session: live,
       cachedDeferred: ['CachedOnlyTool'],
-      cosyeeMcpLoaded: new Map([['mcp__cosyee__delegate', true]]),
+      cosyeeMcpLoaded: new Map([['mcp__cosyee__AgentStart', true]]),
     });
     expect(res1.source).toBe('session');
     expect(res1.toolLoad).toEqual({
@@ -172,7 +172,7 @@ describe('classifyTools 兜底顺序', () => {
       WebFetch: { load: 'deferred', loaded: true, source: 'session' },
       BrandNewDeferred: { load: 'deferred', source: 'session' },
       CustomResident: { load: 'resident', source: 'session' },
-      mcp__cosyee__delegate: { load: 'resident', source: 'session' },
+      mcp__cosyee__AgentStart: { load: 'resident', source: 'session' },
       // 已停用工具不走 live，按 cache → static → unknown
       CachedOnlyTool: { load: 'deferred', source: 'cache' },
       WebSearch: { load: 'deferred', source: 'static' },

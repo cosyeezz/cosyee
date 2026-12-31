@@ -1,0 +1,24 @@
+{
+  "id": "account-tools",
+  "name": "账号设置 · 草稿与维护",
+  "data": { "root": { "props": {} }, "content": [
+    { "type": "Stack", "props": { "id": "account-tools", "gap": "4", "items": [
+      { "type": "Text", "props": { "id": "title", "variant": "title", "label": "账号设置" } },
+      { "type": "Text", "props": { "id": "basic", "label": "基础信息" } },
+      { "type": "TextField", "props": { "id": "label", "placeholder": "备注" } },
+      { "type": "Text", "props": { "id": "runtime", "label": "运行" } },
+      { "type": "TextField", "props": { "id": "max", "placeholder": "并发上限" } },
+      { "type": "Text", "props": { "id": "display", "label": "展示分组" } },
+      { "type": "Select", "props": { "id": "group", "options": ["未分组", "工作"] } },
+      { "type": "Text", "props": { "id": "maintenance", "label": "账号维护" } },
+      { "type": "Row", "props": { "id": "actions", "gap": "2", "items": [
+        { "type": "Button", "props": { "id": "refresh", "label": "刷新账号" } },
+        { "type": "Button", "props": { "id": "models", "label": "可用模型与别名" } }
+      ] } },
+      { "type": "Row", "props": { "id": "footer", "justify": "end", "gap": "2", "items": [
+        { "type": "Button", "props": { "id": "cancel", "label": "取消" } },
+        { "type": "Button", "props": { "id": "save", "variant": "primary", "label": "保存修改" } }
+      ] } }
+    ] } }
+  ] }
+}

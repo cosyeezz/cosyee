@@ -4,10 +4,16 @@ import { resolveAgent } from '../../delegate/agents.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { delegateAvailability, fallbackRoute, nextChainGroup, resolveRoute, routeDefaults, type RouteDeps } from '../../delegate/routes.js';
 import { routeUnavailableReason, unavailableDelegateBackend } from '../kit/routeReason.js';
-import { agentScope } from './appResources.js';
+import { baseClaudeHome } from '../../paths.js';
+
+type DelegateInputs = Pick<RunnerInit, 'cwd' | 'account' | 'disabledAgents' | 'delegateBackends' | 'delegateAccounts' | 'delegateDefaultAccounts' | 'subagents' | 'accountMaxRuns'>;
+
+export function agentScope(init: DelegateInputs) {
+  return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
+}
 
 // 只从当前注册的 Manager 取路线，不自己拼一份。
-export function appDelegateContext(init: RunnerInit, parent: SessionConfig): DelegateCtx & { routeUnavailableReason(name: string): string } {
+export function appDelegateContext(init: DelegateInputs, parent: SessionConfig): DelegateCtx & { routeUnavailableReason(name: string): string } {
   const backends = init.delegateBackends ?? {};
   const deps: RouteDeps = {
     backendFor: id => backends[id as keyof typeof backends] ?? null,

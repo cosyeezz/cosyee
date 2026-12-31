@@ -1,14 +1,8 @@
 import { engineTools, canonicalCosyeeToolName, isLockedTool, SKILL_MODES, type SkillMode } from '@cosyee/shared';
-import { reportPrompt, type RunnerInit } from '../../claude/runnerTypes.js';
-import { SESSION_SEND_TOOL } from '../../collab/sessionMsg.js';
-import { listAgents } from '../../delegate/agents.js';
+import { reportPrompt } from '../../claude/runnerTypes.js';
+import { appDelegateContext } from './appToolsDelegate.js';
 import {
-  AGENT_LIST_PLACEHOLDER,
-  applyToolOverride,
-  CONFIRM_INTENT_TOOL,
-  DELEGATE_TOOL_BASE,
-  DELEGATE_TOOLS,
-  delegateTool,
+  agentTools,
   NATIVE_SUBAGENT_TOOLS,
   ORGANIZE_DECISION_TOOL,
   RECORD_DECISION_TOOL,
@@ -16,23 +10,31 @@ import {
 } from '../../delegate/mcp.js';
 import { notesLocation } from '../../notes/prompts.js';
 import { SEARCH_TOOL_SPEC } from '../../toolResults/index.js';
-import { guidanceTemplate, readToolOverrides, type ToolOverridesSnapshot } from '../../delegate/texts.js';
+import { recordPolicyAssembly } from '../../promptEngineering/receiptTrace.js';
+import { delivery } from '../../promptEngineering/units/delivery.js';
+import { execution } from '../../promptEngineering/units/execution.js';
+import { composeToolCatalog } from '../../promptEngineering/toolCatalog.js';
+import { adapterPolicy } from '../adapters/declarations.js';
+import { agentRegistration } from '../shared/agentToolNames.js';
+import { guidanceTemplate, readToolOverrides, reportInvalidToolOverride, type ToolOverridesSnapshot } from '../../delegate/texts.js';
 import { readGlobalInjection } from '../../hello/global.js';
-import { baseClaudeHome } from '../../paths.js';
 import { composeMainPrompt } from '../../systemPrompt/runtime.js';
 import { vaultTools } from '../../vault/mcp.js';
-import { fault, type CosyeeToolSpec, type ResourceRequest } from '../contract.js';
+import { fault, type CapabilityToolSpec, type ResourceRequest } from '../contract.js';
 import { isAcpEngine } from '../types.js';
 import { bridgeId, defaultCosyeeTools } from '../resources/catalog.js';
 import { hostToolPolicy, toolAllowed, toolCategory } from '../resources/tools.js';
-import { HOST_DEFINITION_TOOL_NAMES, HOSTED_KIT_TOOL_NAMES } from '../tools/registry.js';
+import { AGENT_HOST_TOOL_NAMES, HOST_DEFINITION_TOOL_NAMES, HOSTED_KIT_TOOL_NAMES, hostToolCanonicalName } from '../tools/registry.js';
 import type { LocalResources } from '../resources/application.js';
 import type { AppToolContext } from './appTools.js';
 import type { StartInputs } from './mainEngine.js';
 import { searchTool } from '../../capabilities/bridge.js';
 
-export function agentScope(init: RunnerInit) {
-  return { cwd: init.cwd, configDir: init.account?.dir ?? baseClaudeHome(), disabled: init.disabledAgents?.() ?? [] };
+function eligibleRoles(c: AppToolContext, r: ResourceRequest) {
+  const { init } = c;
+  if (!init.delegateJobs || r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user') return [];
+  const ctx = appDelegateContext(init, c.config?.() ?? init.config);
+  return init.delegateJobs.eligibleAgents?.({ ...ctx, readOnly: r.policy?.readOnly }) ?? [];
 }
 
 /** 委派由宿主接管，各引擎自带的子代理工具一律禁用。 */
@@ -61,7 +63,7 @@ export function startInputs(c: Pick<AppToolContext, 'engine' | 'init' | 'deny'>)
     deny: [...new Set((c.deny?.() ?? []).map(canonicalCosyeeToolName))].sort(),
     agents: [...new Set(init.disabledAgents?.() ?? [])].sort(),
     prompt: JSON.stringify([
-      guidanceTemplate(), readGlobalInjection('main'),
+      guidanceTemplate(), readGlobalInjection('main'), init.executionMode?.() ?? 'standard',
       init.cavemanLevel?.() ?? '', init.peerPrompt?.() ?? '', reportPrompt(init.evolve?.enabled ?? true),
     ]),
   };
@@ -86,7 +88,8 @@ export function definitions(
   r: ResourceRequest,
   recall = false,
   overrides?: ToolOverridesSnapshot,
-): CosyeeToolSpec[] {
+  roles = eligibleRoles(c, r),
+): CapabilityToolSpec[] {
   const { init } = c;
   if (r.spec.persistence === 'ephemeral' || r.spec.origin.source !== 'user') return [];
   const snap = overrides ?? readToolOverrides();
@@ -100,21 +103,14 @@ export function definitions(
     available.set(d.name, d);
   };
   if (init.capabilities) add(searchTool);
-  if (init.delegateJobs) {
-    add(
-      delegateTool(
-        listAgents(agentScope(init)),
-        applyToolOverride(DELEGATE_TOOL_BASE, ov, { placeholders: [AGENT_LIST_PLACEHOLDER], source: snap.source }),
-      ),
-    );
-    for (const t of DELEGATE_TOOLS.slice(1)) add(applyToolOverride(t, ov, { source: snap.source }));
+  if (init.delegateJobs || init.sessionSend) {
+    const modes = { delegate: !!init.delegateJobs, independent: !!init.sessionSend && !r.policy?.readOnly };
+    for (const t of agentTools(roles, modes)) add(t);
   }
-  if (init.sessionSend) add(SESSION_SEND_TOOL);
   if (init.decisions || init.decisionStore) add(RECORD_DECISION_TOOL);
   if (init.decisions) add(ORGANIZE_DECISION_TOOL);
-  if (init.decisions && c.requestCompaction) add(applyToolOverride(REQUEST_COMPACTION_TOOL, ov, { source: snap.source }));
+  if (init.decisions && c.requestCompaction) add(REQUEST_COMPACTION_TOOL);
   if (recall) add(SEARCH_TOOL_SPEC);
-  if (c.intent) add(CONFIRM_INTENT_TOOL);
   if (init.vaultDeps) {
     for (const t of vaultTools({ ...init.vaultDeps, sessionId: init.sessionId, immediate: false })) {
       add(t.def as RawDef);
@@ -126,13 +122,25 @@ export function definitions(
   });
   // 非 Claude 驱动拦截卡片；按引擎目录排除原生工具（例如 Agy 自带提问），名单从登记表派生。
   const kit = engineTools(c.engine).route !== 'sdk' ? defaultCosyeeTools(r).filter(t => HOSTED_KIT_TOOL_SET.has(t.name)) : [];
-  return [...kit, ...defs.map(d => ({ name: d.name, description: d.description, inputSchema: d.inputSchema,
-    category: toolCategory(d.name) }))];
+  const catalog = toolDefinitions(c.engine, 'host', [...kit, ...defs.map(d => ({ name: d.name, description: d.description,
+    inputSchema: d.inputSchema, category: toolCategory(d.name) }))], ov);
+  for (const { name, reason } of catalog.diagnostics) {
+    if (reason === 'invalid-override' || reason === 'invalid-legacy-override') reportInvalidToolOverride(name, [reason], snap.source);
+  }
+  return catalog.definitions;
+}
+
+function toolDefinitions(engine: AppToolContext['engine'], scope: 'host' | 'hub', defs: CapabilityToolSpec[], legacyOverrides?: Record<string, unknown>) {
+  const prefix = adapterPolicy(engine)?.prompt?.prefix;
+  const registered = defs.filter(({ name }) => !AGENT_HOST_TOOL_NAMES.some(n => n === name) || agentRegistration(engine, name));
+  const tools = Object.fromEntries(registered.map(({ name }) => [name,
+    agentRegistration(engine, name) ?? (prefix === undefined ? hostToolCanonicalName(name) : prefix + name)]));
+  return composeToolCatalog(registered, { scope, audience: 'main', tools, legacyOverrides });
 }
 
 export interface AppResourceContext extends AppToolContext {
   /** 仅确认普通会话时返回 null；已登记但无授权返回 []，身份未知必须抛错。 */
-  hubRoleTools?(sessionId: string): readonly CosyeeToolSpec[] | null;
+  hubRoleTools?(sessionId: string): readonly CapabilityToolSpec[] | null;
 }
 
 export function appResources(
@@ -162,10 +170,10 @@ export function appResources(
       if (skills || externalMcp || accountConfig) throw fault('UNSUPPORTED', '管家会话须关闭技能和外部 MCP 发现');
       const tools = hostToolPolicy(r.spec, r.policy?.tools, denyList(c, flags), nativeSubagentTools(engine));
       const removed = r.policy?.mcp?.remove;
-      const defs: CosyeeToolSpec[] = removed?.includes('cosyee') ? [] : role.filter((t: CosyeeToolSpec) =>
-        (/^hub_[a-zA-Z0-9_]+$/.test(t.name) || (!!init.delegateJobs && /^delegate(?:_send|_result|_stop)?$/.test(t.name))) && toolAllowed(tools, bridgeId(t.name), t.category, false, t.name));
+      const defs: CapabilityToolSpec[] = removed?.includes('cosyee') ? [] : role.filter((t: CapabilityToolSpec) =>
+        (/^hub_[a-zA-Z0-9_]+$/.test(t.name) || (!!init.delegateJobs && AGENT_HOST_TOOL_NAMES.some(name => name === t.name))) && toolAllowed(tools, bridgeId(t.name), t.category, false, t.name));
       return {
-        configDir: init.account?.dir ?? null, definitions: defs, controlledMentions: true,
+        configDir: init.account?.dir ?? null, definitions: toolDefinitions(engine, 'hub', defs).definitions, controlledMentions: true,
         policy: { tools: { ...tools, only: defs.map(t => bridgeId(t.name)) }, readOnly: r.policy?.readOnly,
           skills: {}, mcp: { remove: removed } },
         prompt: () => '',
@@ -178,23 +186,28 @@ export function appResources(
   const ephemeral = r.spec.persistence === 'ephemeral';
   const tools = hostToolPolicy(r.spec, r.policy?.tools, deny, nativeSubagentTools(engine));
   const pluginDir = init.pluginDir?.();
+  const agents = eligibleRoles(c, r);
   const allowed = (name: string) => !r.policy?.mcp?.remove?.includes('cosyee') &&
     local.definitions.some(t => t.name === name && toolAllowed(tools, name, t.category));
   // prompt 在能力偏好和 SDK 登记过滤之后执行，读取同一份最终清单。
   const local: LocalResources = {
-    configDir: init.account?.dir ?? null, pluginDir, definitions: definitions(c, r, recall, overrides),
+    configDir: init.account?.dir ?? null, pluginDir, definitions: definitions(c, r, recall, overrides, agents),
     controlledMentions: !!init.capabilities,
     policy: { tools, skills, mcp: r.policy?.mcp },
-    prompt: () => {
+    prompt: registration => {
       if (ephemeral) return '';
       const notes = init.decisions && init.decisionStore && allowed('record_decision')
         ? init.decisionStore.notes.prepare(init.sessionId, init.cwd) : undefined;
-      const prompt = composeMainPrompt({
+      const executionMode = r.spec.origin.source === 'user' ? init.executionMode?.() : undefined;
+      const { text: prompt, segments } = composeMainPrompt({
         engine,
         ephemeral,
+        executionMode,
         toolsPolicy: tools,
         toolAllowed: allowed,
+        agentBinding: registration,
         notesDir: notes?.dir,
+        agents,
         disabledAgents: init.disabledAgents?.(),
         peer: init.peerPrompt?.() ?? '',
         caveman: init.cavemanLevel?.() ?? null,
@@ -204,7 +217,11 @@ export function appResources(
         pluginDir: pluginDir ?? undefined,
         skillOverrides: skills,
         capabilities: init.capabilities,
-      }).text;
+      });
+      if (segments.some(s => s.id === 'main:delivery')) recordPolicyAssembly(r, {
+        delivery: delivery.version, ultra: execution.version,
+        strategy: segments.some(s => s.id === 'main:ultra') ? 'included' : executionMode === 'ultra' ? 'unavailable' : 'standard',
+      });
       return notes ? `${prompt}\n\n${notesLocation(notes.file.replace(/\\/g, '/'))}` : prompt;
     },
   };

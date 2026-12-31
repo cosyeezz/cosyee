@@ -379,7 +379,7 @@ describe('GenericDelegateBackend compact', () => {
       expect(outcome).not.toBeNull();
       const error = outcome!.error;
       expect(error).toBeInstanceOf(BackendError);
-      expect(error).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      expect(error).toMatchObject({ message: '该子会话正在执行中', sessionId, accountId });
       expect(lookup).not.toHaveBeenCalled();
       lookup.mockRestore();
       expect(ctx.calls.starts).toHaveLength(startsBefore);
@@ -850,7 +850,7 @@ describe('GenericDelegateBackend compact', () => {
       ]);
       expect(outcome).not.toBeNull();
       expect(outcome!.error).toBeInstanceOf(BackendError);
-      expect(outcome!.error).toMatchObject({ message: '该 conversation_id 正在执行中', sessionId, accountId });
+      expect(outcome!.error).toMatchObject({ message: '该子会话正在执行中', sessionId, accountId });
       expect(ctx.calls.closes - closesBefore).toBe(1);
     } finally {
       held.release();

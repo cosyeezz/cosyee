@@ -531,7 +531,7 @@ describe('EvolvePanel', () => {
       seg('mode', '回复模式', '直接给结论', { editable: 'code', source: { kind: 'code', ref: 'texts.ts' } }),
       seg('guidance', '委派指引', '调研交给 research', { target: 'delegate:guidance' }),
     ],
-    tools: [{ name: 'delegate', description: '派发子代理', target: 'tool:delegate' }],
+    tools: [{ name: 'AgentStart', description: '派发子代理', target: 'tool:AgentStart' }],
   };
   const subView = {
     view: 'sub', backend: 'claude', agent: 'research', channel: { text: '经 --append-system-prompt 传入', message: false },
@@ -559,7 +559,7 @@ describe('EvolvePanel', () => {
     expect(q('.cz-evolve-subbar .ui-seg__item').map((b) => b.textContent)).toEqual(['主会话', '子代理', '用户偏好']);
     // 主会话：段按注入顺序编号，工具与其他对象另起一组
     const titles = q('.cz-pp-seg__title').map((t) => t.textContent);
-    expect(titles.slice(0, 3)).toEqual(['回复模式', '委派指引', 'delegate']);
+    expect(titles.slice(0, 3)).toEqual(['回复模式', '委派指引', 'AgentStart']);
     expect(segHead('回复模式').textContent).toContain('代码常量');
     // 选中可优化的段才能发起优化
     act(() => { segHead('回复模式').click(); });

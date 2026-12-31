@@ -10,6 +10,7 @@ paths:
 
 `createHubRoleTools` 由总装按运行实例绑定到 `roleChannel`；裸工具仅供隔离夹具，真实驱动尚未接通。注入 `roleReader` 后提供 `hub_context`，逐页复核角色、版本与原信，不提交命令、不结信。传与管家 API 同源的宿主依赖，另必传 `artifacts` 登记库和 `verifiedLetter` 核验端口。内部用 `artifactTransition` 装配 `HubApi`，不接受调用者替换规则。运行时角色工具和网页合并确认共用总装绑定的登记库只读端，不能由宿主替换。交回和验收通过都重查实时任务语义；决定改变后即便授权号、需求号和契约号未变，旧证据也不能复用。
 
+- 可选 `artifactReader` 接本机登记库的 `reader`，未接不提供 `hub_read_artifact`。只收 `{ref,digest}`，重新核对主会话、绑定版本和原信，不落命令、不结信。架构师可用采集回执查设计 `content`、`wiring` 或交付 `version/requirement/contract/commit/base` 和单项 `evidence`，汇总后另填摘要、风险和选择。`entryObserved`、`covers` 仅供核实，不能混入交付项。
 - `definitions(binding)` 在主会话获准时按受信 sessionId 反查任务和唯一角色，核对请求绑定任务号和版本。分析员可登记基线、复审和验收；架构师可提审和交回；双方可提出决定、报告范围变化。只返回逻辑定义，不是注册或可见回执。宿主仍需维护主会话专用登记、映射、实时授权，不能把模型参数当绑定。
 - `execute(call, name, args)` 使用同一映射还原的逻辑名；参数只含操作材料。宿主提供稳定 operationId、原任务版本和实时主会话授权；原信关联由宿主查证，无关联返回 null，未知抛错。操作回执只含 recorded、任务号和该操作落库版本，不代表消息已送达或业务已实施。
 

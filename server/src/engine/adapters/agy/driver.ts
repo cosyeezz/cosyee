@@ -41,6 +41,8 @@ export class AgySession extends Session {
   private ids: string[] = [];
   private answerText = '';
   private held = false;
+  private holdWarning = false;
+  private streamId?: string;
   private sideEffect = false;
   private reason = '';
   private retries = 0;
@@ -269,8 +271,13 @@ export class AgySession extends Session {
 
   async open() {
     await prepare(this.spec.account.home);
-    await this.bridge.listen();
     this.agent = agyAgentForSpec(this.spec);
+    if (this.sessionSpec.launch.nativeToolSet === 'task') {
+      // 外部工具不享受内置桥例外；只认原始策略 ID，不认投影后的别名。
+      const allow = this.opts.delegateAllow ?? this.agent.tools;
+      this.bridge.restrictExternal(id => allow.includes(id));
+    }
+    await this.bridge.listen();
     await ensureAgentFile(this.spec.account.home, this.agent);
     const servers = await agyMcpServers(this.ctx, this.spec.resources);
     if (servers.length !== this.spec.resources.mcp.length) {
@@ -414,8 +421,9 @@ export class AgySession extends Session {
   }
 
   private prepare() {
+    this.streamId = undefined;
     this.answerText = this.reason = '';
-    this.held = false;
+    this.held = this.holdWarning = false;
     this.meter = new AgyUsage({ sessionId: this.spec.account.accountId + ':' + this.id, model: this.current });
     this.usageTotals = {};
     const turnId = this.turn?.turnId;
@@ -589,7 +597,10 @@ export class AgySession extends Session {
     }
     clearTimeout(this.spontaneousIdle);
     this.spontaneousIdle = undefined;
-    if (this.held) this.frame({ type: 'textDelta', text: this.answerText });
+    if (this.held) {
+      const synthetic = !!this.failed || this.cancelled;
+      this.frame({ type: 'textDelta', text: this.answerText, synthetic, itemId: synthetic ? undefined : this.outputStream() });
+    }
     const u = this.usageTotals;
     if (Object.keys(u).length) {
       this.points({ type: 'prompt_response', usage: u }, this.currentUsage);
@@ -671,6 +682,17 @@ export class AgySession extends Session {
     }
   }
 
+  // ACP 的 chunk 没有可靠的并发 prompt 归属。只给本轮初始批次建立一次流边界，
+  // 绝不能从可追加的 ids、RPC 返回或工具结束推断插话已生效。
+  private outputStream() {
+    if (this.streamId) return this.streamId;
+    if (!this.turn || this.compacting || this.failed || this.cancelled || this.spontaneous) return;
+    this.streamId = crypto.randomUUID();
+    this.emit({ kind: 'input.entered', data: { messageIds: this.turn.messages.map(m => m.messageId) } });
+    this.emit({ kind: 'assistant.started', data: { assistantId: this.streamId } });
+    return this.streamId;
+  }
+
   update(method: string, p: Json) {
     if (method !== 'session/update' || p.sessionId !== this.id) return;
     const u = p.update;
@@ -705,13 +727,20 @@ export class AgySession extends Session {
         }
         const check = !this.answerText || this.held;
         this.answerText += text;
-        this.held = check && agyModelNotReadyPrefix(this.answerText);
-        if (!this.held) this.frame({ type: 'textDelta', text: check ? this.answerText : text });
+        // 本地额度、停用和上游错误也通过正文通道分片到达；只检查尚未排除的前缀。
+        if (check && !this.holdWarning) {
+          const prefix = this.answerText.slice(0, 128).trimStart().toLowerCase();
+          this.holdWarning = prefix.startsWith('⚠');
+          this.held = this.holdWarning || agyModelNotReadyPrefix(prefix) ||
+            ['individual quota reached', 'third-party quota reached', 'this service has been disabled in this account']
+              .some(value => value.startsWith(prefix) || prefix.startsWith(value));
+        }
+        if (!this.held) this.frame({ type: 'textDelta', text: check ? this.answerText : text, itemId: this.outputStream() });
         break;
       }
       case 'agent_thought_chunk':
         this.sideEffect = true;
-        if (text) this.frame({ type: 'thinkingDelta', text });
+        if (text) this.frame({ type: 'thinkingDelta', text, itemId: this.outputStream() });
         break;
       case 'usage_update': if (!replay && !this.drop) {
         const win = this.resolveWindow(u.size || this.meter.measuredWindow());
@@ -728,7 +757,12 @@ export class AgySession extends Session {
         }
         const command = (u.name ?? '') === 'run_command';
         if (command) this.tasks?.started(id, input);
-        if (!this.activeTools.has(id)) this.frame({ type: 'toolStart', id, name: u.name || u.title || u.kind || 'tool', input });
+        if (!this.activeTools.has(id)) {
+          const synthetic = u.sessionUpdate !== 'tool_call' || ['completed', 'failed', 'cancelled'].includes(u.status) ||
+            !(u.name || u.title || u.kind);
+          this.frame({ type: 'toolStart', id, name: u.name || u.title || u.kind || 'tool', input,
+            synthetic, itemId: synthetic ? undefined : this.outputStream() });
+        }
         if (['completed', 'failed', 'cancelled'].includes(u.status)) {
           this.completed.add(id);
           const content: Json[] = Array.isArray(u.content) ? u.content : [];

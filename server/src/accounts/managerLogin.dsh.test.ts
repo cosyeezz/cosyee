@@ -19,7 +19,7 @@ import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper
 import { createDshAdapter } from './adapters/dsh.js';
 import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
-import { guestLogin } from './dsh-vm-login.js';
+import { DSH_LOGIN_SCRIPT, guestLogin } from './dsh-vm-login.js';
 import { DSH_CRED_FILE, readDshAccountMeta } from './dsh-status.js';
 import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
@@ -141,6 +141,10 @@ async function vmSetup(timeout: number) {
       expect(Object.keys(opts?.env ?? {}).some(k => /proxy|key|token/i.test(k))).toBe(false);
       expect(opts?.env).toEqual({ DSH_HOME: '/home/engine/.dsh', DSH_AGENTS_HOME: '/home/engine/.dsh/agents',
         DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'danger-full-access' });
+      return fakeGuest(args[1], link);
+    } }),
+  }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  function fakeGuest(script: string, link: ReturnType<typeof memoryLink>['a']) {
       const stdin = new PassThrough(), stdout = new PassThrough();
       const child = Object.assign(new ChildProcess(), { stdin, stdout, stderr: new PassThrough() });
       let finish!: (code: number) => void;
@@ -193,12 +197,11 @@ async function vmSetup(timeout: number) {
       };
       // 直接执行传给客体的脚本，只提供假回调和假出口。
       const guest = Object.assign(new EventEmitter(), { stdin, stdout, exit: finish });
-      runInNewContext(args[1], { process: guest,
+      runInNewContext(script, { process: guest,
         require: (id: string) => id === 'node:http' ? { createServer } : id === 'node:os' ? os : unused(),
         fetch: request, URL, Buffer, AbortSignal, setTimeout, clearTimeout });
       return { child, pid: 0, exited, stop: async () => { guest.emit('SIGTERM'); await exited; } };
-    } }),
-  }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
+  }
   const manager = new DshAccounts({ store, resolveDsh: host, loginBlocked: host, fetch: host, platformOrigin: 'https://platform.invalid',
     vmLogin: { start: (id, signal) => sandbox.start(family, id, signal) } });
   const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
@@ -209,10 +212,14 @@ async function vmSetup(timeout: number) {
   };
   async function run(method: string, next: string, accountId?: string, baseUrl?: string) {
     mode = next; requests.length = 0;
-    const flow = h.start({ method, accountId, route: { place: 'vm', via: 'direct' }, ...(method === 'apiKey' && { apiKey: 'synthetic', baseUrl }) });
+    // 回调协议仅在内存中单测；生产门面不再开放虚拟机网页登录。
     if (method === 'account') {
-      await vi.waitFor(() => expect(!!h.facade.getLogin(flow)?.waiting?.url).toBe(true), { interval: 5 });
-      expect(ports).toBe(1);
+      const { a, b } = memoryLink();
+      const waiting = vi.fn();
+      const attempt = guestLogin({ start: async () => fakeGuest(DSH_LOGIN_SCRIPT, a) }, 'synthetic', new AbortController().signal,
+        { method: 'account', timeout, platform: 'https://platform.invalid', headers: {} }, waiting);
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce());
+      expect(ports).toBe(0);
       if (mode === 'invalidCallbacks') {
         for (const variant of ['wrong', 'missing', 'duplicate', 'path', 'method']) {
           callback(variant);
@@ -221,18 +228,23 @@ async function vmSetup(timeout: number) {
         }
         mode = 'success';
       }
-      if (mode === 'success' || mode === 'failure' || mode === 'nonzero') callback();
-    } else if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
+      callback();
+      if (mode === 'nonzero') await expect(attempt).rejects.toThrow('虚拟机网页登录失败');
+      else await expect(attempt).resolves.toMatchObject({ profile: { id: 'one' } });
+      b.close();
+      expect(status).toBe(200);
+      expect(acknowledged).toBe(mode === 'nonzero');
+      return { dir, id: '' };
+    }
+    const flow = h.start({ method, accountId, route: { place: 'vm', vmId: 'legacy', via: 'direct' }, apiKey: 'synthetic', baseUrl });
+    if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
     if (mode === 'cancel') await h.facade.cancelLogin(flow);
     if (mode === 'stop') shutdown();
     if (mode === 'dispose') manager.dispose();
     const view = await h.wait(flow, mode === 'success' ? 'done' : 'failed');
     expect([live, leases, ports, opened]).toEqual([0, 0, 0, 0]);
-    if (method === 'account' && (mode === 'success' || mode === 'nonzero')) expect(status).toBe(200);
-    if (mode === 'nonzero') expect(acknowledged).toBe(true);
     expect(view.error?.includes('synthetic') ?? false).toBe(false);
-    if (method === 'account' && ['cancel', 'timeout', 'dispose', 'failure'].includes(mode)) expect(requests.includes('auth_cancel')).toBe(true);
-    if (mode === 'success') expect(requests).toEqual(baseUrl ? [] : method === 'account' ? ['auth_init', 'auth_exchange', 'current'] : ['balance']);
+    if (mode === 'success') expect(requests).toEqual(baseUrl ? [] : ['balance']);
     return { dir, id: view.accountId! };
   }
   return { run, db, manager };
@@ -240,16 +252,21 @@ async function vmSetup(timeout: number) {
 
 it('客体拒绝错误、缺失、重复 state 和错误路径或方法，不消耗随后正确的回调', async () => {
   const s = await vmSetup(5000);
-  const { id } = await s.run('account', 'invalidCallbacks');
-  expect(s.db.get({ family, id })?.place).toBe('vm');
+  await s.run('account', 'invalidCallbacks');
 });
 
-it('客体结果已确认但非零退出时不提交账号', async () => {
+it('客体结果已确认但非零退出时不交付结果', async () => {
   const s = await vmSetup(5000);
-  const before = s.db.snapshot();
-  const { dir } = await s.run('account', 'nonzero');
-  expect(fs.existsSync(dir)).toBe(false);
-  expect(s.db.snapshot()).toEqual(before);
+  await s.run('account', 'nonzero');
+});
+
+it('虚拟机网页登录在管理器启动客体前拒绝，不展示宿主链接', async () => {
+  const s = await vmSetup(5000);
+  const onWaiting = vi.fn();
+  await expect(s.manager.beginAccountLogin({ kind: family, method: 'account', mode: 'add', flowId: 'blocked',
+    accountId: 'synthetic', dir: vmAccountRoot(family), signal: new AbortController().signal, onWaiting,
+    route: { place: 'vm', vmId: 'legacy', via: 'direct' } })).rejects.toThrow(/本机浏览器/);
+  expect(onWaiting).not.toHaveBeenCalled();
 });
 
 it('首次写入同步失败后，即使 stop 已返回也要等客体退出才报告失败', async () => {
@@ -272,7 +289,8 @@ it('首次写入同步失败后，即使 stop 已返回也要等客体退出才�
   await expect(attempt).rejects.toThrow('虚拟机验证 API Key 失败');
 });
 
-for (const method of ['account', 'apiKey']) {
+{
+  const method = 'apiKey';
   it(`虚拟机 ${method} 管理器退出释放沙箱和暂存`, async () => {
     const s = await vmSetup(5000);
     const before = s.db.snapshot();
@@ -414,7 +432,7 @@ it('自定义地址不验证或查余额；重复待确认不占位；原账号�
   expect(s.changed).toHaveBeenCalledTimes(1);
   const key = { family, id: old.accountId! } as const;
   expect(s.db.get(key)).toMatchObject({ label: 'A', observation: { authMode: 'apiKey' } });
-  s.db.write([{ op: 'place', key, place: 'vm' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
+  s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
   await s.wait(flow, 'duplicate');
   expect(s.facade.getLogin(flow)?.duplicate).toMatchObject({ existingAccountId: key.id, existingPlace: 'vm' });
@@ -432,7 +450,7 @@ it('自定义地址不验证或查余额；重复待确认不占位；原账号�
     replaces: [{ key }, { key: { family, id: second } }] });
   const before = s.db.snapshot();
   expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
+  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
   commit('other001');
   expect(s.db.get({ family, id })?.maxRuns).toBe(3);
 });

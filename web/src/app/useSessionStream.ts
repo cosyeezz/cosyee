@@ -25,7 +25,7 @@ export interface SessionView {
   prompts: PendingPrompt[];
   /** 委派任务，后端推送的全量快照 */
   delegates: DelegateJobInfo[];
-  /** 订阅后收到过 delegates 快照：之后快照里没有的后台委派才算「丢失」（历史刚加载、快照未到时不能这么判） */
+  /** 本次订阅已收到近期委派快照；只有此后才将缺项标为未确认。 */
   delegatesKnown: boolean;
   /** 运行中但在等后台时的明细（模型这一轮已答完）；不在等时为 null */
   waiting: WaitingDetail | null;
@@ -480,8 +480,8 @@ export function useSessionStream(sessionId: string | null, cwd: string | null, f
             cur.conv = kept;
             cur.startLine = (kept.turnOffset ?? 0) === 0 ? 1 : cur.startLine;
             cur.hasMore = r.hasMore === true && cur.startLine > 1 && cur.startLine < nextStartLine;
-            const seenNote = new Set(notes.map((x) => `${x.n.toolUseId}:${x.at}`));
-            cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(`${x.n.toolUseId}:${x.at}`)), ...notes];
+            const seenNote = new Set(notes.map((x) => x.n.resultId));
+            cur.delegateNotes = [...cur.delegateNotes.filter((x) => !seenNote.has(x.n.resultId)), ...notes];
           } else {
             cur.conv = next;
             cur.delegateNotes = notes;

@@ -173,6 +173,13 @@ export function vmStopWarning(sessions?: number) {
 }
 
 export class TopologyModel {
+  private readonly routes: Record<keyof typeof TOPOLOGY_ROUTES, string>;
+
+  constructor(private readonly vmId?: string) {
+    this.routes = vmId ? Object.fromEntries(Object.entries(TOPOLOGY_ROUTES).map(([key, path]) =>
+      [key, `${path}?vmId=${encodeURIComponent(vmId)}`])) as typeof this.routes : TOPOLOGY_ROUTES;
+  }
+
   private state: Snapshot = {};
   private listeners = new Set<() => void>();
   private lifecycle = new AbortController();
@@ -210,7 +217,7 @@ export class TopologyModel {
     const { signal } = this.lifecycle;
     const before = this.state.view;
     try {
-      const view = await request<TopologyView>(TOPOLOGY_ROUTES.view, signal);
+      const view = await request<TopologyView>(this.routes.view, signal);
       if (signal.aborted || before !== this.state.view) return;
       this.receive(view);
       // 安装要十几分钟，已经在服务端跑起来就不再占住页面的其他操作。
@@ -221,7 +228,10 @@ export class TopologyModel {
   connect = () => {
     this.lifecycle = new AbortController();
     const off = socket.on((msg: ServerMsg) => {
-      if (msg.t === 'engine.topology') this.receive(msg.view);
+      if (msg.t !== 'engine.topology') return;
+      // 全局推送没有实例归属，不能覆盖当前机器的视图。
+      if (this.vmId) void this.reload();
+      else this.receive(msg.view);
     });
     const reconnect = socket.onReconnect(this.reload);
     void this.reload();
@@ -243,7 +253,7 @@ export class TopologyModel {
     const before = this.state.view;
     if (!this.state.review) this.update({ error: undefined });
     try {
-      const view = await request<TopologyView>(TOPOLOGY_ROUTES.view, signal);
+      const view = await request<TopologyView>(this.routes.view, signal);
       if (!signal.aborted && (before === this.state.view || view.version > this.state.view!.version)) this.receive(view);
     } catch (error) {
       if (!signal.aborted && before === this.state.view && !this.state.review) this.update({ error: message(error) });
@@ -289,7 +299,7 @@ export class TopologyModel {
     this.update({ busy: 'preview', review, error: undefined });
     const { signal } = this.lifecycle;
     try {
-      const impact = await request<TopologyImpact>(TOPOLOGY_ROUTES.preview, signal, body);
+      const impact = await request<TopologyImpact>(this.routes.preview, signal, body);
       if (!signal.aborted && !this.state.review?.conflict) this.acceptImpact(impact, false);
     } catch (error) {
       if (!signal.aborted) this.failed(error);
@@ -341,7 +351,7 @@ export class TopologyModel {
     this.update({ busy: 'apply' });
     const { signal } = this.lifecycle;
     try {
-      const applied = await request<TopologyView>(TOPOLOGY_ROUTES.apply, signal, body);
+      const applied = await request<TopologyView>(this.routes.apply, signal, body);
       if (signal.aborted) return;
       this.pending = undefined;
       if (applied.version > this.state.view!.version || this.state.view === view) this.receive(applied);
@@ -382,7 +392,7 @@ export class TopologyModel {
         const id = queue.shift()!;
         this.inflight.add(id);
         try {
-          const node = await request<TopologyNode>(TOPOLOGY_ROUTES.test, signal, { nodeId: id });
+          const node = await request<TopologyNode>(this.routes.test, signal, { nodeId: id });
           if (signal.aborted) return;
           const current = this.state.view!;
           this.receive({ ...current, nodes: current.nodes.map(n => (n.id === node.id ? node : n)) });
@@ -409,10 +419,10 @@ export class TopologyModel {
     this.update({ busy: vmAction ? 'vm' : 'test', error: undefined });
     try {
       if ('action' in operation) {
-        const vm = await request<EngineVmStatus>(TOPOLOGY_ROUTES.vm, signal, operation);
+        const vm = await request<EngineVmStatus>(this.routes.vm, signal, operation);
         if (!signal.aborted && view === this.state.view) this.receive({ ...view, vm });
       } else {
-        const node = await request<TopologyNode>(TOPOLOGY_ROUTES.test, signal, operation);
+        const node = await request<TopologyNode>(this.routes.test, signal, operation);
         if (!signal.aborted && view === this.state.view) {
           this.receive({ ...view, nodes: view.nodes.map(n => n.id === node.id ? node : n) });
         }

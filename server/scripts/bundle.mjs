@@ -72,6 +72,7 @@ if (includeWindows) {
   else fs.copyFileSync(securePipe, dest);
 }
 await buildHost(path.join(out, 'engine-host'));
+fs.copyFileSync(path.join(serverRoot, 'src/vm/macGuest.py'), path.join(out, 'macGuest.py'));
 fs.copyFileSync(path.join(serverRoot, 'src/picker/win.ps1'), path.join(out, 'win.ps1'));
 fs.copyFileSync(path.join(serverRoot, 'src/browser/win-window.ps1'), path.join(out, 'win-window.ps1'));
 fs.copyFileSync(path.join(repo, 'scripts/cosyee-2fa-decrypt.mjs'), path.join(out, 'cosyee-2fa-decrypt.mjs'));

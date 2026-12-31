@@ -1,8 +1,9 @@
+import type { DelegateNotification } from '@cosyee/shared';
 // 子代理账号类型链式回退：配置校验、链选择、启动失败换下一个类型、中途失效不跨类型、续接前检查、旧配置兼容。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DEFAULT_SUBAGENTS, type DelegateAccountGroup, type SubagentAvailability, type SubagentConfig, type SubagentRoute } from '@cosyee/shared';
 import type { Json } from './engine/shared/jsonLines.js';
 import { BackendError, type BackendResult, type BackendRunOptions, type DelegateBackend } from './delegate/backend.js';
@@ -22,7 +23,7 @@ const noGit = async () => {
 };
 
 type Script = (o: BackendRunOptions, n: number) => Promise<BackendResult>;
-function fake(id: 'claude' | 'codebuddy' | 'agy', script: Script, avail: Record<string, SubagentAvailability> = {}) {
+function fake(id: 'claude' | 'codebuddy' | 'agy' | 'pi', script: Script, avail: Record<string, SubagentAvailability> = {}) {
   const runs: BackendRunOptions[] = [];
   const backend: DelegateBackend = {
     id,
@@ -116,7 +117,7 @@ describe('sanitizeRoute 备选链', () => {
   });
 
   it('sanitizeSubagents / parseSubagents 保留默认路线与类型路线的备选', () => {
-    const raw = { mode: 'delegate', native: { model: 'sonnet', effort: 'medium' }, delegate: { default: R('kiro', null, [{ group: 'codebuddy', model: 'm', effort: null }]), agents: { Explore: R('agy', 'g', [{ group: 'dsh', model: null, effort: null }]) } } };
+    const raw = { delegate: { default: R('kiro', null, [{ group: 'codebuddy', model: 'm', effort: null }]), agents: { Explore: R('agy', 'g', [{ group: 'dsh', model: null, effort: null }]) } } };
     const c = sanitizeSubagents(raw);
     expect(c.delegate.default?.fallbacks).toEqual([{ group: 'codebuddy', model: 'm', effort: null }]);
     expect(c.delegate.agents?.Explore?.fallbacks).toEqual([{ group: 'dsh', model: null, effort: null }]);
@@ -204,7 +205,7 @@ describe('routes.ts 链选择', () => {
     expect(nextChainGroup(c, 'Plan', 'claude', deps)).toEqual({ hasChain: false, next: null });
   });
 
-  it('fallbackRoute：自己的链下一个类型 → 自己的链用完走默认链 → 默认链用完同账号默认模型', () => {
+  it('fallbackRoute：无模型的自有链用完走默认链，默认链用完停止', () => {
     const c = cfgOf(R('claude', 'opus', [{ group: 'codebuddy', model: 'd', effort: null }]), { Explore: R('kiro', null, [{ group: 'api', model: null, effort: null }]) });
     const deps = mk({ kiro: ['k'], api: ['a'], claude: ['c'], codebuddy: ['b'] });
     const f1 = fallbackRoute(c, 'Explore', deps, { failed: [{ group: 'kiro', own: true }] })!;
@@ -215,8 +216,8 @@ describe('routes.ts 链选择', () => {
     expect(f3).toMatchObject({ kind: 'chain', own: false, route: { group: 'codebuddy', model: 'd' } });
     // 默认链用完且已经改走过默认路线 → 不再有账号默认模型
     expect(fallbackRoute(c, 'Explore', deps, { onDefault: true, afterDefault: true, failed: [{ group: 'claude', own: false }, { group: 'codebuddy', own: false }] })).toBeNull();
-    // 本来就跑在默认路线、整条默认链都没能开始 → 同账号默认模型
-    expect(fallbackRoute(c, 'Plan', deps, { onDefault: true, failed: [{ group: 'claude', own: false }, { group: 'codebuddy', own: false }] })).toMatchObject({ kind: 'accountDefault', accountDefault: true, route: { group: 'codebuddy', model: null } });
+    // 本来就跑在默认路线、整条默认链都没能开始 → 停止
+    expect(fallbackRoute(c, 'Plan', deps, { onDefault: true, failed: [{ group: 'claude', own: false }, { group: 'codebuddy', own: false }] })).toBeNull();
   });
 });
 
@@ -228,7 +229,7 @@ describe('DelegateJobs 链式回退', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-chain-'));
     temps.push(cwd);
     const ids = new Map<string, DelegateIdRecord>();
-    const notes: Array<{ error?: string; result: string; status: string }> = [];
+    const notes: DelegateNotification[] = [];
     const jobs = new DelegateJobs({
       git: noGit,
       quota: new QuotaMemory(),
@@ -251,20 +252,40 @@ describe('DelegateJobs 链式回退', () => {
       },
       ...(opts.hasChain === false ? {} : { chainInfo: (_n: string, g: string) => ({ hasChain: true, next: g === 'kiro' ? { group: 'codebuddy' as const, label: 'CodeBuddy' } : null }) }),
     });
-    const call = (tu: string) => jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, ctx(), tu, new AbortController().signal);
+    const call = (tu: string) => jobs.callTool('AgentStart', { description: 'd', prompt: 'p', type: 'Explore' }, ctx(), tu, new AbortController().signal);
     return { jobs, ctx, call, kiro, cb, seen, ids, notes };
   }
   const textOf = (r: Json): string => r.content[0].text as string;
+
+  it('Pi 缓存不含指定模型时不可发现或新建，不静默运行账号默认模型', async () => {
+    const s = setup({ kiro: ok('unused'), cb: ok('cb') });
+    const pi = fake('pi', ok('unexpected'));
+    const ctx = s.ctx();
+    ctx.route = () => ({ backend: pi.backend, accountId: 'p1', group: 'pi', own: true,
+      defaults: { model: null, effort: null }, route: { backend: 'pi', group: 'pi', model: 'missing', effort: null } });
+    ctx.routeDeps = {
+      backendFor: () => pi.backend,
+      accountsForGroup: () => ['p1'],
+      cachedModels: () => ({ models: [], current: null, at: 1 }),
+    };
+    const list = await s.jobs.callTool('AgentList', {}, ctx, 'pi-list', new AbortController().signal);
+    expect(JSON.parse(textOf(list)).roles).toEqual([]);
+    const r = await s.jobs.callTool('AgentStart', { description: 'd', prompt: 'p', type: 'Explore' }, ctx, 'pi-missing', new AbortController().signal);
+    expect(r.isError).toBe(true);
+    expect(pi.runs).toHaveLength(0);
+    expect(s.jobs.list()).toHaveLength(0);
+  });
 
   it('启动失败：同类型没能开始 → 换链里的下一个类型重跑，并告知 failed 列表', async () => {
     const s = setup({ kiro: startQuota('kiro'), cb: ok('cb') });
     const r = await s.call('c1');
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s.notes[0]?.status).toBe('done'));
     expect(s.kiro.runs).toHaveLength(1);
     expect(s.cb.runs).toHaveLength(1);
     expect(s.cb.runs[0]!.sessionId).toBeUndefined();
     expect(s.seen).toEqual([{ failed: [{ group: 'kiro', own: true }] }]);
-    expect(textOf(r)).toContain('fallback: claude/k1/sonnet 没能开始（额度已用完），已改用备选账号类型 CodeBuddy');
+    expect(s.notes[0]!.result).toContain('fallback: claude/k1/sonnet 没能开始（额度已用完），已改用备选账号类型 CodeBuddy');
   });
 
   it('3 候选链 A -> B -> C：A 和 B 启动连续失败后按配置顺序切换到 C 成功', async () => {
@@ -274,7 +295,9 @@ describe('DelegateJobs 链式回退', () => {
     const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-chain3-'));
     temps.push(cwd);
     const ids = new Map<string, DelegateIdRecord>();
+    const notes: DelegateNotification[] = [];
     const jobs = new DelegateJobs({
+      onFinish: n => notes.push(n),
       git: noGit,
       quota: new QuotaMemory(),
       retryDelaysMs: [0, 0, 0],
@@ -316,8 +339,9 @@ describe('DelegateJobs 链式回退', () => {
         next: g === 'kiro' ? { group: 'codebuddy', label: 'CodeBuddy' } : g === 'codebuddy' ? { group: 'agy', label: 'Agy' } : null,
       }),
     };
-    const r = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, ctx, 'c3chain', new AbortController().signal);
+    const r = await jobs.callTool('AgentStart', { description: 'd', prompt: 'p', type: 'Explore' }, ctx, 'c3chain', new AbortController().signal);
     expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(notes[0]?.status).toBe('done'));
     expect(kiro.runs).toHaveLength(1);
     expect(cb.runs).toHaveLength(1);
     expect(agy.runs).toHaveLength(1);
@@ -325,13 +349,16 @@ describe('DelegateJobs 链式回退', () => {
       { failed: [{ group: 'kiro', own: true }] },
       { failed: [{ group: 'kiro', own: true }, { group: 'codebuddy', own: true }] },
     ]);
-    expect(textOf(r)).toContain('agy:g1');
+    expect(notes[0]!.result).toContain('agy:g1');
+    expect(notes[0]!.result).toContain('claude/k1/sonnet 没能开始');
+    expect(notes[0]!.result).toContain('codebuddy/b1/deepseek 没能开始');
   });
 
   it('启动失败：链里的类型也没能开始 → 再问一次（带上两个失败类型），没有下一个就报错', async () => {
     const s = setup({ kiro: startQuota('kiro'), cb: startQuota('cb') });
     const r = await s.call('c2');
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s.notes[0]?.status).toBe('error'));
     expect(s.seen).toHaveLength(2);
     expect(s.seen[1]).toMatchObject({ failed: [{ group: 'kiro', own: true }, { group: 'codebuddy', own: true }] });
     expect(s.cb.runs).toHaveLength(1);
@@ -340,10 +367,11 @@ describe('DelegateJobs 链式回退', () => {
   it('中途失败：同类型全部失效 → 不切换类型，结果正文写全，error 只放摘要', async () => {
     const s = setup({ kiro: midQuota('kiro'), cb: ok('cb') });
     const r = await s.call('c3');
-    expect(r.isError).toBe(true);
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s.notes[0]?.status).toBe('error'));
     expect(s.cb.runs).toHaveLength(0);
     expect(s.kiro.runs).toHaveLength(1);
-    const t = textOf(r);
+    const t = s.notes[0]!.result;
     expect(t).toContain('账号中途失效：Kiro 全部账号不可用（额度已用完）；链里下一个可用类型：CodeBuddy');
     expect(t).toContain('失效的账号类型：Kiro');
     expect(t).toContain('各账号报错：');
@@ -358,7 +386,7 @@ describe('DelegateJobs 链式回退', () => {
   it('后台任务：通知 error 字段是摘要，result 正文是全文', async () => {
     const s = setup({ kiro: midQuota('kiro'), cb: ok('cb') });
     const notes = s.notes;
-    await s.jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: true }, s.ctx(), 'c4', new AbortController().signal);
+    await s.jobs.callTool('AgentStart', { description: 'd', prompt: 'p', type: 'Explore' }, s.ctx(), 'c4', new AbortController().signal);
     for (let i = 0; i < 100 && !notes.length; i++) await new Promise((r) => setTimeout(r, 10));
     expect(notes[0]).toMatchObject({ status: 'error', error: '账号中途失效：Kiro 全部账号不可用（额度已用完）；链里下一个可用类型：CodeBuddy。详情见 result_id' });
     expect(notes[0]!.error!.length).toBeLessThanOrEqual(200);
@@ -369,24 +397,27 @@ describe('DelegateJobs 链式回退', () => {
   it('旧配置（没有 chainInfo / 没有备选）：中途失败的报错与以前一样，不出现「账号中途失效」', async () => {
     const s = setup({ kiro: midQuota('kiro'), cb: ok('cb'), hasChain: false });
     const r = await s.call('c5');
-    expect(r.isError).toBe(true);
-    expect(textOf(r)).not.toContain('账号中途失效');
+    expect(r.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s.notes[0]?.status).toBe('error'));
+    expect(s.notes[0]!.result).not.toContain('账号中途失效');
     expect(s.cb.runs).toHaveLength(0);
   });
 
-  it('delegate_send 续接前：同类型账号全部不可用 → 不跨类型迁移，按「账号中途失效」结束并给出下一个类型', async () => {
+  it('AgentAppend 续接前：同类型账号全部不可用 → 不跨类型迁移，按「账号中途失效」结束并给出下一个类型', async () => {
     const avail: Record<string, SubagentAvailability> = {};
     const s = setup({ kiro: ok('kiro'), cb: ok('cb') });
     // 先正常跑完一轮，拿到会话
     const first = await s.call('c6');
-    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(textOf(first))![1]!;
+    expect(first.isError).toBeUndefined();
+    await vi.waitFor(() => expect(s.notes[0]?.status).toBe('done'));
+    const cid = JSON.parse(textOf(first)).session_id;
     // 账号变成未登录
     s.kiro.backend.accountAvailability = (acc) => avail[acc] ?? { ok: false, reason: '未登录' };
-    const r = await s.jobs.callTool('delegate_send', { conversation_id: cid, message: '继续', run_in_background: false }, s.ctx(), 'c7', new AbortController().signal);
+    const r = await s.jobs.callTool('AgentAppend', { session_id: cid, message: '继续' }, s.ctx(), 'c7', new AbortController().signal);
     expect(r.isError).toBeUndefined();
-    for (let i = 0; i < 100 && !s.notes.length; i++) await new Promise((res) => setTimeout(res, 10));
-    expect(s.notes[0]).toMatchObject({ status: 'error', error: '账号中途失效：Kiro 全部账号不可用（未登录或不可用）；链里下一个可用类型：CodeBuddy。详情见 result_id' });
-    expect(s.notes[0]!.result).toContain('请核实工作区和部分输出');
+    await vi.waitFor(() => expect(s.notes[1]?.status).toBe('error'));
+    expect(s.notes[1]).toMatchObject({ status: 'error', error: '账号中途失效：Kiro 全部账号不可用（未登录或不可用）；链里下一个可用类型：CodeBuddy。详情见 result_id' });
+    expect(s.notes[1]!.result).toContain('请核实工作区和部分输出');
     expect(s.kiro.runs).toHaveLength(1);
     expect(s.cb.runs).toHaveLength(0);
   });

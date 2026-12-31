@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Step, Turn } from '@cosyee/shared';
-import { callsOf, delegateAuxItems, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf } from './tools';
+import { callsOf, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallCounts, skillCallsOf, toolCallCounts, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf } from './tools';
 
 describe('toolRows', () => {
   it('只读工具不合并停用名单，也不标记同名工具为停用', () => {
@@ -10,12 +10,12 @@ describe('toolRows', () => {
   it('Cosyee 自带的 mcp__cosyee__* 工具与命名空间展开的外部 MCP 工具都归到工具列表，并支持连字符工具名', () => {
     expect(
       toolRows(
-        ['Bash', 'mcp__cosyee__delegate', 'mcp__ext__alpha', 'my-tool'],
+        ['Bash', 'AgentStart', 'mcp__ext__alpha', 'my-tool'],
         ['mcp__cosyee__other', 'mcp__ext-srv__run-cmd'],
       ),
     ).toEqual([
       { name: 'Bash', enabled: true },
-      { name: 'mcp__cosyee__delegate', enabled: true },
+      { name: 'mcp__cosyee__AgentStart', enabled: true },
       { name: 'mcp__ext__alpha', enabled: true },
       { name: 'my-tool', enabled: true },
       { name: 'mcp__cosyee__other', enabled: false },
@@ -23,22 +23,26 @@ describe('toolRows', () => {
     ]);
   });
 
-  it('委派辅助工具（delegate_send/stop/result/agents/status）不单独列出，只用 delegate 一个开关代表', () => {
+  it('五个工具独立列出，仅停用 AgentResult', () => {
     expect(
       toolRows(
         [
           'Bash',
-          'mcp__cosyee__delegate',
-          'mcp__cosyee__delegate_send',
-          'mcp__cosyee__delegate_stop',
-          'mcp__cosyee__delegate_result',
-          'mcp__cosyee__delegate_agents',
+          'mcp__cosyee__AgentStart',
+          'mcp__cosyee__AgentAppend',
+          'mcp__cosyee__AgentCancel',
+          'mcp__cosyee__AgentResult',
+          'mcp__cosyee__AgentList',
         ],
-        ['mcp__cosyee__delegate_result', 'mcp__cosyee__delegate_status'],
+        ['AgentResult'],
       ),
     ).toEqual([
       { name: 'Bash', enabled: true },
-      { name: 'mcp__cosyee__delegate', enabled: true },
+      { name: 'mcp__cosyee__AgentStart', enabled: true },
+      { name: 'mcp__cosyee__AgentAppend', enabled: true },
+      { name: 'mcp__cosyee__AgentCancel', enabled: true },
+      { name: 'mcp__cosyee__AgentResult', enabled: false },
+      { name: 'mcp__cosyee__AgentList', enabled: true },
     ]);
   });
 
@@ -90,84 +94,32 @@ describe('groupToolRows', () => {
   });
 });
 
-describe('delegateAuxItems', () => {
-  it('按固定顺序收集实际存在的辅助工具；旧版 delegate_status 仅在已注册时才出现', () => {
-    const toolTokens = new Map([
-      ['mcp__cosyee__delegate_send', { tokens: 680 }],
-      ['mcp__cosyee__delegate_stop', { tokens: 260 }],
-      ['mcp__cosyee__delegate_result', { tokens: 540 }],
-      ['mcp__cosyee__delegate_agents', { tokens: 220, deferred: true as const, loaded: true as const }],
-    ]);
-    const toolLoad = {
-      mcp__cosyee__delegate_send: { load: 'resident' as const, source: 'session' as const },
-      mcp__cosyee__delegate_stop: { load: 'resident' as const, source: 'session' as const },
-      mcp__cosyee__delegate_result: { load: 'resident' as const, source: 'session' as const },
-      mcp__cosyee__delegate_agents: { load: 'deferred' as const, loaded: true as const, source: 'session' as const },
-    };
-    const items = delegateAuxItems({
-      initTools: ['mcp__cosyee__delegate_agents', 'mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_stop', 'mcp__cosyee__delegate_result'],
-      toolTokens,
-      toolLoad,
-      delegateEnabled: true,
-    });
-    expect(items).toEqual([
-      { name: 'mcp__cosyee__delegate_send', load: 'resident', loaded: false, tokens: 680 },
-      { name: 'mcp__cosyee__delegate_stop', load: 'resident', loaded: false, tokens: 260 },
-      { name: 'mcp__cosyee__delegate_result', load: 'resident', loaded: false, tokens: 540 },
-      { name: 'mcp__cosyee__delegate_agents', load: 'deferred', loaded: true, tokens: 220 },
-    ]);
-
-    // 停用 delegate 时：tokens 清空、loaded 为 false，即使 initTools 为空也能从 toolLoad 保留 4 个标准辅助工具（不含旧版 status）
-    const off = delegateAuxItems({
-      initTools: [],
-      toolLoad,
-      delegateEnabled: false,
-    });
-    expect(off.map((a) => [a.name, a.load, a.loaded, a.tokens])).toEqual([
-      ['mcp__cosyee__delegate_send', 'resident', false, null],
-      ['mcp__cosyee__delegate_stop', 'resident', false, null],
-      ['mcp__cosyee__delegate_result', 'resident', false, null],
-      ['mcp__cosyee__delegate_agents', 'deferred', false, null],
-    ]);
-
-    // 旧版 delegate_status 真的注册在 initTools 里时才包含
-    const withLegacy = delegateAuxItems({
-      initTools: ['mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_status'],
-      cosyeeTools: new Map([['mcp__cosyee__delegate_status', { tokens: 150 }]]),
-      delegateEnabled: true,
-    });
-    expect(withLegacy.map((a) => a.name)).toEqual(['mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_status']);
-  });
-});
-
 describe('toolCallCounts / callsOf', () => {
   const tool = (name: string) => ({ kind: 'tool' as const, id: name + Math.random(), name, input: {}, summary: name });
   const turn = (steps: Step[], subagents: Turn['subagents'] = []): Turn => ({
     id: 't', userText: '', attachments: [], status: 'done', statusText: '', steps, answer: '', subagents, startedAt: 0,
   });
-  it('按名字累计主线程与子智能体内的调用；派发子任务记作 Agent', () => {
+  it('只统计主线程和 V2 委派，不补算无委派标记的旧记录', () => {
     const sub = turn([tool('Read'), tool('Grep')]);
     const turns = [
       turn([tool('Read'), { kind: 'text', text: 'x' }, tool('Bash')]),
       turn([tool('Read')], [{ toolUseId: 'a', title: 'd', status: 'done', turn: sub }]),
     ];
     const c = toolCallCounts(turns);
-    expect(c.get('Read')).toEqual({ main: 2, sub: 1 });
-    expect(c.get('Grep')).toEqual({ main: 0, sub: 1 });
-    expect(c.get('Agent')).toEqual({ main: 1, sub: 0 });
-    expect(callsOf(c, 'Task')).toEqual({ main: 1, sub: 0 });
+    expect(callsOf(c, 'Read')).toEqual({ main: 2, sub: 0 });
+    expect(c.size).toBe(2);
     expect(callsOf(c, 'Write')).toEqual({ main: 0, sub: 0 });
   });
-  it('委派子代理记作 mcp__cosyee__delegate，不算进 Agent，也不把其内部步骤计入 Claude 工具', () => {
+  it('委派子代理记作 mcp__cosyee__AgentStart，不算进 Agent，也不把其内部步骤计入 Claude 工具', () => {
     const sub = turn([tool('Read'), tool('Bash')]);
     const c = toolCallCounts([turn([], [{ toolUseId: 'd', title: 'd', delegate: true, subagentType: 'Explore', status: 'done', turn: sub }])]);
-    expect(c.get('mcp__cosyee__delegate')).toEqual({ main: 1, sub: 0 });
+    expect(c.get('mcp__cosyee__AgentStart')).toEqual({ main: 1, sub: 0 });
     expect(c.get('Agent')).toBeUndefined();
     expect(c.get('Read')).toBeUndefined();
     expect(c.get('Bash')).toBeUndefined();
   });
   it('toolLabel 去掉 mcp__cosyee__ 前缀，其余原样', () => {
-    expect(toolLabel('mcp__cosyee__delegate')).toBe('delegate');
+    expect(toolLabel('mcp__cosyee__AgentStart')).toBe('AgentStart');
     expect(toolLabel('mcp__github__search')).toBe('mcp__github__search');
     expect(toolLabel('Bash')).toBe('Bash');
   });
@@ -194,12 +146,12 @@ describe('toolCallCounts / callsOf', () => {
 });
 
 describe('totalCallsOf', () => {
-  it('按名字取所有会话的累计次数；Agent 与 Task 合在一起；没有数据为 0', () => {
+  it('按名字取所有会话的累计次数；不同工具不合并；没有数据为 0', () => {
     const counts = { Bash: 5, Task: 3, Agent: 2 };
     expect(totalCallsOf(counts, 'Bash')).toBe(5);
     expect(totalCallsOf(counts, 'Read')).toBe(0);
-    expect(totalCallsOf(counts, 'Agent')).toBe(5);
-    expect(totalCallsOf(counts, 'Task')).toBe(5);
+    expect(totalCallsOf(counts, 'Agent')).toBe(2);
+    expect(totalCallsOf(counts, 'Task')).toBe(3);
     expect(totalCallsOf(undefined, 'Bash')).toBe(0);
   });
 });

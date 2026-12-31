@@ -1,4 +1,4 @@
-// 工具专属只读预览页：页头分组与加载状态标签、开关工具条、概览卡、定义卡（描述 + SchemaTable / 委派辅助工具 / CLI 内置说明）、调用统计。
+// 工具专属只读预览页：页头分组与加载状态标签、开关工具条、概览卡、定义卡（描述 + SchemaTable / CLI 内置说明）、调用统计。
 import { useEffect, useMemo, useState } from 'react';
 import type { ContextMcpServer, ContextUsage, ToolLoadClass, ToolStats, Turn } from '@cosyee/shared';
 import { Icon } from '../icons/Icon';
@@ -6,12 +6,11 @@ import { toolIconName } from '../flow/toolIcon';
 import { Switch } from '../context/Switch';
 import { formatTokens } from '../context/formatTokens';
 import { toolInfo } from '../context/toolCatalog';
-import { COSYEE_MCP_SERVER, delegateAuxItems } from '../context/tools';
+import { COSYEE_MCP_SERVER } from '../context/tools';
 import { CallsCard } from './CallsCard';
 import { SchemaTable } from './SchemaTable';
 import {
   COSYEE_TOOL_PREFIX,
-  DELEGATE_TOOL,
   genericToolPurposeZh,
   isCosyeeTool,
   parseMcpToolName,
@@ -52,7 +51,6 @@ export interface ToolPageProps {
 export function ToolPage({
   name,
   usage,
-  tools,
   turns,
   toolStats,
   maximized,
@@ -101,19 +99,6 @@ export function ToolPage({
     const server = (usage?.mcpServers ?? []).find((s) => s.name === mcpParsed.server);
     return server?.tools.find((t) => t.name === mcpParsed.tool) ?? null;
   }, [own, cosyeeDefs, name, mcpParsed, usage]);
-
-  const activeInitTools = tools?.length ? tools : usage?.tools;
-  const auxTools = useMemo(() => {
-    if (name !== DELEGATE_TOOL) return [];
-    return delegateAuxItems({
-      initTools: activeInitTools,
-      cosyeeTools: cosyeeDefs,
-      mcpTools: usage?.mcpTools,
-      toolTokens: toolTokMap,
-      toolLoad: usage?.toolLoad,
-      delegateEnabled: enabled,
-    });
-  }, [name, activeInitTools, cosyeeDefs, usage, toolTokMap, enabled]);
 
   const isInactive = tokEntry?.inactive === true;
   const loadClass: ToolLoadClass = loadEntry?.load ?? (tokEntry?.deferred ? 'deferred' : 'unknown');
@@ -270,35 +255,6 @@ export function ToolPage({
                     <SchemaTable schema={parsedDef.schema} rawSchema={parsedDef.rawSchema} />
                   )}
 
-                  {name === DELEGATE_TOOL && auxTools.length > 0 && (
-                    <div className={`cz-ep__aux${enabled ? '' : ' is-off'}`}>
-                      <div className="cz-ep__aux-head">
-                        <span className="cz-ep__schema-title">配套辅助工具（{auxTools.length}）</span>
-                        <span className="cz-ep__muted">
-                          {enabled ? '随 delegate 一并启用' : '随 delegate 停用'}
-                        </span>
-                      </div>
-                      <ul className="cz-ep__aux-list">
-                        {auxTools.map((a) => {
-                          const aLabel = toolLabel(a.name);
-                          const aPurpose = sanitizeBrand(toolInfo(a.name)?.purpose ?? genericToolPurposeZh(a.name));
-                          return (
-                            <li key={a.name} className="cz-ep__aux-item">
-                              <div className="cz-ep__aux-top">
-                                <code className="cz-ep__aux-name">{aLabel}</code>
-                                {a.load !== 'unknown' && <span className="cz-ep__chip">{LOAD_LABEL[a.load]}</span>}
-                                {a.loaded && <span className="cz-ep__chip is-accent">已加载</span>}
-                                <span className="cz-ep__aux-tok">
-                                  {enabled && a.tokens !== null ? `${formatTokens(a.tokens)} token` : '—'}
-                                </span>
-                              </div>
-                              <div className="cz-ep__aux-desc">{aPurpose}</div>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </div>
-                  )}
                 </div>
               )}
             </section>

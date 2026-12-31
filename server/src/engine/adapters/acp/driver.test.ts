@@ -271,11 +271,15 @@ it('dsh 先释放原写者，再用临时 patch 压缩并恢复普通进程', as
   const compact = s.compact!({});
   await entered.wait;
   expect(first.input.at(-1)?.method).toBe('session/close');
-  expect(f.children).toHaveLength(1);
-  hold.release();
+  try {
+    expect(f.children[0].args).toEqual(['--version']);
+    expect(f.children).toHaveLength(2);
+  } finally {
+    hold.release();
+  }
   await compact;
-  expect(f.children).toHaveLength(3);
-  const tmp = f.children[1];
+  expect(f.children).toHaveLength(4);
+  const tmp = f.children[2];
   expect(tmp.input[1]).toMatchObject({ method: 'session/resume', params: { sessionId: first.sid } });
   expect(tmp.input.find(m => m.method === 'session/prompt')?.params.prompt[0].text).toBe('ok');
   expect(tmp.ended).toBe(true);
@@ -564,10 +568,11 @@ it('dsh 系统提示经会话私有 file: 插件原生传入，保留字面量�
 
   writeFileSync(plugin, '// stale');
   await s.compact!({});
-  expect(f.children).toHaveLength(3);
-  expect(checkPlugin(f.children[1])).toBe(plugin);
-  expect(readFileSync(plugin, 'utf8')).toContain('interpolate: false');
+  expect(f.children[0].args).toEqual(['--version']);
+  expect(f.children).toHaveLength(4);
   expect(checkPlugin(f.children[2])).toBe(plugin);
+  expect(readFileSync(plugin, 'utf8')).toContain('interpolate: false');
+  expect(checkPlugin(f.children[3])).toBe(plugin);
   await s.prompt(turn('压缩后'));
   await vi.waitFor(() => expect(events('turn.end')).toHaveLength(2));
   expect(f.requests.at(-1)!.systemPrompt).toContain(prompt);
@@ -1102,6 +1107,31 @@ it('CodeBuddy 剥离原生自动压缩窗口覆盖、只读仍设 fullAccess、�
     return true;
   };
   await expect(driver.start({ ...spec, sessionId: 'auth-stderr' }, emit)).rejects.toMatchObject({ code: 'AUTH_REQUIRED' });
+});
+
+it('网关并发超限优先于普通 429，保留重试时间，不把普通错误判为并发', () => {
+  for (const raw of [
+    'Concurrency limit exceeded for user, please retry later',
+    new Error('HTTP 429: too many concurrent requests'),
+    { code: 'concurrency_limit_exceeded' },
+  ]) expect(cliError(raw).error).toMatchObject({ code: 'CONCURRENCY_LIMITED', retryable: true });
+  expect(cliError({ data: { code: 'concurrency_limit_exceeded', retryAt: 123 } }).error.retryAt).toBe(123);
+  expect(cliError('429 too many requests').code).toBe('RATE_LIMITED');
+  expect(cliError('quota exceeded').code).toBe('QUOTA_EXCEEDED');
+  expect(cliError('invalid concurrency configuration').code).toBe('ENGINE_UNAVAILABLE');
+});
+
+it('cliError 区分请求被策略拒绝与普通故障，不自动重试或回显原始内容', () => {
+  for (const raw of [
+    'Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try again with a different prompt: private',
+    { data: { code: 'content_policy_violation', message: 'private', retryAt: 123 } },
+  ]) {
+    expect(cliError(raw).error).toEqual({
+      code: 'PROMPT_POLICY_REJECTED', retryable: false,
+      message: '模型服务因使用政策拒绝了本次请求，请调整请求内容后再发送',
+    });
+  }
+  expect(cliError('429 too many requests; see usage policy').code).toBe('RATE_LIMITED');
 });
 
 it('cliError 识别 Kiro / dsh / CodeBuddy 认证错误，普通错误不误判', () => {

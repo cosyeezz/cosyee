@@ -11,7 +11,6 @@ import { accountKey, asFault, resolveResources, supported } from './common.js';
 import { withAccount } from './gate.js';
 import type { RuntimeRegistry } from './index.js';
 import { starts } from '../shared/startScope.js';
-import { piDelegateModel } from '../shared/piDelegateModel.js';
 import { currentOpenSignal, withoutOpenSignal } from './openSignal.js';
 import { raceAbort, trackCleanup } from './cancellation.js';
 
@@ -20,7 +19,7 @@ const probes = new WeakMap<EngineDriver, Map<string, Probe>>();
 const cancelled = () => fault('CANCELLED', '已取消');
 
 function sameTarget(a: PlacementTarget, b: PlacementTarget): boolean {
-  return a.mode === 'host' ? b.mode === 'host' : b.mode === 'vm' && a.namespaceId === b.namespaceId;
+  return a.mode === 'host' ? b.mode === 'host' : b.mode === 'vm' && a.vmId === b.vmId && a.namespaceId === b.namespaceId;
 }
 
 async function sharedModels(
@@ -100,7 +99,7 @@ export class LocalEngine implements Engine {
         || (modelsEntry !== undefined && !sameTarget(modelsEntry.target, target));
       this.lastTarget.set(key, target);
       if (!targetChanged) return;
-      // 仅在运行位置（mode / namespaceId）真正变化时才作废缓存并推进代次；停机导致的出口状态变化不作废。
+      // 仅在运行位置（mode / vmId / namespaceId）真正变化时才作废缓存并推进代次；停机导致的出口状态变化不作废。
       if (modelsEntry && !sameTarget(modelsEntry.target, target)) this.cachedModels.delete(key);
       this.bumpAccountEpoch(key);
     });
@@ -292,8 +291,7 @@ export class LocalEngine implements Engine {
     if (session && session.engine !== this) throw fault('SESSION_NOT_FOUND', '会话不属于此引擎');
     const ref = await this.account(session?.record.account ?? scope.account, { cwd: scope.cwd });
     const request = this.request(session?.record ?? { cwd: scope.cwd ?? '', account: ref });
-    request.paths = session?.paths ?? (this.registry.options.sandbox && this.registry.placement.resolve(ref).mode === 'vm'
-      ? this.registry.options.sandbox.paths : undefined);
+    request.paths = session?.paths ?? this.registry.placement.sandboxFor(ref)?.paths;
     let seen: DriverInventory | null = null;
     if (inventory) {
       if (session?.live) seen = await session.live.inventory();
@@ -349,10 +347,10 @@ export class LocalEngine implements Engine {
           const epoch = this.syncTarget(accountKey(account), this.registry.placement.resolve(account));
           const models = await sharedModels(this.registry, driver, site, epoch, signal);
           const model = o.model === undefined ? models.find(m => m.isDefault) ?? models[0]
-            : this.type === 'pi' && o.kind === 'delegate' && o.account?.accountId
-              ? piDelegateModel(models, o.model)
-              : models.find(m => m.id === o.model);
-          if (!model) throw fault('MODEL_UNAVAILABLE', '所选模型不可用');
+            : models.find(m => m.id === o.model);
+          if (!model) throw fault('MODEL_UNAVAILABLE', o.model
+            ? `账号 ${account.accountId} 不支持模型 ${o.model}，请重新选择完整模型 ID`
+            : '所选模型不可用');
           if (o.effort) supported(model.efforts.includes(o.effort));
           modelId = model.id;
         }

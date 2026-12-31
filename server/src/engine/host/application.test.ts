@@ -1537,6 +1537,33 @@ describe('明确拒发只回给发送者', () => {
   const msgId = (n: number) => `${String(n).padStart(8, '0')}-0000-4000-8000-000000000000`;
   const message = (n: number, text: string, sessionId = id) =>
     ({ t: 'send' as const, sessionId, cwd: tmpdir(), isNew: false, text, id: msgId(n) });
+  it('真实本机发送只入队一次，合并编号和断线重传只回发送者 settled', async () => {
+    const { manager, dual, dir } = fixture(true, true);
+    const origin = { trustedUserInput: true, send: vi.fn() };
+    const retry = { trustedUserInput: true, send: vi.fn() };
+    const send = (n: number) => ({ ...message(n, '重复'), cwd: dir });
+    try {
+      await manager.coordinator.recovery.startRecovery();
+      manager.coordinator.setHoldForRestart(true);
+      await manager['send'](origin, send(1));
+      vi.spyOn(manager, 'sessionConfigOf').mockReturnValueOnce(null);
+      const second = manager['send'](origin, send(2));
+      expect(manager['resolvingSends'].size).toBe(1);
+      await Promise.all([second, manager['queueSendNow'](origin, id, msgId(2))]);
+      expect(manager['resolvingSends'].size).toBe(0);
+      expect(origin.send).not.toHaveBeenCalledWith(expect.objectContaining({ t: 'error' }));
+      const settled = { t: 'send.settled', sessionId: id, id: msgId(2), merged: true };
+      expect(origin.send).toHaveBeenCalledWith(settled);
+      expect(manager['sendOrigins'].has(id + '\0' + msgId(2))).toBe(false);
+      await manager['send'](retry, { ...send(2), text: '改正文也不能重投' });
+      await manager['queueSendNow'](retry, id, msgId(2));
+      expect(retry.send.mock.calls).toEqual([[settled]]);
+      await manager['send'](origin, { ...send(3), replyTo: [{ msgId: 'ref', exact: '引用' }] });
+      await manager['sendInternal'](id, dir, '重复', config, { msgId: msgId(4) });
+      expect(dual.local.mailbox.entries(id).map(e => e.id)).toEqual([1, 3, 4].map(msgId));
+    } finally { await manager.shutdown(); await dual.dispose(); }
+  });
+
   function setup() {
     const f = fixture(false, true);
     const { store } = f.dual.local;

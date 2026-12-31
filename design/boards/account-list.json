@@ -1,0 +1,21 @@
+{
+  "id": "account-list", "name": "账号管理 · 紧凑列表",
+  "data": { "root": { "props": {} }, "content": [
+    { "type": "Stack", "props": { "id": "accounts", "gap": "2", "items": [
+      { "type": "Row", "props": { "id": "providers", "gap": "2", "items": [
+        { "type": "Button", "props": { "id": "provider", "label": "Claude 12", "variant": "neutral" } },
+        { "type": "Button", "props": { "id": "types", "label": "全部类型", "variant": "ghost" } }
+      ] } },
+      { "type": "Row", "props": { "id": "filters", "gap": "2", "items": [
+        { "type": "TextField", "props": { "id": "search", "placeholder": "搜索账号" } },
+        { "type": "Button", "props": { "id": "groups", "label": "全部分组", "variant": "neutral" } },
+        { "type": "Button", "props": { "id": "issues", "label": "异常", "variant": "ghost" } }
+      ] } },
+      { "type": "Row", "props": { "id": "summary", "gap": "2", "justify": "between", "items": [
+        { "type": "Text", "props": { "id": "identity", "label": "工作账号" } },
+        { "type": "Text", "props": { "id": "quota", "label": "72%", "variant": "title" } },
+        { "type": "IconButton", "props": { "id": "more", "label": "更多", "icon": "more" } }
+      ] } }
+    ] } }
+  ] }
+}

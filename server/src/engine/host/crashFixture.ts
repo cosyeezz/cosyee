@@ -260,7 +260,7 @@ export interface Host {
   sendTo(sessionId: string, text: string, id?: string, isNew?: boolean): string;
   /** 与服务启动同序：信箱先开始投递，再做启动恢复 */
   recover(): void;
-  /** 模型调用 session_send */
+  /** 模型调用 普通会话消息 */
   sessionSend(message: string, from?: string): Promise<{ ok: boolean; sessionId?: string; error?: string }>;
   close(): Promise<void>;
   raw(): Trace[];
@@ -674,7 +674,6 @@ export function crashFixture(
     manager.setSessionSender((id, args) => messenger.send(id, args));
     manager.handoffs.mail = id => messenger.mailState(id);
     manager.handoffs.format = (...params) => messenger.handoffText(...params);
-    messenger.legacyFailure = (...params) => manager.legacyHandoffFailure(...params);
     const errorsBySession = new Map<string, string[]>();
     const ensureSub = (sessionId: string) => {
       let list = errorsBySession.get(sessionId);

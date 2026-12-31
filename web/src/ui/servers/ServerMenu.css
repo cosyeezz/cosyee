@@ -157,6 +157,17 @@
 
 /* 「⋯」信息区 */
 .smd-info { gap: 1px; padding-left: calc(var(--sp-2) + 2.4em * 11 / 13 + var(--sp-2)); padding-right: var(--sp-1); }
+.smd-direct {
+  display: grid;
+  gap: var(--sp-1);
+  padding: var(--sp-2) var(--sp-1);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.smd-direct__row { display: flex; gap: var(--sp-2); justify-content: space-between; align-items: center; color: var(--text); font-variant-numeric: tabular-nums; }
+.smd-direct summary { cursor: pointer; }
 .smd-info__meta { margin: 0 0 2px; font-size: var(--fs-2xs); color: var(--text-3); }
 .smd-kv { display: flex; align-items: center; gap: var(--sp-2); min-height: 26px; }
 .smd-kv__k { flex: none; width: 2.4em; font-size: var(--fs-2xs); color: var(--text-3); }

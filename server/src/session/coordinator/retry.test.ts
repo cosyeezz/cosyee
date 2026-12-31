@@ -4,7 +4,7 @@ import { createV2MainEngine, type LocalMainEngine } from '../../engine/host/main
 import { CONFIG, crashFixture } from '../../engine/host/crashFixture.js';
 import { seedBlockedHead } from '../../engine/testing/blockedHead.js';
 import { StopStore } from '../../stops.js';
-import { Retry } from './retry.js';
+import { Retry, retryPromptText } from './retry.js';
 
 const id = '22222222-2222-4222-8222-222222222222';
 const failed = { kind: 'rate_limit', reason: '本次失败' } as const;
@@ -55,6 +55,42 @@ it.each(['入口改期', '人工未决', '预留前替换未撤登记'])('手动
     expect(box.hasBlockedDelivery(id)).toBe(false);
     expect(f.received()).toEqual([]);
   } finally { await f.dispose(); }
+});
+
+it.each(['手动', '自动'])('并发重试%s允许后台子代理，自动未取得账号名额时不扣次数', async mode => {
+  const f = crashFixture('claude');
+  try {
+    const h = f.boot(undefined, { manualMailbox: true });
+    h.bindAccount(id, 'a');
+    await h.mainMailbox.start();
+    h.sessionStore.setConfig(id, CONFIG);
+    const retry = h.manager.coordinator.retry;
+    const gate = vi.spyOn(retry['concurrencyGate'], 'tryAcquire').mockReturnValueOnce(false).mockReturnValue(true);
+    const original: StopInfo = { ...other, kind: 'concurrency', state: 'waiting', retryAt: 3, cwd: h.cwd };
+    h.stops.set(id, original);
+    h.dots.setBackground(id, 1, 'delegate');
+    if (mode === '自动') {
+      await retry.poll();
+      expect(gate).toHaveBeenCalledWith('a', expect.any(Number));
+      expect(h.stop).toEqual(original);
+      await retry.poll();
+    } else {
+      expect(await retry.now(id)).toEqual({ ok: true });
+      expect(gate).not.toHaveBeenCalled();
+    }
+    expect(retryPromptText('concurrency')).toContain('并发');
+    expect(h.stop).toMatchObject({ state: 'retrying', attempts: 1 });
+  } finally { await f.dispose(); }
+});
+
+it.each([
+  ['concurrency', '【重试】上一次请求因并发请求数达到上限而中断。请从中断处继续，不要重复已完成的步骤。'],
+  ['rate_limit', '【自动重试】上一次请求因额度用尽中断，现已恢复。请从中断处继续，不要重复已完成的步骤。'],
+  ['transient', '【自动重试】上一次请求因网络或服务异常中断。请从中断处继续，不要重复已完成的步骤。'],
+  ['fatal', '【重试】上一次请求出错中断，请从中断处继续，不要重复已完成的步骤。'],
+  ['interrupted', '【重试】上一次请求因服务重启中断，请从中断处继续，不要重复已完成的步骤。'],
+] as const)('重试消息保留 %s 的完整文案', (kind, expected) => {
+  expect(retryPromptText(kind)).toBe(expected);
 });
 
 function setup() {

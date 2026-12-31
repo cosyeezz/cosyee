@@ -96,6 +96,20 @@ describe('createRouteResolver', () => {
     expect(resolver.routeOf(ref('codex', 'a5'))).toEqual({ place: 'host' });
   });
 
+  it('显式实例贯穿所有 VM 出口；未选实例或不存在的 default 不回落', () => {
+    const target = ref('claude', 'sample');
+    const resolver = createRouteResolver({
+      placeOf: r => r.accountId === 'default' ? undefined : 'vm',
+      vmIdOf: r => r.accountId === 'missing' ? undefined : 'vm-west',
+      bindings: { namespaceOf: r => r.accountId === 'direct' ? DIRECT_NAMESPACE_ID : r.accountId === 'unset' ? null : 'ns', onChange: () => () => {} },
+      nodeIdOfNamespace: () => 'line',
+    });
+    expect(resolver.routeOf(target)).toEqual({ place: 'vm', vmId: 'vm-west', via: 'node', nodeId: 'line' });
+    for (const via of ['direct', 'unset']) expect(resolver.routeOf(ref('claude', via))).toEqual({ place: 'vm', vmId: 'vm-west', via });
+    expect(() => resolver.routeOf(ref('claude', 'missing'))).toThrow(/选择虚拟机/);
+    expect(() => resolver.routeOf(ref('claude', 'default'))).toThrow(/账号不存在/);
+  });
+
   it('规则 5：账号不存在或 place 未填时明确报错，不猜', () => {
     const places = new Map<string, AccountPlace | null>([
       ['claude:unset-place', null],

@@ -2,11 +2,15 @@
 paths:
   - server/src/egress/
   - server/src/vm/vm.ts
+  - server/src/vm/instances.ts
+  - server/src/vm/directories.ts
+  - server/src/engine/host/vmFleet.ts
+  - web/src/ui/manage/VmPage.tsx
+  - web/src/ui/manage/vmApi.ts
   - server/src/vm/lifecycle.ts
   - shared/src/engine/topology.ts
   - web/src/ui/evolve/topology/
   - web/src/ui/network/
-  - web/src/dev/network.tsx
   - web/src/dev/topologyMock.ts
 ---
 
@@ -14,21 +18,39 @@ paths:
 
 账号位置由账号表决定，虚拟机账号的网络由 Namespace 决定。普通浏览器身份绑定分组后走虚拟机，解绑走本机。配置占锁、配置损坏或执行环境打不开时，若仍能读取拓扑则以 `view.readOnly` 降级，`blocked` 给出原因，处理后须重启；本机账号不受影响。残留绑定标记 `missing` 与 `unbindOnly`。解绑预览经 `impact.warnings` 确认。账号位置经 `RouteResolver`（`accounts/route.ts`）解析：本机账号（`place = 'host'`）直接走本机网络，忽略残留节点绑定，也不受网络配置损坏或占锁影响；虚拟机账号（`place = 'vm'`）走对应 Namespace 出口；未选位置（`place = null`）报“请先选择运行位置”。`view.readOnly` 时只能安装虚拟机、管理节点和订阅、测速、解除绑定，其余返回 403，白名单在 `allowedInReadOnly()`；有 `blocked` 时一切修改返回 403。
 
+## 多实例管理
+
+- `vm-instances.json` 按稳定 ID 登记，首次登记原机 `legacy`，空表重开不补建。新机配置根 `vm-instances/<id>`。`/api/engine/instances` 只接受界面会话，列表展示占用、关联账号和目录；拓扑、CLI、空闲策略均可按 `?vmId=` 指定实例。账号位置存 SQLite，出口在所属机拓扑，账号管理负责选择两者。登录期间用 `LoginTargets` 的临时登记，不借用原机网络。
+- 每机 `engine-vm.json` 中的 `on:false` 禁止自动唤醒，优先于常驻；休眠保留按需唤醒资格，手动启动成功才解除禁止。强停和强删必须提交一次确认时的 `expected: {accounts, uses}`，占用变化返回冲突；旧电源入口仅支持普通启动、停止、休眠。强删时按机器核对数据库账号（含软删项）、排空任务与登录、停机、批量预检、逐项清理隔离凭据并注销发行版；同名重建不复用原 ID。目录授权每次创建沙箱重新校验。
+
 ## 页面
 
-- 入口在右侧栏最下方的「虚拟机与网络」（`web/src/ui/network/NetworkSection.tsx`），能直接开关虚拟机，点「打开」进独立窗口（`NetworkPanel.tsx`）。首次读取返回 404 时整个模块不显示，其他错误照常显示，不能当成不支持。
+- 右侧栏不再提供「虚拟机与网络」开关。到「管理 → 虚拟机」按实例操作；`web/src/ui/network/open.ts` 的网络入口按账号定位到管理页，无账号时打开节点页。
 - 虚拟机按需启动，打开服务不会自动拉起（旧 `rememberVm` 与 `autoStart` 已移除）；启停与空闲关闭策略（`resident` / `idleMinutes`）由 `VmLifecycle` 统一管理并持久化在 `engine-vm.json`（前端不存），没装过不会自动安装。未装过虚拟机时（`vm.knownStatus()` 直接给出状态），服务启动和 `TopologyService.changed()` 推送均不跑任何外部命令（推送复用上次主动 `view()` 探测状态，未探测过则用 `knownStatus()` 的状态）；用户打开网络页主动 `view()` 仍可探测并缓存。虚拟机卡片经 `/api/vm-policy` 显示占用数、空闲分钟数（默认 10）和后台常驻；首次安装须手动确认。
+- 实例只读图和可编辑图共用 `layout.ts` 的直连框、代理框、分组、类型卡和带国旗的节点。实例图逐个已选账号以圆弧线汇入出口，未选不出线；宽屏宿主在右，竖屏或窄容器移到底部，按实际画布适配。
 - 窗口默认是拓扑图（`NetworkTopology.tsx`），点齿轮进配置页（`ConfigPage.tsx`），配置页按 Esc 先回拓扑图。两页共用一个 `TopologyModel` 和同一套弹窗，都能管理分组。
 - 选择类（选节点、换分组）用 `NodePicker` / `AnchorPanel`，锚在触发元素旁，窄于 600px 变底部抽屉；填表和确认类用居中的原生 `<dialog>`。不用系统下拉框。`NodePicker` 放在原生 `<dialog>` 里时要传 `container`，否则弹层会被盖住。
-- 账号只能在代理的分组之间拖。本机和代理之间不能拖，因为虚拟机里的账号要单独登录；点账号打开的面板仍可跨过去。锁定的账号拖不动，会提示原因。
+- 虚拟机管理只展示账号与出口的关系；不在拓扑上拖动账号或修改账号绑定。修改入口在账号管理。
 - 界面上 Namespace 一律叫「分组」，不出现接线、绑定这些说法，服务端返回的文字经 `plainText()` 换掉再显示。
 - 虚拟机没运行时，代理里的连线不亮，也不写「正常」。
 - 批量测速走 `testNodes()`，同时最多 3 个，不占用 `busy`，期间仍能改配置。
 - 服务端不填 `node.region`，地区只来自测速后的 `exit.country`，没测过显示地球图标。
 - `server.ts` 的 `topologySources.accounts` 只读账号索引的拓扑投影。未开放虚拟机的引擎标 `directOnly`，只能本机直连；桥接账号或不符合目录要求的账号标 `unsupported`，不能绑定。登录浏览器身份经 `egress/loginProfile.ts` 按 `MAIN_ENGINES.vm` 判断，不能独立绑定，出口跟随账号。Codex 已开放虚拟机位置，运行与额度均跟随账号出口：设备码页跟随本次临时出口，网页授权由本机浏览器经 1455 回传，密钥登录不登记浏览器。DeepSeek 的虚拟机网页登录复用同一条 1455 回传，只连本次登录沙箱；与 Codex 等网页登录争用端口时提示被占用的端口号，请先完成或取消其他网页登录，不回落本机。DeepSeek 本机网页登录仍监听动态端口。
-- 预览用 `?dev=network&net=topology&topo=<状态>`，侧栏模块用 `net=section`；状态见 `web/src/dev/topologyMock.ts`。
 
-- 两处停机确认只读拓扑的 `vmSessions`。旧对端缺此字段时提示可能断开，不报数量；只有明确为 0 才跳过警告。服务端统计虚拟机沙箱驱动持有的主会话和委派租约，包括启动中和空闲未释放的会话；不计本机、浏览器、建沙箱等临时占用。成员 `active` 不区分运行位置，不能用来判断停机影响。手动停机不会因有占用被拒绝。
+- 输入框主动发送时，`web/src/app/useVmSend.tsx` 用 `?type=…&accountId=…` 查询目标机的停机意图，仅读生命周期缓存，不枚举账号或探测其他虚拟机，提示「启动并继续」；确认后重新检查绑定，改绑则拒绝。后台任务和重连不触发这个入口。
+- 旧网络面板停机确认只读拓扑的 `vmSessions`。旧对端缺此字段时提示可能断开，不报数量；只有明确为 0 才跳过警告。服务端统计虚拟机沙箱驱动持有的主会话和委派租约，包括启动中和空闲未释放的会话；不计本机、浏览器、建沙箱等临时占用。成员 `active` 不区分运行位置，不能用来判断停机影响。多机管理的停机和删除还需检查该机全部租约，存在占用时先提示影响并明确确认强制操作。
+
+## 强制操作的账号快照
+
+`engine/host/vmFleet.ts` 入口校验账号和占用；排空后、停机后、每个账号独占门禁内以及注销前重新读取绑定，逐个删除时对比尚未清理的名单。生产使用 `server.ts` 的 `boundAccounts`，包含隐藏和软删账号。发现变化即停止后续操作，不能回滚已完成的外部删除。`vmFleet.test.ts` 覆盖排空、停机和整批预检期间新增绑定。
+
+## WSL2 双客体隔离实测
+
+[证据矩阵与复测条件](../../architecture/vm-fleet-evidence.md)。实验 SOCKS5 校验每机、每线路的合成凭据，先在 A 的 1081 端口拒绝认证，再关闭该监听；分阶段检查目标端没有被拒账号的请求，另外四路保持原出口。不要用代理进程关闭代替认证失败测试。
+
+`server/src/egress/fleet.wsl.test.ts` 仅在 Windows 显式设置 `COSYEE_TEST_FLEET=1`、准备好 `COSYEE_ENGINE_VM_ASSET_CACHE/<sha256>/asset` 后运行。`VmRegistry.createTestHome()` 只授权当前进程创建的空临时根，发行版必须为 `cosyee-engine-test-<id>`，不自动装系统组件。`vm.ts` 启动器仅传必要 Windows 变量，客体命令用 `env -i`；不要把宿主 WSLENV 和代理传入客体。停机后串行核验登记、BasePath、engine-owner，再注销并复查；无法确认时保留磁盘。
+
+`fleetLab.ts` 以合成 SQLite 账号经 RuntimePlacement 选择机器及线路，网关外侧放入专用实验 netns，以唯一标识比对代理和观测端。TLS 必须启动客体 openssl 观测端，用源端口关联 SOCKS 隧道；代理 DNS 检查 TUN 返回的 fake IP 与 SOCKS 收到的域名，不等同于直连系统 DNS 或公网 DoH。`fleetLatency.ts` 的 100 次 stdio 单字节往返只测传输。`server/scripts/vm-compat.mjs` 用固定 main 读取当前版 21 组合成数据并复核文件摘要。探针和出口是实验装配，不证明公网、真实登录或七引擎模型请求已通过。WSL2 两发行版不是两个独立内核。
 
 ## 安装虚拟机
 

@@ -10,7 +10,6 @@ import { abortCodexDelegate } from '../adapters/codex/driver.js';
 import { raceAbort, trackCleanup } from '../runtime/cancellation.js';
 import { withOpenSignal } from '../runtime/openSignal.js';
 import { piDelegateModel } from '../shared/piDelegateModel.js';
-import { AsyncLocalStorage } from 'node:async_hooks';
 import type { MigrateOptions, MigrateResult } from '../../delegate/migrate/index.js';
 import {
   DELEGATE_EFFORTS, EFFORTS, PRIMARY_MODELS, hasModelMapping, isDelegateBackendId,
@@ -29,7 +28,6 @@ import {
   type EngineSessionInfo,
   type EngineType,
   type EngineUsage,
-  type McpServerSpec,
   type ResourcePolicy,
   type SendResult,
   type SubagentAvailability,
@@ -63,7 +61,7 @@ import {
   type BackendRunOptions,
   type DelegateBackend,
 } from '../../delegate/backend.js';
-import type { SyncedMcp } from '../../delegate/mcpSync.js';
+import { localDelegateMcpPolicy as syncedMcpPolicy } from '../../capabilities/delegateSource.js';
 import { EngineFault, type EngineRegistry, type EngineSession } from '../contract.js';
 import {
   appendReadOnlyNote, configure, openSession, READ_ONLY_PROMPT, restoreReadOnlyOnFailure,
@@ -86,14 +84,6 @@ export interface DelegateBackendDirectory {
 }
 
 type ParentIdentity = { sessionId?: string; taskId?: string };
-type LegacyBinding = { backend: string; sessionId?: string; accountId?: string; cwd: string;
-  parent?: ParentIdentity };
-const adopting = new AsyncLocalStorage<LegacyBinding>();
-export function legacyDelegate(type: string, id: string) {
-  const row = adopting.getStore();
-  if (row?.backend === type && row.sessionId === id) return { kind: 'delegate' as const,
-    accountId: row.accountId ?? 'default', cwd: row.cwd, nativeId: id, ...(row.parent && { parent: row.parent }) };
-}
 
 const parentOf = (o: { parentSessionId?: string; taskId?: string }): ParentIdentity | undefined =>
   o.parentSessionId || o.taskId
@@ -139,11 +129,15 @@ function readProcessInfo(
 }
 
 export interface DelegateBackendsOptions {
+  catalog?: {
+    generation(backend: string, id: string): number | undefined;
+    read(backend: string, id: string): DelegateModelList | null;
+    load(backend: string, id: string, fresh: boolean, probe: () => Promise<DelegateModelList>): Promise<DelegateModelList>;
+  };
   hostDirectory?(backend: string, id: string, cwd: string): string;
   claude?: Pick<ClaudeBackendOptions, 'apiConfigFor' | 'cliModelList' | 'accountLabel' | 'claudeGeneration' | 'subagentAccountId'> & {
     useAccount(id: string): { release(): void } | null;
   };
-  readId?(taskId: string, caller: string): Promise<LegacyBinding | null>;
   /** 宿主可选注入的会话进程查询（缺省时读取 EngineSession.processInfo） */
   processInfo?(session: EngineSession): DelegateProcessInfo | null | undefined;
   /** 等待同一会话在途 close 完成的上限；默认与 DelegateJobs.prevRunWaitMs 一致。 */
@@ -639,7 +633,7 @@ export function normalizeFailureMessage(
     const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
     return withSuffix(`quota exceeded${reset}`);
   }
-  if (code === 'RATE_LIMITED') {
+  if (code === 'RATE_LIMITED' || code === 'CONCURRENCY_LIMITED') {
     const reset = retryAt !== null ? ` try again in ${seconds} seconds` : '';
     return withSuffix(`429 rate limit${reset}`);
   }
@@ -762,25 +756,6 @@ function delegateEfforts(efforts: readonly string[] | undefined): DelegateEffort
   return [...seen].sort((a, b) => DELEGATE_EFFORTS.indexOf(a) - DELEGATE_EFFORTS.indexOf(b));
 }
 
-function syncedMcpPolicy(servers?: readonly SyncedMcp[]): ResourcePolicy | undefined {
-  if (!servers?.length) return undefined;
-  const add: McpServerSpec[] = servers.map((server) => server.type === 'stdio'
-    ? {
-        name: server.name,
-        transport: 'stdio',
-        command: server.command,
-        args: [...server.args],
-        env: { ...server.env },
-      }
-    : {
-        name: server.name,
-        transport: server.type,
-        url: server.url,
-        headers: { ...server.headers },
-      });
-  return { mcp: { add } };
-}
-
 function normText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -832,7 +807,7 @@ function runWatchdog(initial: ReturnType<typeof hostPolicy>['watchdog'], session
       if (state.compaction?.phase === 'running' || state.requests.some(r => !r.stale)) return arm();
       const desc = tool ? '有工具调用一直没结束，30 分钟内' : progress ? '10 分钟内' : '120s 内';
       expire(pi && !tool ? 'Pi 超过 15 分钟没有输出，已停止'
-        : `委派任务无响应（${desc}没有任何输出），可以用 conversation_id 重试`);
+        : `委派任务无响应（${desc}没有任何输出），请先核对当前任务状态再决定是否续接`);
     }, ms);
     timer.unref?.();
   }
@@ -990,11 +965,20 @@ export class GenericDelegateBackend implements DelegateBackend {
   }
 
   async models(o: { cwd: string; refresh?: boolean; accountId?: string; startVm?: boolean }): Promise<DelegateModelList> {
+    const targetId = o.accountId ?? this.defaultAccountId();
+    if (targetId && this.options.catalog) {
+      return this.options.catalog.load(this.id, targetId, !!o.refresh, () => this.probeModels({ ...o, accountId: targetId }));
+    }
+    return this.probeModels(o);
+  }
+
+  private async probeModels(o: { cwd: string; refresh?: boolean; accountId?: string; startVm?: boolean }): Promise<DelegateModelList> {
     const generation = this.requireAvailable();
     const targetId = o.accountId ?? this.defaultAccountId();
     const hooks = this.options.claude;
     if (this.host.spawn === 'sdk' && hooks && targetId) {
       const cli = await hooks.cliModelList?.(targetId, !!o.refresh).catch(() => null);
+      if (this.options.catalog && !cli?.length) throw new Error('未能获取 Claude 模型，已保留原目录');
       this.requireAvailable(generation);
       const cfg = hooks.apiConfigFor?.(targetId);
       if (cfg?.models && hasModelMapping(cfg.models)) {
@@ -1002,6 +986,11 @@ export class GenericDelegateBackend implements DelegateBackend {
         return { models: mappedDelegateModels(cfg.models, cli), current: def ? { model: def, effort: null } : null, at: Date.now() };
       }
       const efforts = EFFORTS.map(e => e.id).filter((e): e is DelegateEffort => e !== 'default');
+      if (this.options.catalog && cli?.length) {
+        return { models: cli.map(m => ({ value: m.value, displayName: m.displayName, resolvedModel: m.resolvedModel,
+          efforts: m.efforts ? delegateEfforts(m.efforts) : [...efforts], defaultEffort: asDelegateEffort(m.defaultEffort ?? undefined),
+          effortDescriptions: m.effortDescriptions, unsupportedEfforts: m.unsupportedEfforts })), current: null, at: Date.now() };
+      }
       return { models: PRIMARY_MODELS.map(m => ({ value: m.id, displayName: m.label, efforts: [...efforts] })), current: null, at: Date.now() };
     }
     try {
@@ -1026,6 +1015,8 @@ export class GenericDelegateBackend implements DelegateBackend {
         return {
           value: model.id,
           displayName: model.label || model.id,
+          ...(model.contextWindow != null ? { contextWindow: model.contextWindow } : {}),
+          ...(model.images != null ? { images: model.images } : {}),
           efforts: delegateEfforts(model.efforts),
           ...(defaultEffort ? { defaultEffort } : {}),
           ...(effortDescriptions && Object.keys(effortDescriptions).length ? { effortDescriptions } : {}),
@@ -1045,6 +1036,7 @@ export class GenericDelegateBackend implements DelegateBackend {
 
   cachedModels(accountId?: string): DelegateModelList | null {
     const key = accountId ?? this.defaultAccountId() ?? '';
+    if (this.options.catalog && key) return this.options.catalog.read(this.id, key);
     if (this.host.spawn === 'sdk' && this.options.claude) {
       try {
         const cfg = this.options.claude.apiConfigFor?.(key);
@@ -1055,24 +1047,8 @@ export class GenericDelegateBackend implements DelegateBackend {
     return cached ? structuredClone(cached) : null;
   }
 
-  private async resume(o: { sessionId: string; accountId?: string; cwd: string; taskId?: string; parentSessionId?: string;
-    legacy?: BackendRunOptions['legacy'] }) {
-    const load = () => resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
-    try { return await load(); } catch (error) {
-      if (!(error instanceof EngineFault) || error.error.code !== 'SESSION_NOT_FOUND') throw error;
-      const parent = parentOf(o);
-      const legacy = o.legacy;
-      if (legacy) {
-        if (legacy.backend !== this.id || legacy.sessionId !== o.sessionId || legacy.cwd !== o.cwd ||
-            (o.accountId && (legacy.accountId ?? 'default') !== o.accountId)) throw error;
-        return adopting.run({ ...legacy, parent }, load);
-      }
-      if (!o.taskId || !o.parentSessionId) throw error;
-      const row = await this.options.readId?.(o.taskId, o.parentSessionId);
-      if (!row || row.backend !== this.id || row.sessionId !== o.sessionId || row.cwd !== o.cwd ||
-          (o.accountId && (row.accountId ?? 'default') !== o.accountId)) throw error;
-      return adopting.run({ ...row, parent }, load);
-    }
+  private resume(o: { sessionId: string; accountId?: string }) {
+    return resumeSession(this.registry, o.sessionId, { type: this.id, accountId: o.accountId }, 'delegate');
   }
 
   private withDirect<T>(fn: () => T): T {
@@ -1473,7 +1449,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     const generation = this.requireAvailable();
     // 续接在首次 await 前占用，冲突方不能进 finally 关闭正在运行的会话。
     if (o.sessionId && this.busy.has(o.sessionId)) {
-      throw toBackendError({ code: 'CONFLICT', message: '该 conversation_id 正在执行中', retryable: false },
+      throw toBackendError({ code: 'CONFLICT', message: '该子会话正在执行中', retryable: false },
         this.id, { sessionId: o.sessionId, accountId: this.busy.get(o.sessionId) ?? o.accountId });
     }
     let stopped = false;
@@ -1609,7 +1585,13 @@ export class GenericDelegateBackend implements DelegateBackend {
 
       const translator = new DelegateEventTranslator(model);
       let contextWindow: number | null = null;
+      // 只记本次尝试的事件类别，不带正文、工具参数或历史任务计数。
+      let lastOutput: string | undefined;
       const emitUpdate = (update: Json) => {
+        if (update.sessionUpdate === 'agent_message_chunk') lastOutput = '文本';
+        else if (update.sessionUpdate === 'agent_thought_chunk') lastOutput = '思考';
+        else if (update.sessionUpdate === 'tool_call') lastOutput = '工具调用';
+        else if (update.sessionUpdate === 'tool_call_update') lastOutput = '工具更新';
         watchdog?.update(update);
         if (!stopped) withoutDirectScope(() => o.onUpdate?.(update));
       };
@@ -1667,7 +1649,9 @@ export class GenericDelegateBackend implements DelegateBackend {
       this.active.set(sid, session);
       const expired = new Promise<never>((_, reject) => {
         watchdog = runWatchdog(this.host.watchdog, session!, sid, reason => {
-          timeout = new BackendError(reason, sid, aid);
+          const stage = lastOutput ? `最近输出：${lastOutput}` : turnStarted ? '已观察到开轮，未收到输出'
+            : sendState === 'sent' ? '发送已受理，未观察到开轮' : '发送尚未确认';
+          timeout = new BackendError(`${reason}（本次尝试：${stage}）`, sid, aid);
           stopped = true;
           reject(timeout);
           ac.abort();

@@ -1,14 +1,18 @@
 // 主会话与子代理系统提示词拼装。agy / pi / codex 主会话额外读取技能与项目记忆。
 import fs from 'node:fs';
+import { hostToolEntry } from '../engine/tools/registry.js';
+import { mainPolicies, interactionLines, eventText } from '../promptEngineering/catalog.js';
 import path from 'node:path';
 import { builtinSkills, listDiskSkills, skillDescription } from '../skillsDisk.js';
 import type { EngineId } from '../engine/types.js';
-import { baseClaudeHome, cosyeeHome, projectsDir } from '../paths.js';
+import { baseClaudeHome, builtinResourceRoot, projectsDir } from '../paths.js';
 import { encodeCwdCandidates } from '../engine/shared/pathIds.js';
 import { adapterPolicy } from '../engine/adapters/declarations.js';
 import { engineTools, BUILTIN_SKILLS, type SkillMode, type PromptEditable, type PromptSegment, type PromptSourceKind } from '@cosyee/shared';
 import { AGY_DELEGATE_SYSTEM_PROMPT } from '../accounts/agy-prompt.js';
+import { BUILTIN_AGENTS } from '../delegate/agents.js';
 import { renderGuidance } from '../delegate/texts.js';
+import { delegateTools, type DelegateTools } from '../promptEngineering/delegateGuidance.js';
 import { cavemanLine, type CavemanLevel } from '../toolkit/caveman.js';
 
 /** 主会话【回复】块的固定行（精简规则按 caveman 档位追加在末尾） */
@@ -18,21 +22,16 @@ export const REPLY_PROMPT = [
   '- 让用户执行的命令放进标了 shell 语言的代码块（如 ```powershell）。',
 ].join('\n');
 
-/** 主会话【工作方式】块的各行常量（按 intentTools 开关取行） */
+/** 主会话【工作方式】块的各行常量（按纪要工具可用性取行） */
 export const WORK_PROMPT = {
   heading: '【工作方式】',
   discuss: '- 讨论：按主题分类讲清楚；某一类里有需要用户选的，就地写出选项和推荐，不集中罗列到末尾。',
-  intent:
-    '- 意图确认：开始执行前调用 confirm_intent，分条复述对需求的理解；倒计时内用户可纠正，超时按原理解执行。需要讨论取舍时先讨论，定了再用 confirm_intent 复述结论。纯问答、用户的纠正或回答不调用。',
   decision:
     '- 留档：有新的要求、决定或重要结论时，用 record_decision 直接追加一句简短、独立可懂的自然语言。',
 } as const;
 
-// renderGuidance 只按内置角色名选择分工段，磁盘同名覆盖不改变角色是否启用。
-const DELEGATE_CORE_AGENTS = ['research', 'verify', 'implement'] as const;
-
 export function enabledDelegateCoreAgents(disabled: readonly string[] = []): Set<string> {
-  return new Set(DELEGATE_CORE_AGENTS.filter(name => !disabled.includes(name)));
+  return new Set(BUILTIN_AGENTS.map(a => a.name).filter(name => !disabled.includes(name)));
 }
 
 export interface SkillScope {
@@ -47,7 +46,7 @@ export interface SkillScope {
 
 export function visibleSkills(scope: SkillScope) {
   const skills = new Map<string, string>();
-  const plugin = scope.pluginDir ?? path.join(cosyeeHome(), 'claude-plugin');
+  const plugin = scope.pluginDir ?? builtinResourceRoot();
   for (const s of builtinSkills(plugin)) skills.set(s.name, s.dir);
   for (const s of listDiskSkills(scope.configDir ?? baseClaudeHome(), scope.cwd ?? null)) {
     if (!skills.has(s.name)) skills.set(s.name, s.dir);
@@ -59,9 +58,11 @@ export function visibleSkills(scope: SkillScope) {
 
 export interface MainPromptOptions extends SkillScope {
   engine?: EngineId;
-  intentTools: boolean;
+  executionMode?: 'standard' | 'ultra';
+  decisionTool: boolean;
+  interactionAllowed?: (name: string) => boolean;
   notesPrompt?: string;
-  delegate: { enabled: ReadonlySet<string>; template: string } | null;
+  delegate: { enabled: ReadonlyMap<string, string>; template: string; tools?: DelegateTools } | null;
   /** readGlobalInjection('main') 结果 */
   global: string;
   caveman: CavemanLevel | null;
@@ -87,9 +88,10 @@ function editableOfSource(kind: PromptSourceKind): PromptEditable {
   return kind;
 }
 
-/** 拼装主会话追加系统提示词各段：回复 → 工作方式 → 委派 → 用户偏好 → 跨机委派 → 问题上报 */
+/** 拼装主会话追加系统提示词各段：回复 → 主代理职责 → 工作方式 → 委派及模式 → 用户偏好 → 跨机委派 → 问题上报 */
 export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   const segs: PromptSegment[] = [];
+  const policies = mainPolicies(opts.executionMode ?? 'standard', Array.from(opts.delegate?.enabled.keys() ?? []));
 
   const replyText = opts.caveman ? `${REPLY_PROMPT}\n${cavemanLine(opts.caveman)}` : REPLY_PROMPT;
   segs.push({
@@ -101,10 +103,15 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
     editable: 'code',
   });
 
+  segs.push({
+    id: 'main:delivery', title: '主代理职责', text: policies.delivery,
+    source: { kind: 'code', ref: 'server/src/systemPrompt/mainPolicies.ts:DELIVERY_POLICY' },
+    editable: 'code',
+  });
+
   const workLines: string[] = [WORK_PROMPT.heading, WORK_PROMPT.discuss];
-  if (opts.intentTools) workLines.push(WORK_PROMPT.intent);
   if (opts.notesPrompt) workLines.push(opts.notesPrompt);
-  else if (opts.notesPrompt === undefined && opts.intentTools) workLines.push(WORK_PROMPT.decision);
+  else if (opts.notesPrompt === undefined && opts.decisionTool) workLines.push(WORK_PROMPT.decision);
   segs.push({
     id: 'main:work',
     title: '工作方式',
@@ -114,7 +121,8 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
   });
 
   if (opts.delegate !== null) {
-    const guidance = renderGuidance(opts.delegate.template, opts.delegate.enabled);
+    const tools = opts.delegate.tools ?? delegateTools(opts.engine ?? 'claude', () => true);
+    const guidance = renderGuidance(opts.delegate.template, opts.delegate.enabled, tools);
     if (guidance) {
       segs.push({
         id: 'main:delegate',
@@ -124,6 +132,13 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
         condition: '委派工具启用时',
         editable: 'evolve',
       });
+      if (policies.ultra) {
+        segs.push({
+          id: 'main:ultra', title: 'Ultra 模式', text: policies.ultra,
+          source: { kind: 'code', ref: 'server/src/systemPrompt/mainPolicies.ts:ULTRA_POLICY' },
+          condition: 'Ultra 模式且委派已启用并有可用角色时', editable: 'code',
+        });
+      }
     }
   }
 
@@ -168,19 +183,21 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
     const kit = prompt?.prefix ?? 'mcp__cosyee__';
     const prefix = kit || 'mcp__cosyee__';
     for (const seg of segs) {
-      if (seg.id === 'main:work' || seg.id === 'main:delegate') {
-        seg.text = seg.text.replace(/(?:mcp__cosyee__|\b)(confirm_intent|record_decision|request_compaction|delegate(?:_send|_result|_stop|_agents)?)\b/g, prefix + '$1');
+      if (seg.id === 'main:work') {
+        seg.text = seg.text.replace(/(?:mcp__cosyee__|\b)(record_decision|request_compaction)\b/g, prefix + '$1');
       }
     }
-    const lines = [
-      `用 ${kit}AskUserQuestion 提问。`,
-      '工具返回等待用户回应时，结束本轮，收到下一轮结果后再继续。',
-    ];
+    const tools: Record<string, string> = {};
+    for (const name of ['AskUserQuestion', 'Skill']) {
+      if (hostToolEntry(name)?.bridgeExcludeEngines?.includes(opts.engine)) continue;
+      if (opts.interactionAllowed?.(name) !== false) tools[name] = kit + name;
+    }
+    const lines = interactionLines('engine-tools', tools);
     if (prompt?.agentRestriction) lines.push(prompt.agentRestriction);
     // Kiro CLI 还不能按会话核对技能，不列出来。
-    const skills = prompt?.omitSkills ? [] : visibleSkills(opts);
+    const skills = prompt?.omitSkills || !tools.Skill ? [] : visibleSkills(opts);
     if (skills.length) {
-      lines.push(`【可用技能】调用 ${kit}Skill 工具，传入完整技能名 skill 获取正文。`);
+      lines.push(...interactionLines('visible-skills', tools));
       for (const skill of skills) lines.push('- ' + skill.name + ' ' + skill.description);
     }
     if (opts.cwd) {
@@ -188,7 +205,7 @@ export function assembleMainPrompt(opts: MainPromptOptions): PromptSegment[] {
         const index = path.join(projectsDir(), key, 'memory', 'MEMORY.md');
         try {
           const memory = fs.readFileSync(index, 'utf8').trim();
-          if (memory) lines.push('【自动记忆】' + index, memory);
+          if (memory) lines.push(eventText('interaction/memory', 'system', 'main', { 'fact:path': index }), memory);
           break;
         } catch { /* 尚未建立索引或盘符大小写不同 */ }
       }

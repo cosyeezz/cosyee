@@ -1,6 +1,6 @@
 // reducer 的小工具：类型守卫、文本截取、工具摘要。无副作用。
 
-import { agyFilePath } from '@cosyee/shared';
+import { agyFilePath, canonicalCosyeeToolName } from '@cosyee/shared';
 
 export type Obj = Record<string, unknown>;
 
@@ -81,8 +81,6 @@ const KEYS_BY_TOOL: Record<string, string[]> = {
   NotebookEdit: ['notebook_path', 'file_path'],
   Glob: ['pattern', 'path'],
   Grep: ['pattern', 'path'],
-  Agent: ['description', 'prompt'],
-  Task: ['description', 'prompt'],
   WebFetch: ['url'],
   WebSearch: ['query'],
   Skill: ['skill'],
@@ -90,22 +88,21 @@ const KEYS_BY_TOOL: Record<string, string[]> = {
   TaskStop: ['task_id', 'shell_id'],
   TaskOutput: ['task_id'],
   SendToProject: ['project_name'],
-  mcp__cosyee__delegate: ['description', 'prompt'],
-  mcp__cosyee__delegate_agents: ['query'],
-  mcp__cosyee__delegate_send: ['message'],
-  mcp__cosyee__delegate_stop: ['conversation_id'],
-  mcp__cosyee__delegate_result: ['result_id'],
+  mcp__cosyee__AgentStart: ['description', 'prompt'],
+  mcp__cosyee__AgentList: [],
+  mcp__cosyee__AgentAppend: ['message'],
+  mcp__cosyee__AgentCancel: ['session_id', 'task_id'],
+  mcp__cosyee__AgentResult: ['result_id'],
   mcp__cosyee__record_decision: ['text', 'all', 'decision'],
-  // 已移除的工具，旧会话里还有
-  mcp__cosyee__delegate_status: ['conversation_id'],
 };
 const FALLBACK_KEYS = ['command', 'file_path', 'path', 'pattern', 'query', 'url', 'description', 'prompt', 'skill', 'name'];
 
 /** agy 会话 id（UUID）的短写：取前 8 位 */
 export const shortConversationId = (id: string): string => id.trim().slice(0, 8);
 
-/** 工具调用的一行摘要，如 `Bash: npm test`、`Read: src/a.ts`、`Agent: <description>`；没有可展示的参数时只返回工具名 */
+/** 工具调用的一行摘要，如 `Bash: npm test`、`Read: src/a.ts`、`AgentStart: <description>`；没有可展示的参数时只返回工具名 */
 export function toolSummary(name: string, input: unknown): string {
+  name = agentToolName(name);
   const o = isObj(input) ? input : {};
   const keys = KEYS_BY_TOOL[name] ?? FALLBACK_KEYS;
   let detail = agyFilePath(name, o) ?? '';
@@ -113,20 +110,13 @@ export function toolSummary(name: string, input: unknown): string {
     const todos = o.todos.filter(isObj).filter(t => ['pending', 'in_progress', 'completed'].includes(str(t.status)));
     if (todos.length) detail = `${todos.filter(t => t.status === 'completed').length}/${todos.length}`;
   }
-  if (name === 'SendMessage') {
-    // 收件方 + 内容（优先用调用方给的短标签 summary）：「SendMessage: worker · 修一下测试」
-    const to = str(o.to).trim();
-    const body = str(o.summary).trim() || str(o.message).trim();
-    detail = to && body ? `${to} · ${body}` : to || body;
-  }
-  if (name === 'mcp__cosyee__delegate_send') {
-    // 会话 id 短写 + 消息摘录：「delegate_send: a1b2c3d4 · 再加上单测」
-    const id = shortConversationId(str(o.conversation_id));
+  if (name === 'mcp__cosyee__AgentAppend') {
+    const id = shortConversationId(str(o.session_id));
     const body = str(o.message).trim();
     detail = id && body ? `${id} · ${body}` : id || body;
-  } else if (name === 'mcp__cosyee__delegate_stop' || name === 'mcp__cosyee__delegate_status') {
-    detail = shortConversationId(str(o.conversation_id));
-  } else if (name === 'mcp__cosyee__delegate_result') {
+  } else if (name === 'mcp__cosyee__AgentCancel') {
+    detail = [o.session_id, o.task_id].map(v => shortConversationId(str(v))).filter(Boolean).join(' · ');
+  } else if (name === 'mcp__cosyee__AgentResult') {
     const id = shortConversationId(str(o.result_id).replace(/^res_/, ''));
     const cont = typeof o.offset === 'number' && Number.isInteger(o.offset) && o.offset > 0
       ? `从第 ${o.offset + 1} 个字符续读` : '';
@@ -162,14 +152,14 @@ export const isCosyeeTool = (name: string): boolean => name.startsWith(COSYEE_TO
 /** 界面展示用的工具名：去掉 mcp__cosyee__ 前缀，其余原样 */
 export const toolLabel = (name: string): string => (isCosyeeTool(name) ? name.slice(COSYEE_TOOL_PREFIX.length) : name);
 
-/** 子代理工具在 init.tools 里叫 Task，实际事件里叫 Agent，两者都认 */
-export const isAgentName = (name: string): boolean => name === 'Agent' || name === 'Task';
-
 /** Cosyee 自带的委派工具：按子代理展示，进度由服务端合成为子代理事件 */
-export const DELEGATE_TOOL = 'mcp__cosyee__delegate';
+export const DELEGATE_TOOL = 'mcp__cosyee__AgentStart';
 
-/** 按子代理展示的工具：原生 Agent / Task，以及 Cosyee 的 delegate */
-export const isSubagentTool = (name: string): boolean => isAgentName(name) || name === DELEGATE_TOOL;
+/** 仅归一化代理相关工具，其他工具保留引擎实际名称。 */
+export function agentToolName(name: string): string {
+  const canonical = canonicalCosyeeToolName(name);
+  return canonical.startsWith('mcp__cosyee__Agent') && canonical in KEYS_BY_TOOL ? canonical : name;
+}
 
 /** tool_result.content 取出纯文本（字符串或 text 块数组） */
 export function textOf(content: unknown): string {
@@ -191,7 +181,7 @@ export function tryParse(s: string): unknown {
   }
 }
 
-/** 从尚未写完的 JSON 缓冲里抠出某个字符串字段（流式期间提前拿到 Agent 的 description） */
+/** 从尚未写完的 JSON 缓冲里抠出某个字符串字段（流式期间提前拿到 AgentStart 的 description） */
 export function peekJsonString(buf: string, field: string): string {
   // 模板字符串里反斜杠要双写
   const m = new RegExp(`"${field}"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*")`).exec(buf);

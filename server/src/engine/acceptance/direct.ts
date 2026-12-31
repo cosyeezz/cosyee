@@ -29,17 +29,20 @@ export function acceptance(parent: Engine, child: Engine) {
     }
     const seen = (kind: string, tag: string) => rows().filter(r => r.kind === kind && r.tag === 'ACCEPT:' + tag);
     async function api(url: string, body?: unknown, method = 'POST') {
-      const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? {} : {
-        method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      const headers = { 'content-type': 'application/json', 'x-cosyee-ui-client': 'direct-acceptance-test' };
+      const response = await fetch(`http://127.0.0.1:${server!.port}/api/${url}`, body === undefined ? { headers } : {
+        method, headers, body: JSON.stringify(body) });
       const data = await response.json() as Json;
       expect(response.ok, url + ': ' + JSON.stringify(data)).toBe(true);
       return data;
     }
     async function login(engine: Engine) {
-      const url = engine + '-accounts/login';
-      let state = await api(url, { method: 'apiKey', provider: 'openai', apiKey: 'synthetic-' + randomUUID() });
+      const url = 'manage/logins';
+      const { flowId } = await api(url, { kind: engine, route: { place: 'host' }, method: 'apiKey',
+        ...(engine === 'pi' && { provider: 'openai' }), apiKey: 'synthetic-' + randomUUID() });
+      let state: Json = {};
       await vi.waitFor(async () => {
-        if (!['done', 'failed'].includes(state.status)) state = await api(url + '/' + state.loginId);
+        if (!['done', 'failed'].includes(state.status)) state = await api(url + '/' + flowId);
         expect(['done','failed']).toContain(state.status);
       }, 10000);
       expect(state.status, JSON.stringify(state)).toBe('done');
@@ -122,9 +125,14 @@ export function acceptance(parent: Engine, child: Engine) {
     async function dispatch(token: string, fresh = false, session = sid, owner = account, selected?: string) {
       const tag = 'dispatch-' + token;
       const events = await send(tag, fresh, session, owner, selected ? ' owner=' + selected : '');
-      await terminal(events, tag, 'answer-' + token);
+      await terminal(events, tag, 'accepted');
+      expect(seen('tool', tag)).toMatchObject([{ engine: parent, error: false }]);
+      const receipt = JSON.parse(seen('tool', tag)[0].body);
+      expect(receipt).toMatchObject({ status: 'accepted', session_id: expect.stringMatching(/^dlg_/), task_id: expect.stringMatching(/^task_/) });
+      expect(seen('tool', tag)[0].body).not.toContain('answer-' + token);
+      await wait(() => events().some(f => f.jobs?.some((j: Json) => j.conversationId === receipt.session_id && j.state === 'done')),
+        '等待子任务独立终态 ' + token);
       expect(seen('request', 'child-' + token)).toMatchObject([{ engine: child }]);
-      expect(seen('tool', tag)).toMatchObject([{ engine: parent, error: false, body: expect.stringContaining('answer-' + token) }]);
       const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'done' && j.description === token);
       expect(job).toMatchObject({ conversationId: expect.any(String), tail: expect.stringContaining('answer-' + token) });
       return job;
@@ -134,7 +142,7 @@ export function acceptance(parent: Engine, child: Engine) {
       await dispatch('added', true, sid, account, added);
       expect(path.basename(seen('request', 'child-added')[0].home)).toBe(added);
       const removed = await login(child);
-      await api('codex-accounts/remove', { id: removed });
+      await api(`manage/accounts/codex/${removed}/remove`, {});
       await terminal(await send('dispatch-removed', false, sid, account, ' owner=' + removed), 'dispatch-removed');
       expect(seen('tool', 'dispatch-removed')).toMatchObject([{ error: true }]);
       expect(seen('request', 'child-removed')).toEqual([]);
@@ -158,11 +166,11 @@ export function acceptance(parent: Engine, child: Engine) {
       await wait(() => events().some(f => f.jobs?.some((j: Json) => j.state === 'running')), '界面未收到委派');
       const job = events().flatMap(f => f.jobs ?? []).find(j => j.state === 'running');
       expect(job).toBeDefined();
-      ws({ t: 'delegate.stop', sessionId: sid, toolUseId: job.toolUseId });
+      ws({ t: 'delegate.stop', sessionId: sid, toolUseId: job.toolUseId, taskId: job.taskId });
       await wait(() => events().some(f => f.jobs?.some((j: Json) => j.toolUseId === job.toolUseId && j.state === 'stopped' && j.stopEvidence === 'interrupted')) &&
         seen('cancel', 'hold-stop').length === 1, '委派未取消');
       await terminal(events, 'busy-stop');
-      // 前台委派停止会使主轮自然结束，另起挂起轮次，避免对已结束的主轮发中断。
+      // 受理轮与子任务终态独立，另起挂起轮次验证主轮中断。
       const held = await send('hold-main');
       await wait(() => seen('request', 'hold-main').length === 1 && held().some(f => f.status === 'running'), '主轮未运行');
       ws({ t: 'interrupt', sessionId: sid });
@@ -208,21 +216,26 @@ export function acceptance(parent: Engine, child: Engine) {
       }
       // 用正在执行的委派和真实 result_id 做反向检查，不能用无效编号代替越权请求。
       const started = await send('background-live');
-      await terminal(started, 'background-live', 'conversation_id');
+      await terminal(started, 'background-live', 'accepted');
+      const receipt = JSON.parse(seen('tool', 'background-live')[0].body);
       await wait(() => seen('request', 'hold-live').length === 1 && started().some(f =>
         f.jobs?.some((j: Json) => j.description === 'live' && j.tail.includes('partial-owner-only'))), '后台委派未输出');
       const live = started().flatMap(f => f.jobs ?? []).find(j => j.description === 'live');
       const operate = async (tag: string, session: string, target: string, expected: string, error: boolean) => {
-        const events = await send(tag, false, session, account, ' target=' + target);
+        const events = await send(tag, false, session, account, ' target=' + target + (tag.startsWith('inspect-') ? ' task=' + receipt.task_id : ''));
         await terminal(events, tag);
         const result = seen('tool', tag);
         expect.soft(result).toMatchObject([{ error, body: expect.stringContaining(expected) }]);
         if (error) expect.soft(JSON.stringify(events())).not.toContain('partial-owner-only');
         return result[0].body as string;
       };
-      await operate('inspect-peer', peer, live.conversationId, 'Unknown conversation_id', true);
-      const stopped = await operate('inspect-own', sid, live.conversationId, 'result_id:', false);
-      const resultId = stopped.match(/result_id: ([\w-]+)/)?.[1];
+      expect(live.conversationId).toBe(receipt.session_id);
+      await operate('inspect-peer', peer, live.conversationId, '不匹配', true);
+      const stopped = await operate('inspect-own', sid, live.conversationId, 'cancel_requested', false);
+      expect(JSON.parse(stopped)).toMatchObject({ rollback: false, task_id: receipt.task_id });
+      const notice = () => rows().find(r => r.kind === 'request' && r.text.includes('task_id: ' + receipt.task_id) && r.text.includes('result_id: res_'));
+      await wait(() => !!notice(), '取消后未收到对应任务的独立终态通知');
+      const resultId = notice()!.text.match(/result_id: (res_[\da-f]+)/)?.[1];
       expect(resultId).toBeTruthy();
       await operate('read-own', sid, resultId!, 'partial-owner-only', false);
       await operate('read-peer', peer, resultId!, 'Unknown result_id', true);

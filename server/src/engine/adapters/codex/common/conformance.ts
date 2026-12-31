@@ -8,6 +8,7 @@ import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import type { DriverContext } from '../../../contract.js';
 import { createConformanceDir, type ConformanceFixture, type ModelRequest, type ScriptStep } from '../../../conformance/fixture.js';
+import { demoMcp } from '../../../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../../../runtime/testing.js';
 import { createAgyAdapter, createCodexAdapter } from '../../../host/codexFamily.js';
 import { mcp, tools } from './fixture.js';
@@ -19,9 +20,6 @@ function barrier() {
   const wait = new Promise<void>(resolve => { release = resolve; });
   return { wait, release };
 }
-
-const external = 'http://example.invalid/mcp';
-const serverTools = [{ name: 'project_lookup' }];
 
 /** 由调用方管理目录和注册中心，允许两套 RPC 在同一宿主并存。 */
 export async function scriptedCli(type: Family, cwd: string) {
@@ -114,7 +112,7 @@ export async function scriptedCli(type: Family, cwd: string) {
         messages: native ? [] : [message(p.clientUserMessageId ?? p._meta?.messageIds[0], input)],
       };
       for (const b of input) {
-        const skill = /<skill-content name="([^"]+)">/.exec(b.text ?? '');
+        const skill = /^<skill-content>\r?\nSkill: ([^\s]+)(?:\r?\n|$)/.exec(b.text ?? '');
         if (skill) request.skills.push(skill[1]);
       }
       requests.push(request);
@@ -215,7 +213,6 @@ export async function scriptedCli(type: Family, cwd: string) {
           const server = (name: string) => p.config?.['mcp_servers.' + name] ?? p.mcpServers?.find((m: Json) => m.name === name);
           url = server('cosyee')?.url ?? '';
           table = url ? (await mcp(url, 'tools/list')).tools.map((t: Json) => t.name) : [];
-          if (server('demo')?.url === external && server('demo').enabled !== false) table.push(...serverTools.map(t => t.name));
           if (codex) {
             sid = p.config['shell_environment_policy.set.COSYEE_SESSION_ID'];
             if (p.config['features.shell_tool'] !== false) table.push('exec_command', 'write_stdin', 'apply_patch');
@@ -240,8 +237,7 @@ export async function scriptedCli(type: Family, cwd: string) {
             currentModelId: 'base-low', availableModels: ['base-low', 'other-high'].map(modelId => ({ modelId })),
           } });
         }
-        case 'mcpServerStatus/list': return reply({ data: sessions.get(thread)?.table.includes('project_lookup') ?
-          [{ name: 'demo', tools: serverTools }] : [] });
+        case 'mcpServerStatus/list': return reply({ data: [] });
         case 'turn/start':
         case 'session/prompt':
         case 'turn/steer': {
@@ -281,17 +277,16 @@ export async function scripted(type: Family) {
   const cli = await scriptedCli(type, cwd);
   const { adapter, spawn, scripts, requests, wire, processes, gate, holds, inherit, resumeUsage } = cli;
   const fixtureTools = type === 'agy'
-    ? [...tools, { name: 'FixtureAgent', category: 'agent' as const, inputSchema: { type: 'object' }, description: 'fixture' }]
+    // 固定 MCP 元工具仅在有桥时出现；用真实锁定宿主工具维持桥，不给外部 echo 授权豁免。
+    ? [...tools, { name: 'Skill', category: 'other' as const, inputSchema: { type: 'object', properties: {skill:{type:'string'}} }, description: '加载技能' },
+      { name: 'FixtureAgent', category: 'agent' as const, inputSchema: { type: 'object' }, description: 'fixture' }]
     : tools;
-  const registry = createHostTestRegistry([adapter], { spawn, workRoot: cwd, cosyeeTools: fixtureTools,
+  const demo = demoMcp({ spawn, workRoot: cwd, cosyeeTools: fixtureTools,
     skills: [{ id: 'demo', name: 'demo', source: 'project', mode: 'on', dir: cwd }],
-    mcp: [{ name: 'demo', transport: 'http', url: external }],
+  });
+  const registry = createHostTestRegistry([adapter], { ...demo,
     async fetch(input, init) {
-      if (input === external) {
-        const { id, method } = JSON.parse(String(init?.body));
-        return Response.json({ id, result: method === 'tools/list' ? { tools: serverTools } : {} });
-      }
-      if (!String(input).startsWith('http://127.0.0.1:55555/')) throw Error();
+      if (!String(input).startsWith('http://127.0.0.1:55555/')) return demo.fetch!(input, init);
       if (!new Headers(init?.headers).get('x-codeium-csrf-token')?.startsWith('csrf-test-')) throw Error('missing csrf token');
       return Response.json({ response: { groups: [{ buckets: [{ window: 'weekly', remainingFraction: 0.8 }] }] } });
     },

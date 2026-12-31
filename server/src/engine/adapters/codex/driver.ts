@@ -1,7 +1,8 @@
 import path from 'node:path';
 import { preferContextWindow, resolveContextWindow, type ContextWindowResult, type EngineError, type EngineModel } from '@cosyee/shared';
 import { N, parseAccount, SR } from './protocol.js';
-import { fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
+import { approvalIdentity } from '../../resources/invocation.js';
+import { resolvedTools, fault, notSent, type DriverAccount, type DriverCompactOptions, type DriverContext, type DriverInventory, type DriverMessage,
   type DriverPatch, type DriverStart, type EngineDriver, type EngineProcessInfo } from '../../contract.js';
 import { currentStartSignal } from '../../shared/startScope.js';
 import { codexNativeHidden, expand, identityEnv, imageBlock, instructions, inventory, validate, type Emit } from './common/resources.js';
@@ -120,7 +121,11 @@ export function configFor(spec: DriverStart, url: string) {
     if (codexNativeHidden(policy, 'web_search')) config.web_search = 'disabled';
     if (codexNativeHidden(policy, 'spawn_agent')) config['features.multi_agent_v2.disable_native_tools'] = true;
   }
-  if (url) config['mcp_servers.cosyee'] = { url, tool_timeout_sec: 1800, default_tools_approval_mode: 'approve' };
+  if (url) {
+    const prompt = sessionSpec.policy.interactive &&
+      resolvedTools(spec.resources).some(t => approvalIdentity(spec.resources, t.name) !== undefined);
+    config['mcp_servers.cosyee'] = { url, tool_timeout_sec: 1800, default_tools_approval_mode: prompt ? 'prompt' : 'approve' };
+  }
   for (const s of spec.resources.mcp) {
     const prefix = 'mcp__' + s.name + '__';
     const forServer = (ids: string[]) => ids.filter(id => id.startsWith(prefix)).map(id => id.slice(prefix.length));
@@ -171,6 +176,8 @@ export class CodexSession extends Session {
   private history!: ThreadHistory;
   private historyWarning = false;
   private turnId?: string;
+  private readonly inputIds = new Map<string, string[]>();
+  private readonly seenItems = new Set<string>();
   private lastId?: string;
   private turnIds = new Map<string, { turnId: string; scope: 'main' | 'compaction' }>();
   private interruptSent = false;
@@ -366,9 +373,11 @@ export class CodexSession extends Session {
       if (this.cancelled) return this.finish();
       const ac = new AbortController();
       this.turnStartAbort = ac;
+      const clientUserMessageId = (normal[0] ?? hidden[0]).messageId;
+      this.inputIds.set(clientUserMessageId, t.messages.map(m => m.messageId));
       const { turn } = await this.rpc.call('turn/start', {
         threadId: this.id, cwd: this.spec.cwd, input: blocks, model, effort,
-        clientUserMessageId: (normal[0] ?? hidden[0]).messageId,
+        clientUserMessageId,
         approvalPolicy: textOnly || !this.sessionSpec.policy.interactive || this.bridge.unattended ? 'never' : 'untrusted', approvalsReviewer: 'user',
         sandboxPolicy: textOnly ? { type: 'readOnly', networkAccess: false } :
           { type: 'dangerFullAccess' },
@@ -399,6 +408,8 @@ export class CodexSession extends Session {
     this.turnId = undefined;
     this.interruptSent = false;
     this.delta.clear();
+    this.inputIds.clear();
+    this.seenItems.clear();
     this.files.clear();
     this.output.clear();
     this.exits.clear();
@@ -438,7 +449,14 @@ export class CodexSession extends Session {
     const expectedTurnId = this.turnId;
     if (!this.turn || !expectedTurnId || this.compacting || this.cancelled) throw notSent(fault('CONFLICT', '没有可插话的回合'));
     const blocks = await input(this.spec, [m]).catch(e => { throw notSent(e); });
-    await this.rpc.call('turn/steer', { threadId: this.id, expectedTurnId, input: blocks, clientUserMessageId: m.messageId });
+    if (!this.turn || this.turnId !== expectedTurnId || this.cancelled) throw notSent(fault('CONFLICT', '没有可插话的回合'));
+    this.inputIds.set(m.messageId, [m.messageId]);
+    try {
+      await this.rpc.call('turn/steer', { threadId: this.id, expectedTurnId, input: blocks, clientUserMessageId: m.messageId });
+    } catch (error) {
+      if (this.turnId === expectedTurnId) this.inputIds.delete(m.messageId);
+      throw error;
+    }
     this.emit({ kind: 'steer.consumed', data: { messageId: m.messageId } });
   }
 
@@ -564,6 +582,7 @@ export class CodexSession extends Session {
   }
 
   update(method: string, p: Json) {
+    if (p.threadId != null && p.threadId !== this.native?.id) return;
     const id = p.turnId ?? p.turn?.id;
     const compactItem = (method === N.itemStarted || method === N.itemCompleted) && p.item?.type === 'contextCompaction';
     const reused = compactItem && this.history.item(p.item.id);
@@ -639,15 +658,24 @@ export class CodexSession extends Session {
         if (p.item?.type === 'userMessage' || p.item?.type === 'agentMessage') command.ordinary = true;
       }
     }
-    if (method === N.turnStarted) { this.accept(id); return; }
+    if (method === N.turnStarted) {
+      this.accept(id);
+      if (id && id === this.turnId && Array.isArray(p.turn?.items)) {
+        for (const item of p.turn.items) if (item.type === 'userMessage') this.enter(item);
+      }
+      return;
+    }
     if (!this.turnId) return;
+    // 缺 started 的旧流也要记住，避免插话后迟到的 started 重开同一条目。
+    if ((method === N.agentMessageDelta || method === N.reasoningSummaryDelta || method === N.reasoningTextDelta) &&
+        typeof p.itemId === 'string' && this.seenItems.size < 4096) this.seenItems.add(p.itemId);
     switch (method) {
       case N.agentMessageDelta:
         this.delta.set(p.itemId, (this.delta.get(p.itemId) ?? '') + p.delta);
-        this.frame({ type: 'textDelta', text: p.delta, itemId: p.itemId });
+        this.frame({ type: 'textDelta', text: p.delta, itemId: p.itemId, synthetic: !id || !!p.error });
         break;
       case N.reasoningSummaryDelta:
-      case N.reasoningTextDelta: this.frame({ type: 'thinkingDelta', text: p.delta }); break;
+      case N.reasoningTextDelta: this.frame({ type: 'thinkingDelta', text: p.delta, itemId: p.itemId, synthetic: !id || !!p.error }); break;
       case N.commandOutputDelta:
         this.output.set(p.itemId, ((this.output.get(p.itemId) ?? '') + p.delta).slice(-32768));
         break;
@@ -656,7 +684,22 @@ export class CodexSession extends Session {
         break;
       case N.mcpProgress: break;
       case N.itemStarted:
-      case N.itemCompleted: this.item(p.item, method === N.itemCompleted); break;
+      case N.itemCompleted: {
+        const item = p.item;
+        if (id === this.turnId && !this.compacting && !this.cancelled && !this.failed) {
+          if (item.type === 'userMessage') this.enter(item);
+          // completed 和迟到的重复 started 都不能给插话建立新水位。
+          else if (typeof item.id === 'string' && item.id && this.seenItems.size < 4096 && !this.seenItems.has(item.id)) {
+            this.seenItems.add(item.id);
+            if (method === N.itemStarted && !item.error && !item.isSynthetic && item.source !== 'userShell' &&
+                ['agentMessage', 'reasoning', 'commandExecution', 'fileChange', 'mcpToolCall', 'webSearch', 'imageView'].includes(item.type)) {
+              this.emit({ kind: 'assistant.started', data: { assistantId: item.id } });
+            }
+          }
+        }
+        this.item(item, method === N.itemCompleted, !id || !!item.error || !!item.isSynthetic);
+        break;
+      }
       case N.threadTokenUsage: this.tokens(p.tokenUsage); break;
       case N.error:
         if (!p.willRetry) this.failed = rpcError(p.error ?? {}).error;
@@ -758,11 +801,20 @@ export class CodexSession extends Session {
     if (!this.turnId && done) this.accept(seen.turnId);
   }
 
-  private item(item: Json, done: boolean) {
+  private enter(item: Json) {
+    const key = item.clientId ?? item.id;
+    const messageIds = this.inputIds.get(key);
+    if (!messageIds || item.isSynthetic || item.error || item.status === 'failed') return;
+    this.inputIds.delete(key);
+    this.emit({ kind: 'input.entered', data: { messageIds } });
+  }
+
+  private item(item: Json, done: boolean, synthetic: boolean) {
     const { id, type, action } = item;
     const failed = ['failed', 'declined'].includes(item.status) || !!item.error;
     const tool = (key: string, name: string, input: Json, output = '') => {
-      if (!this.activeTools.has(key) || type === 'webSearch') this.frame({ type: 'toolStart', id: key, name, input });
+      if (!this.activeTools.has(key) || type === 'webSearch') this.frame({ type: 'toolStart', id: key, name, input, itemId: id,
+        synthetic: synthetic || item.source === 'userShell' || (done && !this.activeTools.has(key)) });
       if (done) this.frame({ type: 'toolEnd', id: key, output, isError: failed || !!item.exitCode });
     };
     switch (type) {
@@ -775,7 +827,7 @@ export class CodexSession extends Session {
           const sent = this.delta.get(id) ?? '';
           this.delta.delete(id);
           if (typeof item.text === 'string' && item.text.length > sent.length && item.text.startsWith(sent)) {
-            this.frame({ type: 'textDelta', text: item.text.slice(sent.length), itemId: id });
+            this.frame({ type: 'textDelta', text: item.text.slice(sent.length), itemId: id, synthetic: synthetic || failed });
           }
         }
         break;

@@ -45,7 +45,7 @@ type Props = ComponentProps<typeof ServerMenu>;
 async function mount(
   over: Partial<NonNullable<Props['client']>> = {},
   setup: Props['onRemoteSetup'] | null = vi.fn(),
-  extra: { reach?: Props['reach']; goServer?: (url: string) => void } = {},
+  extra: { direct?: Props['direct']; reach?: Props['reach']; goServer?: (url: string) => void } = {},
 ) {
   const onRemoteSetup = setup ?? undefined;
   const client = {
@@ -72,6 +72,7 @@ async function mount(
           __cosyeePeers: [{ me: true, ips: ['100.1.1.1'] }],
           __cosyeeGoServer: extra.goServer,
         }}
+        direct={extra.direct}
         reach={extra.reach}
         origin="http://100.2.2.2:7878"
         bridge
@@ -84,6 +85,40 @@ async function mount(
 }
 const remoteButtons = () =>
   [...document.body.querySelectorAll('button')].filter((b) => b.getAttribute('aria-label')?.startsWith('远程连接 '));
+
+describe('本机直连优化', () => {
+  it('只为中继对端查任务，重新展开继续观察，取消传任务 id，允许重试', async () => {
+    const peer = '100.2.2.2';
+    const job = { id: 'task', phase: 'ai' as const, message: '尝试其他路径', peer, steps: ['探测'], updatedAt: 1 };
+    const direct = vi.fn<NonNullable<Props['direct']>>()
+      .mockResolvedValueOnce({ job: null }).mockResolvedValueOnce({ job }).mockResolvedValueOnce({ job })
+      .mockResolvedValueOnce({ job: { ...job, phase: 'cancelled' } })
+      .mockResolvedValueOnce({ job: { ...job, phase: 'failed', message: '无法打洞' } })
+      .mockResolvedValueOnce({ job: { ...job, phase: 'done', saved: true, beforeMs: 398, afterMs: 5 } });
+    await mount({ localNetwork: async () => ({ peers: [{ id: 'n-home', path: 'peer-relay' }, { id: 'n-mac', path: 'direct' }] }) as never }, null, { direct });
+    const click = async (selector: string) => act(async () => host!.querySelector<HTMLButtonElement>(selector)!.click());
+    const more = '[aria-label="home-server 的地址"]';
+    await click('[aria-label="dane-mac 的地址"]');
+    expect(direct).not.toHaveBeenCalled();
+    await click(more);
+    expect(direct).toHaveBeenCalledWith(peer, undefined, undefined);
+    expect(host!.textContent).toContain('未恢复时由 AI 接手');
+    await click('.smd-direct button');
+    expect(direct).toHaveBeenLastCalledWith(peer, 'start', undefined);
+    await click(more);
+    await click(more);
+    expect(host!.textContent).toContain('AI 已接手');
+    await click('.smd-direct button');
+    expect(direct).toHaveBeenLastCalledWith(peer, 'cancel', 'task');
+    expect(host!.textContent).toContain('重试');
+    await click('.smd-direct button');
+    expect(host!.textContent).toContain('无法打洞');
+    await click('.smd-direct button');
+    expect(host!.textContent).toContain('398 ms → 5 ms');
+    expect(host!.textContent).toContain('已保存到我的直连经验');
+    expect(host!.querySelector('.smd-direct button')).toBeNull();
+  });
+});
 
 describe('服务器下拉的远程连接图标', () => {
   it('本机不显示，其他在线机器（含当前选中）在「⋯」前面显示', async () => {

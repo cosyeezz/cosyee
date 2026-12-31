@@ -41,7 +41,7 @@ export abstract class DeliveryLane {
   }): Promise<{ duplicate: boolean }>;
   abstract submit(id: string, item: EngineQueueItem, port: EnginePort, onlyTurn: boolean | 'compact', retry?: string): Promise<SendResult>;
   abstract sendQueued(id: string, messageId: string, port: EnginePort): Promise<SendResult>;
-  abstract cancel(id: string, messageId: string): Promise<{ ok: boolean; text?: string }>;
+  abstract cancel(id: string, messageId: string, purpose?: 'edit' | 'stop'): Promise<{ ok: boolean; text?: string }>;
   abstract sendNow(id: string, messageId: string): Promise<{ ok: boolean; error?: string }>;
   abstract queue(id: string): QueueItem[];
   abstract hasPending(id: string): boolean;
@@ -58,7 +58,7 @@ export abstract class DeliveryLane {
   abstract hold(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract release(id: string, reason: 'compact' | 'restart' | 'switch' | 'handoff'): Promise<void>;
   abstract clearHoldSync(id: string, reason: 'compact'): void;
-  abstract finishCompact(id: string): void;
+  abstract finishCompact(id: string, resumeQueued?: boolean): void;
   protected abstract releaseResumeTail(id: string): boolean;
   abstract recoveryPermit(id: string, instance: () => unknown): (() => boolean) | undefined;
   abstract detach(id: string): void;

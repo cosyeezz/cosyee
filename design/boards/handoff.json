@@ -1,0 +1,41 @@
+{
+  "id": "handoff",
+  "name": "交给新会话 · 目标设置",
+  "data": {
+    "root": { "props": {} },
+    "content": [
+      { "type": "Stack", "props": { "id": "handoff", "gap": "3", "items": [
+        { "type": "Row", "props": { "id": "header", "justify": "between", "align": "center", "items": [
+          { "type": "Text", "props": { "id": "title", "variant": "title", "label": "交给新会话" } },
+          { "type": "IconButton", "props": { "id": "close", "icon": "x", "label": "关闭", "variant": "ghost" } }
+        ] } },
+        { "type": "Text", "props": { "id": "desc", "label": "新会话将继续当前任务，无需等待子代理完成。", "tone": "muted" } },
+        { "type": "Row", "props": { "id": "source", "gap": "3", "items": [
+          { "type": "Text", "props": { "id": "source-caption", "label": "当前会话", "tone": "muted" } },
+          { "type": "Text", "props": { "id": "name", "label": "审查 Origin 校验的边界情况", "truncate": true } }
+        ] } },
+        { "type": "Row", "props": { "id": "engine-row", "gap": "3", "align": "center", "items": [
+          { "type": "Text", "props": { "id": "engine-label", "label": "新会话引擎", "tone": "muted" } },
+          { "type": "Select", "props": { "id": "engine", "options": ["Pi", "Claude", "Codex"] } }
+        ] } },
+        { "type": "Row", "props": { "id": "account-row", "gap": "3", "align": "center", "items": [
+          { "type": "Text", "props": { "id": "account-label", "label": "账号", "tone": "muted" } },
+          { "type": "Select", "props": { "id": "account", "options": ["cosyee-custom", "工作账号"] } }
+        ] } },
+        { "type": "Row", "props": { "id": "model-row", "gap": "3", "align": "center", "items": [
+          { "type": "Text", "props": { "id": "model-label", "label": "模型", "tone": "muted" } },
+          { "type": "Select", "props": { "id": "model", "options": ["gpt-6.3-astra"] } }
+        ] } },
+        { "type": "Row", "props": { "id": "effort-row", "gap": "3", "align": "center", "items": [
+          { "type": "Text", "props": { "id": "effort-label", "label": "思考程度", "tone": "muted" } },
+          { "type": "Select", "props": { "id": "effort", "options": ["最大", "高", "中等"] } }
+        ] } },
+        { "type": "Row", "props": { "id": "actions", "gap": "2", "justify": "end", "items": [
+          { "type": "Button", "props": { "id": "cancel", "label": "取消", "variant": "neutral" } },
+          { "type": "Button", "props": { "id": "confirm", "label": "交给新会话", "variant": "primary" } }
+        ] } }
+      ] } }
+    ]
+  },
+  "updatedAt": 1798642343072
+}

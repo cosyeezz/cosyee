@@ -1,4 +1,4 @@
-// 会话往来列表（供 SessionDock 使用）：本会话经 session_send 与其他会话的收发，每个对方会话一行；
+// 会话往来列表（供 SessionDock 使用）：本会话经 AgentAppend 与其他会话的收发，每个对方会话一行；
 // 点行在下方展开成对话流：左边是对方发来的，右边是本会话发出的，按先后排列，时间间隔较大处插入时间分隔。
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useLocalMachine } from '../../core/localMachine';

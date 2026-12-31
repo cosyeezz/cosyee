@@ -435,7 +435,7 @@ it('放弃重启：强行停下的回合不续跑，排队消息照常发出', a
 });
 
 describe('互斥', () => {
-  const PREF = { organize: { account: A, model: 'sonnet', effort: 'low' }, target: { account: B, model: 'sonnet', effort: 'low' } } as HandoffPref;
+  const PREF: HandoffPref = { target: { account: B, model: 'sonnet', effort: 'low' } };
   const refused = async (work: () => unknown) => {
     try { const result = await work() as { ok?: boolean } | undefined; return result?.ok === false; } catch { return true; }
   };
@@ -465,30 +465,35 @@ describe('互斥', () => {
     await settled(h, B, 'TOOL 进行中');
   });
 
-  it('交接改用另一账号整理时，不重复占用手动换号', async () => {
+  it('交接到另一账号时只占用交接，不换原会话账号', async () => {
     const h = await hello();
-    const move = h.dual.switchAccount.bind(h.dual);
+    const move = vi.spyOn(h.dual, 'switchAccount');
+    const format = h.manager.handoffs.format!;
     const held: ReturnType<typeof h.manager.coordinator.occupants>[] = [];
-    vi.spyOn(h.dual, 'switchAccount').mockImplementation((...params) => {
+    h.manager.handoffs.format = (...params) => {
       held.push(h.manager.coordinator.occupants(SID));
-      return move(...params);
-    });
-    await h.manager.startHandoff(SID, { organize: PREF.target, target: PREF.organize });
-    try {
-      expect(held).toEqual([['handoff']]);
-      expect([account(h), bound(h)]).toEqual([B, B]);
-    } finally {
-      h.manager.cancelHandoff(SID);
-      f.release();
-    }
+      return format(...params);
+    };
+    await h.manager.startHandoff(SID, PREF);
+    await until(() => f.received()[1]?.startsWith('【直接交接】'));
+    expect(held).toEqual([['handoff']]);
+    expect(move).not.toHaveBeenCalled();
+    expect([account(h), bound(h)]).toEqual([A, A]);
+    const target = f.starts()[1]!.start!;
+    expect(target).not.toBe(SID);
+    expect(h.store.get(target)!.account.accountId).toBe(B);
   });
 
   it('交接期间：拒绝换号、回退、永久删除，分支照常', async () => {
     const h = await hello();
+    h.send('TOOL 进行中', M(2));
+    await until(() => h.manager['runners'].get(SID)?.phaseToolUseId);
     await h.manager.startHandoff(SID, PREF);
-    await until(() => f.received().length === 2);
+    expect(h.manager.coordinator.occupants(SID)).toContain('handoff');
     for (const work of Object.values(actions(h))) expect(await refused(work)).toBe(true);
     await branch(h);
+    expect(f.rewinds()).toEqual([]);
+    expect(f.received()).toEqual(['你好', 'TOOL 进行中']);
     expect([account(h), bound(h)]).toEqual([A, A]);
     h.manager.cancelHandoff(SID);
     f.release();

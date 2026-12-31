@@ -83,42 +83,10 @@ describe('实时：subagents（后台，含自动续轮）', () => {
     expect(s.turns).toHaveLength(1);
     expect(t.status).toBe('done');
   });
-  it('两个子代理都 done，各自有 turn', () => {
-    expect(t.subagents).toHaveLength(2);
-    for (const sub of t.subagents) {
-      expect(sub.status).toBe('done');
-      expect(sub.title).toBeTruthy();
-      expect(sub.turn.id).toBe(`sub-${sub.toolUseId}`);
-      expect(sub.turn.status).toBe('done');
-      expect(sub.turn.subagents).toHaveLength(0);
-    }
-  });
-  it('主代理的 Agent 调用不在 steps 里，最终答复含总结', () => {
-    expect(t.steps.some((x) => x.kind === 'tool' && (x.name === 'Agent' || x.name === 'Task'))).toBe(false);
+  it('原生调用及其后台事件不产生委派运行，保留主轮最终答复', () => {
+    expect(t.subagents).toEqual([]);
     expect(t.answer).toContain('两个子代理都已完成');
-  });
-  it('第一个 result 时（后台子代理未完）不结束轮', () => {
-    const ev = lines('subagents.jsonl');
-    let cur = applyEvent(initState(), user('x'), 1);
-    for (const e of ev.slice(0, 67)) cur = applyEvent(cur, e, 2);
-    expect(cur.turns[0].status).not.toBe('done');
-    expect(cur.turns[0].subagents.some((x) => x.status === 'running')).toBe(true);
-  });
-});
-
-describe('实时：subagents-fg（前台）', () => {
-  const s = play('subagents-fg.jsonl', ['前台子代理']);
-  const t = s.turns[0];
-  it('一轮 done，一个 done 子代理，子代理内有 Bash 工具', () => {
-    expect(s.turns).toHaveLength(1);
-    expect(t.status).toBe('done');
-    expect(t.subagents).toHaveLength(1);
-    const sub = t.subagents[0];
-    expect(sub.status).toBe('done');
-    const bash = sub.turn.steps.find((x) => x.kind === 'tool' && x.name === 'Bash');
-    expect(bash).toBeTruthy();
-    if (bash?.kind === 'tool') expect(bash.result?.isError).toBe(false);
-    expect(t.answer.length).toBeGreaterThan(0);
+    expect(play('subagents-fg.jsonl', ['前台子代理']).turns[0].subagents).toEqual([]);
   });
 });
 
@@ -282,12 +250,8 @@ describe('历史：transcript-sample', () => {
     expect(s.turns[0].endedAt).toBe(Date.parse('2026-11-16T13:08:06.000Z'));
     expect(s.turns[0].startedAt).toBe(Date.parse('2026-11-16T13:07:00.714Z'));
   });
-  it('Agent 调用成为子代理（done）', () => {
-    const t = s.turns[0];
-    expect(t.subagents).toHaveLength(1);
-    expect(t.subagents[0].toolUseId).toBe('toolu_01FIXTUREAGENT0001');
-    expect(t.subagents[0].status).toBe('done');
-    expect(t.subagents[0].title).toBe('示例子代理');
+  it('回放不把原生工具转为委派', () => {
+    expect(s.turns[0].subagents).toEqual([]);
   });
   it('running=true：最后一轮保持未结束', () => {
     const head = lines('transcript-sample.jsonl').slice(0, 8);
@@ -436,15 +400,12 @@ describe('toolSummary', () => {
     expect(toolSummary('Read', { file_path: 'src/a.ts' })).toBe('Read: src/a.ts');
     expect(toolSummary('Edit', { file_path: 'src/b.ts', old_string: 'x' })).toBe('Edit: src/b.ts');
     expect(toolSummary('Grep', { pattern: 'foo' })).toBe('Grep: foo');
-    expect(toolSummary('Agent', { description: '查一下', prompt: '...' })).toBe('Agent: 查一下');
+    expect(toolSummary('AgentStart', { description: '查一下', prompt: '...' })).toBe('AgentStart: 查一下');
     expect(toolSummary('WebFetch', { url: 'http://x' })).toBe('WebFetch: http://x');
-    expect(toolSummary('SendMessage', { to: 'worker', summary: '修测试', message: '去把测试修好' })).toBe('SendMessage: worker · 修测试');
-    expect(toolSummary('SendMessage', { to: 'worker', message: '继续' })).toBe('SendMessage: worker · 继续');
-    expect(toolSummary('SendMessage', { to: 'main', message: '' })).toBe('SendMessage: main');
     expect(toolSummary('TaskStop', { task_id: 'a1b2' })).toBe('TaskStop: a1b2');
     expect(toolSummary('TaskOutput', { task_id: 'a1b2', block: true })).toBe('TaskOutput: a1b2');
-    expect(toolSummary('mcp__cosyee__delegate', { description: '重构登录页', prompt: '把 …' })).toBe('delegate: 重构登录页');
-    expect(toolSummary('mcp__cosyee__delegate_status', {})).toBe('delegate_status');
+    expect(toolSummary('mcp__cosyee__AgentStart', { description: '重构登录页', prompt: '把 …' })).toBe('AgentStart: 重构登录页');
+    expect(toolSummary('mcp__cosyee__AgentList', {})).toBe('AgentList');
     expect(toolSummary('mcp__cosyee__record_decision', { text: '只用 npm' })).toBe('record_decision: 只用 npm');
     expect(toolSummary('mcp__cosyee__record_decision', { text: '第一条\n第二条' })).toBe('record_decision: 第一条 …');
     expect(toolSummary('mcp__cosyee__record_decision', { all: '- 整理第一条\n- 整理第二条' })).toBe('record_decision: - 整理第一条 …');
@@ -452,10 +413,10 @@ describe('toolSummary', () => {
     expect(toolSummary('SendToProject',{ project_name: 'Cosyee', attach_git_remote: true })).toBe('SendToProject: Cosyee');
   });
   it('isCosyeeTool / toolLabel 去掉 mcp__cosyee__ 前缀，外部 MCP 与内置工具原样', () => {
-    expect(isCosyeeTool('mcp__cosyee__delegate')).toBe(true);
+    expect(isCosyeeTool('mcp__cosyee__AgentStart')).toBe(true);
     expect(isCosyeeTool('mcp__github__search')).toBe(false);
-    expect(toolLabel('mcp__cosyee__delegate')).toBe('delegate');
-    expect(toolLabel('mcp__cosyee__delegate_send')).toBe('delegate_send');
+    expect(toolLabel('mcp__cosyee__AgentStart')).toBe('AgentStart');
+    expect(toolLabel('mcp__cosyee__AgentAppend')).toBe('AgentAppend');
     expect(toolLabel('mcp__github__search')).toBe('mcp__github__search');
     expect(toolLabel('Bash')).toBe('Bash');
   });
@@ -476,17 +437,17 @@ describe('toolSummary', () => {
     expect(toolSummary('PowerShell', { command: "$x = @'\nbody\n'@" })).toBe("PowerShell: $x = @' …");
     expect(toolSummary('PowerShell', { command: "@'\n'@" })).toBe("PowerShell: @' …");
   });
-  it('delegate_result 带正整数 offset 时按 0 基字符位置追加续读说明', () => {
+  it('AgentResult 带正整数 offset 时按 0 基字符位置追加续读说明', () => {
     const rid = `res_${'a1b2c3d4'.repeat(4)}`;
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid })).toBe('delegate_result: a1b2c3d4');
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 0 })).toBe('delegate_result: a1b2c3d4');
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 1 })).toBe('delegate_result: a1b2c3d4 · 从第 2 个字符续读');
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: 20000 })).toBe('delegate_result: a1b2c3d4 · 从第 20001 个字符续读');
-    expect(toolSummary('mcp__cosyee__delegate_result', { result_id: rid, offset: -5 })).toBe('delegate_result: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: rid })).toBe('AgentResult: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: rid, offset: 0 })).toBe('AgentResult: a1b2c3d4');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: rid, offset: 1 })).toBe('AgentResult: a1b2c3d4 · 从第 2 个字符续读');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: rid, offset: 20000 })).toBe('AgentResult: a1b2c3d4 · 从第 20001 个字符续读');
+    expect(toolSummary('mcp__cosyee__AgentResult', { result_id: rid, offset: -5 })).toBe('AgentResult: a1b2c3d4');
   });
 });
 
-describe('并行 WebSearch 补齐与 delegate_result 独立调用（实时 + 历史回放）', () => {
+describe('并行 WebSearch 补齐与 AgentResult 独立调用（实时 + 历史回放）', () => {
   it('实时与历史回放均按 ID 原地更新 WebSearch→WebFetch，保持其它工具运行且不重复行', () => {
     const rawCmd = "@'\nGet-Process\n'@";
     const liveEvents = [
@@ -507,16 +468,16 @@ describe('并行 WebSearch 补齐与 delegate_result 独立调用（实时 + 历
     expect(tools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', streaming: true });
     expect(tools[1].result).toBeUndefined();
 
-    // ws-2 完成 + PowerShell 保留原文 + 两次 delegate_result 保持独立不合并
+    // ws-2 完成 + PowerShell 保留原文 + 两次 AgentResult 保持独立不合并
     const tailEvents = [
       { type: 'stream_event', api_message_id: 'm1', event: { type: 'content_block_stop', index: 1 } },
       { type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, rawTool: 'web_search' }] } },
       { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ws-2', content: '', is_error: false }] } },
       { type: 'assistant', message: { id: 'm2', content: [{ type: 'tool_use', id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, rawTool: 'exec_command' }] } },
       { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'ps-1', content: 'ok', is_error: false }] } },
-      { type: 'assistant', message: { id: 'm3', content: [{ type: 'tool_use', id: 'dr-1', name: 'mcp__cosyee__delegate_result', input: { result_id: 'res_a1b2c3d49999', offset: 0 } }] } },
+      { type: 'assistant', message: { id: 'm3', content: [{ type: 'tool_use', id: 'dr-1', name: 'mcp__cosyee__AgentResult', input: { result_id: 'res_a1b2c3d49999', offset: 0 } }] } },
       { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dr-1', content: 'part1', is_error: false }] } },
-      { type: 'assistant', message: { id: 'm4', content: [{ type: 'tool_use', id: 'dr-2', name: 'mcp__cosyee__delegate_result', input: { result_id: 'res_a1b2c3d49999', offset: 20000 } }] } },
+      { type: 'assistant', message: { id: 'm4', content: [{ type: 'tool_use', id: 'dr-2', name: 'mcp__cosyee__AgentResult', input: { result_id: 'res_a1b2c3d49999', offset: 20000 } }] } },
       { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'dr-2', content: 'part2', is_error: false }] } },
       { type: 'result', subtype: 'success', is_error: false },
     ];
@@ -525,8 +486,8 @@ describe('并行 WebSearch 补齐与 delegate_result 独立调用（实时 + 历
     expect(tools).toHaveLength(5);
     expect(tools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, summary: 'WebSearch: hello', result: { content: '', isError: false } });
     expect(tools[2]).toMatchObject({ id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, summary: 'PowerShell: Get-Process …', rawTool: 'exec_command' });
-    expect(tools[3]).toMatchObject({ id: 'dr-1', summary: 'delegate_result: a1b2c3d4' });
-    expect(tools[4]).toMatchObject({ id: 'dr-2', summary: 'delegate_result: a1b2c3d4 · 从第 20001 个字符续读' });
+    expect(tools[3]).toMatchObject({ id: 'dr-1', summary: 'AgentResult: a1b2c3d4' });
+    expect(tools[4]).toMatchObject({ id: 'dr-2', summary: 'AgentResult: a1b2c3d4 · 从第 20001 个字符续读' });
 
     // 转录回放（仅 user/assistant 条目）结果一致，无重复行
     const historyEntries = [
@@ -539,8 +500,8 @@ describe('并行 WebSearch 补齐与 delegate_result 独立调用（实时 + 历
     expect(rTools[0]).toMatchObject({ id: 'ws-1', name: 'WebFetch', input: { url: 'https://example.com' }, summary: 'WebFetch: https://example.com', rawTool: 'web_search' });
     expect(rTools[1]).toMatchObject({ id: 'ws-2', name: 'WebSearch', input: { query: 'hello' }, summary: 'WebSearch: hello', rawTool: 'web_search' });
     expect(rTools[2]).toMatchObject({ id: 'ps-1', name: 'PowerShell', input: { command: rawCmd }, summary: 'PowerShell: Get-Process …', rawTool: 'exec_command' });
-    expect(rTools[3]).toMatchObject({ id: 'dr-1', summary: 'delegate_result: a1b2c3d4' });
-    expect(rTools[4]).toMatchObject({ id: 'dr-2', summary: 'delegate_result: a1b2c3d4 · 从第 20001 个字符续读' });
+    expect(rTools[3]).toMatchObject({ id: 'dr-1', summary: 'AgentResult: a1b2c3d4' });
+    expect(rTools[4]).toMatchObject({ id: 'dr-2', summary: 'AgentResult: a1b2c3d4 · 从第 20001 个字符续读' });
   });
 });
 
@@ -891,7 +852,7 @@ describe('缓存命中率走势', () => {
         message: {
           id: 'main1',
           role: 'assistant',
-          content: [{ type: 'tool_use', id: 'tu_sub1', name: 'Agent', input: { description: '探索', prompt: '找文件' } }],
+          content: [{ type: 'tool_use', id: 'tu_sub1', name: 'AgentStart', input: { type: 'research', description: '探索', prompt: '找文件' } }],
           usage: usage(100, 0, 900),
         },
       },
@@ -925,7 +886,7 @@ describe('缓存命中率走势', () => {
         message: {
           id: 'main1',
           role: 'assistant',
-          content: [{ type: 'tool_use', id: 'tu_del1', name: 'mcp__cosyee__delegate', input: { description: '委派任务', prompt: '执行' } }],
+          content: [{ type: 'tool_use', id: 'tu_del1', name: 'mcp__cosyee__AgentStart', input: { description: '委派任务', prompt: '执行' } }],
           usage: usage(10, 0, 90),
         },
       },
@@ -1028,14 +989,14 @@ describe('applyEvents（批量共享草稿）', () => {
   }
 });
 
-describe('delegate 委派按子代理展示', () => {
+describe('AgentStart 委派按子代理展示', () => {
   const D = 'toolu_D';
   const input = { description: '查一下依赖', prompt: '列出 package.json 的依赖' };
-  const callMsg = { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: D, name: 'mcp__cosyee__delegate', input }] } };
+  const callMsg = { type: 'assistant', parent_tool_use_id: null, message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: D, name: 'mcp__cosyee__AgentStart', input }] } };
   const sub = (event: unknown) => ({ type: 'stream_event', parent_tool_use_id: D, api_message_id: `agy-${D}-1`, event });
   const result = (text: string, isError = false) => ({ type: 'user', parent_tool_use_id: null, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: D, content: [{ type: 'text', text }], is_error: isError }] } });
 
-  it('实时：建子代理（标题 / prompt / 类型），合成事件进子代理，tool_result 结束', () => {
+  it('实时：建子代理（标题 / prompt / 类型），合成事件进子代理，受理后仍在运行', () => {
     let s = applyEvents(initState(), [user('让委派看看'), callMsg], 2_000_000);
     const run0 = s.turns[0].subagents[0]!;
     expect(run0).toMatchObject({ toolUseId: D, title: '查一下依赖', delegate: true, status: 'running' });
@@ -1055,12 +1016,12 @@ describe('delegate 委派按子代理展示', () => {
     const tool = run1.turn.steps.find((x) => x.kind === 'tool');
     expect(tool).toMatchObject({ name: 'Read', input: { file_path: 'package.json' }, result: { content: '{}', isError: false } });
     expect(run1.turn.steps.some((x) => x.kind === 'text' && x.text === '有 3 个依赖')).toBe(true);
-    s = applyEvent(s, result('有 3 个依赖\n\n[conversation_id: conv-1234-abcd]'), 2_000_000);
+    s = applyEvent(s, result(JSON.stringify({ session_id: 'dlg_1', task_id: 'task_1', status: 'accepted' })), 2_000_000);
     const run2 = s.turns[0].subagents[0]!;
-    expect(run2.status).toBe('done');
-    expect(run2.taskId).toBeUndefined();
+    expect(run2.status).toBe('running');
+    expect(run2).toMatchObject({ taskId: 'task_1', conversationId: 'dlg_1' });
     // 已有过程：不拿结果覆盖
-    expect(run2.turn.answer).not.toContain('conversation_id');
+    expect(run2.turn.answer).not.toContain('session_id');
   });
 
   it('cosyee_agent_params：记下实际模型 / 强度；找不到的调用忽略', () => {
@@ -1079,78 +1040,45 @@ describe('delegate 委派按子代理展示', () => {
     expect(delegateRouteFromHistory([{ type: 'assistant' }])).toBeUndefined();
   });
 
-  it('没收到过程（历史 / 未登录报错）：结果当回答，去掉 conversation_id 页脚', () => {
+  it('历史中的受理回执不是答案，启动失败显示原因', () => {
     const h = fromHistory([
       { type: 'user', timestamp: '2026-11-16T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: '让 agy 看看' } },
       { ...callMsg, timestamp: '2026-11-16T10:00:01.000Z' },
-      { ...result('有 3 个依赖\n\n[conversation_id: conv-1234-abcd]'), timestamp: '2026-11-16T10:00:09.000Z' },
+      { ...result(JSON.stringify({ session_id: 'dlg_1', task_id: 'task_1', status: 'accepted' })), timestamp: '2026-11-16T10:00:09.000Z' },
     ]);
     const run = h.turns[0].subagents[0]!;
-    expect(run).toMatchObject({ title: '查一下依赖', delegate: true, status: 'done' });
+    expect(run).toMatchObject({ title: '查一下依赖', delegate: true, status: 'running' });
     expect(run.subagentType).toBeUndefined();
-    expect(run.turn.answer).toBe('有 3 个依赖');
+    expect(run.turn.answer).toBe('');
     let s = applyEvents(initState(), [user('x'), callMsg, result('委派后端未登录：请先在终端运行 agy 完成登录', true)], 2_000_000);
     const bad = s.turns[0].subagents[0]!;
     expect(bad.status).toBe('error');
     expect(bad.turn.answer).toContain('未登录');
   });
 
-  it('delegate 的 agent 字段决定 subagentType，缺省为空；流式输入也更新', () => {
+  it('AgentStart 的 type 字段决定 subagentType，缺省为空；流式输入也更新', () => {
     const withAgent = {
       type: 'assistant',
       parent_tool_use_id: null,
-      message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 'D_exp', name: 'mcp__cosyee__delegate', input: { description: '搜代码', prompt: '找入口', agent: 'Explore' } }] },
+      message: { id: 'm2', role: 'assistant', content: [{ type: 'tool_use', id: 'D_exp', name: 'mcp__cosyee__AgentStart', input: { description: '搜代码', prompt: '找入口', type: 'Explore' } }] },
     };
     const s1 = applyEvents(initState(), [user('x'), withAgent], 2_000_000);
     expect(s1.turns[0].subagents[0]).toMatchObject({ toolUseId: 'D_exp', delegate: true, subagentType: 'Explore' });
 
-    // 缺省 agent → 不再默认 general-purpose
+    // 缺省 type → 不再默认 general-purpose
     const s2 = applyEvents(initState(), [user('x'), callMsg], 2_000_000);
     expect(s2.turns[0].subagents[0]).toMatchObject({ toolUseId: D, delegate: true });
     expect(s2.turns[0].subagents[0]!.subagentType).toBeUndefined();
 
-    // 流式输入：content_block_start 时 input 为空，JSON 到达后 agent 更新 subagentType
+    // 流式输入：content_block_start 时 input 为空，JSON 到达后 type 更新 subagentType
     const s3 = applyEvents(initState(), [
       user('x'),
       { type: 'stream_event', event: { type: 'message_start', message: { id: 'm3' } } },
-      { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'D_str', name: 'mcp__cosyee__delegate', input: {} } } },
-      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"description":"流式","prompt":"p","agent":"Explore"}' } } },
+      { type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'D_str', name: 'mcp__cosyee__AgentStart', input: {} } } },
+      { type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"description":"流式","prompt":"p","type":"Explore"}' } } },
       { type: 'stream_event', event: { type: 'content_block_stop', index: 0 } },
     ], 2_000_000);
     expect(s3.turns[0].subagents[0]).toMatchObject({ toolUseId: 'D_str', delegate: true, subagentType: 'Explore' });
-  });
-
-  it('旧历史里带 model / effort 且没有 agent 的 delegate 仍识别为委派运行', () => {
-    const oldCall = {
-      type: 'assistant',
-      timestamp: '2026-11-16T10:00:01.000Z',
-      parent_tool_use_id: null,
-      message: {
-        id: 'm_old',
-        role: 'assistant',
-        content: [{ type: 'tool_use', id: 'D_old', name: 'mcp__cosyee__delegate', input: { description: '旧委派', prompt: '做点事', model: 'gemini-3-pro', effort: 'high' } }],
-      },
-    };
-    const oldRes = {
-      type: 'user',
-      timestamp: '2026-11-16T10:00:09.000Z',
-      parent_tool_use_id: null,
-      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'D_old', content: '完成了', is_error: false }] },
-    };
-    const h = fromHistory([
-      { type: 'user', timestamp: '2026-11-16T10:00:00.000Z', sessionId: 'S', message: { role: 'user', content: 'hi' } },
-      oldCall,
-      oldRes,
-    ]);
-    expect(h.turns[0].subagents[0]).toMatchObject({
-      toolUseId: 'D_old',
-      title: '旧委派',
-      delegate: true,
-      model: 'gemini-3-pro',
-      effort: 'high',
-      status: 'done',
-    });
-    expect(h.turns[0].subagents[0]!.subagentType).toBeUndefined();
   });
 
   it('原生 Agent（subagent_type = Explore）不是委派运行', () => {
@@ -1160,19 +1088,18 @@ describe('delegate 委派按子代理展示', () => {
       message: { id: 'm_nat', role: 'assistant', content: [{ type: 'tool_use', id: 'A_exp', name: 'Agent', input: { description: '原生探索', prompt: '找文件', subagent_type: 'Explore' } }] },
     };
     const s = applyEvents(initState(), [user('x'), nativeCall], 2_000_000);
-    const run = s.turns[0].subagents[0]!;
-    expect(run).toMatchObject({ toolUseId: 'A_exp', title: '原生探索', subagentType: 'Explore' });
-    expect(run.delegate).toBeUndefined();
+    expect(s.turns[0].subagents).toEqual([]);
+    expect(s.turns[0].steps).toContainEqual(expect.objectContaining({ kind: 'tool', id: 'A_exp' }));
   });
 
-  it('其它 mcp__cosyee__ 工具（含 delegate_agents）仍是普通工具步骤', () => {
+  it('其它 mcp__cosyee__ 工具（含 AgentList）仍是普通工具步骤', () => {
     const s = applyEvents(initState(), [user('x'), { ...callMsg, message: { ...callMsg.message, content: [
       { type: 'tool_use', id: 'T2', name: 'mcp__cosyee__other', input: {} },
-      { type: 'tool_use', id: 'T3', name: 'mcp__cosyee__delegate_agents', input: { query: 'Explore' } },
+      { type: 'tool_use', id: 'T3', name: 'mcp__cosyee__AgentList', input: {} },
     ] } }], 2_000_000);
     expect(s.turns[0].subagents).toHaveLength(0);
     expect(s.turns[0].steps.some((x) => x.kind === 'tool' && x.id === 'T2' && x.summary === 'other')).toBe(true);
-    expect(s.turns[0].steps.some((x) => x.kind === 'tool' && x.id === 'T3' && x.summary === 'delegate_agents: Explore')).toBe(true);
+    expect(s.turns[0].steps.some((x) => x.kind === 'tool' && x.id === 'T3' && x.summary === 'AgentList')).toBe(true);
   });
 });
 

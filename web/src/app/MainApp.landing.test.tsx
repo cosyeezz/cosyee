@@ -65,6 +65,7 @@ const sent = () => vi.mocked(socket.send).mock.calls.map(([m]) => m).filter((m) 
 
 /** Codex 可用模型；null 表示接口没有返回列表 */
 let models: { id: string; name: string; efforts: string[] }[] | null = null;
+let modelDelay: Promise<void> | undefined;
 let sessions = [session];
 let pinned = session;
 let remembered: Record<string, unknown> | undefined;
@@ -77,11 +78,15 @@ async function open(from: 'list' | 'pin' = 'list', last = '/api/bootstrap') {
   const pin = from === 'pin' ? [pinned] : [];
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     if (url === last) await held;
+    if (String(url).endsWith('/handoff-prefs')) return Response.json({});
     if (url === '/api/hub') return Response.json({ revision: 1, items: [], flow: [], workspaces: [] });
     if (url === '/api/bootstrap') return Response.json({ homeDir: '/mock/home', defaults: { model: 'sonnet', effort: 'medium' }, lastDraftEngine: 'codex', lastDraftAccounts: lastAccounts, engineConfigs: remembered });
     if (url === '/api/workspaces') return Response.json({ current: session.cwd, list: [{ path: session.cwd, name: 'mock' }] });
     if (url.startsWith('/api/sessions?')) return Response.json(sessions);
-    if (url.startsWith('/api/engines?')) return Response.json(models && [{ id: 'codex', models }]);
+    if (url.startsWith('/api/engines?')) {
+      await modelDelay;
+      return Response.json(models && [{ id: 'codex', models }]);
+    }
     if (url === '/api/pins') return Response.json(pin);
     if (url === '/api/deleted') return Response.json([]);
     if (url.includes('/history?')) return Response.json({ entries: [] });
@@ -103,6 +108,7 @@ beforeEach(() => {
   vi.spyOn(hubMode, 'useHubMode').mockReturnValue({ mode: 'work', exitDebug: vi.fn(), enterDebug: undefined });
   showSidebar = false;
   localStorage.clear();
+  modelDelay = undefined;
   models = null;
   sessions = [session];
   pinned = session;
@@ -278,7 +284,9 @@ describe('启动时自动打开的会话', () => {
     await open(from);
     expect(host.querySelector('.cz-model__trigger')?.textContent).toContain('astra');
     await enter('你好');
-    expect(sent()).toMatchObject([{ sessionId: 's1', isNew: false, text: '你好', config: { engine: 'codex', model: 'astra', effort: 'high' } }]);
+    expect(sent()).toMatchObject([{ sessionId: 's1', isNew: false, text: '你好' }]);
+    // 已有会话沿用服务端配置，只有新会话的首条消息携带 config。
+    expect(sent()[0]).not.toHaveProperty('config');
   });
 
   it('刚选中会话、还没渲染时账号快照到达，也不清空模型', async () => {
@@ -307,6 +315,54 @@ describe('服务端明确拒发后恢复原文', () => {
   const reject = (id: string, extra = {}) => emit({ t: 'send.rejected', sessionId: 's1', id, ...extra } as ServerMsg);
   const lastId = () => sent().at(-1)!.id!;
 
+  it.each([false, true])('启动前立即进流，队列和真实开轮不重复（新建=%s）', async fresh => {
+    remembered = { 'codex:default': { engine: 'codex', model: 'astra', effort: 'high' } };
+    await open();
+    if (fresh) { await act(async () => shell.onNewSession()); await flush(); }
+    const text = '正在启动的首条消息';
+    await enter(text);
+    const { sessionId, id } = sent()[0]!;
+    const flowText = () => host.querySelector('.cz-app__flow')?.textContent ?? '';
+    expect(flowText()).toContain(text);
+    await emit({ t: 'queue', sessionId, items: [{ id, text, mode: 'next', at: Date.now() }] } as ServerMsg);
+    await flush();
+    expect(host.querySelector('.cz-queue__btn')).toBeNull();
+    expect(flowText()).toContain(text);
+    await emit({ t: 'event', sessionId, e: { type: 'cosyee_user', text, id, at: Date.now() } } as ServerMsg);
+    await emit({ t: 'queue', sessionId, items: [] } as ServerMsg);
+    await flush();
+    expect(flowText().split(text)).toHaveLength(2);
+    expect(sent()).toHaveLength(1);
+    expect(vi.mocked(socket.send).mock.calls.some(([m]) => m.t === 'queue.sendNow')).toBe(false);
+  });
+
+  it('前台合并回执清除同号乐观首发，普通回执和其他编号不误清', async () => {
+    await open();
+    await enter('重复的首发');
+    const id = lastId();
+    const flow = () => host.querySelector('.cz-app__flow')?.textContent ?? '';
+    await emit({ t: 'send.settled', sessionId: 's1', id });
+    await emit({ t: 'send.settled', sessionId: 's1', id: 'other', merged: true });
+    expect(flow()).toContain('重复的首发');
+    await emit({ t: 'send.settled', sessionId: 's1', id, merged: true });
+    await flush();
+    expect(flow()).not.toContain('重复的首发');
+    expect(editor().textContent).toBe('');
+  });
+
+  it('执行中插话仍在队列中，不当成空闲首发', async () => {
+    await open();
+    await emit({ t: 'status', sessionId: 's1', status: 'running' });
+    await flush();
+    await enter('真正的插话');
+    const { id, text, mode } = sent()[0]!;
+    expect(mode).toBe('next');
+    await emit({ t: 'queue', sessionId: 's1', items: [{ id, text, mode, at: Date.now() }] } as ServerMsg);
+    await flush();
+    expect(host.querySelector('.cz-app__flow')?.textContent).not.toContain(text);
+    expect(host.querySelector('.cz-queue__btn')).not.toBeNull();
+  });
+
   it('只在收到同编号的拒发时写回，保留新草稿且只恢复一次', async () => {
     await open();
     await enter('原文');
@@ -322,6 +378,7 @@ describe('服务端明确拒发后恢复原文', () => {
     });
     await reject(id);
     await reject(id);
+    expect(host.querySelector('.cz-app__flow')?.textContent).not.toContain('原文');
     expect(editor().textContent!.match(/原文/g)).toHaveLength(1);
     expect(editor().textContent).toMatch(/^新草稿/);
     expect(sent()).toHaveLength(1);
@@ -486,19 +543,34 @@ describe('服务端明确拒发后恢复原文', () => {
       expect(sent()).toHaveLength(1);
     });
 
-    it('模型列表还没加载：显示发送时的模型，加载后按它发出', async () => {
-      const list = models;
-      models = null;
+    it.each([{ catalog: null }, { catalog: [] }])('新草稿目录失败或为空（$catalog），仍直接发送底栏记忆的模型和强度', async ({ catalog }) => {
+      models = catalog;
+      await open();
+      await act(async () => shell.onNewSession());
+      await flush();
+      expect(trigger()).toContain('boreal');
+      await enter('直接发');
+      expect(sent()).toMatchObject([{ isNew: true, text: '直接发', config: { engine: 'codex', model: 'boreal', effort: 'low' } }]);
+    });
+
+    it('退回草稿预加载目录，未返回时立即按原模型发出，迟到列表不会重发', async () => {
+      let release!: () => void;
+      modelDelay = new Promise<void>(resolve => { release = resolve; });
+      const requests = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).startsWith('/api/engines?')).length;
       await open();
       await enter('首条');
       await reject(lastId(), { retryNew: true });
       await flush();
       expect(trigger()).toContain('astra');
-      models = list;
+      const preloaded = requests();
+      expect(preloaded).toBeGreaterThan(0);
       await enter('首条改');
       await flush();
-      expect(sent()).toHaveLength(2);
       expect(sent()[1]).toMatchObject({ ...again, text: '首条改' });
+      expect(requests()).toBe(preloaded);
+      await act(async () => release());
+      await flush();
+      expect(sent()).toHaveLength(2);
     });
   });
 });

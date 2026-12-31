@@ -598,9 +598,9 @@ export class Mailbox {
         return { kind: 'failed', error: '本机不自投 vault 邮件' };
       }
     }
-    const sessionRemote = row.type.startsWith('session.create.') || row.type === 'session.msg.failed';
+    const sessionRemote = row.type.startsWith('session.create.') || row.type === 'session.msg.failed' || row.type === 'session.msg';
     if (this.isSelfPeer(row.peer)) {
-      // 显式创建和回执的本机路径直接入箱，跨机发件不能因改名变成本机自投。
+      // 会话消息和回执的本机路径直接入箱，跨机发件不能因改名变成本机自投。
       if (sessionRemote) return { kind: 'retry', error: '远端消息目标与本机同名' };
       // 本机目标：直接入本机收件箱（与远端收件同一 receive），不走 HTTP / 来源 IP 校验
       let local: Record<string, unknown> = {};

@@ -5,10 +5,11 @@ import path from 'node:path';
 import type { CapabilityMode, DecisionEndpoint } from '@cosyee/shared';
 import { CapabilityService } from './service.js';
 import type { CapabilityHost, CapabilitySession } from './session.js';
-import { digest } from './access.js';
-import { searchText } from './bridge.js';
+import { digest, scopedCapabilityId } from './access.js';
+import { Preferences } from './preferences.js';
+import { discoveryPrompt, documentText, searchText } from './bridge.js';
 
-function prepare(engine='pi') {
+function prepare(engine='pi', environment='fixture') {
   const base=fs.mkdtempSync(path.join(os.tmpdir(),'cosyee-cap-scope-'));
   const dir=(...parts:string[])=>{const d=path.join(base,...parts);fs.mkdirSync(d,{recursive:true});return d};
   const project=dir('project'), home=dir('home');
@@ -17,7 +18,7 @@ function prepare(engine='pi') {
     '---\nname: archive\ndescription: '+desc+'\n---\ninternal-body \x24{SKILL_DIR}/references/pdf.md');
   write('离线合同归档');
   let account='A', allowed=true;
-  const binding=()=>({engine, account, project, session:'room', environment:'fixture'});
+  const binding=()=>({engine, account, project, session:'room', environment});
   const request=vi.fn(async()=>({answers:{q0:{type:'binary',value:true}}}));
   const state=dir('state');
   const service=new CapabilityService({state,transport:request});
@@ -37,6 +38,99 @@ function prepare(engine='pi') {
 }
 function list(s:CapabilitySession){return s.view().items}
 describe('session capability service',()=>{
+  it.each(['x'.repeat(100_001), '${SKILL_DIR}/a '.repeat(3_000)].map((body,i)=>({body,kind:i?'展开后':'原始'})))('$kind 超长正文不登记成功或重复交付',({body})=>{
+    const {session,folder,change,write}=prepare('pi','local');
+    fs.writeFileSync(path.join(folder,'SKILL.md'),'---\nname: archive\ndescription: archive\n---\n'+body);
+    change('archive','deferred');
+    expect(()=>documentText(session,{skill:'archive'})).toThrow();
+    expect(session.activity().at(-1)?.stage).toBe('error');
+    expect(()=>session.resolveSkillReference('local','archive','references/pdf.md')).toThrow();
+    write('离线合同归档');
+    expect(documentText(session,{skill:'archive'})).toContain('internal-body');
+  });
+  it('resolves only explicit local references after delivery, never granting Read',()=>{
+    const {session,host,folder,change,write}=prepare('pi','local');
+    const refs=path.join(folder,'references');
+    fs.mkdirSync(refs);
+    const file=path.join(refs,'pdf.md');
+    fs.writeFileSync(file,'private-body `references/nested.md`');
+    fs.writeFileSync(path.join(refs,'nested.md'),'nested');
+    const resolve=(ref='references/pdf.md',site='local')=>session.resolveSkillReference(site,'archive',ref);
+    change('archive','deferred');
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+    expect(documentText(session,{skill:'archive'}).trim()).toBe('internal-body '+file.replaceAll('\\','/'));
+    expect(resolve()).toEqual({target:file,maxBytes:16384});
+    for(const ref of ['references/nested.md','../references/pdf.md','references/../SKILL.md',file,'references/pdf.md:secret','references\\pdf.md']) {
+      expect(()=>resolve(ref)).toThrow('技能参考文件不可用');
+    }
+    expect(()=>resolve(undefined,'vm')).toThrow('技能参考文件不可用');
+    host.allowed=(_,name)=>name!=='Read';
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+    host.allowed=()=>true;
+    fs.writeFileSync(file,'x'.repeat(16385));
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+    fs.unlinkSync(file);
+    fs.linkSync(path.join(refs,'nested.md'),file);
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+    fs.unlinkSync(file);
+    fs.writeFileSync(file,'ok');
+    expect(resolve().target).toBe(file);
+    write('changed');
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+    session.endTurn();
+    write('离线合同归档');
+    expect(()=>resolve()).toThrow('技能参考文件不可用');
+  });
+  it('rejects linked reference directories and foreign bindings',()=>{
+    for(const environment of ['local','vm']) {
+      const {session,folder,change,home}=prepare('pi',environment);
+      fs.writeFileSync(path.join(home,'pdf.md'),'outside');
+      const refs=path.join(folder,'references');
+      fs.symlinkSync(home,refs,'junction');
+      change('archive','deferred');
+      documentText(session,{skill:'archive'});
+      const resolve=()=>session.resolveSkillReference('local','archive','references/pdf.md');
+      expect(resolve).toThrow('技能参考文件不可用');
+      fs.unlinkSync(refs);
+      fs.mkdirSync(refs);
+      fs.writeFileSync(path.join(refs,'pdf.md'),'ok');
+      if(environment==='vm') expect(resolve).toThrow('技能参考文件不可用');
+      else {
+        change('archive','disabled');
+        expect(resolve).toThrow('技能参考文件不可用');
+      }
+    }
+  });
+  it('persists and clears agent preferences independently',()=>{
+    const state=fs.mkdtempSync(path.join(os.tmpdir(),'cosyee-policy-')),key=digest('policy');
+    const id=(name:string)=>scopedCapabilityId(key,{name,origin:'host',range:'session',kind:'tool',provider:'cosyee'});
+    const before=new Preferences(state,key);
+    before.update(id('AgentAppend'),'disabled');
+    before.update(id('AgentStart'),'resident');
+    const after=new Preferences(state,key);
+    expect(after.mode(id('AgentAppend'))).toBe('disabled');
+    expect(after.mode(id('AgentResult'))).toBeUndefined();
+    after.update(id('AgentAppend'),null);
+    const cleared=new Preferences(state,key);
+    expect(cleared.mode(id('AgentAppend'))).toBeUndefined();
+    expect(cleared.mode(id('AgentStart'))).toBe('resident');
+  });
+  it('keeps private identities out of discovery and returns only the requested standalone instructions', async()=>{
+    const {session,folder,change}=prepare();
+    fs.writeFileSync(path.join(folder,'SKILL.md'),'---\nname: archive\ndescription: 合同归档\n---\n核对合同日期。');
+    change('archive','deferred');
+    const prompt=discoveryPrompt(session,true);
+    expect(prompt).toContain('CapabilitySearch');
+    expect(prompt).not.toContain('mcp__');
+    expect(discoveryPrompt(session,false)).toBe('');
+    const results=JSON.parse(await searchText(session,{query:'合同归档',type:'skill'}));
+    expect(results).toEqual([{name:'archive',kind:'skill',description:'合同归档',use:'Skill({skill:"archive"})'}]);
+    expect(documentText(session,{skill:'archive'}).trim()).toBe('核对合同日期。');
+    change('archive','disabled');
+    expect(await searchText(session,{query:'合同归档',type:'skill'})).toBe('[]');
+    expect(()=>documentText(session,{skill:'archive'})).toThrow();
+  });
+
   it('does not promote new shared skills. Search never returns a body and loading uses execution roots',async()=>{
     const {session,folder,change}=prepare();
     const initial=list(session).find(v=>v.name==='archive')!;
@@ -159,7 +253,7 @@ it('an idle directory permits editing definitions but cannot inherit live receip
   session.close();
   const idle=service.open({...host,inventory:{vault:true},active:()=>false});
   const v=idle.view();
-  const send=v.items.find(i=>i.name==='session_send')!;
+  const send=v.items.find(i=>i.name==='AgentAppend')!;
   expect(send.facts).toMatchObject({registered:null,visible:null,callable:null,searchable:false});
   expect(idle.permitsTool(send.name)).toBe(false);
   expect((await idle.search({query:'委派'})).hits).toEqual([]);
@@ -209,7 +303,7 @@ it.each(['reject','abort'] as const)('does not report a successful tool search b
 describe('authorized discovery metadata boundaries',()=>{
   function example(description:string) {
     const f=prepare();
-    f.session.offer([{name:'delegate',description,inputSchema:{type:'object'}}]);
+    f.session.offer([{name:'AgentStart',description,inputSchema:{type:'object'}}]);
     f.service.decisions.configure([{id:'local',model:'fixture',label:'受控',url:'https://example.invalid/fixture',
       protocol:'compatible',auth:'none',configured:false,timeoutMs:200,threshold:.5}],{default:'local'});
     f.change('archive','deferred');
@@ -221,11 +315,11 @@ describe('authorized discovery metadata boundaries',()=>{
   it('uses the authorized route for a full-length public description without sending the tail',async()=>{
     const f=example('分派子任务'+'单'.repeat(2035)+'END-MARK');
     try {
-      expect(list(f.session).find(x=>x.name==='delegate')!.description).toHaveLength(2048);
+      expect(list(f.session).find(x=>x.name==='AgentStart')!.description).toHaveLength(2048);
       const result=await f.session.search({query:'委派',type:'tool'});
       expect(f.request).toHaveBeenCalledOnce();
       expect(JSON.stringify(f.request.mock.calls)).not.toMatch(/END-MARK|archive|internal-body/);
-      expect(result).toMatchObject({method:'decision',hits:[{name:'delegate'}]});
+      expect(result).toMatchObject({method:'decision',hits:[{name:'AgentStart'}]});
     }finally{f.service.close()}
   });
 
@@ -239,7 +333,7 @@ describe('authorized discovery metadata boundaries',()=>{
       const res=await f.session.search({query:'归档',type:'skill'});
       expect(f.request).toHaveBeenCalledOnce();
       expect(res).toMatchObject({method:'decision',hits:[{name:'archive'}]});
-      expect(JSON.stringify(f.request.mock.calls)).not.toMatch(/private-sample|delegate|internal-body/);
+      expect(JSON.stringify(f.request.mock.calls)).not.toMatch(/private-sample|AgentStart|internal-body/);
     }finally{f.service.close()}
   });
 });

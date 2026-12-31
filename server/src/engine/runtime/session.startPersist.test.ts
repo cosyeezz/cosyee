@@ -42,7 +42,8 @@ async function open(opts: { ephemeral?: boolean; sessionId?: string; onEvent?: (
   let steers = 0;
   let emit!: Emit;
   let db!: DB;
-  const f = fixture(true, { database: file, onEvent(_, event) { events.push(event); opts.onEvent?.(event); } });
+  // 退出帧由外层直接注入，不启动无关的 demo MCP 连接。
+  const f = fixture(true, { database: file, mcp: [], onEvent(_, event) { events.push(event); opts.onEvent?.(event); } });
   try {
     const s = await (await f.registry.get(f.type)).open({
       sessionId: opts.sessionId ?? 's', cwd: f.cwd, ephemeral: !!opts.ephemeral,

@@ -21,8 +21,16 @@ import { ProxyService } from './proxy/service.js';
 import { createProxyKernelAdapter } from './components/proxyKernel.js';
 import crypto from 'node:crypto';
 import { assembleRuntimeHub, type HubRuntimeHost } from './hub/assembly.js';
+import { openLocalFront } from './hub/localFront.js';
+import { createLocalHubSession } from './hub/localSession.js';
+import { openProjectHub } from './hub/projectHost.js';
+import { createManagedHost } from './hub/managedHost.js';
+import { pinManagedAccount, type ManagedServerOptions } from './hub/managedAccount.js';
+import { frontTextSystemPrompt, type FrontTextDeps, type FrontTextBinding } from './hub/frontText.js';
+import type { ObservedRunner } from './engine/host/oneshotRunner.js';
 import type { AccountFamily, AccountKey } from '@cosyee/shared';
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import net from 'node:net';
@@ -43,7 +51,10 @@ import { PiAccounts } from './accounts/pi.js';
 import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
-import { loginProfileType, type LoginProfileType } from './egress/loginProfile.js';
+import { ACCOUNT_KIND_ENGINE } from '@cosyee/shared';
+import { kindOfRecord } from './accounts/record-kind.js';
+import { forceDeleteAccount, preflightForceDeleteAccount } from './accounts/forceDelete.js';
+import { loginProfileAccount, loginProfileType, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
 import { filterRunnableAccounts } from './accounts/subagent-accounts.js';
 import { resolveLocalKiroEndpoint } from './engine/host/kiro.js';
@@ -142,7 +153,7 @@ import { Replies } from './replies.js';
 import { startUploadSweeper } from './uploads.js';
 import { Previews } from './preview.js';
 import type { AssocProbe, Spawner } from './reveal.js';
-import { defaultCollabWorkspace, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
+import { defaultCollabWorkspace, builtinResourceRoot, cosyeeHome, baseClaudeHome, normalizeDir, pathKey } from './paths.js';
 import { isSafeId } from './engine/shared/pathIds.js';
 import { listLocalAgentNames, setRemoteAgentsProvider } from './delegate/agents.js';
 import { RemoteBackend } from './delegate/remote.js';
@@ -181,8 +192,10 @@ import { ToolStatsStore } from './toolStats.js';
 import { CompactStatsStore } from './compactStats.js';
 import { DotState } from './state.js';
 import { fetchUsage, fetchVmQuota, fetchIsolatedClaudeQuota, quotaInfoToAgy, type VmQuotaBridge } from './usage.js';
-import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, fetchVmModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
+import { CliModelProbes, CliModelsDisk, CliModelsProvider, fetchCliModels, fetchIsolatedClaudeModels, type FetchedModels, type VmModelsBridge } from './cliModels.js';
 import { HttpError, StateStore, Workspaces } from './workspaces.js';
+import { AccountModelCatalog } from './accounts/modelCatalog.js';
+import { migratePiRoutes } from './accounts/modelCatalogMigration.js';
 import { setDelegateTuning } from './delegate/tuning.js';
 import { Speech } from './speech/index.js';
 import { TwoFaService } from './twofa/index.js';
@@ -201,6 +214,10 @@ import { createLegacyAgent } from './scheduler/legacySession.js';
 import { scheduleNotice } from './engine/host/scheduleNotice.js';
 import { createGlobalNotifier } from './engine/host/notifier.js';
 import { NetworkService } from './tailnet/watch.js';
+import { DirectService } from './tailnet/directService.js';
+import { createDirectAi } from './tailnet/directAi.js';
+import { createDirectPeer } from './tailnet/directPeer.js';
+import { applyDirectEndpoint } from './tailnet/directApply.js';
 import { AndroidService } from './android/service.js';
 import { ANDROID_SERIAL_RE } from '@cosyee/shared';
 import { MirrorOwners, attachTunnel, tunnelPortAllowed } from './android/share.js';
@@ -237,6 +254,10 @@ const SERVER_ROOT = path.resolve(HERE, '..');
 export interface StartOptions {
   /** 仅宿主显式注入按实例授权的运行通道。缺界面认证时不创建任务库。 */
   hub?: HubRuntimeHost & Pick<LocalDualOptions, 'executionHost'>;
+  /** Only the standalone desktop service opts into same-origin project sessions. */
+  desktopProjects?: boolean;
+  /** 只供可信启动代码注入；不从配置、IPC 或模型参数读取。 */
+  managedHub?: ManagedServerOptions;
   /** 即使暂未启用管家，持久归属索引也可独立阻止负责人降级。 */
   isHubProtected?: LocalDualOptions['isHubProtected'];
   /** Trusted process configuration only. Never accept adapters or routing over HTTP. */
@@ -344,12 +365,17 @@ export function trustedUserInput(req: http.IncomingMessage): boolean {
 
 export async function startServer(opts: StartOptions = {}): Promise<RunningServer> {
   // 在打开账号库或启动任何服务前固定同一对宿主，懒加载和恢复不再重读 opts.hub。
+  const managed = opts.managedHub;
+  if (managed && (opts.hub || !opts.authToken || 'front' in managed || 'mergeGit' in managed)) {
+    throw new HubError(503, '管家任务宿主配置冲突或缺少认证');
+  }
   const hubHost = opts.hub;
   const executionHost = hubHost?.executionHost;
   if (hubHost !== undefined && typeof executionHost?.resolve !== 'function') {
     throw new HubError(503, '管家主会话身份宿主尚未就绪');
   }
-  const identity = { hubHost, executionHost, isHubProtected: opts.isHubProtected };
+  const accountPin = managed && pinManagedAccount(managed);
+  const identity = { hubHost, executionHost, isHubProtected: opts.isHubProtected, accountPin };
   const bindHost = opts.host ?? process.env.COSYEE_HOST ?? '127.0.0.1';
   if (bindHost !== TAILSCALE_MODE && !net.isIPv4(bindHost)) throw new Error(`监听地址必须是 IPv4 地址或 tailscale: ${bindHost}`);
   let opened: import('./engine/host/processPlacement.js').OpenedPlacement | undefined;
@@ -388,15 +414,22 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
     }
     await store.load();
     places.attach();
-    store.accountDb.setNodeBindingCheck(createNodeBindingChecker(topology?.bindings));
+    store.accountDb.setNodeBindingCheck(createNodeBindingChecker(opened?.placement.routing.bindings ?? topology?.bindings));
     backfillAccountPlaces({
       db: store.accountDb,
       bindings: topology?.bindings,
       oldPlacement: store.previousPlacement,
+      legacyVmId: topology?.fleet?.has('legacy') ? 'legacy' : undefined,
     });
+    if (accountPin) {
+      const runtime = createManagedHost(accountPin.options, accountPin.live);
+      identity.hubHost = runtime;
+      identity.executionHost = runtime.executionHost;
+    }
     return await assembleServer(opts, identity, bindHost, store, settings, cleanup => { rollback = cleanup; }, topology, sources, opened);
   } catch (error) {
     try { await rollback(); } catch { console.error('[accounts] 启动失败后清理异常'); }
+    if (managed) identity.hubHost?.closeResources?.();
     if (opened) await opened.placement.close();
     else await topology?.close();
     throw error;
@@ -404,7 +437,7 @@ export async function startServer(opts: StartOptions = {}): Promise<RunningServe
 }
 
 async function assembleServer(
-  opts: StartOptions, identity: Pick<LocalDualOptions, 'executionHost' | 'isHubProtected'> & { hubHost?: HubRuntimeHost },
+  opts: StartOptions, identity: Pick<LocalDualOptions, 'executionHost' | 'isHubProtected'> & { hubHost?: HubRuntimeHost; accountPin?: ReturnType<typeof pinManagedAccount> },
   bindHost: string, store: StateStore,
   settings: ReturnType<typeof bootFeatures>,
   onStartupFailure: (cleanup: () => void | Promise<void>) => void,
@@ -686,8 +719,8 @@ async function assembleServer(
     originOf: (id) => sessionStore.originOf(id),
     persistentOf: (id) => manager.persistentTasks(id),
   });
-  // 内置浏览器（agent-browser）与 2FA 共用 <数据目录>/claude-plugin 本地插件目录
   const dataHome = () => (opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome());
+  const resourceRoot = builtinResourceRoot(dataHome());
   // 源码模式：tsx 直接跑源码，或从源码仓库编译出的服务包（服务管理里的「源码」启动）；安装版找不到仓库
   const sourceRepo = opts.sourceRepo !== undefined
     ? opts.sourceRepo
@@ -735,7 +768,7 @@ async function assembleServer(
   // 「网络」页：本机 tailscaled 的直连诊断与后台巡检（独立于自我优化开关，始终运行；没有 tailscale 时静默等待）
   const network = new NetworkService({
     dataHome: dataHome(),
-    skillPath: path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
+    skillPath: path.join(resourceRoot, 'skills', 'toolkit', 'tailnet', 'SKILL.md'),
   });
   network.start();
   // 工具箱「文件传输」：后台用本机 tailscaled 接收 Taildrop 文件（没有 tailscale 时只记状态，不报错）
@@ -749,13 +782,13 @@ async function assembleServer(
   const officesPackManager = new PackManager({
     def: officesPack,
     root: officesRoot,
-    packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'offices'),
+    packsDir: () => path.join(resourceRoot, 'packs', 'offices'),
   });
   let onGlobalChanged: () => void = () => {};
   const toolkitPackManager = new PackManager({
     def: toolkitPack,
     root: toolkitRoot,
-    packsDir: () => path.join(dataHome(), 'claude-plugin', 'packs', 'toolkit'),
+    packsDir: () => path.join(resourceRoot, 'packs', 'toolkit'),
     onToolChange: (id) => {
       if (id === 'caveman') onGlobalChanged();
     },
@@ -771,7 +804,7 @@ async function assembleServer(
         console.error(`生成内置 skill ${skill} 失败，沿用上次的文件`, e);
       }
     };
-    const pluginDir = path.join(dataHome(), 'claude-plugin');
+    const pluginDir = resourceRoot;
     const helloWrapper = helloWrapperPath(pluginDir);
     const helloWrapperPosix = process.platform === 'win32' ? helloWrapper.replace(/\\/g, '/') : helloWrapper;
     setProjectSectionWrapper(agentCommand({ mjs: helloWrapper + '.mjs', fallback: helloWrapperPosix }), (dir) => SKILL_NAME_BY_DIR[dir] ?? null);
@@ -1061,21 +1094,22 @@ async function assembleServer(
       if (count !== store.state.workspaces.length) manager.changes.scope('workspaces');
     }
   };
-  const mapEngineModels = (list: readonly import('@cosyee/shared').EngineModel[]) => list.map(m => ({
-    id: m.id, name: m.label || m.id,
+  const mapEngineModels = (list: import('@cosyee/shared').DelegateModelList) => list.models.map(m => ({
+    id: m.value, name: m.displayName || m.value,
     ...(m.efforts ? { efforts: [...m.efforts] } : {}),
     ...(m.defaultEffort ? { defaultEffort: m.defaultEffort } : {}),
     ...(m.effortDescriptions ? { effortDescriptions: { ...m.effortDescriptions } } : {}),
     ...(m.unsupportedEfforts ? { unsupportedEfforts: [...m.unsupportedEfforts] } : {}),
     ...(m.isDefault ? { isDefault: true } : {}),
   }));
-  // 统一由新引擎在账号自己的运行位置取模型（支持 refresh 强刷）
+  const migrateModels = () => migratePiRoutes(store, id => accountDb.modelCatalog({ family: 'pi', id })?.models.map(m => m.value) ?? null);
+  const catalog: AccountModelCatalog = new AccountModelCatalog(accountDb, (type, id, list) => {
+    manager.updateAccountModels(type, id, mapEngineModels(list));
+    if (type === 'pi') migrateModels();
+  });
   const engineModels = async (type: string, accountId: string, refresh?: boolean) => {
-    const list = await (await dual.local.registry.get(type)).models({
-      account: { machine: 'local', type, accountId },
-      ...(refresh ? { fresh: true } : {}),
-    });
-    return mapEngineModels(list);
+    if (!isDelegateBackendId(type)) throw new Error('未知模型引擎');
+    return mapEngineModels(await delegateBackends[type].models({ cwd: os.homedir(), accountId, refresh }));
   };
   let stopDelegateWatch: (() => void) | undefined;
   let automationFrames: ReturnType<typeof createGlobalNotifier> | undefined;
@@ -1109,6 +1143,59 @@ async function assembleServer(
   let engineUsage: RegistryOptions['onEvent'];
   const engineDatabase = path.join(sessionHome, 'engine-v2.sqlite');
   let hub: ReturnType<typeof assembleRuntimeHub> | undefined;
+  let localFront: ReturnType<typeof openLocalFront> | undefined;
+  const frontAbort = new AbortController();
+  const projects = new Map<string, NonNullable<ReturnType<typeof openProjectHub>>>();
+  const desktopSession = opts.desktopProjects && !identity.hubHost && !opts.authToken ? createLocalHubSession() : undefined;
+  function currentProject(open: boolean) {
+    if (!desktopSession || frontAbort.signal.aborted) return;
+    const { current, list } = workspaces.list();
+    if (!current || !list.some(w => w.path === current)) return;
+    if (!open || projects.has(current)) return projects.get(current);
+    try {
+      const opened = openProjectHub(sessionHome, workspaces, current, resolveFront);
+      if (opened) projects.set(current, opened);
+      return opened;
+    } catch (error) { console.warn('[hub] 项目宿主启动失败', error instanceof Error ? error.name : 'unknown'); }
+  }
+  function resolveFront(): FrontTextDeps | undefined {
+    if (!routesReady() || !dual.opened || frontAbort.signal.aborted) return;
+    const aux = store.getAuxiliaryConfig();
+    const route = aux.title.route ?? aux.translate.route ?? store.state.subagents.delegate.default;
+    if (!route?.model || backendForGroup(route.group) !== route.backend) return;
+    const { backend, group, model } = route;
+    const registry = dual.local.registry;
+    const local = (accountId: string) => registry.placement.resolve({ machine: registry.machine, type: backend, accountId }).mode === 'host';
+    const accountId = translateCandidates(route).find(id => (!route.pinAccount || id === route.pinAccount) && local(id));
+    if (!accountId) return;
+    const generation = executionGeneration(backend, accountId);
+    if (!generation) return;
+    const binding: FrontTextBinding = { backend, group, model, accountId, generation, machine: 'local', placement: 'host', tools: false };
+    return {
+      binding, systemPrompt: frontTextSystemPrompt, signal: frontAbort.signal, timeoutMs: 120_000,
+      authorize(runner) {
+        if (frontAbort.signal.aborted || !routesReady() || dual.local.registry !== registry ||
+            executionGeneration(backend, accountId) !== generation || !local(accountId) || !translateCandidates(route).includes(accountId)) return;
+        if (runner) {
+          const actual = (runner as ObservedRunner).frontBinding;
+          if (!actual || actual.account.machine !== registry.machine || actual.account.type !== backend ||
+              actual.account.accountId !== accountId || actual.model !== model) return;
+        }
+        return binding;
+      },
+      textFactory: pin => createEngineRunnerFactory({
+        registry, cwd: () => path.join(dataHome(), 'hub-front'), actualModelOnly: true, frontOnly: true,
+        candidates: () => pin === accountId ? [accountId] : [],
+        executionGeneration: () => executionGeneration(backend, accountId),
+        accountKind: (_, id) => textAccountKind(backend, id),
+      }),
+      onUsage(id, info) {
+        createAuxiliaryUsageRecorder({ idPrefix: `hub-front:${id}`, agent: 'hub-front', session: null,
+          resolveAccountKind: (type, account) => textAccountKind(type, account) ?? fallbackKind(type),
+        })?.(info);
+      },
+    };
+  }
   const dual: DualApplication = new DualApplication(() => {
     if (!accountsOpen() || !accounts || !codexAccounts) throw new Error('本机账号服务尚未就绪');
     const guests = 'claudeGuest' in placement ? placement : undefined;
@@ -1156,7 +1243,7 @@ async function assembleServer(
         onProcReady: (id, pid) => void agyAccounts?.refreshFromLiveProc(id, pid, { retry: true }),
       } : undefined,
       codebuddy: codebuddyAccounts ? {
-        accounts: codebuddyAccounts,
+        accounts: codebuddyAccounts, accountsOpen,
         ...(codebuddyGuest && { install: async () => codebuddyGuest }),
         recordQuotaHistory: (id, q) => { if (accountsOpen()) recordCodeBuddyQuotaSnapshot(id, q); },
         watch: watchAdapter('codebuddy'),
@@ -1179,13 +1266,23 @@ async function assembleServer(
       piLaunch: localPi?.piLaunch ?? placement.piLaunch,
       codexGuest: placement.codexGuest,
       claudeGuest: guests?.claudeGuest,
-      ...(owned && { mailboxVm: { host: owned.vm, usesVm: (id, openingOf) => {
-        const { engine, accountId } = sessionStore.binding(id);
-        // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
-        const first = accountId ? undefined : openingOf(id);
-        const account = accountId ?? first?.accountId;
-        return !!account && accountsOpen() && isVmAccount(first?.engine ?? engine)(account);
-      } } }),
+      ...(owned && { mailboxVm: {
+        vmIdOf(id, openingOf) {
+          if (!accountsOpen()) return undefined;
+          const { engine, accountId } = sessionStore.binding(id);
+          // 首条消息已受理、绑定还没落盘时按受理时记下的账号判断。
+          const first = accountId ? undefined : openingOf(id);
+          const account = accountId ?? first?.accountId;
+          const family = familyForBackend(first?.engine ?? engine);
+          if (!account || !family || accountDb.placeOf({ family, id: account }) !== 'vm') return undefined;
+          return owned.fleet ? accountDb.vmIdOf({ family, id: account }) : 'legacy';
+        },
+        lifecycle(vmId) {
+          if (!owned.fleet) return owned.vmLifecycle;
+          try { return owned.fleet.forVm(vmId).vmLifecycle; } catch { return undefined; }
+        },
+        onChange: cb => owned.route.onChange(cb),
+      } }),
       database: engineDatabase };
   }, () => mainPlugins.directory(), engineDatabase);
   engineRuntime = () => dual.opened;
@@ -1250,7 +1347,6 @@ async function assembleServer(
     agyModels: async (id, refresh) => {
       const account = id ? agyAccounts?.accountFor(id) : agyAccounts?.activeAccount();
       if (!account) return [];
-      if (isVmAccount('agy')(account.id)) return mapEngineModels(await vmAgyModels(account.id, refresh));
       return engineModels('agy', account.id, refresh);
     },
     piModels: async (id, refresh) => {
@@ -1292,6 +1388,7 @@ async function assembleServer(
     codexAccountKind: (id) => codexAccounts?.accountKind(id) ?? 'subscription',
     piAccountKind: (id) => piAccounts?.accountKind(id) ?? 'api',
     pluginDir: browserPlugin,
+    builtinRoot: resourceRoot,
     sourceMode: !!sourceRepo,
     extraEnv: () => ({
       COSYEE_API_URL: `http://${agentApiHost}:${actualPort}`,
@@ -1312,21 +1409,24 @@ async function assembleServer(
     pins,
     stops,
     toolResults,
-    delegateRecord, isHubProtected: identity.isHubProtected, hubDatabasePath: identity.hubHost?.databasePath,
+    delegateRecord, isHubProtected: identity.isHubProtected,
     delegateBackends,
     delegateTitleOf: (id) => sessions.cachedTitle(id),
     delegateAccounts,
     subagentStateAccounts,
     subagentConfigDir,
     subagentCachedModels: (backend, id) => {
-      if (!accountsOpen() || (backend !== 'claude' && backend !== 'agy' && backend !== 'codebuddy')) return null;
-      const source = publicModelSource?.({ family: backend, id });
-      if (!source || source.row.id !== id || source.row.family !== backend) return null;
-      if (source.row.family === 'claude') {
+      const family = familyForBackend(backend);
+      if (!accountsOpen() || !family) return null;
+      const source = publicModelSource?.({ family, id });
+      if (!source || source.row.id !== id || source.row.family !== family || source.generation !== accountDb.get({family, id})?.generation) return null;
+      const persisted = catalog.read(backend, id);
+      if (persisted) return persisted;
+      if (source.row.family === 'claude' && backend === family) {
         const { row } = source;
         return cachedMappedDelegateModels(row.kiro?.models ?? row.api?.models, !!row.kiro);
       }
-      return delegateBackends[source.row.family].cachedModels(id);
+      return null;
     },
     delegateDefaultAccounts: () => routesReady() ? store.state.delegateDefaultAccounts : {},
     accountMaxRuns: (family, id) => store.getAccountMaxRuns(family, id),
@@ -1336,7 +1436,12 @@ async function assembleServer(
     accountModels: {
       remembered: (aid) => store.state.accountConfigs?.[aid] ?? null,
       defaults: () => store.state.defaults,
-      cliModels: (aid) => modelsDisk.get(aid)?.models ?? null,
+      cliModels: (aid) => catalog.read('claude', aid)?.models ?? null,
+      loadCliModels: async (accountId, refresh) => (await delegateBackends.claude.models({ cwd: os.homedir(), accountId, refresh })).models,
+      persisted: (engine, aid) => {
+        const list = catalog.read(engine, aid);
+        return list ? mapEngineModels(list) : undefined;
+      },
     },
     tools: {
       get: () => store.state.disabledTools,
@@ -1467,7 +1572,7 @@ async function assembleServer(
     defaultConfig: () => store.state.defaults ?? { model: 'sonnet', effort: 'medium' },
     onSessionCreated,
   });
-  // 会话间消息（session_send）：Runner 的工具回调经 Manager 转到这里
+  // 会话间消息（普通会话消息）：Runner 的工具回调经 Manager 转到这里
   setTimeout(() => {
     void manager.migrateTitles(store.state.workspaces.map(w => w.path))
       .catch(() => console.warn('[title] migration interrupted'));
@@ -1486,7 +1591,6 @@ async function assembleServer(
   manager.setSessionSender((fromId, args) => sessionMessenger.send(fromId, args));
   manager.handoffs.mail = id => sessionMessenger.mailState(id);
   manager.handoffs.format = (...params) => sessionMessenger.handoffText(...params);
-  sessionMessenger.legacyFailure = (...params) => manager.legacyHandoffFailure(...params);
   const drain = new DrainController({
     manager: manager.coordinator,
     delegates: {
@@ -1561,17 +1665,18 @@ async function assembleServer(
     if (!p) map.set(id, (p = make(dir)));
     return p;
   };
-  const vmIO = accountVmIO(owned?.vmLifecycle, () => dual.local.registry.placement);
+  const vmIO = accountVmIO(owned?.vmLifecycle, () => dual.local.registry.placement, owned?.fleet ? ref => {
+    try { return owned.fleet!.forAccount(ref).vmLifecycle; } catch { return undefined; }
+  } : undefined);
   const vmBridge: (VmQuotaBridge & VmModelsBridge) | undefined = placement.routing.sandbox ? {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
     egressInfo: ref => placement.routing.bindings.info(ref),
-    vmRunning: async () => vmIO.vmRunning(),
+    vmRunning: async ref => vmIO.vmRunning(ref),
     quota: async (ref, signal) => (await dual.local.registry.get(ref.type)).quota(ref, { signal }),
     models: async (ref, fresh) => (await dual.local.registry.get(ref.type)).models({
       account: ref, ...(fresh ? { fresh: true } : {}),
     }),
   } : undefined;
-  const vmAgyModels = async (id: string, fresh = false) => await fetchVmModels(vmBridge, 'agy', id, fresh) ?? [];
   const vmAgyQuota = async (id: string, signal?: AbortSignal, manual = false) =>
     quotaInfoToAgy(await fetchVmQuota(vmBridge, 'agy', id, manual, signal));
   const activeAccount = () => accounts ? { id: accounts.activeId(), dir: accounts.activeDir() } : { id: DEFAULT_ID, dir: null };
@@ -1589,18 +1694,20 @@ async function assembleServer(
       }
       if (!a.id) return null;
       if (isIsolatedDir(a.dir, 'claude')) {
-        return providerFor(modelLists, () => new CliModelsProvider({
+        const provider = providerFor(modelLists, () => new CliModelsProvider({
           id: a.id,
           fetcher: () => fetchIsolatedClaudeModels(vmBridge, a.id, true),
           disk: modelsDisk,
-        }), a.id, a.dir).get(refresh);
+        }), a.id, a.dir);
+        return refresh ? provider.probe() : provider.get();
       }
       if (accounts?.isKiro(a.id) ? kiroBlocked(a.id) : hostGate('claude', a.id)) return null;
       // Kiro 账号：刷新时先从内置服务重新拉模型并写回映射（会触发账号重置），再取模型表；拉取失败保留旧映射
-      if (refresh && accounts?.isKiro(a.id)) await kiro?.refreshModels(a.id).catch(() => false);
+      if (refresh && accounts?.isKiro(a.id) && !await kiro?.refreshModels(a.id)) return null;
       if (closingAccounts) return null;
       const fetcher = opts.fetchCliModels ?? ((dir: string | null) => fetchCliModels(dir, modelProbes));
-      return providerFor(modelLists, (d) => new CliModelsProvider({ id: a.id, fetcher: () => fetcher(d), disk: modelsDisk }), a.id, a.dir).get(refresh);
+      const provider = providerFor(modelLists, (d) => new CliModelsProvider({ id: a.id, fetcher: () => fetcher(d), disk: modelsDisk }), a.id, a.dir);
+      return refresh ? provider.probe() : provider.get();
     },
   };
   // 常驻占用以 Manager 的实际 runner（含替换中未退出的进程）为准。
@@ -1642,7 +1749,8 @@ async function assembleServer(
     : running({ family: 'claude', id });
   // 登录页的真实地址只经虚拟机浏览器打开，返回给界面的是本实例的地址
   const vmLoginPage = (type: LoginProfileType): VmLogin['page'] => ({ accountId, label, flowId, page }) => {
-    const target = topology?.loginTargets.lookup({ machine: placement.routing.machine, type, accountId });
+    const ref = { machine: placement.routing.machine, type, accountId };
+    const target = topology?.forAccount(ref).loginTargets.lookup(ref);
     if (!target?.namespaceId || target.flowId !== flowId || target.lifetime.aborted) throw fault('CONFLICT', '登录目标已失效');
     return { url: loginPagePath(flowId), end: vmBrowser.beginLogin(type, accountId, label, flowId, page) };
   };
@@ -1652,6 +1760,7 @@ async function assembleServer(
   };
   const accountTestDeps: AccountTestDeps = {
     namespaceOf: ref => placement.routing.bindings.namespaceOf(ref),
+    vmUseFor: owned?.fleet ? ref => owned.fleet!.forAccount(ref).vmLifecycle : undefined,
     vmUse: owned?.vmLifecycle ?? placement.routing.sandbox?.vmUse ?? { acquire: async () => { throw fault('vm_not_running', '虚拟机未运行'); } },
     models: async (type, id) => (await dual.local.registry.get(type)).models({
       account: { machine: 'local', type, accountId: id },
@@ -1856,7 +1965,7 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
-    vmRunning: vmIO.vmRunning,
+    vmRunning: vmIO.codex.vmRunning,
     loginBlocked: loginBlocked('codex'),
     vmLogin: {
       start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),
@@ -2002,7 +2111,7 @@ async function assembleServer(
   });
   const scheduleDb = new SqliteSchedulerPersist(path.join(dataHome(), 'scheduler.sqlite'));
   scheduler.setPersist(scheduleDb);
-  const scheduleCommand = shq(path.join(dataHome(), 'claude-plugin', 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
+  const scheduleCommand = shq(path.join(resourceRoot, 'bin', 'cosyee-toolkit').replace(/\\/g, '/'));
   let scheduled: ReturnType<typeof createScheduledAgent> | undefined;
   const scheduleService = new ScheduleService({
     db: scheduleDb, engine: scheduler, vault, workspaces,
@@ -2048,7 +2157,7 @@ async function assembleServer(
   const mailRouting = new MailRouting();
   // 工具箱「测试地址」：调插件目录里渲染出来的 address.py
   const address = new AddressService({
-    scriptPath: () => path.join(dataHome(), 'claude-plugin', 'skills', 'toolkit', 'scripts', 'address.py'),
+    scriptPath: () => path.join(resourceRoot, 'skills', 'toolkit', 'scripts', 'address.py'),
     // Nominatim 结果本地缓存（免费接口限速，重复查询直接用本地那份）
     cacheDir: () => path.join(dataHome(), 'cache', 'address'),
   });
@@ -2115,6 +2224,14 @@ async function assembleServer(
   piAccounts.init();
   const sources = { claude: accounts, agy: agyAccounts, codex: codexAccounts, codebuddy: codebuddyAccounts, dsh: dshAccounts, pi: piAccounts };
   runtimeSources = sources;
+  identity.accountPin?.bind(id => {
+    if (!routesReady() || !dual.opened) return;
+    const row = executionTarget('claude', id);
+    if (!row || row.disabled || row.place !== 'host' || !accounts?.validateTarget(id).ok || claudeGeneration(id) !== row.generation) return;
+    const registry = dual.local.registry;
+    if (registry.placement.resolve({ machine: registry.machine, type: 'claude', accountId: id }).mode !== 'host') return;
+    return row.generation;
+  });
   // 安装路径只在装配和对应 CLI 变更时解析。版本只来自组件已有的成功探测。
   type CliState = { installed: boolean; version: string | null; unavailableReason?: string };
   const missing: Record<DelegateBackendId, string> = {
@@ -2288,7 +2405,11 @@ async function assembleServer(
       keepLogin.removeProfile(profileId);
     },
   });
-  const vmBrowser = new VmBrowserEntry(browser, owned?.browser, opened?.problem);
+  const vmBrowser = new VmBrowserEntry(browser, owned?.browser, opened?.problem, owned?.fleet ? profileId => {
+    const account = loginProfileAccount(profileId);
+    if (!account) return owned.fleet!.has('legacy') ? owned.browser : undefined;
+    return owned.fleet!.forAccount({ machine: 'local', ...account }).browser;
+  } : undefined);
   if (vmBrowser?.facade) {
     topologySources.browsers = vmBrowser.facade;
     vmBrowser.facade.onChange(() => topology?.changed());
@@ -2436,7 +2557,7 @@ async function assembleServer(
         mainPlugins.invalidate();
         // 2FA skill 里写着 gh 的实际路径：装好后立即刷新（之后每次启动会话进程也会刷新）
         try {
-          const pluginDir = path.join(dataHome(), 'claude-plugin');
+          const pluginDir = resourceRoot;
           ensureTwoFaPlugin({ pluginDir, evolveFooter: evolveFooterFor('cosyee:2fa') });
         } catch (e) {
           console.error('刷新 2FA 插件失败', e);
@@ -2550,6 +2671,9 @@ async function assembleServer(
   const unavailable = async (): Promise<never> => { throw fault('ENGINE_UNAVAILABLE', '网络配置不可用'); };
   management = assembleAccountManagement({
     topology, routeResolver: placement.routing.route,
+    forceRemove: ref => placement.routing.gate.exclusive(ref, '强制删除账号', () => forceDeleteAccount(ref, {
+      db: accountDb, purgeAccount: request => accountSnapshots.purge(request),
+    })),
     vmLifecycle: owned?.vmLifecycle ?? topology?.lifecycle ?? {
       acquire: unavailable, start: unavailable, status: () => ({ kind: 'none', state: 'unsupported', reason: '网络配置不可用' }),
     },
@@ -2558,8 +2682,44 @@ async function assembleServer(
     broadcast: msg => broadcastGlobal(msg), openLogin: id => vmBrowser.openLogin(id),
   });
   const { facade: accountFacade, manageRoutes } = management;
+  if (owned?.fleet) {
+    owned.fleet.logins = vmId => accountFacade.listLogins()
+      .filter(flow => flow.route.place === 'vm' && flow.route.vmId === vmId).map(flow => flow.flowId);
+    owned.fleet.cancelLogin = async flowId => { await accountFacade.cancelLogin(flowId, '虚拟机正在停止'); };
+    // 包含隐藏和已软删的隔离账号；不能仅按界面可见列表清理凭据。
+    owned.fleet.boundAccounts = vmId => accountDb.snapshot(true).accounts
+      .filter(row => row.place === 'vm' && row.vmId === vmId)
+      .map(row => ({ label: row.label, ref: { machine: 'local', type: ACCOUNT_KIND_ENGINE[kindOfRecord(row)], accountId: row.id } }));
+    owned.fleet.preflightRemove = (ref, vmId) => { preflightForceDeleteAccount(ref, { db: accountDb, vmId }); };
+    owned.fleet.removeAccount = (ref, vmId) => forceDeleteAccount(ref, {
+      db: accountDb, vmId, purgeAccount: request => accountSnapshots.purge(request),
+    });
+  }
+  const directPeer = createDirectPeer({ peers: collabPeers, networkKey: () => network.directNetworkKey() });
+  const direct = new DirectService(dataHome(), network, {
+    network: directPeer.network,
+    probe: directPeer.probe,
+    verify: directPeer.verify,
+    apply: async (ip, endpoint, reverse, ticket) => {
+      if (!reverse) return applyDirectEndpoint(endpoint);
+      if (!ticket) throw new Error('缺少对端探测凭据');
+      return directPeer.apply(ip, ticket);
+    },
+    ai: createDirectAi({
+      factory: titleTextFactory, quota: delegateQuota,
+      route: () => {
+        const aux = store.getAuxiliaryConfig();
+        return aux.title.route ?? aux.translate.route;
+      },
+      resolveAccountKind: (backend, account) => textAccountKind(backend, account) ?? fallbackKind(backend),
+    }),
+  });
   const handler = createHandler({
+    hubDisabled: !!identity.hubHost && !opts.authToken,
     get hubApi() { return hub; },
+    hubLocalSession: desktopSession,
+    hubProject: desktopSession ? currentProject : undefined,
+    get hubFrontApi() { return localFront; },
     manageRoutes,
     cliManager: opened?.problem ? undefined : owned?.cliManager,
     vmPolicy: opened?.problem ? undefined : owned?.vmLifecycle,
@@ -2573,7 +2733,7 @@ async function assembleServer(
       // 不触碰上面的惰性 registry：查看默认清单不能启动任何引擎。
       defaultInventory: createDefaultInventory({
         workspaces: () => workspaces.list().list,
-        pluginDir: () => path.join(dataHome(), 'claude-plugin'),
+        pluginDir: () => resourceRoot,
         disabledTools: () => toolProfiles.current().profile.disabledTools,
         skillOverrides: () => store.state.skillOverrides,
         recall: true,
@@ -2592,6 +2752,14 @@ async function assembleServer(
       const out: Partial<Record<DelegateBackendId, string | null>> = {};
       for (const id of DELEGATE_BACKEND_IDS) out[id] = environment[id].version;
       return out;
+    },
+    accountModels: async (backend, id, change) => {
+      if (change?.op === 'refresh') {
+        const family = familyForBackend(backend);
+        if (!family || store.isAccountDisabled(family, id)) throw new HttpError(400, '账号已停用');
+        await delegateBackends[backend].models({ cwd: os.homedir(), accountId: id, refresh: true });
+      } else if (change) catalog.rename(backend, id, change.modelId, change.alias);
+      return catalog.view(backend, id);
     },
     delegateModels: (cwd, refresh, backend, account) =>
       delegateBackends[backend].models({ cwd, refresh, ...(account ? { accountId: account } : {}) }),
@@ -2616,7 +2784,13 @@ async function assembleServer(
     codebuddyGateway: () => codebuddyGateway,
     codebuddyKeys,
     turnEnd,
-    cliModels,
+    cliModels: { get: async (refresh, session, account) => {
+      const id = account || (session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount()).id;
+      if (!id || !accountsOpen()) return null;
+      if (id !== DEFAULT_ID && accounts?.dirFor(id) == null) throw new HttpError(404, '账号不存在');
+      const list = await delegateBackends.claude.models({ cwd: os.homedir(), accountId: id, refresh });
+      return { models: list.models, at: list.at };
+    } },
     store,
     previews,
     pins,
@@ -2641,7 +2815,7 @@ async function assembleServer(
     ]),
     siteGate: video.gate,
     evolve,
-    network,
+    network, direct, directPeer,
     proxy,
     topology,
     tailnetNodes,
@@ -2889,8 +3063,11 @@ async function assembleServer(
         session: (id, cwd) => manager.changes.session(id, cwd),
         accept: change => change.kind === 'session' && change.info.kind === 'automation' });
       bound = bindLocalDelegates(registry, delegateBackends, {
+        catalog,
         hostDirectory: (type, id, cwd) => {
-          const paths = placement.routing.sandbox?.paths;
+          const paths = owned?.fleet && isVmAccount(type)(id)
+            ? owned.fleet.forAccount({ machine: 'local', type, accountId: id }).routing.sandbox?.paths
+            : placement.routing.sandbox?.paths;
           if (!paths) return cwd;
           const host = paths.toHost(cwd) ?? cwd;
           // Runtime 在实际启动时按最终账号把本机路径转到客体；这里先校验可映射性。
@@ -2898,7 +3075,6 @@ async function assembleServer(
           return host;
         },
         claude: { ...claudeModels, useAccount: (id) => useAccount({ family: 'claude', id }) },
-        readId: (taskId, caller) => delegateRecord.ports(caller).ids.readId(taskId),
       }).then(off => {
         if (stopping) off();
         else stopDelegateWatch = off;
@@ -2914,6 +3090,18 @@ async function assembleServer(
     }
   }
   if (!accountsOpen()) throw new Error('账号库不可用');
+  migrateModels();
+  const initialModels = (piAccounts?.list().list ?? []).filter(a => a.loggedIn && !a.disabled && !catalog.read('pi', a.id));
+  if (initialModels.length) {
+    // 给旧路线首次迁移留出窗口；慢账号不能无限阻塞服务启动，探测完成后仍会重新检查。
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(initialModels.map(a => engineModels('pi', a.id))),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); }),
+      ]);
+    } finally { clearTimeout(timer); }
+  }
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(wantPort, listenAddress(bindHost), () => {
@@ -2941,6 +3129,13 @@ async function assembleServer(
   const recovery = manager.coordinator.recovery;
   const canRecover = () => !stopping && accountsOpen();
   dual.whenReady(() => { void recovery.untilDone(() => recovery.openMailbox(), canRecover); });
+  // 前台使用独立收件库，不接管任务宿主的数据库或负责人身份。
+  if (!identity.hubHost) {
+    try {
+      localFront = openLocalFront(path.join(sessionHome, 'hub-front.sqlite'), resolveFront);
+      dual.whenReady(() => { void Promise.resolve().then(() => localFront?.recover()).catch(() => console.warn('[hub] 前台恢复未完成')); });
+    } catch { console.warn('[hub] 管家前台启动失败'); }
+  }
   const ready = waitProxyReady({ timeoutMs: Infinity });
   // 本机密钥可解开内核订阅，只有远端探测与同步等待网关。
   void vault.start(ready);
@@ -2953,6 +3148,7 @@ async function assembleServer(
       // 不让新投递抢在宿主恢复之前。只处理既有定向信件，不由任务状态派工。
       if (canRecover() && identity.hubHost && opts.authToken && !hub) {
         try {
+          identity.hubHost.bindFront?.(resolveFront);
           hub = assembleRuntimeHub(identity.hubHost, { local: workspaces,
             assignmentJobs: id => manager.assignmentJobs(id), owners: (tasks, gate) => manager.hubOwnerPort(tasks, gate) });
           void hub.recover().catch(() => console.warn('[hub] 管家收件对账未完成'));
@@ -2986,9 +3182,16 @@ async function assembleServer(
 
   function stop(): Promise<void> {
     stopping ??= (async () => {
-      const closingHub = hub;
+      frontAbort.abort();
+      const closingHub = hub ?? localFront;
       hub = undefined;
-      try { await closingHub?.close(); } catch { console.warn('[hub] 管家关闭未完成'); }
+      localFront = undefined;
+      try {
+        await Promise.allSettled([...projects.values()].map(project => project.close()));
+        projects.clear();
+        if (closingHub) await closingHub.close();
+        else identity.hubHost?.closeResources?.();
+      } catch { console.warn('[hub] 管家关闭未完成'); }
       await owned?.cliManager?.shutdown();
       await accountFacade.dispose();
       detachAccounts();
@@ -3024,6 +3227,8 @@ async function assembleServer(
       remoteBackend.dispose();
       android.dispose();
       collabMailbox.stop();
+      await direct.stop();
+      await directPeer.stop().catch(e => console.warn('直连优化收尾失败', e));
       collabPeers.stop();
       setRemoteAgentsProvider(null);
       network.stop();

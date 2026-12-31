@@ -18,6 +18,8 @@ paths:
 
 ## 概要
 
+- 服务器「优化直连」与后台巡检共用 `NetworkService.serializeDirect` 串行队列；双端实收、同 socket STUN、AI 与个人经验见 [direct.md](direct.md)，不是旧的网络页探测。
+
 代理阻断同时检查 ProxyRuntime 与继承的 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NODE_USE_ENV_PROXY 环境变量，避免独立子进程或冷启动时绕过内置代理。服务启动先发布 ProxyService 再启动 NetworkService。Vitest 中 TransferService 未注入测试 CLI 时跳过接收进程启动，注入 `setTailscaleCliForTest` 后仍执行原有测试。
 
 Tailscale 直连诊断可从「自我优化 → 网络 → Tailscale」查看，也可用工具包脚本排查。

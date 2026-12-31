@@ -86,7 +86,7 @@ export interface CodexAccountsDeps {
   hostBlocked?: (accountId: string) => string | undefined;
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
   isVmAccount?: (accountId: string) => boolean;
-  vmRunning?: () => boolean;
+  vmRunning?: (id: string) => boolean;
   vmLogin?: Omit<VmLogin, 'profile'>;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
@@ -326,6 +326,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   /** 本机默认账号是否应在列表中可见：本机目录有 auth 文件且未被用户移除（换了另一个本机账号时自动失效） */
   isDefaultVisible(): boolean {
+    if (!this.deps.store.accountDb.readable({ family: 'codex', id: DEFAULT_ID })) return false;
     const dir = this.defaultHomeFn();
     if (!lstat(dir)?.isDirectory() || !hasCodexAuthFile(dir)) return false;
     const hidden = this.deps.store.getHiddenLocalAccount('codex');
@@ -357,15 +358,15 @@ export class CodexAccounts implements CodexAccountSource {
     return this.deps.running?.(id) ?? 0;
   }
 
-  /** 当前活跃账号 id（null = 默认账号 'default'；default 不可见时回落第一个可用账号，都没有时仍回 'default'） */
-  activeId(): string {
+  /** 没有可选账号时返回 null，不回退到未登记或已隐藏的本机目录。 */
+  activeId(): string | null {
     const id = this.s.active;
     if (id && this.find(id) && this.isVmAccount(id) && !this.deps.store.isAccountDisabled('codex', id)) return id;
     // 纯本机安装沿用原有选择，不为查活跃 ID 额外解析 CLI。
     return this.selectActive(!this.s.list.some(a => this.isVmAccount(a.id)) || this.installed());
   }
 
-  private selectActive(host: boolean): string {
+  private selectActive(host: boolean): string | null {
     const id = this.s.active;
     if (id && this.find(id) && !this.deps.store.isAccountDisabled('codex', id)) {
       const place = this.deps.store.accountDb.placeOf({ family: 'codex', id });
@@ -373,13 +374,15 @@ export class CodexAccounts implements CodexAccountSource {
     }
     if (host && this.isDefaultVisible() && !this.deps.store.isAccountDisabled('codex', DEFAULT_ID)
       && this.deps.store.accountDb.placeOf({ family: 'codex', id: DEFAULT_ID }) === 'host') return DEFAULT_ID;
-    return this.firstUsableAccount(undefined, host) ?? DEFAULT_ID;
+    return this.firstUsableAccount(undefined, host);
   }
 
   /** CodexAccountSource.active() */
   active(): CodexAccountRef {
     const id = this.activeId();
-    return this.accountFor(id) ?? this.defaultRef();
+    const account = id && this.accountFor(id);
+    if (!account) throw new HttpError(409, '没有可用账号，请添加或选择账号');
+    return account;
   }
 
   private defaultRef(): CodexAccountRef {
@@ -388,7 +391,7 @@ export class CodexAccounts implements CodexAccountSource {
 
   /** CodexAccountSource.accountFor(id) */
   accountFor(id: string): CodexAccountRef | null {
-    if (id === DEFAULT_ID) return this.defaultRef();
+    if (id === DEFAULT_ID) return this.isDefaultVisible() ? this.defaultRef() : null;
     const a = this.find(id);
     if (!a || !this.deps.store.accountDb.placeOf({ family: 'codex', id })) return null;
     return { id: a.id, dir: a.dir, label: a.label };
@@ -462,7 +465,7 @@ export class CodexAccounts implements CodexAccountSource {
   /** CodexAccountSource.activeLoggedIn() */
   activeLoggedIn(): boolean | 'unknown' {
     const id = this.activeId();
-    if (!this.isVmAccount(id) && !this.installed()) return false;
+    if (!id || (!this.isVmAccount(id) && !this.installed())) return false;
     const res = this.loggedIn(id);
     return res === null ? false : res;
   }
@@ -703,7 +706,7 @@ export class CodexAccounts implements CodexAccountSource {
   }
 
   private vmStopped(id: string): boolean {
-    return this.isVmAccount(id) && this.deps.vmRunning?.() === false;
+    return this.isVmAccount(id) && !this.deps.vmRunning?.(id);
   }
 
   private snapshotTarget(id: string, generation?: number) {
@@ -809,7 +812,7 @@ export class CodexAccounts implements CodexAccountSource {
     if (this.disposed || (!this.deps.readAccount && !this.deps.readRateLimits)) return Promise.resolve(false);
     const vm = this.isVmAccount(acc.id);
     const started = Date.now();
-    if (vm ? this.deps.vmRunning?.() === false : this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
+    if (vm ? !this.deps.vmRunning?.(acc.id) : this.deps.hostBlocked?.(acc.id)) return Promise.resolve(false);
     const row = target ?? this.available(acc.id);
     if (!row || signal?.aborted) return Promise.resolve(false);
     const existing = this.probing.get(acc.id);
@@ -1267,6 +1270,8 @@ export class CodexAccounts implements CodexAccountSource {
     const done = new Promise<AdapterLoginOutcome>((ok, fail) => { resolve = ok; reject = fail; });
     const adapter = { ctx: opts, resolve, reject };
     const guest = opts.route.place === 'vm';
+    if (guest && (opts.method === 'chatgpt' || (opts.method === 'deviceAuth' && opts.vmLogin?.browser !== 'vm')))
+      throw new HttpError(409, '虚拟机登录不能使用本机浏览器，请选择虚拟机设备码或 API Key');
     const info = guest ? null : this.resolveFn();
     if (!guest && !info) throw new HttpError(503, '没有安装 Codex CLI');
     if (this.disposed) throw new HttpError(409, '服务已关闭');

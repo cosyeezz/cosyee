@@ -199,64 +199,26 @@ export interface DraftModelMemoryArgs {
 
 export function useDraftModelMemory({ engine = 'claude', draftId, account, memory, list, map, loading = false, epoch, fallback, setConfig, superseded }: DraftModelMemoryArgs): void {
   const applied = useRef<string | null>(null);
-  // 切号等待新列表时配置会先清空（防提交旧账号模型）；记住切换前仍有效的选择，列表到达且该账号无记忆时恢复
-  const pending = useRef<{ engine: DraftEngineId; model: string; effort: string } | null>(null);
+  // 目录仅用于初始化空选择。已指定的模型或强度即使下架也要让用户看到并重新选择。
   useEffect(() => {
     if (!draftId) {
       applied.current = null;
-      pending.current = null;
       return;
     }
     if (!memory || superseded?.()) return;
     const key = [epoch, draftId, engine, account].join(':');
     if (!usesAccountCatalog(engine)) {
-      const dynamic = usesDynamicCatalog(engine);
-      const follows = followsModelEffort(engine);
-      const first = list?.[0];
-      if (!first) {
-        // Codex 等加载中（或切账号等新列表）不覆盖当前选择；等列表到了再按模型能力收敛
-        if (follows && loading) return;
-        // Pi 切账号等待新列表时不能继续提交上个账号的模型。
-        setConfig((c) => {
-          if (dynamic && c.model && c.engine === engine) {
-            pending.current = { engine, model: c.model, effort: c.effort };
-          }
-          return c.model || c.engine !== engine
-            ? { engine, model: '', effort: initialEffort(engine) }
-            : c;
-        });
-        applied.current = null;
-        return;
-      }
       const reset = applied.current !== key;
       applied.current = key;
       const remembered = memory[engine + ':' + (account ?? '')] ?? memory[engine + ':'];
-      const pendingPref = dynamic && reset ? pending.current : null;
-      if (reset) pending.current = null;
-      setConfig((c) => {
-        const pref = reset || c.engine !== engine
-          ? (dynamic && !remembered?.model ? c : remembered)
-          : c;
-        let match = pref?.model ? list.find((m) => m.value === pref.model) : undefined;
-        let preferredEffort: string | undefined = pref?.effort;
-        if (!match && pendingPref && !remembered?.model) {
-          const pm = list.find((m) => m.value === pendingPref.model);
-          if (pm) {
-            match = pm;
-            preferredEffort = pendingPref.effort;
-          }
-        }
-        if (dynamic && !match && fallback) {
-          const fb = list.find((m) => m.value === fallback.model);
-          if (fb) {
-            match = fb;
-            preferredEffort = fallback.effort;
-          }
-        }
-        const model = match ?? (follows ? list.find(m => m.isDefault) : undefined) ?? first;
-        const effort = fitMainEffort(engine, dynamic || match ? preferredEffort : undefined, model.value, list);
-        if (c.engine === engine && c.model === model.value && c.effort === effort && !c.ultracode) return c;
-        return { engine, model: model.value, effort };
+      setConfig(c => {
+        if (reset && remembered?.model) return { engine, model: remembered.model, effort: remembered.effort };
+        if (c.engine === engine && c.model) return c;
+        const first = list?.[0];
+        if (!first) return c.engine === engine ? c : { engine, model: '', effort: initialEffort(engine) };
+        const preferred = usesDynamicCatalog(engine) && fallback ? list?.find(m => m.value === fallback.model) : undefined;
+        const model = preferred ?? (followsModelEffort(engine) ? list?.find(m => m.isDefault) : undefined) ?? first;
+        return { engine, model: model.value, effort: fitMainEffort(engine, preferred ? fallback?.effort : undefined, model.value, list) };
       });
       return;
     }
@@ -264,10 +226,11 @@ export function useDraftModelMemory({ engine = 'claude', draftId, account, memor
     const src: ModelSource = { list, map };
     if (applied.current !== key) {
       applied.current = key;
-      setConfig((c) => configForAccount(c, memory[account], src, fallback, engine));
+      const saved = memory[account];
+      setConfig(c => saved?.model ? { ...c, model: saved.model, effort: saved.effort }
+        : configForAccount(c, saved, src, fallback, engine));
     } else {
-      // 同一账号：可选模型列表后到时再兜底一次（不覆盖用户刚选的合法模型）
-      setConfig((c) => fitConfigToModels(c, src, fallback, engine));
+      setConfig(c => c.model ? c : fitConfigToModels(c, src, fallback, engine));
     }
     // superseded 每次渲染都是新函数，只在 effect 执行时读，不作为触发条件
     // eslint-disable-next-line react-hooks/exhaustive-deps

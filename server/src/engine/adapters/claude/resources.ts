@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { effectivePolicy, toolAllowed } from '../../resources/tools.js';
+import { renderSkillBlock, skillMentions, stripSkillBlock, SKILL_BODY_MAX, TASK_SKILL_NOTE, type MentionedSkill } from '../../shared/skillMention.js';
+import { agentToolInScope, effectivePolicy, toolAllowed } from '../../resources/tools.js';
 import { canonicalCosyeeToolName, isLockedTool, type EngineMcpInfo, type ToolCategory } from '@cosyee/shared';
-import { fault, type DriverInventory, type DriverMessage, type DriverStart, type HostServices } from '../../contract.js';
+import { resolvedTools, fault, type DriverInventory, type DriverMessage, type DriverStart, type HostServices } from '../../contract.js';
+
+import { invokeCapability } from '../../resources/invocation.js';
 
 export type Json = Record<string, any>;
 
@@ -21,7 +24,7 @@ export const toolId = (server: string, name: string) => 'mcp__' + server.replace
 export function policy(spec: DriverStart) {
   const sessionSpec = spec.spec;
   const unattended = !sessionSpec.policy.interactive;
-  const { tools, cosyeeTools, mcp } = spec.resources;
+  const { tools, mcp } = spec.resources;
   const only = tools.only && new Set(tools.only);
   const current = effectivePolicy(tools, unattended);
   const disabled = new Set(tools.disable?.map(canonicalCosyeeToolName));
@@ -29,7 +32,7 @@ export function policy(spec: DriverStart) {
   if (unattended) {
     blocked.add('ask');
   }
-  const sdk = new Map(cosyeeTools.map(t => [toolId('cosyee', t.name), t]));
+  const sdk = new Map(resolvedTools(spec.resources).filter(t => agentToolInScope(sessionSpec, t.name)).map(t => [toolId('cosyee', t.name), t]));
   const external = mcp.map(m => toolId(m.name, ''));
   const category = (id: string): ToolCategory => sdk.get(id)?.category ?? builtin.get(id) ??
     builtin.get(id.replace(/^mcp__.+?__/, '')) ?? 'other';
@@ -37,7 +40,7 @@ export function policy(spec: DriverStart) {
   const locked = (id: string) => sessionSpec.policy.lockCoreTools && isLockedTool(id, 'claude');
   const allows = (id: string) => {
     if (typeof id !== 'string' || /^(?:mcp__cosyee__)?(?:Enter|Exit)PlanMode$/.test(id)) return false;
-    if (!toolAllowed(current, id, category(id), locked(id))) return false;
+    if (!agentToolInScope(sessionSpec, id) || !toolAllowed(current, id, category(id), locked(id))) return false;
     if (id.startsWith('mcp__cosyee__')) return sdk.has(id);
     return !id.startsWith('mcp__') || external.some(prefix => id.startsWith(prefix));
   };
@@ -64,7 +67,7 @@ export function policy(spec: DriverStart) {
   const args = ['--strict-mcp-config'];
   if (only) args.push('--tools', [...only].filter(t => !t.startsWith('mcp__') && allows(t)).join(','));
   if (disabled.size) args.push('--disallowedTools', [...disabled].join(','));
-  return { allows, category, defs, servers, args, deny: [...disabled] };
+  return { resources: spec.resources, allows, category, defs, servers, args, deny: [...disabled] };
 }
 
 export type Policy = ReturnType<typeof policy>;
@@ -120,7 +123,7 @@ export async function sdkRequest(host: HostServices, msg: Json, current: Policy,
       const name = msg.params?.name;
       if (!boot.some(tool => tool.name === name) || !current.allows(toolId('cosyee', name))) break;
       try {
-        const result = await host.callTool({ ...call, name, args: msg.params.arguments ?? {} }, { signal });
+        const result = await invokeCapability(current.resources, host, { ...call, name, args: msg.params.arguments ?? {} }, { signal }, msg.id);
         return { ...base, result: { ...result, content: result.content.map(c => c.type === 'text' ? c :
           { type: c.type, data: c.data, mimeType: c.mediaType }) } };
       } catch {
@@ -135,45 +138,56 @@ export async function sdkRequest(host: HostServices, msg: Json, current: Policy,
 export function promptText(spec: DriverStart): string {
   const visible = spec.resources.skills.filter(s => s.mode === 'on');
   if (!visible.length) return spec.systemPrompt;
+  // 原生斜杠发现已关闭，只有实际下发的宿主工具才能按公开名称调用。
+  if (resolvedTools(spec.resources).some(t => t.name === 'Skill') && policy(spec).defs.some(t => t.name === 'Skill')) {
+    return [spec.systemPrompt, '可用 Skill，使用前请调用 mcp__cosyee__Skill，skill 参数为下列公开名称。',
+      ...visible.map(s => 'Skill: ' + s.name + '\n' + (s.description ?? '')),
+    ].join('\n');
+  }
   return [spec.systemPrompt, '可用 Skill，使用前请读取对应的 SKILL.md。',
     ...visible.map(s => 'Skill: ' + s.name + '\n' + (s.description ?? '') + '\n' + path.join(s.dir, 'SKILL.md')),
   ].join('\n');
 }
 
-async function expand(text: string, spec: DriverStart) {
-  const mentions = new Set<string>();
-  for (const m of text.matchAll(/(?<![\w./\\:~@-])\/([A-Za-z0-9][A-Za-z0-9._:@+-]*)(?![A-Za-z0-9._:@+/-])/g)) {
-    mentions.add(m[1].replace(/[.:]+$/, ''));
+// 保留读盘字节上限；超过预算时交由共享渲染器生成未加载提示，不读大文件。
+const READ_BUDGET = SKILL_BODY_MAX;
+const overBudget = ' '.repeat(READ_BUDGET + 1);
+
+async function expand(text: string, spec: DriverStart, seen: Set<string>) {
+  const original = stripSkillBlock(text);
+  if (original !== text) {
+    for (const match of text.matchAll(/^Skill(?: unavailable)?: (\S+)/gm)) seen.add(match[1]);
   }
+  const mentions = new Set(skillMentions(original, true));
   if (!mentions.size) return text;
-  const bodies: string[] = [];
-  let budget = 100_000;
+  const bodies: MentionedSkill[] = [];
+  let budget = READ_BUDGET;
   for (const skill of spec.resources.skills) {
-    if (!mentions.delete(skill.name)) continue;
+    if (!mentions.has(skill.name) || seen.has(skill.name)) continue;
+    seen.add(skill.name);
     const file = path.join(skill.dir, 'SKILL.md');
     let body: string;
     try {
       const size = (await fs.stat(file)).size;
-      body = size > budget ? '请读取 ' + file : (await fs.readFile(file, 'utf8'))
-        .replace(/^﻿?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
-        .replaceAll('$' + '{CLAUDE_SKILL_DIR}', () => skill.dir).replaceAll('</skill-content>', '<\\/skill-content>');
-      budget -= size;
+      body = size > budget ? overBudget :
+        (await fs.readFile(file, 'utf8')).replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '');
+      if (size <= budget) budget -= size;
     } catch {
       throw fault('ENGINE_UNAVAILABLE', '无法读取被点名的 Skill');
     }
-    bodies.push('Skill: ' + skill.name + '\nBase directory for this skill: ' + skill.dir + '\n\n' + body);
+    bodies.push({ name: skill.name, dir: skill.dir, body });
   }
   if (!bodies.length) return text;
-  const note = 'The skill(s) below were provided for this task. The full instructions are included: follow them directly when relevant.';
-  return text + '\n\n<skill-content>\n' + note + '\n\n' + bodies.join('\n\n---\n\n') + '\n</skill-content>';
+  return text + '\n\n' + renderSkillBlock(bodies, TASK_SKILL_NOTE);
 }
 
 export async function userFrame(messages: DriverMessage[], spec: DriverStart, images: boolean) {
   const content: Json[] = [];
+  const seen = new Set<string>();
   for (const message of messages) {
     for (const part of message.content) {
       if (part.type === 'text') {
-        content.push({ type: 'text', text: message.source === 'user' ? await expand(part.text, spec) : part.text });
+        content.push({ type: 'text', text: message.source === 'user' ? await expand(part.text, spec, seen) : part.text });
         continue;
       }
       if (part.type === 'image') {

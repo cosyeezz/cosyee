@@ -577,7 +577,7 @@ function installMock(src: boolean, withBugs: boolean) {
     mk({ id: 'o3', target: 'skill:cosyee:browser', kind: 'stuck', layer: 'code', title: '页面加载卡住后没有超时退出', count: 2 }),
     mk({ id: 'o4', target: 'agent:research', kind: 'retry_loop', title: '同一个文件反复读取', count: 1 }),
     mk({ id: 'o5', target: 'delegate:guidance', kind: 'doc_mismatch', title: '委派指引没写清何时用 verify 跑测试', count: 2, suggestion: '在分工表里补一行：跑测试与构建交给 verify。' }),
-    mk({ id: 'o6', target: 'tool:delegate', kind: 'over_restrictive', title: '委派描述缺少停止条件', count: 1 }),
+    mk({ id: 'o6', target: 'tool:AgentStart', kind: 'over_restrictive', title: '委派描述缺少停止条件', count: 1 }),
   ];
   const resolved: EvolveIssue[] = [
     mk({ id: 'r1', target: 'tool:bash', kind: 'slow_call', layer: 'code', status: 'resolved', title: '长时间命令阻塞前台', count: 5, lastAt: now - 7_200_000, fixCommit: 'a3f9c21e8b04d7f6c51e2a9b3d0f4e7c18a6b2d5' }),

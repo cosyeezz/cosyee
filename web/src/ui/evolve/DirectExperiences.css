@@ -1,0 +1,7 @@
+.direct-history { color: var(--text-2); font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
+.direct-history .cz-evolve-sec__title .ui-btn { margin-left: auto; }
+.direct-history__row { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding-block: var(--sp-2); }
+.direct-history__row + .direct-history__row { box-shadow: inset 0 1px var(--border); }
+.direct-history__row[role="alert"] { flex-basis: 100%; }
+.direct-history__info { flex: 1 1 16em; overflow-wrap: anywhere; line-height: 1.6; }
+.direct-history__info strong { color: var(--text); font-size: var(--fs-sm); }

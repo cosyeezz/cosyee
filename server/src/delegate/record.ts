@@ -1,8 +1,9 @@
 // 委派执行过程的落盘：会话记录里 delegate 只有最终结果，刷新 / 重启后想看过程只能靠这里。
 // 每个委派一个文件 <dir>/<会话 id>/<toolUseId>.jsonl，条目形状同 claude 的子代理记录，前端用同一套代码还原成子代理的会话流。
-import { DelegateStore, parseIndexEntry, parseJobsText, type ArchiveProof, type DelegateCommit } from './store.js';
+import { DelegateStore, type DelegateCommit } from './store.js';
+import { DLG_RE, RESULT_RE } from './format.js';
+import type { LatestAppend } from './jobTypes.js';
 import fs from 'node:fs';
-import { resolveNotices } from './notifications.js';
 import path from 'node:path';
 import {
   type CachePoint,
@@ -29,12 +30,8 @@ import { DELEGATE_WARN_SUBTYPE } from './mcp.js';
 
 const DELEGATE_USAGE_CACHE_MAX = 512;
 const DELEGATE_USAGE_CONCURRENCY = 16;
-const INDEX_FILE_CACHE_MAX = 256;
-const JOBS_FILE_CACHE_MAX = 256;
 
 const delegateUsageFileCache = new Map<string, { mtimeMs: number; size: number; points: CachePoint[] }>();
-const indexFileCache = new Map<string, { mtimeMs: number; size: number; entries: DelegateIndexEntry[] }>();
-const jobsFileCache = new Map<string, { mtimeMs: number; size: number; data: PersistedJobs | null }>();
 
 function lruSet<V>(map: Map<string, V>, key: string, value: V, max: number): void {
   map.delete(key);
@@ -88,19 +85,21 @@ async function readDelegateUsagePoints(file: string): Promise<CachePoint[]> {
 
 export interface DelegateIdRecord {
   backend: string;
-  /** 账号类型（group）；旧记录缺失时按 backend / 账号推断 */
+  /** 本地账号类型（group） */
   group?: DelegateAccountGroup;
   sessionId?: string;
-  /** 创建或当前续接该委派会话的后端账号 id；旧记录缺失视为 'default' */
+  /** 创建或当前续接该委派会话的后端账号 id */
   accountId?: string;
   agent: string;
   cwd: string;
   createdAt: number;
-  /** 原始委派的 toolUseId：job 被回收后续接沿用它，记录仍写原 <toolUseId>.jsonl；旧记录缺失 */
+  /** 原始委派的 toolUseId：job 被回收后续接沿用它，记录仍写原 <toolUseId>.jsonl */
   toolUseId?: string;
 }
 
 export interface PersistedJob {
+  taskId?: string;
+  latestAppend?: LatestAppend;
   conversationId: string;
   toolUseId: string;
   description: string;
@@ -110,8 +109,10 @@ export interface PersistedJob {
   startedAt: number;
   endedAt?: number;
   error?: string;
-  /** 原始任务参数：服务重启恢复 running 任务时用于续接或重发 */
+  /** 本次任务原文，重启无原生会话时用于重发。 */
   prompt?: string;
+  /** 终态追加的新工作或跨机首轮仍待发送，正文复用 prompt；visible 表示仍需展示原文。 */
+  pendingInitial?: { visible: boolean; mailId?: string };
   cwd?: string;
   /** cwd 由调用方显式指定（跨机后端只在这种情况下带目录过去） */
   cwdExplicit?: boolean;
@@ -119,12 +120,10 @@ export interface PersistedJob {
   /** 仅用于自动恢复这一次运行，主动续聊时不沿用。 */
   requestedAccountId?: string;
   skills?: string[];
-  /** 累计工具调用次数（跨 gen 累计，重启后恢复） */
+  /** 本任务工具调用次数（同任务重启续跑累计，空闲续接新任务清零） */
   toolCalls?: number;
-  /** 原为前台委派，因服务重启转为后台续跑 */
-  wasForeground?: boolean;
   /** 尚未取出的追加消息，不含启动提示和内部压缩轮。 */
-  followUps?: { text: string; steer: boolean; visible?: boolean }[];
+  followUps?: { text: string; steer: boolean; visible?: boolean; mailId?: string }[];
   /** 最近一次宿主自动压缩的交接笔记（随任务持久化，不写入项目目录） */
   compactNote?: string;
 }
@@ -133,13 +132,14 @@ export interface PersistedJobs {
   controlled?: true;
   jobs: PersistedJob[];
   pendingNotifications: DelegateNotification[];
-  /** 已送达主会话但尚未用 delegate_result 读完的通知（重启保留，供压缩后提醒） */
+  /** 已送达主会话但尚未用 AgentResult 读完的通知（重启保留，供压缩后提醒） */
   unreadNotifications?: DelegateNotification[];
 }
 
 /** 会话级委派索引条目（落盘在 SQLite history 表，不随 MAX_JOBS 淘汰） */
 export interface DelegateIndexEntry {
   toolUseId: string;
+  taskId?: string;
   conversationId: string;
   description: string;
   agent: string;
@@ -149,7 +149,6 @@ export interface DelegateIndexEntry {
   endedAt?: number;
   route?: DelegateRunRoute;
   error?: string;
-  wasForeground?: boolean;
 }
 
 type DelegateUsageSource = MainEngineId;
@@ -195,12 +194,6 @@ interface DelegateRecorderOptions {
 
 /** 单个委派的记录上限，超过后不再写 */
 const FILE_MAX = 8 * 1024 * 1024;
-type ResultRef = import('./notifications.js').NoticeRef;
-
-function sameArchive(a: fs.BigIntStats, b: fs.BigIntStats) {
-  return b.isFile() && a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
-    a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
-}
 /** 全局结果与 id 映射保留 30 天 */
 const RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
@@ -217,39 +210,6 @@ interface Rec {
 }
 
 const EDIT_TOOL_NAMES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'edit', 'write', 'delete', 'move']);
-
-async function readJsonlRouteMeta(file: string): Promise<{ route?: DelegateRunRoute; firstTs?: number; lastTs?: number }> {
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(file, 'utf8');
-  } catch {
-    return {};
-  }
-  let route: DelegateRunRoute | undefined;
-  let firstTs: number | undefined;
-  let lastTs: number | undefined;
-  for (const line of raw.split('\n')) {
-    if (!line) continue;
-    const e = parseLine(line);
-    if (!e) continue;
-    if (typeof e.timestamp === 'string') {
-      const ts = Date.parse(e.timestamp);
-      if (Number.isFinite(ts) && ts > 0) {
-        if (firstTs === undefined) firstTs = ts;
-        lastTs = ts;
-      }
-    }
-    if (e.type === 'system' && e.subtype === DELEGATE_ROUTE_SUBTYPE) {
-      const r = delegateRouteOf(e);
-      if (r) route = r;
-    }
-  }
-  return {
-    ...(route ? { route } : {}),
-    ...(firstTs !== undefined ? { firstTs } : {}),
-    ...(lastTs !== undefined ? { lastTs } : {}),
-  };
-}
 
 /**
  * 从委派过程记录（jsonl 条目）中提取前一会话已完成工作的摘要（最后的回答文本 + 改过的文件），
@@ -306,11 +266,9 @@ export function extractTranscriptSummary(
 export class DelegateRecorder {
   private readonly recs = new Map<string, Rec>();
   private closing = false;
-  private archiveTail = Promise.resolve();
   private readonly store: DelegateStore;
   private readonly transferScope = {};
   readonly forkSrcOf?: DelegateRecorderOptions['forkSrcOf'];
-  private readonly indexChains = new Map<string, Promise<void>>();
   /** 构造时启动的异步过期清理 Promise（便于测试等待） */
   readonly cleanupDone: Promise<void>;
 
@@ -324,7 +282,7 @@ export class DelegateRecorder {
 
   async close(): Promise<void> {
     this.closing = true;
-    await Promise.allSettled([...this.indexChains.values(), ...Array.from(this.recs.values(), r => r.chain)]);
+    await Promise.allSettled(Array.from(this.recs.values(), r => r.chain));
     this.store.close();
   }
 
@@ -408,7 +366,7 @@ export class DelegateRecorder {
     return out.length ? out : null;
   }
 
-  /** 首轮组装时存档的系统提示事件（at = 写入时间 ms）；没有（旧记录）返回 null */
+  /** 首轮组装时存档的系统提示事件（at = 写入时间 ms）；没有时返回 null */
   async readPrompt(sessionId: string, toolUseId: string): Promise<Json | null> {
     const file = this.fileOf(sessionId, toolUseId);
     if (!file) return null;
@@ -457,7 +415,7 @@ export class DelegateRecorder {
       .sort();
     if (toolUseIds.length === 0) return [];
 
-    const persisted = await this.readJobsAsync(sessionId);
+    const persisted = this.readJobs(sessionId);
     const jobByTool = new Map<string, PersistedJob>();
     if (persisted) {
       for (const j of persisted.jobs) jobByTool.set(j.toolUseId, j);
@@ -496,7 +454,7 @@ export class DelegateRecorder {
   }
 
   /** 绑定到一个会话的读写口：只写本会话，可读本会话和分支来源 */
-  ports(sessionId: string) {
+  ports(sessionId: string, complete?: (session: string, id: string) => void) {
     return {
       results: { readResult: (id: string) => this.readResult(id, this.owners(sessionId)) },
       ids: {
@@ -505,7 +463,8 @@ export class DelegateRecorder {
       },
       readRecord: (toolUseId: string) => this.read(sessionId, toolUseId),
       persist: {
-        save: (data: PersistedJobs, commit?: DelegateCommit) => this.saveJobs(sessionId, data, commit),
+        atomicBindings: true as const,
+        save: (data: PersistedJobs, commit?: DelegateCommit) => this.saveJobs(sessionId, data, commit, complete),
         load: () => this.readJobs(sessionId),
         transferScope: this.transferScope,
         receivedFrom: (source: string) => this.store.receivedFrom(sessionId, source),
@@ -513,10 +472,16 @@ export class DelegateRecorder {
           if (this.closing) throw new Error('委派记录已关闭');
           return this.store.transfer(sessionId, target, data);
         },
-        checkArchives: (refs: readonly ResultRef[]) => this.checkArchives(sessionId, refs),
-        hasResult: (id: string, conversation: string, proof?: ArchiveProof) => this.store.hasResult(sessionId, id, conversation, proof),
-        transferred: (target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[], proof?: ArchiveProof) =>
-          this.store.transferred(sessionId, target, notices, proof),
+        hasResult: (id: string, conversation: string) => this.store.hasResult(sessionId, id, conversation),
+        canReadResult: (id: string, conversation?: string, expectedBody?: string) => {
+          if (this.closing || !RESULT_RE.test(id)) return false;
+          const owners = conversation === undefined ? this.owners(sessionId) : [sessionId];
+          // 结果号只在各自 owner 内唯一。异步读取期间换源后，不能拿另一份同号结果授权旧正文。
+          if (expectedBody !== undefined && this.lookup('results', id, owners) !== expectedBody) return false;
+          return owners.some(owner => isSafeId(owner) && this.store.canReadResult(owner, id, conversation));
+        },
+        transferred: (target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[]) =>
+          this.store.transferred(sessionId, target, notices),
         upsertIndex: (entries: DelegateIndexEntry[]) => this.upsertIndex(sessionId, entries),
       },
     };
@@ -526,7 +491,6 @@ export class DelegateRecorder {
     for (const owner of owners) {
       if (!isSafeId(owner)) continue;
       if (owner !== owners[0] && this.store.blockedTarget(owners[0]!)) break;
-      if (!this.store.loaded(owner)) this.readJobs(owner);
       const value = this.store.lookup(kind, owner, id);
       if (value !== undefined) return value;
     }
@@ -534,72 +498,28 @@ export class DelegateRecorder {
   }
 
   async readResult(id: string, owners: readonly string[]): Promise<string | null> {
-    if (!isSafeId(id)) return null;
-    const value = this.lookup('results', id, owners);
-    if (value !== null) return value ?? null;
-    return this.readArchive(id);
+    return RESULT_RE.test(id) ? this.lookup('results', id, owners) ?? null : null;
   }
 
-  private async readArchive(id: string): Promise<string | null> {
-    try { return await fs.promises.readFile(path.join(this.dir, 'results', `${id}.txt`), 'utf8'); }
-    catch { return null; }
-  }
-
-  private checkArchives(owner: string, refs: readonly ResultRef[]): Promise<ArchiveProof> | undefined {
-    if (this.closing) throw new Error('委派记录已关闭');
-    const archives = new Map<string, string>();
-    for (const { resultId, conversationId } of refs) {
-      if (resultId && this.store.resultSource(owner, resultId, conversationId) === 'archive') archives.set(resultId, conversationId);
-    }
-    if (!archives.size) return;
-    const stamp = this.store.snapshotStamp(owner);
-    const batch = refs.map(({ conversationId, toolUseId, resultId }) => ({ conversationId, toolUseId, resultId }));
-    // 同一记录器的补签串行读全文；不缓存正文，普通 SQLite 保存不等这条链。
-    const task = this.archiveTail.then(async (): Promise<ArchiveProof> => {
-      const files = new Map<string, fs.BigIntStats>();
-      for (const id of archives.keys()) {
-        if (this.closing) throw new Error('委派记录已关闭');
-        const file = path.join(this.dir, 'results', `${id}.txt`);
-        const before = await fs.promises.lstat(file, { bigint: true });
-        if (this.closing || !before.isFile() || await this.readArchive(id) === null || this.closing ||
-            !sameArchive(before, await fs.promises.lstat(file, { bigint: true }))) throw new Error('旧委派结果不可读');
-        files.set(file, before);
-      }
-      const current = () => !this.closing && this.store.snapshotStamp(owner) === stamp;
-      const valid = () => {
-        if (!current()) return false;
-        try {
-          for (const [file, before] of files) if (!sameArchive(before, fs.lstatSync(file, { bigint: true }))) return false;
-          return true;
-        } catch { return false; }
-      };
-      if (!valid()) throw new Error('旧委派归档或快照已变更');
-      return { refs: batch, valid, current, covers: (source, id, conversation) => source === owner && archives.get(id) === conversation };
-    });
-    this.archiveTail = task.then(() => {}, () => {});
-    return task;
-  }
-
-  /** 存一份 conversation_id -> 后端会话的映射（服务重启后仍可续聊） */
+  /** 存一份 子会话 session_id -> 后端会话的映射（服务重启后仍可续聊） */
   async saveId(id: string, rec: DelegateIdRecord, owner: string): Promise<void> {
-    if (!isSafeId(id) || !isSafeId(owner) || this.store.deleted(owner)) return;
+    if (!DLG_RE.test(id) || !isSafeId(owner) || this.store.deleted(owner)) return;
     this.store.saveId(owner, id, rec);
   }
 
   async readId(id: string, owners: readonly string[]): Promise<DelegateIdRecord | null> {
-    if (!isSafeId(id)) return null;
+    if (!DLG_RE.test(id)) return null;
     const value = this.lookup('conversations', id, owners);
-    if (value === undefined) return null;
-    if (value === null && /^[A-Za-z0-9-]{8,128}$/.test(id)) {
-      return { backend: 'agy', group: 'agy', sessionId: id, agent: 'general-purpose', cwd: '', createdAt: 0 };
-    }
+    if (!value) return null;
     try {
-      const raw = JSON.parse(value ?? await fs.promises.readFile(path.join(this.dir, 'ids', `${id}.json`), 'utf8')) as Partial<DelegateIdRecord> | null;
+      const raw = JSON.parse(value) as Partial<DelegateIdRecord> | null;
       if (!raw || typeof raw.backend !== 'string' || typeof raw.agent !== 'string' || typeof raw.cwd !== 'string' || typeof raw.createdAt !== 'number') {
         return null;
       }
       const accountId =
-        typeof raw.accountId === 'string' && (raw.accountId === 'default' || ACCOUNT_ID_RE.test(raw.accountId))
+        typeof raw.accountId === 'string' && (raw.accountId === 'default' || ACCOUNT_ID_RE.test(raw.accountId) ||
+          // 远端账号是机器名，不是本地账号编号。入箱前重启也须能找回原机器。
+          (raw.backend === 'remote' && !!raw.accountId.trim()))
           ? raw.accountId
           : undefined;
       const group = isDelegateAccountGroup(raw.group) ? raw.group : undefined;
@@ -619,272 +539,46 @@ export class DelegateRecorder {
   }
 
   /** 任务快照连同本次的结果、交接授权在一个事务里写入 */
-  async saveJobs(sessionId: string, data: PersistedJobs, commit?: DelegateCommit): Promise<void> {
+  async saveJobs(sessionId: string, data: PersistedJobs, commit?: DelegateCommit,
+    complete?: (session: string, id: string) => void): Promise<void> {
     if (this.closing) throw new Error('委派记录已关闭');
     if (!isSafeId(sessionId)) return;
-    // 写过之后就不再导入旧任务，所以先把旧归属导进来
-    if (!this.store.loaded(sessionId)) this.readJobs(sessionId);
-    // 从生成快照到提交不让出事件循环。只在旧归档批次同步复核元数据及整批身份。
-    this.store.transaction(() => {
-      const handoff = commit?.handoff, proof = handoff?.proof;
-      if (commit?.preservePending) {
-        const { refs, before } = commit.preservePending;
-        // 只保护本次实际出队的项。整批证明还可能包含此前已签收的结果。
-        const saved = this.store.read(sessionId)?.pendingNotifications ?? [];
-        const matches = resolveNotices(refs, saved);
-        const live = resolveNotices(refs, data.pendingNotifications);
-        const ids = new Set(refs.flatMap(n => n.resultId ? [n.resultId] : []));
-        if (handoff || !refs.length || !matches || matches.some(n => !n) || !live ||
-            commit?.results?.some(r => ids.has(r.id))) {
-          throw new Error('旧委派待投通知已变更');
-        }
-        // 保护项沿用库内内容和顺序；同键甚至同内容的无编号邻项只按出队前的位置合并。
-        const held = new Set(matches), duplicates = new Set(live);
-        const protectedQueue = saved.filter(n => held.has(n));
-        const pendingNotifications: PersistedJobs['pendingNotifications'] = [];
-        let i = 0;
-        for (const [index, n] of data.pendingNotifications.entries()) {
-          if (duplicates.has(n)) continue;
-          const count = before[index]!;
-          if (!Number.isInteger(count) || count < i || count > protectedQueue.length) {
-            throw new Error('旧委派待投顺序已变更');
-          }
-          while (i < count) pendingNotifications.push(protectedQueue[i++]!);
-          pendingNotifications.push(n);
-        }
-        while (i < protectedQueue.length) pendingNotifications.push(protectedQueue[i++]!);
-        data = {
-          ...data,
-          pendingNotifications,
-          unreadNotifications: data.unreadNotifications?.filter(n => !n.resultId || !ids.has(n.resultId)),
-        };
-      }
-      if (handoff && proof) {
-        const { target, notices } = handoff;
-        const pending = resolveNotices(proof.refs, this.store.read(sessionId)?.pendingNotifications ?? []);
-        const signing = resolveNotices(proof.refs, notices);
-        const done = proof.refs.filter((_, i) => !signing?.[i]);
-        if (!pending || !signing || signing.filter(Boolean).length !== notices.length ||
-            pending.some((n, i) => !!n !== !!signing[i]) || this.store.deleted(sessionId) || this.store.deleted(target) ||
-            this.store.blockedTarget(sessionId) || this.store.blockedTarget(target) ||
-            (done.length && !this.store.transferred(sessionId, target, done, proof)) || !proof.valid()) {
-          throw new Error('旧委派归档或通知已变更');
-        }
-      }
-      this.store.save(sessionId, data, commit);
-    });
+    this.store.transaction(() => this.store.save(sessionId, data, commit));
+    if (complete && commit?.readResults?.length) this.store.completeReceipts(complete, sessionId, commit.readResults);
   }
 
-  private async readIndexFile(file: string): Promise<DelegateIndexEntry[] | null> {
-    let st: fs.Stats;
-    try {
-      st = await fs.promises.stat(file);
-    } catch {
-      return null;
-    }
-    const hit = indexFileCache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      lruSet(indexFileCache, file, hit, INDEX_FILE_CACHE_MAX);
-      return hit.entries;
-    }
-    try {
-      const raw = JSON.parse(await fs.promises.readFile(file, 'utf8')) as { entries?: unknown } | unknown[] | null;
-      const list = Array.isArray(raw) ? raw : raw && typeof raw === 'object' && Array.isArray(raw.entries) ? raw.entries : null;
-      if (!list) return null;
-      const out: DelegateIndexEntry[] = [];
-      for (const item of list) {
-        const parsed = parseIndexEntry(item);
-        if (parsed) out.push(parsed);
-      }
-      lruSet(indexFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, entries: out }, INDEX_FILE_CACHE_MAX);
-      return out;
-    } catch {
-      return null;
-    }
-  }
-
-  private async ensureIndex(sessionId: string, legacyOnly = false): Promise<void> {
-    if (this.store.stamp(sessionId, true) || this.store.deleted(sessionId)) return;
-    const old = await this.readIndexFile(path.join(this.dir, sessionId, 'index.json')) ?? await this.backfillIndex(sessionId, legacyOnly);
-    if (old && !this.store.stamp(sessionId, true)) this.store.transaction(() => this.store.upsert(sessionId, old));
-  }
-
-  /**
-   * 旧会话没有 index.json 时的一次性回填：
-   * 合并 jobs.json 与同目录下 <toolUseId>.jsonl 里的 cosyee_delegate_route 事件。
-   * 若会话目录不存在或没有任何委派数据，返回 null（不落空文件）。
-   */
-  private async backfillIndex(sessionId: string, legacyOnly: boolean): Promise<DelegateIndexEntry[] | null> {
-    const sessionDir = path.join(this.dir, sessionId);
-    let names: string[];
-    try {
-      names = await fs.promises.readdir(sessionDir);
-    } catch {
-      names = [];
-    }
-    const persisted = legacyOnly
-      ? await fs.promises.readFile(path.join(sessionDir, 'jobs.json'), 'utf8').then(text => parseJobsText(text), () => null)
-      : await this.readJobsAsync(sessionId);
-    const toolUseIds = names
-      .filter((n) => n.endsWith('.jsonl'))
-      .map((n) => n.slice(0, -'.jsonl'.length))
-      .filter((id) => isSafeId(id))
-      .sort();
-    if ((!persisted || persisted.jobs.length === 0) && toolUseIds.length === 0) return null;
-
-    const metaByTool = new Map<string, { route?: DelegateRunRoute; firstTs?: number; lastTs?: number; mtimeMs?: number }>();
-    for (const toolUseId of toolUseIds) {
-      const file = path.join(sessionDir, `${toolUseId}.jsonl`);
-      const [meta, st] = await Promise.all([
-        readJsonlRouteMeta(file),
-        fs.promises.stat(file).catch(() => null),
-      ]);
-      metaByTool.set(toolUseId, { ...meta, ...(st ? { mtimeMs: st.mtimeMs } : {}) });
-    }
-
-    const byTool = new Map<string, DelegateIndexEntry>();
-    for (const j of persisted?.jobs ?? []) {
-      if (!j.toolUseId) continue;
-      const m = metaByTool.get(j.toolUseId);
-      byTool.set(j.toolUseId, {
-        toolUseId: j.toolUseId,
-        conversationId: j.conversationId,
-        description: j.description,
-        agent: j.agent,
-        background: j.background,
-        state: j.state,
-        startedAt: j.startedAt,
-        ...(j.endedAt !== undefined ? { endedAt: j.endedAt } : {}),
-        ...(m?.route ? { route: m.route } : {}),
-        ...(j.error ? { error: j.error } : {}),
-        ...(j.wasForeground ? { wasForeground: true } : {}),
-      });
-    }
-    // 已被 jobs.json MAX_JOBS 淘汰、但仍有 .jsonl 过程记录的旧委派也一并回填
-    for (const toolUseId of toolUseIds) {
-      if (byTool.has(toolUseId)) continue;
-      const m = metaByTool.get(toolUseId);
-      const startedAt = m?.firstTs ?? m?.mtimeMs ?? 0;
-      const endedAt = m?.lastTs ?? m?.mtimeMs;
-      byTool.set(toolUseId, {
-        toolUseId,
-        conversationId: '',
-        description: '',
-        agent: '',
-        background: false,
-        state: 'done',
-        startedAt,
-        ...(endedAt !== undefined ? { endedAt } : {}),
-        ...(m?.route ? { route: m.route } : {}),
-      });
-    }
-    return [...byTool.values()];
+  recoverResultReceipts(complete: (session: string, id: string) => void): void {
+    this.store.completeReceipts(complete);
   }
 
   /** 按 toolUseId 合并，不淘汰历史条目。 */
-  upsertIndex(sessionId: string, incoming: readonly DelegateIndexEntry[]): Promise<void> {
-    if (!isSafeId(sessionId) || incoming.length === 0) return Promise.resolve();
-    if (this.store.stamp(sessionId, true) && !this.indexChains.has(sessionId)) {
-      this.store.transaction(() => this.store.upsert(sessionId, incoming));
-      return Promise.resolve();
-    }
-    const prev = this.indexChains.get(sessionId) ?? Promise.resolve();
-    const next = prev
-      .then(async () => {
-        await this.ensureIndex(sessionId, true);
-        this.store.transaction(() => this.store.upsert(sessionId, incoming));
-      }).finally(() => {
-        if (this.indexChains.get(sessionId) === next) this.indexChains.delete(sessionId);
-      });
-    this.indexChains.set(sessionId, next);
-    return next;
+  async upsertIndex(sessionId: string, incoming: readonly DelegateIndexEntry[]): Promise<void> {
+    if (!isSafeId(sessionId) || !incoming.length) return;
+    this.store.transaction(() => this.store.upsert(sessionId, incoming));
   }
 
-  /** 读取会话级委派索引；旧会话缺少 index.json 时首次读取用 jobs.json + <toolUseId>.jsonl 回填一次 */
   async readIndex(sessionId: string): Promise<DelegateIndexEntry[]> {
-    if (!isSafeId(sessionId)) return [];
-    const pending = this.indexChains.get(sessionId);
-    if (pending) await pending.catch(() => {});
-
-    await this.ensureIndex(sessionId);
-    return this.store.index(sessionId);
+    return isSafeId(sessionId) ? this.store.index(sessionId) : [];
   }
 
-  /** 取委派索引文件的 mtimeMs（用于会话活动缓存版本；不存在时回退 jobs.json mtimeMs 或 0） */
   async indexMtime(sessionId: string): Promise<number> {
-    if (!isSafeId(sessionId)) return 0;
-    const pending = this.indexChains.get(sessionId);
-    if (pending) await pending.catch(() => {});
-    if (this.store.deleted(sessionId)) return 0;
-    const stamp = this.store.stamp(sessionId);
-    if (stamp) return stamp;
-    for (const name of ['index.json', 'jobs.json']) {
-      try {
-        const st = await fs.promises.stat(path.join(this.dir, sessionId, name));
-        if (st.isFile()) return st.mtimeMs;
-      } catch { /* ignore */ }
-    }
-    return 0;
-  }
-
-  /** 异步读取会话的委派任务快照（带 mtime+size 内存缓存，供请求路径使用） */
-  private async readJobsAsync(sessionId: string): Promise<PersistedJobs | null> {
-    if (!isSafeId(sessionId)) return null;
-    if (this.store.deleted(sessionId)) return null;
-    const current = this.store.read(sessionId);
-    if (current) return current;
-    const file = path.join(this.dir, sessionId, 'jobs.json');
-    let st: fs.Stats;
-    try {
-      st = await fs.promises.stat(file);
-    } catch {
-      return null;
-    }
-    const hit = jobsFileCache.get(file);
-    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-      lruSet(jobsFileCache, file, hit, JOBS_FILE_CACHE_MAX);
-      return this.importJobs(sessionId, hit.data);
-    }
-    try {
-      const data = parseJobsText(await fs.promises.readFile(file, 'utf8'));
-      lruSet(jobsFileCache, file, { mtimeMs: st.mtimeMs, size: st.size, data }, JOBS_FILE_CACHE_MAX);
-      return this.importJobs(sessionId, data);
-    } catch {
-      return null;
-    }
-  }
-
-  private importJobs(owner: string, data: PersistedJobs | null): PersistedJobs | null {
-    if (data) this.store.transaction(() => this.store.save(owner, data, {}, true));
-    return this.store.read(owner);
+    return isSafeId(sessionId) && !this.store.deleted(sessionId) ? this.store.stamp(sessionId) : 0;
   }
 
   readJobs(sessionId: string): PersistedJobs | null {
-    if (!isSafeId(sessionId)) return null;
-    if (this.store.deleted(sessionId)) return null;
-    const current = this.store.read(sessionId);
-    if (current) return current;
-    let text: string;
-    try { text = fs.readFileSync(path.join(this.dir, sessionId, 'jobs.json'), 'utf8'); }
-    catch { return null; }
-    return this.importJobs(sessionId, parseJobsText(text));
+    return isSafeId(sessionId) && !this.store.deleted(sessionId) ? this.store.read(sessionId) : null;
+  }
+
+  /** 正式任务库装配前也须拒绝将受控执行和受控委派当普通会话恢复。 */
+  isControlledOwner(sessionId: string): boolean {
+    return this.store.blockedTarget(sessionId);
   }
 
   listJobSessions(): string[] {
-    const out = this.store.sessions();
-    const loaded = new Set(out);
-    for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
-      const name = entry.name;
-      if (!entry.isDirectory() || loaded.has(name) || name === 'ids' || name === 'results' || !isSafeId(name) || this.store.deleted(name)) continue;
-      const file = path.join(this.dir, name, 'jobs.json');
-      try {
-        if (fs.statSync(file).isFile()) out.push(name);
-      } catch { /* ignore */ }
-    }
-    return out;
+    return this.store.sessions();
   }
 
-  // 旧版本建的目录原样保留，只用墓碑屏蔽读取；新版本自己建的随会话删除。
+  // 墓碑屏蔽读取；仅清理本库创建且只含过程记录的目录。
   async deleteSession(sessionId: string): Promise<void> {
     if (!isSafeId(sessionId)) return;
     const sessionDir = path.join(this.dir, sessionId);
@@ -896,17 +590,14 @@ export class DelegateRecorder {
         waits.push(r.chain.catch(() => {}));
       }
     }
-    // 先导入旧任务的归属，分支会话之后还要凭它读结果
-    this.readJobs(sessionId);
     this.store.deleteSession(sessionId);
-    const ic = this.indexChains.get(sessionId);
-    if (ic) {
-      this.indexChains.delete(sessionId);
-      waits.push(ic.catch(() => {}));
-    }
     await Promise.all(waits);
-    // 有 jobs.json 说明旧版本也写过这个目录
-    if (!this.store.ownsDir(sessionId) || fs.existsSync(path.join(sessionDir, 'jobs.json'))) return;
+    if (!this.store.ownsDir(sessionId)) return;
+    const entries = await fs.promises.readdir(sessionDir, { withFileTypes: true }).catch((e: NodeJS.ErrnoException) => {
+      if (e.code === 'ENOENT') return [];
+      throw e;
+    });
+    if (entries.some(e => !e.isFile() || !e.name.endsWith('.jsonl') || !isSafeId(e.name.slice(0, -'.jsonl'.length)))) return;
     await fs.promises.rm(sessionDir, { recursive: true, force: true });
     this.store.dropDir(sessionId);
   }

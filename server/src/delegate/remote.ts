@@ -1,7 +1,6 @@
 // 远端委派后端（跨机协作信箱）：
 // A 侧通过 Mailbox 向 B 投递 task.new / task.append / task.cancel，等待 B 通过信箱回传 task.status / task.result；
 // 拿到 B 的 sessionId / msgId 后用现有 WS 订阅 + ClaudeStreamTranslator 尽力而为推送实时进度（断线不影响结果）。
-import { randomUUID } from 'node:crypto';
 import { scheduler } from '../scheduler/index.js';
 import type { ClientMsg, CollabInfo, DelegateModelList, ServerMsg } from '@cosyee/shared';
 import { WebSocket, type RawData } from 'ws';
@@ -174,14 +173,18 @@ export class RemoteBackend implements DelegateBackend {
       throw new Error('已取消');
     }
 
-    const taskId = o.taskId?.trim() || o.sessionId?.trim() || randomUUID();
+    const taskId = o.taskId?.trim();
+    if (!taskId) throw new Error('跨机委派缺少邮箱任务编号');
     let machine: string;
     let turn: number;
 
-    if (o.attach) {
+    // 跨库不能原子提交：发件箱已落盘而委派队列尚未出队时，按原邮件号接回，不能再开一轮。
+    const sent = o.messageId && !o.attach ? this.db.getMailOut(o.messageId) : null;
+    if (o.attach || sent) {
       const task = this.db.getTask(taskId);
       const latestTurn = this.db.getLatestTurn(taskId);
-      if (!task || task.role !== 'out' || !latestTurn) {
+      if (!task || task.role !== 'out' || !latestTurn || (sent && (sent.task_id !== taskId || sent.peer !== task.peer ||
+          sent.turn !== latestTurn.turn || (sent.type !== 'task.new' && sent.type !== 'task.append')))) {
         throw new BackendError('未找到跨机任务记录', o.sessionId, o.accountId ?? o.routeAccountId);
       }
       machine = task.peer;
@@ -238,6 +241,7 @@ export class RemoteBackend implements DelegateBackend {
               updated_at: now,
             });
           },
+          o.messageId,
         );
       } else {
         machine = existingTask.peer || o.accountId || o.routeAccountId || '';
@@ -263,10 +267,12 @@ export class RemoteBackend implements DelegateBackend {
             });
             this.db.updateTaskState(taskId, 'sent', now);
           },
+          o.messageId,
         );
       }
     }
 
+    if (!o.attach) o.onEnqueued?.();
     return this.waitForTurnResult(taskId, turn, machine, o);
   }
 
@@ -568,9 +574,13 @@ export class RemoteBackend implements DelegateBackend {
 
       const onAbort = () => {
         if (settled) return;
-        try {
-          this.mailbox.enqueue(machine, 'task.cancel', taskId, turn, {});
-        } catch { /* ignore */ }
+        // 排空和关服只释放本地等待，重启后 attach 原轮；主动停止和 steer 仍取消远端。
+        const reason = o.signal.reason;
+        if (reason !== 'drain' && reason !== 'drain-force' && reason !== 'shutdown') {
+          try {
+            this.mailbox.enqueue(machine, 'task.cancel', taskId, turn, {});
+          } catch { /* ignore */ }
+        }
         done(() => reject(new Error('已取消')));
       };
 

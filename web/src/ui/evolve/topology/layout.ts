@@ -184,32 +184,37 @@ export function buildLayout(
   W: number,
   H: number,
   localTypes: Record<string, string[]>,
+  instance = false,
+  upright = false,
 ): Layout {
-  const small = W < 720;
-  const mid = !small && W < 1024;
-  const fw = small ? W - 20 : Math.round(W * (mid ? .72 : .705));
+  const stacked = instance && (upright || W < 620 || H > W);
+  if (instance) W = Math.max(stacked ? 500 : 740, W);
+  const small = !instance && W < 720;
+  const mid = !small && (instance || W < 1024);
+  const fw = stacked ? W - 32 : small ? W - 20 : Math.round(W * (instance ? .78 : mid ? .72 : .705));
   const pad = small ? 10 : Math.round(clamp(16, fw * .033, 34));
-  const innerPad = small ? 8 : mid ? 10 : 15;
-  const head = small ? 52 : 60;
-  const titleH = small ? 44 : 48;
-  const gap = small ? 12 : 22;
-  const groupGap = small ? 12 : 16;
-  const rowGap = 8;
-  const directH = small ? 60 : mid ? 68 : 80;
-  const memberH = small ? 48 : 54;
-  const cap = 42;
-  const nodeH = small ? 72 : mid ? 84 : 96;
-  const nodeLabel = 28; // 节点卡上方“代理节点”小标题
+  const innerPad = instance ? 6 : small ? 8 : mid ? 10 : 15;
+  const head = instance ? 36 : small ? 52 : 60;
+  const titleH = instance ? 26 : small ? 44 : 48;
+  const gap = instance ? 14 : small ? 12 : 22;
+  const groupGap = instance ? 8 : small ? 12 : 16;
+  const rowGap = instance ? 4 : 8;
+  const compact = instance && view.members.length > 4;
+  const directH = instance ? compact ? 36 : 56 : small ? 60 : mid ? 68 : 80;
+  const memberH = instance ? compact ? 24 : 36 : small ? 48 : 54;
+  const cap = instance ? 24 : 42;
+  const nodeH = instance ? 68 : small ? 72 : mid ? 84 : 96;
+  const nodeLabel = instance ? 18 : 28; // 节点卡上方“代理节点”小标题
   const wireH = 20; // 窄容器里分组到节点的竖线
   const hostText = 68; // 宿主机插图下方两行字
 
-  const hw = small ? 96 : Math.round(clamp(120, W * .188, 260));
+  const hw = stacked ? 80 : instance ? Math.round(W * .15) : small ? 96 : Math.round(clamp(120, W * .188, 260));
   const ax = pad + innerPad;
   const nsEnd = small ? fw - pad : 0;
   const aw = small ? nsEnd - innerPad - ax : Math.round(Math.min(412, fw * (mid ? .437 : .421)));
   const ar = ax + aw;
   const end = small ? nsEnd : ar + Math.round(clamp(24, fw * .079, 85));
-  const nodeW = small ? aw : Math.round(fw * .277);
+  const nodeW = small ? aw : Math.round(fw * (instance ? .31 : .277));
   const nodeX = small ? ax : Math.round(fw - nodeW - fw * .076);
   const nodeR = nodeX + nodeW;
 
@@ -219,7 +224,7 @@ export function buildLayout(
   const chosen = (info: TopologyMemberInfo) => Number(info.namespaceId === DIRECT_NAMESPACE_ID);
   const directInfo = view.members.filter(onNativeSide).sort((a, b) => chosen(b) - chosen(a));
   const lines = Math.max(1, directInfo.length);
-  const nativeH = head + lines * directH + (lines - 1) * rowGap + (small ? pad : 23);
+  const nativeH = head + lines * directH + (lines - 1) * rowGap + (instance ? 10 : small ? pad : 23);
   const proxyY = nativeH + gap;
   const direct: LayoutMember[] = directInfo.map((info, k) => ({
     info,
@@ -230,20 +235,22 @@ export function buildLayout(
     h: directH,
     variant: 'direct',
   }));
-  const vmRunning = view.vm.kind !== 'none' && view.vm.state === 'running';
+  const vmRunning = view.vm.kind !== 'none' && view.vm.state === 'running' && !(instance && view.blocked);
   const nativeActive = directInfo.filter(info => info.active > 0).length;
   // 没选网络的虚拟机账号不能画成已连通
   const directState = view.namespaces.find(ns => ns.kind === 'direct')?.state;
   const directOk = vmRunning && (directState === 'ok' || directState === 'applying');
-  const nativeOn = view.readOnly ? nativeActive > 0
+  const nativeOn = instance ? directOk && directInfo.some(info => chosen(info) && info.active > 0)
+    : view.readOnly ? nativeActive > 0
     : directInfo.some(info => chosen(info) && info.active > 0 && (info.directOnly || directOk));
   // 线从一个账号引出来：优先正在直连的，其次选了直连的，都没有就取中间一行
-  const linked = direct.filter(row => view.readOnly || chosen(row.info));
+  const linked = direct.filter(row => (!instance && view.readOnly) || chosen(row.info));
   const busy = linked.filter(row => row.info.active > 0 && (view.readOnly || row.info.directOnly || directOk));
-  const sources = busy.length ? busy : linked.length ? linked : direct;
+  const sources = busy.length ? busy : (linked.length || instance) ? linked : direct;
   const source = sources[Math.floor((sources.length - 1) / 2)];
-  const directCy = source ? source.y + directH / 2 : head + directH / 2;
-  const directX = source ? ar : fw;
+  const directCy = instance && linked.length ? head + (linked.length * directH + (linked.length - 1) * rowGap) / 2
+    : source ? source.y + directH / 2 : head + directH / 2;
+  const directX = instance ? ar + 26 : source ? ar : fw;
 
   const nodeMap = new Map(view.nodes.map(node => [node.id, node]));
   const ordered = view.namespaces.map((ns, n) => {
@@ -280,16 +287,19 @@ export function buildLayout(
     }
     const types: LayoutType[] = [];
     for (const group of map.values()) {
-      const height = cap + Math.max(1, group.members.length) * memberH;
-      const type: LayoutType = { ...group, x: ax, y: cursor, w: aw, height, cap, rows: [] };
+      // 宽度充足的单账号类型把原类型标题放在同行，仍保留类型卡片与独立端口。
+      const inline = compact && aw >= 268 && group.members.length === 1;
+      const indent = inline ? Math.round(aw * .34) : 0;
+      const height = inline ? 32 : cap + Math.max(1, group.members.length) * memberH;
+      const type: LayoutType = { ...group, x: ax, y: cursor, w: aw, height, cap: inline ? 0 : cap, rows: [] };
       group.members.forEach((info, j) => {
         const row: LayoutMember = {
           info,
           index: indexOf.get(info) ?? 0,
-          x: ax,
-          y: cursor + cap + j * memberH,
-          w: aw,
-          h: memberH,
+          x: ax + indent,
+          y: cursor + type.cap + j * memberH,
+          w: aw - indent,
+          h: inline ? height : memberH,
           variant: 'member',
         };
         rows.push(row);
@@ -302,13 +312,15 @@ export function buildLayout(
     z.rows = rows;
     z.len = types.length ? cursor - z.top - rowGap : small ? memberH : Math.max(memberH, nodeH - titleH + nodeLabel);
     z.h = titleH + z.len + innerPad + (small ? wireH + nodeH : 0);
-    z.cy = small ? z.top + z.len + wireH + nodeH / 2
+    if (instance) z.h = Math.max(z.h, nodeH + nodeLabel);
+    z.cy = instance && rows.length ? (rows[0].y + rows[rows.length - 1].y + rows[rows.length - 1].h) / 2 : small ? z.top + z.len + wireH + nodeH / 2
       : rows.length ? (rows[0].y + rows[rows.length - 1].y + memberH) / 2 : z.top + z.len / 2;
+    if (instance) z.cy = clamp(z.y + nodeH / 2 + nodeLabel, z.cy, z.y + z.h - nodeH / 2);
     z.merge = z.ids.length > 1 ? Math.round(ar + (end - ar) * .62) : end;
     y += z.h + groupGap;
   }
   // 没有分组时留一块空位放说明
-  const proxyEnd = groups.length ? y - groupGap + (small ? pad : 24) : proxyY + head + 96 + pad;
+  const proxyEnd = groups.length ? y - groupGap + (instance ? 10 : small ? pad : 24) : proxyY + head + 96 + pad;
   const proxyH = proxyEnd - proxyY;
   const proxyTotal = groups.reduce((sum, z) => sum + z.ids.length, 0);
   const proxyActive = groups.reduce((sum, z) => sum + z.ids.filter(info => info.active > 0).length, 0);
@@ -321,7 +333,7 @@ export function buildLayout(
   const pins: LayoutPin[] = [];
   const edge = (id: string, d: string, active: boolean, color: LineColor = 'proxy') => paths.push({ id, d, active, color });
   const port = (x: number, y0: number, on: boolean, color: LineColor = 'proxy', junction = false) => {
-    pins.push({ x, y: y0, r: junction ? 6 : 5, on, color });
+    pins.push({ x, y: y0, r: instance ? junction ? 4 : 3 : junction ? 6 : 5, on, color });
   };
   const straight = (x0: number, y0: number, X: number) => `M${x0} ${y0}H${X}`;
   const bend = (x0: number, y0: number, X: number, Y: number, radius = 24) => {
@@ -336,20 +348,22 @@ export function buildLayout(
     stop: number,
     cy: number,
     radius: number,
+    color: LineColor = 'proxy',
   ) => {
     const taps = [...new Set([...items.map(a => a.y), cy])].sort((a, b) => a - b);
     for (const a of items) {
       if (a.y === cy) {
-        edge(a.id, straight(x0, a.y, stop), a.on);
+        edge(a.id, straight(x0, a.y, stop), a.on, color);
         continue;
       }
       const dir = Math.sign(cy - a.y);
       const next = taps[taps.indexOf(a.y) + dir] ?? cy;
       const r = Math.min(radius, stop - x0, Math.abs(next - a.y) / 2);
-      edge(a.id, bend(x0, a.y, stop, a.y + dir * r, r), a.on);
-      const farther = items.some(b => (a.y - b.y) * dir > 0 && b.on);
-      if (farther) edge(a.id + '-pass', `M${stop} ${a.y}v${dir * r}`, true);
-      edge(a.id + '-bus', `M${stop} ${a.y + dir * r}V${next}`, a.on || farther);
+      edge(a.id, bend(x0, a.y, stop, a.y + dir * r, r), a.on, color);
+      const beyond = items.filter(b => (a.y - b.y) * dir > 0);
+      const farther = beyond.some(b => b.on);
+      if (beyond.length) edge(a.id + '-pass', `M${stop} ${a.y}v${dir * r}`, farther, color);
+      edge(a.id + '-bus', `M${stop} ${a.y + dir * r}V${next}`, a.on || farther, color);
     }
   };
   const nodes: LayoutNode[] = [];
@@ -402,14 +416,32 @@ export function buildLayout(
   const center = centers.length ? (centers[0] + centers[centers.length - 1]) / 2 : proxyY + head;
   const art = Math.round(hw * .882);
   const above = Math.round(hw * .602);
-  jx = Math.round((fw + hx) / 2);
+  jx = stacked ? W - 8 : Math.round((fw + hx) / 2);
   const wanted = Math.min(centers.length ? (directCy + center) / 2 : directCy, Math.max(H, 360) * .46);
   jy = Math.round(clamp(above + 8, wanted, Math.max(above + 8, full - (art - above) - hostText)));
+  if (instance) jy = Math.round(linked.length && used.length ? (directCy + center) / 2 : used.length ? center : directCy);
   hy = jy - above;
+  if (stacked) {
+    hx = Math.round((fw - hw - 104) / 2);
+    hy = proxyEnd + gap;
+    jy = hy + Math.round(hw * .44);
+    full = hy + Math.round(hw * .882) + 4;
+  } else if (instance) {
+    hy = clamp(0, hy, Math.max(0, full - art - hostText));
+    jy = hy + above;
+  }
 
-  edge('native', bend(directX, directCy, jx, jy), nativeOn, 'native');
-  if (source) port(directX, directCy, nativeOn, 'native');
-  port(fw, directCy, nativeOn, 'native');
+  if (source || !instance) {
+    edge('native', bend(directX, directCy, jx, stacked && used.length ? center : stacked ? jy - 16 : jy), nativeOn, 'native');
+    if (source) port(directX, directCy, nativeOn, 'native');
+    port(fw, directCy, nativeOn, 'native');
+  }
+  // 实例图把每个已选直连的账号接到同一条母线，未选出口的行不画线。
+  if (instance) {
+    const inputs = linked.map(row => ({ id: `direct-${row.index}`, y: row.y + row.h / 2, on: row.info.active > 0 && directOk }));
+    inputs.forEach(input => port(ar, input.y, input.on, 'native'));
+    gather(inputs, ar, directX, directCy, 12, 'native');
+  }
 
   for (const z of groups) {
     for (const row of z.rows) port(ar, row.y + row.h / 2, row.info.active > 0 && z.on);
@@ -442,7 +474,14 @@ export function buildLayout(
     gather(outputs, nodeR, merge, center, 16);
     if (merge < fw) edge('vm-out', straight(merge, center, fw), vmOn);
     port(fw, center, vmOn, 'proxy', true);
-    edge('vm-host', bend(fw, center, jx, jy), vmOn);
+    edge('vm-host', bend(fw, center, jx, stacked ? linked.length ? center : jy - 16 : jy), vmOn);
+  }
+  if (instance && !used.length && !linked.length) return done();
+  if (stacked) {
+    const join = linked.length && used.length;
+    if (join) port(jx, center, live, 'common', true);
+    edge('common', `M${jx} ${join ? center : jy - 16}V${jy - 16}Q${jx} ${jy} ${jx - 16} ${jy}H${hx + hw + 104}`, live, 'common');
+    return done();
   }
   port(jx, jy, live, 'common', true);
   edge('common', straight(jx, jy, Math.round(hx + hw * .058)), live, 'common');

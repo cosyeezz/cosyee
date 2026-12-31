@@ -63,11 +63,14 @@ export interface EngineRunnerFactoryOptions {
   accountKind?: (backend: string, accountId: string) => LedgerAccountKind | null | undefined;
   /** 只展示引擎实际报告的模型，不用请求参数或会话绑定兜底。 */
   actualModelOnly?: boolean;
+  /** 管家前台：只接受本机无工具的一次性会话，交还实际打开的绑定。 */
+  frontOnly?: boolean;
   log?: (msg: string) => void;
 }
 
 export type ObservedRun = TranslateRun & Pick<TurnOptions, 'onSendState' | 'onStopEvidence'>;
 export interface ObservedRunner extends TranslateRunner {
+  readonly frontBinding?: Pick<Binding['info'], 'account' | 'model'>;
   run(request: ObservedRun): Promise<TranslateRunResult>;
   stop(): Promise<void>;
 }
@@ -532,7 +535,11 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const currentEngine = await withTextDirect(() => deps.registry.get(target.type, target.machine));
           if (disposed) return;
           checkAccount();
+          if (deps.frontOnly && (currentEngine.machine !== deps.registry.machine || !modelId || !accountId)) {
+            throw new Error('前台引擎绑定无效');
+          }
           const opened = await withTextDirect(() => currentEngine.open({
+            ...(deps.frontOnly ? { resources: { tools: { only: [] } } } : {}),
             account: accountRef(target, currentEngine.machine), kind: 'oneshot',
             ...(modelId !== undefined ? { model: modelId } : {}),
             ...(effort !== undefined ? { effort } : {}),
@@ -543,6 +550,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           const info = await waitOrAbort(withTextDirect(() => opened.info()), waiting.signal);
           if (disposed) return;
           checkBinding(info, target);
+          if (deps.frontOnly && (info.kind !== 'oneshot' || info.account.machine !== deps.registry.machine ||
+              info.paths || info.model !== modelId || info.resources?.tools?.only?.length !== 0)) {
+            throw new Error('前台会话未满足隔离要求');
+          }
           const binding = { session: opened, info };
           bindingRef = binding;
           accountId = binding.info.account.accountId;
@@ -708,6 +719,10 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       }
       const runner: ObservedRunner = {
         oneShot: true,
+        get frontBinding() {
+          const info = deps.frontOnly && bindingRef?.info;
+          return info ? { account: { ...info.account }, model: info.model } : undefined;
+        },
         get modelLabel() { return modelLabel; },
         get accountId() { return accountId; },
         ...(picked ? {
@@ -739,6 +754,7 @@ export interface AccountTestDeps {
   namespaceOf(ref: AccountRef): string | null | undefined;
   blockedReason?(ref: AccountRef): string | undefined;
   vmUse: VmUseTracker;
+  vmUseFor?(ref: AccountRef): VmUseTracker;
   factory(accountId: string, opts?: { vm: boolean }): TranslateRunnerFactory;
   models?(type: DelegateBackendId, accountId: string, signal?: AbortSignal): Promise<EngineModel[]>;
   now?: () => number;
@@ -820,7 +836,7 @@ export async function runAccountTest(
   let vmLease: VmUseLease | undefined;
   if (isVm) {
     try {
-      vmLease = await deps.vmUse.acquire(
+      vmLease = await (deps.vmUseFor ? deps.vmUseFor(ref) : deps.vmUse).acquire(
         { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
         { start: opts.startVm === true, signal: opts.signal },
       );

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { HELLO_FULL_SKILL } from '../hello/skill.js';
 import type { MentionedSkill } from '../engine/shared/skillMention.js';
-import { BUILTIN_AGENTS, type DelegateAgent, resolveAgent } from './agents.js';
+import { BUILTIN_AGENTS, type DelegateAgent } from './agents.js';
 import { AUTO_HELLO_AGENTS } from './format.js';
 import type { DelegateCtx } from './jobTypes.js';
 import { missingMcp, resolveDelegateSkills, syncedMcpNames } from './skillInject.js';
@@ -81,21 +81,10 @@ export function setDelegatePluginDir(fn: (() => string) | undefined): void {
   defaultPluginDir = fn;
 }
 
-export const DEFAULT_AGENT = BUILTIN_AGENTS.find((a) => a.name === 'general-purpose') ?? BUILTIN_AGENTS[0]!;
-
 export function placeholderAgent(name: string): DelegateAgent {
   const b = BUILTIN_AGENTS.find((a) => a.name === name);
   if (b) return b;
   return { name, description: '', prompt: '', source: 'userSettings', omitClaudeMd: false, omitGitStatus: false };
-}
-
-export function resolveRecordedAgent(ctx: DelegateCtx, name: string | undefined): DelegateAgent {
-  if (name) {
-    const r = resolveAgent(ctx.agents, name);
-    if (!('error' in r)) return r;
-    return placeholderAgent(name);
-  }
-  return DEFAULT_AGENT;
 }
 
 /**

@@ -54,9 +54,7 @@ function makeBackend(
 
 function extractConvId(res: Json): string {
   const text: string = res?.content?.[0]?.text ?? '';
-  const m = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text);
-  if (!m) throw new Error(`未找到 conversation_id: ${text}`);
-  return m[1]!;
+  return JSON.parse(text).session_id;
 }
 
 describe('DelegateJobs remote routing', () => {
@@ -80,7 +78,7 @@ describe('DelegateJobs remote routing', () => {
       backend: remote, backendFor: id => id === 'remote' ? remote : null,
       route: () => ({ backend: remote, accountId: 'mac-mini', defaults: { model: null, effort: null } }),
     };
-    await jobs.callTool('delegate', { description: '远端', prompt: '开始', agent: 'mac-mini' }, ctx, 'remote', new AbortController().signal);
+    await jobs.callTool('AgentStart', { description: '远端', prompt: '开始', type: 'general-purpose' }, ctx, 'remote', new AbortController().signal);
     await waitUntil(() => calls.length === 1);
     jobs.beginWrapUp();
     await tick();
@@ -105,7 +103,7 @@ describe('DelegateJobs remote routing', () => {
     });
     child.hostDirectory = vi.fn(() => process.cwd());
     const cwd = parent === 'vm' ? '/mnt/f/project' : 'F:/project';
-    const result = await jobs.callTool('delegate', { agent: 'general-purpose', description: '读目录', prompt: '检查', cwd }, {
+    const result = await jobs.callTool('AgentStart', { type: 'general-purpose', description: '读目录', prompt: '检查', cwd }, {
       cwd: process.cwd(), backend: source, backendFor: () => child, agents: { configDir: '', cwd: '', disabled: [] },
       route: () => ({ backend: child, accountId: target, defaults: { model: null, effort: null } }),
     }, 'tu_cwd', new AbortController().signal);
@@ -154,14 +152,14 @@ describe('DelegateJobs remote routing', () => {
       backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
       agents: { configDir: '', cwd: '', disabled: [] },
       route: (agentName) =>
-        agentName === 'mac-mini'
+        agentName === 'general-purpose'
           ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
           : null,
     };
 
     const callRes = await jobs.callTool(
-      'delegate',
-      { description: '查日志', prompt: '看看 mac 上的日志', agent: 'mac-mini' },
+      'AgentStart',
+      { description: '查日志', prompt: '看看 mac 上的日志', type: 'general-purpose' },
       ctx,
       'tu_remote_1',
       new AbortController().signal,
@@ -190,8 +188,8 @@ describe('DelegateJobs remote routing', () => {
       account_id: 'mac-mini',
     });
 
-    await jobs.callTool('delegate', {
-      description: '检查目录', prompt: '检查', agent: 'mac-mini', cwd: ' ./tmp/../remote-only/ ',
+    await jobs.callTool('AgentStart', {
+      description: '检查目录', prompt: '检查', type: 'general-purpose', cwd: ' ./tmp/../remote-only/ ',
     }, ctx, 'tu_remote_2', new AbortController().signal);
     await waitUntil(() => finished.length === 2);
     expect(seenOpts[1]).toMatchObject({ cwdExplicit: true, cwd: path.resolve('remote-only') });
@@ -227,13 +225,13 @@ describe('DelegateJobs remote routing', () => {
       backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
       agents: { configDir: '', cwd: '', disabled: [] },
       route: (agentName) =>
-        agentName === 'mac-mini' ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } } : null,
+        agentName === 'general-purpose' ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } } : null,
     };
-    const res = await jobs.callTool('delegate', { description: 'x', prompt: '开始', agent: 'mac-mini' }, ctx, 'tu_r', new AbortController().signal);
+    const res = await jobs.callTool('AgentStart', { description: 'x', prompt: '开始', type: 'general-purpose' }, ctx, 'tu_r', new AbortController().signal);
     const convId = extractConvId(res);
     await waitUntil(() => prompts.length === 1);
     expect(events.filter((e) => e.type === 'user')).toHaveLength(0);
-    await jobs.callTool('delegate_send', { conversation_id: convId, message: '改成这样' }, ctx, 'tu_s', new AbortController().signal);
+    await jobs.callTool('AgentAppend', { session_id: convId, task_id: JSON.parse(res.content[0].text).task_id, message: '改成这样' }, ctx, 'tu_s', new AbortController().signal);
     await waitUntil(() => finished.length === 1);
     const users = events.filter((e) => e.type === 'user');
     expect(users).toHaveLength(1);
@@ -292,15 +290,15 @@ describe('DelegateJobs remote routing', () => {
         accountsForGroup: () => ['other-acc'],
       },
       route: (agentName) =>
-        agentName === 'mac-mini'
+        agentName === 'general-purpose'
           ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
           : null,
       fallbackRoute: fallbackSpy,
     };
 
     const res1 = await jobs.callTool(
-      'delegate',
-      { description: '第一轮', prompt: 'hello', agent: 'mac-mini' },
+      'AgentStart',
+      { description: '第一轮', prompt: 'hello', type: 'general-purpose' },
       ctx,
       'tu_r1',
       new AbortController().signal,
@@ -315,8 +313,8 @@ describe('DelegateJobs remote routing', () => {
     recordSpy.mockClear();
 
     await jobs.callTool(
-      'delegate_send',
-      { conversation_id: convId, message: '第二轮触发报错' },
+      'AgentAppend',
+      { session_id: convId, message: '第二轮触发报错' },
       ctx,
       'tu_r2',
       new AbortController().signal,
@@ -375,22 +373,22 @@ describe('DelegateJobs remote routing', () => {
       backendFor: (id) => (id === 'remote' ? remoteBackend : id === 'claude' ? localBackend : null),
       agents: { configDir: '', cwd: '', disabled: [] },
       route: (agentName) =>
-        agentName === 'mac-mini'
+        agentName === 'general-purpose'
           ? { backend: remoteBackend, accountId: 'mac-mini', defaults: { model: null, effort: null } }
           : { backend: localBackend, accountId: 'default', defaults: { model: null, effort: null } },
     };
 
     // 占满本地 cwd 的 1 个并发位
-    await jobs.callTool('delegate', { description: '本地', prompt: 'local', agent: 'Explore' }, ctx, 'tu_loc', new AbortController().signal);
+    await jobs.callTool('AgentStart', { description: '本地', prompt: 'local', type: 'Explore' }, ctx, 'tu_loc', new AbortController().signal);
     await waitUntil(() => typeof releaseLocal === 'function');
 
     // 同 cwd 发起远端任务：使用 remote:mac-mini，不被本地 cwd 阻塞
-    await jobs.callTool('delegate', { description: '远端1', prompt: 'r1', agent: 'mac-mini' }, ctx, 'tu_rm1', new AbortController().signal);
+    await jobs.callTool('AgentStart', { description: '远端1', prompt: 'r1', type: 'general-purpose' }, ctx, 'tu_rm1', new AbortController().signal);
     await waitUntil(() => typeof releaseRemote1 === 'function');
     expect(limiter.activeCount(remoteLimiterKey('mac-mini'))).toBe(1);
 
     // 同机器第二个远端任务：在 remote:mac-mini 上排队
-    await jobs.callTool('delegate', { description: '远端2', prompt: 'r2', agent: 'mac-mini' }, ctx, 'tu_rm2', new AbortController().signal);
+    await jobs.callTool('AgentStart', { description: '远端2', prompt: 'r2', type: 'general-purpose' }, ctx, 'tu_rm2', new AbortController().signal);
     await tick(20);
     expect(remote2Started).toBe(false);
     expect(limiter.waitingCount(remoteLimiterKey('mac-mini'))).toBe(1);
@@ -408,7 +406,7 @@ describe('DelegateJobs remote routing', () => {
     const saved: PersistedJobs = {
       jobs: [
         {
-          conversationId: 'dlg_aaaa1111bbbb2222cccc3333',
+          conversationId: 'dlg_aaaa1111bbbb2222cccc3333', taskId: `task_${'a'.repeat(32)}`,
           toolUseId: 'tu_restart_remote',
           description: '远端长任务',
           agent: 'mac-mini',
@@ -468,10 +466,10 @@ describe('DelegateJobs remote routing', () => {
     const saved: PersistedJobs = {
       jobs: [
         {
-          conversationId: 'dlg_mailbox_resume_1',
+          conversationId: 'dlg_aaaabbbbccccddddeeeeffff', taskId: `task_${'b'.repeat(32)}`,
           toolUseId: 'tu_mailbox_resume',
           description: '跨机长任务',
-          agent: 'mac-mini',
+          agent: 'implement',
           background: true,
           state: 'running',
           startedAt: 1000,
@@ -488,7 +486,7 @@ describe('DelegateJobs remote routing', () => {
       limiter: new WorkspaceLimiter(),
       onFinish: (n) => finished.push(n),
       getPendingRemoteTask: (convId) =>
-        convId === 'dlg_mailbox_resume_1' ? { peer: 'mac-mini', sessionId: 'b-sess-42' } : null,
+        convId === 'dlg_aaaabbbbccccddddeeeeffff' ? { peer: 'mac-mini', sessionId: 'b-sess-42' } : null,
       resolveResumeCtx: async () => ({
         cwd: '/work/a',
         backend: localBackend,
@@ -505,7 +503,7 @@ describe('DelegateJobs remote routing', () => {
           backend: 'remote',
           accountId: 'mac-mini',
           sessionId: 'b-sess-42',
-          agent: 'mac-mini',
+          agent: 'implement',
           cwd: '/work/a',
           createdAt: 1000,
         }),
@@ -514,7 +512,7 @@ describe('DelegateJobs remote routing', () => {
 
     await waitUntil(() => seenOpts.length === 1);
     expect(jobs.list()[0]?.state).toBe('running');
-    expect(seenOpts[0]?.taskId).toBe('dlg_mailbox_resume_1');
+    expect(seenOpts[0]?.taskId).toBe('dlg_aaaabbbbccccddddeeeeffff');
     expect(seenOpts[0]?.attach).toBe(true);
 
     resolveAttach({
@@ -527,7 +525,7 @@ describe('DelegateJobs remote routing', () => {
 
     await waitUntil(() => finished.length === 1);
     expect(finished[0]?.status).toBe('done');
-    expect(finished[0]?.conversationId).toBe('dlg_mailbox_resume_1');
+    expect(finished[0]?.conversationId).toBe('dlg_aaaabbbbccccddddeeeeffff');
     expect(finished[0]?.result).toContain('远端构建成功');
   });
 });

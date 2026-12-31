@@ -50,6 +50,7 @@ type Watcher = Awaited<ReturnType<BrowserFacade['watch']>>;
 
 /** 正在进行的账号登录。真实登录地址只在这里取用，不返回给界面。 */
 interface LoginIdentity {
+  machine?: Machine;
   namespaceId: string | null;
   name: string;
   flowId: string;
@@ -59,49 +60,98 @@ interface LoginIdentity {
 /** 界面拿到的登录地址，指向本服务自己。 */
 export const loginPagePath = (flowId: string) => `/api/manage/logins/${flowId}/open`;
 
+interface Machine {
+  services: VmBrowserServices;
+  manager: VmBrowserManager;
+  facade: BrowserFacade;
+}
+
 /** 登录身份随账号，普通身份按实时网络绑定分流。 */
 export class VmBrowserEntry {
   readonly facade?: BrowserFacade;
-  private readonly manager?: VmBrowserManager;
+  private readonly primary?: Machine;
+  private readonly machines = new Map<VmHost, Machine>();
+  private sequence = 0;
+  private closed = false;
   private readonly logins = new Map<string, LoginIdentity>();
   private readonly viewing = new Map<string, Map<string, string>>();
-  private readonly streams = new Set<{ id: string; refresh(): void; fail(): void }>();
+  private readonly streams = new Set<{ id: string; machine: Machine; refresh(): void; fail(): void }>();
   /** 正在等待浏览器打开的画面连接，只用于转发安装进度。 */
-  private readonly waiting = new Set<{ id: string; progress(message: string): void }>();
+  private readonly waiting = new Set<{ id: string; machine: Machine; progress(message: string): void }>();
 
-  constructor(private readonly local: BrowserManager, private readonly services?: VmBrowserServices, private readonly problem?: string) {
-    if (!services) return;
+  constructor(private readonly local: BrowserManager, private readonly services?: VmBrowserServices, private readonly problem?: string,
+    private readonly resolve?: (profileId: string) => VmBrowserServices | undefined) {
+    if (services) this.primary = this.machine(services);
+    this.facade = this.primary?.facade;
+  }
+
+  private machine(services: VmBrowserServices): Machine | undefined {
+    const local = this.local;
     const { vm, vmUse, network, sandbox, browserEgress: egress } = services;
     if (!network.attachBrowser || !sandbox.openBrowser || !egress) return;
-    const manager = this.manager = new VmBrowserManager({ vm, vmUse, egress,
+    const existing = this.machines.get(vm);
+    if (existing) return existing.services.browserEgress === egress ? existing : undefined;
+    const key = ++this.sequence;
+    const manager = new VmBrowserManager({ vm, vmUse, egress,
       network: { ensure: network.ensure.bind(network), state: network.state.bind(network), onState: network.onState.bind(network),
         attachBrowser: network.attachBrowser.bind(network) },
       sandbox: { open: sandbox.open.bind(sandbox), openBrowser: sandbox.openBrowser.bind(sandbox) },
-      profiles: () => [...local.allTabs().map(p => ({ profileId: p.id, label: p.name })),
-        ...this.activeLogins().map(([profileId, l]) => ({ profileId, label: l.name }))],
+      profiles: () => [...(this.primary === machine ? local.allTabs().map(p => ({ profileId: p.id, label: p.name })) : []),
+        ...this.activeLogins().filter(([, l]) => l.machine === machine).map(([profileId, l]) => ({ profileId, label: l.name }))],
       authorize: (actor, id) => {
         // 登录页里有账号凭据，只有用户能看和操作。
-        if (loginProfileAccount(id) && actor.kind !== 'user') return false;
+        if (this.route(id) !== machine || (loginProfileAccount(id) && actor.kind !== 'user')) return false;
         try {
           const current = lookup(actor.caller);
           return current.kind === actor.kind && current.sessionId === actor.sessionId;
         } catch { return false; }
       },
       scheduleIdle(id, close) {
-        const job = `browser.idle:${id}`;
+        const idleKey = `${key}:${id}`;
+        const job = `browser.idle:${idleKey}`;
         scheduler.upsertKeyed({ id: 'browser.idle', owner: `browser:${id}`, group: 'browser', title: '关闭空闲浏览器',
           lane: 'process', cost: 'medium', schedule: { kind: 'once', at: Date.now() + 3600000 },
-          run: async () => { scheduler.unregister(job); await close(); } }, id);
+          run: async () => { scheduler.unregister(job); await close(); } }, idleKey);
         return () => scheduler.unregister(job);
       },
-      onFailure: id => { for (const stream of this.streams) if (stream.id === id) stream.fail(); },
-      onProgress: (id, message) => { for (const w of this.waiting) if (w.id === id) w.progress(message); },
+      onFailure: id => { for (const stream of this.streams) if (stream.id === id && stream.machine === machine) stream.fail(); },
+      onProgress: (id, message) => { for (const w of this.waiting) if (w.id === id && w.machine === machine) w.progress(message); },
     });
-    this.facade = new BrowserFacade({ local, vm: manager, egress, requireVm: true });
-    this.facade.onChange(() => {
-      for (const id of this.viewing.keys()) if (!manager.current(id)) this.viewing.delete(id);
-      for (const stream of this.streams) stream.refresh();
+    // 门面在出口从空变为已绑定时会清理本机残留。登录身份和其他机器不能触碰本机。
+    const facade = new BrowserFacade({ vm: manager, egress, requireVm: true, local: {
+      allTabs: () => this.primary === machine ? local.allTabs() : [],
+      session: () => { throw noExit(); },
+      stopProfile: async id => {
+        if (this.primary === machine && !loginProfileAccount(id)) await local.stopProfile(id);
+      },
+    } });
+    const machine: Machine = { services, manager, facade };
+    this.machines.set(vm, machine);
+    facade.onChange(() => {
+      for (const id of this.viewing.keys()) if (this.route(id) === machine && !manager.current(id)) this.viewing.delete(id);
+      for (const stream of this.streams) if (stream.machine === machine) stream.refresh();
     });
+    return machine;
+  }
+
+  private resolveServices(id: string) {
+    // 已接入账号分派时，解析失败绝不能使用默认机。
+    try { return this.resolve ? this.resolve(id) : this.services; } catch { return undefined; }
+  }
+
+  private route(id: string): Machine | undefined {
+    if (this.closed) return;
+    if (!loginProfileAccount(id)) {
+      if (!this.resolve) return this.primary;
+      const services = this.resolveServices(id);
+      return services && services.vm === this.primary?.services.vm ? this.primary : undefined;
+    }
+    const login = this.logins.get(id);
+    if (!login?.machine || !login.namespaceId) return;
+    const current = this.resolveServices(id);
+    const original = login.machine.services;
+    if (current?.vm === original.vm && current.browserEgress === original.browserEgress &&
+        current.browserEgress.namespaceOf(id) === login.namespaceId) return login.machine;
   }
 
   usesGuest(id: string): boolean {
@@ -114,27 +164,52 @@ export class VmBrowserEntry {
   }
 
   async close(): Promise<void> {
-    this.facade?.dispose();
-    await this.manager?.dispose();
+    this.closed = true;
+    for (const stream of this.streams) stream.fail();
+    this.logins.clear();
+    const machines = [...this.machines.values()];
+    this.machines.clear();
+    await Promise.all(machines.map(({ facade, manager }) => { facade.dispose(); return manager.dispose(); }));
   }
 
   private activeLogins() {
-    return [...this.logins].filter(([id, l]) => l.namespaceId && l.namespaceId === this.services?.browserEgress.namespaceOf(id));
+    return [...this.logins].filter(([id]) => this.route(id));
+  }
+
+  private async stopLogin(id: string, login: LoginIdentity) {
+    this.viewing.delete(id);
+    for (const stream of this.streams) if (stream.id === id) stream.fail();
+    const machine = login.machine;
+    if (!machine) return;
+    try {
+      // 只清理登记时的机器，即使账号已换机或解绑。
+      await machine.facade.stopVm(id);
+      machine.facade.notifyChanged();
+    } finally {
+      if (machine !== this.primary && this.machines.get(machine.services.vm) === machine &&
+          ![...this.logins.values()].some(l => l.machine === machine)) {
+        this.machines.delete(machine.services.vm);
+        machine.facade.dispose();
+        await machine.manager.dispose();
+      }
+    }
   }
 
   /** 登记一次账号登录，它的浏览器身份随即出现在身份列表里。返回的函数结束登录并关掉这个浏览器。 */
   beginLogin(type: LoginProfileType, accountId: string, label: string, flowId: string, page: () => string | null): () => Promise<void> {
     const id = loginProfileId(type, accountId);
+    if (this.closed) throw noExit();
+    const services = this.resolveServices(id);
+    const previous = this.logins.get(id);
     const login: LoginIdentity = { name: loginProfileName(type, label), flowId, page,
-      namespaceId: this.services?.browserEgress.namespaceOf(id) ?? null };
+      namespaceId: services?.browserEgress.namespaceOf(id) ?? null, machine: services && this.machine(services) };
     this.logins.set(id, login);
-    this.facade?.notifyChanged();
+    if (previous) void this.stopLogin(id, previous).catch(() => {});
+    login.machine?.facade.notifyChanged();
     return async () => {
       if (this.logins.get(id) !== login) return;
       this.logins.delete(id);
-      this.viewing.delete(id);
-      await this.facade?.stop(id);
-      this.facade?.notifyChanged();
+      await this.stopLogin(id, login);
     };
   }
 
@@ -142,13 +217,13 @@ export class VmBrowserEntry {
   async openLogin(flowId: string): Promise<{ profile: string; name: string; targetId: string }> {
     try {
       const found = [...this.logins].find(([, l]) => l.flowId === flowId);
-      if (found && (!found[1].namespaceId || found[1].namespaceId !== this.services?.browserEgress.namespaceOf(found[0]))) throw noExit();
+      if (found && !this.route(found[0])) throw noExit();
       const url = found?.[1].page();
       if (!found || !url) throw new HttpError(404, '登录已结束，请重新登录');
       const [id, { name }] = found;
       const s = await this.open(id, user);
-      if (this.logins.get(id) !== found[1] || found[1].namespaceId !== this.services?.browserEgress.namespaceOf(id)) throw noExit();
       const target = this.target(id, s, user) ?? await s.create(user);
+      if (this.logins.get(id) !== found[1] || !this.route(id)) throw noExit();
       this.select(id, user, target);
       await s.operate(user, target, { type: 'navigate', url });
       return { profile: id, name, targetId: target };
@@ -163,9 +238,11 @@ export class VmBrowserEntry {
   }
 
   private async open(id: string, actor: BrowserTabOwner): Promise<BrowserSession> {
-    if (!this.facade) throw this.problem ? new HttpError(503, `虚拟机不可用：${this.problem}`) : noExit();
-    const opened = await this.facade.open(id, actor);
-    if (opened.backend !== 'vm') throw noExit();
+    const machine = this.route(id);
+    if (!machine) throw this.problem ? new HttpError(503, `虚拟机不可用：${this.problem}`) : noExit();
+    const login = this.logins.get(id);
+    const opened = await machine.facade.open(id, actor);
+    if (opened.backend !== 'vm' || this.route(id) !== machine || this.logins.get(id) !== login) throw noExit();
     return opened.session;
   }
 
@@ -188,20 +265,20 @@ export class VmBrowserEntry {
         const status = this.local.status();
         return { ...status, profiles: status.profiles.map(p => {
           if (!this.usesGuest(p.id)) return p;
-          const running = !!this.manager?.current(p.id);
+          const running = !!this.route(p.id)?.manager.current(p.id);
           return { ...p, running, display: running ? 'hidden' : 'closed' };
         }).concat(agent ? [] : this.activeLogins().map(([id, l]) => {
-          const running = !!this.manager?.current(id);
+          const running = !!l.machine?.manager.current(id);
           return { ...status.profiles[0], id, name: l.name, url: null, title: null, running, display: running ? 'hidden' : 'closed' };
         })) };
       }
       if (method === 'GET' && path === '/api/browser/profile-tabs') {
         return { profiles: this.local.allTabs().map(p => {
           if (!this.usesGuest(p.id)) return p;
-          const s = this.manager?.current(p.id);
+          const s = this.route(p.id)?.manager.current(p.id);
           return { ...p, running: !!s, tabs: s?.list(user, this.viewing.get(p.id)?.get(user.caller)).tabs ?? [] };
         }).concat(agent ? [] : this.activeLogins().map(([id, l]) => {
-          const s = this.manager?.current(id);
+          const s = l.machine?.manager.current(id);
           return { id, name: l.name, running: !!s, tabs: s?.list(user, this.viewing.get(id)?.get(user.caller)).tabs ?? [] };
         })) };
       }
@@ -212,7 +289,10 @@ export class VmBrowserEntry {
       if (agent !== (path === '/api/browser/agent/vm')) throw new HttpError(403, '请使用对应的浏览器入口');
       const stop = /^\/api\/browser\/profiles\/([^/]+)\/stop$/.exec(path);
       if (stop) {
-        await this.facade?.stop(decodeURIComponent(stop[1]));
+        const id = decodeURIComponent(stop[1]);
+        const machine = this.route(id);
+        if (!machine) throw noExit();
+        await machine.facade.stopVm(id);
         return { ok: true };
       }
       const isAgent = path === '/api/browser/agent/vm';
@@ -277,18 +357,23 @@ export class VmBrowserEntry {
     let watching: string | undefined;
     const send = (msg: unknown) => { if (!closed && ws.readyState === 1) ws.send(JSON.stringify(msg)); };
     const error = (message: string) => send({ type: 'cosyee_error', message });
+    const machine = this.route(id);
+    if (!machine) { error(noExit().message); ws.close(); return; }
+    const login = this.logins.get(id);
+    const valid = () => this.logins.get(id) === login && this.route(id) === machine;
     const close = () => {
       closed = true;
       generation++;
       this.streams.delete(stream);
       watcher?.close();
     };
-    const stream = { id, fail: () => {
+    const stream = { id, machine, fail: () => {
       error('虚拟机浏览器已退出或网络已断开，请重新打开。');
       close(); ws.close();
     }, refresh: () => {
       if (closed) return;
-      const s = this.manager?.current(id);
+      if (!valid()) { stream.fail(); return; }
+      const s = machine.manager.current(id);
       let next: string | undefined;
       try { next = s && this.target(id, s, user); } catch { return; }
       if (view === 'state' && s) {
@@ -305,7 +390,11 @@ export class VmBrowserEntry {
       const version = ++generation;
       watcher?.close(); watcher = undefined;
       if (!next) { send({ type: 'cosyee_tabs', tabs: [], viewing: null }); return; }
-      void this.facade!.watch(id, user, next, msg => { if (generation === version) send(msg); }).then(async w => {
+      void machine.facade.watch(id, user, next, msg => {
+        if (generation !== version) return;
+        if (!valid()) { stream.fail(); return; }
+        send(msg);
+      }).then(async w => {
         if (generation !== version) { w.close(); return; }
         watcher = w;
         if (visible) await w.receive({ type: 'cast_visible', visible });
@@ -317,6 +406,7 @@ export class VmBrowserEntry {
     let pending = 0;
     ws.on('message', async data => {
       if (closed || view === 'state') return;
+      if (!valid()) { stream.fail(); return; }
       try {
         const msg = JSON.parse(data.toString());
         if (msg.type === 'cast_visible' || msg.type === 'ack') {
@@ -337,8 +427,8 @@ export class VmBrowserEntry {
     try {
       if (view === 'full') {
         const progress = (message: string) => send({ type: 'cosyee_state', display: 'closed', progress: message });
-        if (!this.manager?.current(id)) progress('正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。');
-        const waiter = { id, progress };
+        if (!machine.manager.current(id)) progress('正在检查账号出口并准备虚拟机浏览器，首次安装可能需要几分钟。');
+        const waiter = { id, machine, progress };
         this.waiting.add(waiter);
         const s = await this.open(id, user).finally(() => this.waiting.delete(waiter));
         if (!closed && !s.count) await s.create(user);

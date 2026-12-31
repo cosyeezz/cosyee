@@ -68,11 +68,11 @@
         "status": "connected",
         "tokens": 2620,
         "tools": [
-          { "name": "delegate", "tokens": 920, "description": "Launch a delegate agent on a self-contained task." },
-          { "name": "delegate_send", "tokens": 680 },
-          { "name": "delegate_stop", "tokens": 260 },
-          { "name": "delegate_result", "tokens": 540 },
-          { "name": "delegate_agents", "tokens": 220 }
+          { "name": "AgentStart", "tokens": 920, "description": "Launch a delegate agent on a self-contained task." },
+          { "name": "AgentAppend", "tokens": 680 },
+          { "name": "AgentCancel", "tokens": 260 },
+          { "name": "AgentResult", "tokens": 540 },
+          { "name": "AgentList", "tokens": 220 }
         ]
       }
     ],
@@ -85,13 +85,13 @@
       "Write": { "load": "resident", "source": "session" },
       "Glob": { "load": "resident", "source": "session" },
       "Grep": { "load": "resident", "source": "session" },
-      "mcp__cosyee__delegate": { "load": "resident", "source": "session" },
-      "mcp__cosyee__delegate_send": { "load": "resident", "source": "session" },
-      "mcp__cosyee__delegate_stop": { "load": "resident", "source": "session" },
-      "mcp__cosyee__delegate_result": { "load": "resident", "source": "session" },
-      "mcp__cosyee__delegate_agents": { "load": "deferred", "loaded": true, "source": "session" },
+      "mcp__cosyee__AgentStart": { "load": "resident", "source": "session" },
+      "mcp__cosyee__AgentAppend": { "load": "resident", "source": "session" },
+      "mcp__cosyee__AgentCancel": { "load": "resident", "source": "session" },
+      "mcp__cosyee__AgentResult": { "load": "resident", "source": "session" },
+      "mcp__cosyee__AgentList": { "load": "deferred", "loaded": true, "source": "session" },
       "WebFetch": { "load": "deferred", "loaded": true, "source": "session" },
-      "SendMessage": { "load": "deferred", "loaded": true, "source": "session" },
+      "ToolSearch": { "load": "deferred", "loaded": true, "source": "session" },
       "Monitor": { "load": "deferred", "source": "session" },
       "WebSearch": { "load": "deferred", "source": "cache" },
       "CustomProbe": { "load": "unknown" }
@@ -103,14 +103,14 @@
       { "name": "Write", "tokens": 410, "estimated": true },
       { "name": "Glob", "tokens": 470, "estimated": true },
       { "name": "Grep", "tokens": 2070, "estimated": true },
-      { "name": "mcp__cosyee__delegate", "tokens": 920 },
-      { "name": "mcp__cosyee__delegate_send", "tokens": 680 },
-      { "name": "mcp__cosyee__delegate_stop", "tokens": 260 },
-      { "name": "mcp__cosyee__delegate_result", "tokens": 540 },
-      { "name": "mcp__cosyee__delegate_agents", "tokens": 220, "deferred": true, "loaded": true },
+      { "name": "mcp__cosyee__AgentStart", "tokens": 920 },
+      { "name": "mcp__cosyee__AgentAppend", "tokens": 680 },
+      { "name": "mcp__cosyee__AgentCancel", "tokens": 260 },
+      { "name": "mcp__cosyee__AgentResult", "tokens": 540 },
+      { "name": "mcp__cosyee__AgentList", "tokens": 220, "deferred": true, "loaded": true },
       { "name": "WebFetch", "tokens": 590, "deferred": true, "estimated": true, "loaded": true },
       { "name": "Monitor", "tokens": 2790, "deferred": true, "estimated": true },
-      { "name": "SendMessage", "tokens": 2100, "deferred": true, "estimated": true, "loaded": true }
+      { "name": "ToolSearch", "tokens": 2100, "deferred": true, "estimated": true, "loaded": true }
     ],
     "untilAutocompact": 98400,
     "autoCompactThreshold": 167000,
@@ -118,8 +118,8 @@
     "at": 1764600000000
   },
   "tools": [
-    "Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch", "Monitor", "SendMessage",
-    "mcp__cosyee__delegate", "mcp__cosyee__delegate_send", "mcp__cosyee__delegate_stop", "mcp__cosyee__delegate_result", "mcp__cosyee__delegate_agents",
+    "Bash", "Read", "Edit", "Write", "Glob", "Grep", "WebFetch", "WebSearch", "Monitor", "ToolSearch",
+    "mcp__cosyee__AgentStart", "mcp__cosyee__AgentAppend", "mcp__cosyee__AgentCancel", "mcp__cosyee__AgentResult", "mcp__cosyee__AgentList",
     "CustomProbe"
   ],
   "toolStats": {

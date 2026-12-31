@@ -47,8 +47,9 @@ describe('changeNotice', () => {
 describe('stateNote', () => {
   it('无限制且 wire 上没有原生子代理工具时返回 null', () => {
     expect(stateNote(base(), new Set([DELEGATE_TOOL_NAME, 'Bash']))).toBeNull();
-    expect(stateNote(base(), new Set(['Agent', 'Bash']))).toBe(
-      'Subagents run through mcp__cosyee__delegate; Agent and SendMessage are unavailable.',
+    expect(stateNote(base(), new Set(['Agent', 'Bash']))).toBeNull();
+    expect(stateNote(base(), new Set(['Agent', DELEGATE_TOOL_NAME]))).toBe(
+      'Use mcp__cosyee__AgentStart to start subagents asynchronously; Agent and SendMessage are unavailable.',
     );
   });
 
@@ -58,20 +59,18 @@ describe('stateNote', () => {
       disabledAgents: ['Explore', 'Plan'],
     });
     expect(stateNote(s, new Set(['Agent', 'WebFetch']))).toBe(
-      'Subagents run through mcp__cosyee__delegate; Agent and SendMessage are unavailable.\n' +
-        'Disabled in this session: WebFetch.\n' +
+      'Disabled in this session: WebFetch.\n' +
         'Subagent types disabled: Explore, Plan.',
     );
 
     expect(stateNote(base({ deny: ['Bash'] }), null)).toBe(
-      'Subagents run through mcp__cosyee__delegate; Agent and SendMessage are unavailable.\n' +
-        'Disabled in this session: Bash.',
+      'Disabled in this session: Bash.',
     );
   });
 
-  it('用户停用 delegate 时说明委派工具不可用', () => {
+  it('用户停用 AgentStart 时只说明启动不可用', () => {
     expect(stateNote(base({ deny: ['Bash', DELEGATE_TOOL_NAME] }), null)).toBe(
-      'mcp__cosyee__delegate tools are disabled in this session.\n' +
+      'AgentStart is disabled in this session.\n' +
         'Disabled in this session: Bash.',
     );
   });

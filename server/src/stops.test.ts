@@ -418,7 +418,10 @@ describe('Manager 错误停止与自动重试', () => {
     const dots = new DotState(store);
     const stops = new StopStore(store, { now: opts.now });
     const sessions = Object.assign(testSessions(dots), { findCwd: async (id: string) => (id === SID ? dir : null) });
-    const m = new Manager({ sessionStore: testSessionStore(),
+    const sessionStore = testSessionStore();
+    sessionStore.bind(SID, { engine: 'claude', accountId: DEFAULT_ID });
+    sessionStore.setConfig(SID, cfg);
+    const m = new Manager({ sessionStore,
       dual: fakeMainHost().dual,
       dots,
       sessions,
@@ -430,7 +433,7 @@ describe('Manager 错误停止与自动重试', () => {
   }
 
   it('到期且空闲时轮询发出重试消息，忙时跳过', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     scheduler.startForTest();
     let now = 1_700_000_000_000;
     const { m, anyM, stops, dots } = setupManager({ now: () => now, retryPollMs: 1000 });
@@ -517,6 +520,8 @@ describe('Manager 错误停止与自动重试', () => {
     await m.coordinator.retry.poll();
     expect(stops.get(SID)?.state).toBe('retrying');
     expect(fake.sent[0]!.text).toBe(retryPromptText('rate_limit'));
+    expect(fake.sent[0]!.config).toMatchObject(cfg);
+    expect(m.sessionConfigOf(SID)).not.toHaveProperty('permissionMode');
 
     // 模拟重试成功（Runner onTurnOk hook）→ 清除记录并广播 stop: null
     const probeRunner = anyM.createRunner(SID, dir, false, cfg, true);
@@ -528,7 +533,7 @@ describe('Manager 错误停止与自动重试', () => {
     // 用户手动 send 清除记录
     fake.status = 'idle';
     stops.set(SID, { kind: 'fatal', reason: 'safeguards', attempts: 0, state: 'stopped', at: now });
-    await m['send'](client, { t: 'send', sessionId: SID, cwd: dir, isNew: false, text: 'hello', config: cfg, id: MSG_ID });
+    await m['send'](client, { t: 'send', sessionId: SID, cwd: dir, isNew: false, text: 'hello', id: MSG_ID });
     expect(stops.get(SID)).toBeNull();
 
     await m.shutdown(100);
@@ -616,7 +621,7 @@ describe('Manager 错误停止与自动重试', () => {
     await m.shutdown(100);
   });
 
-  it('subscribe 紧跟 status 补发 stop；retry.now 与 retry.cancel 正常工作', async () => {
+  it('subscribe 在 status 后补发 stop；retry.now 与 retry.cancel 正常工作', async () => {
     const now = 1_700_000_000_000;
     const { m, anyM, stops } = setupManager({ now: () => now, retryPollMs: 60_000 });
     const fake = makeFakeRunner(SID, dir);
@@ -627,11 +632,11 @@ describe('Manager 错误停止与自动重试', () => {
     const client = { send: (msg: ServerMsg) => sent.push(msg) };
     m.addClient(client);
 
-    // 无记录时 subscribe 紧跟 status 发 stop: null
+    // status 和 stop 之间还会下发 mode 等会话快照。
     m.handle(client, { t: 'subscribe', sessionId: SID });
     await new Promise((r) => setTimeout(r, 10));
     expect(sent[0]).toEqual({ t: 'status', sessionId: SID, status: 'idle' });
-    expect(sent[1]).toEqual({ t: 'stop', sessionId: SID, info: null });
+    expect(sent.find(x => x.t === 'stop')).toEqual({ t: 'stop', sessionId: SID, info: null });
 
     // 无记录时 retry.now 回 error
     sent.length = 0;
@@ -639,14 +644,14 @@ describe('Manager 错误停止与自动重试', () => {
     await new Promise((r) => setTimeout(r, 10));
     expect(sent.some((x) => x.t === 'error')).toBe(true);
 
-    // 有记录时 subscribe 紧跟 status 发该记录
+    // 有记录时 subscribe 在 status 后发该记录
     const info: StopInfo = { kind: 'transient', reason: '500', attempts: 0, state: 'waiting', retryAt: now + 60_000, at: now };
     stops.set(SID, info);
     sent.length = 0;
     m.handle(client, { t: 'subscribe', sessionId: SID });
     await new Promise((r) => setTimeout(r, 10));
     expect(sent[0]).toEqual({ t: 'status', sessionId: SID, status: 'idle' });
-    expect(sent[1]).toEqual({ t: 'stop', sessionId: SID, info });
+    expect(sent.find(x => x.t === 'stop')).toEqual({ t: 'stop', sessionId: SID, info });
 
     // retry.cancel：state 改 stopped 且去掉 retryAt
     m.handle(client, { t: 'retry.cancel', sessionId: SID });
@@ -655,8 +660,7 @@ describe('Manager 错误停止与自动重试', () => {
     // retry.now：对 fatal 用【重试】文案
     stops.set(SID, { kind: 'fatal', reason: 'safeguards', attempts: 0, state: 'stopped', at: now });
     m.handle(client, { t: 'retry.now', sessionId: SID });
-    await new Promise((r) => setTimeout(r, 10));
-    expect(fake.sent).toHaveLength(1);
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
     expect(fake.sent[0]!.text).toBe(retryPromptText('fatal'));
     expect(stops.get(SID)?.state).toBe('retrying');
 
@@ -676,21 +680,24 @@ describe('Manager 错误停止与自动重试', () => {
     const stops1 = new StopStore(store1);
     const sessions = { findCwd: async () => null } as any;
     const m1 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots1, sessions, stops: stops1, retryPollMs: 60_000 });
-    const runner1 = (m1 as any).createRunner(SID, dir, false, cfg, true);
+    const cwd = fs.mkdtempSync(path.join(dir, 'project-'));
+    const runner1 = (m1 as any).createRunner(SID, cwd, false, cfg, true);
     (m1 as any).runners.set(SID, runner1);
 
     // 进入执行中 → 写入 inflight.json
     runner1.hooks.onStatus('running');
-    expect(dots1.getInflight(SID)?.cwd).toBe(dir);
+    expect(dots1.getInflight(SID)?.cwd).toBe(cwd);
     expect(dots1.getInflight(SID)?.phase).toBe('generating');
     await store1.idle();
     (m1 as any).runners.delete(SID);
     await m1.shutdown(100);
 
-    // 用同一目录模拟服务重启（未传 configs 时回退为补记 interrupted）
+    // 重启前工作目录消失，不能自动续跑，应补记 interrupted。
+    fs.rmdirSync(cwd);
     const T_BOOT = 1_700_000_050_000;
     const store2 = stores.track(new StateStore(file));
     const dots2 = new DotState(store2);
+    expect(dots2.getInflight(SID)).toMatchObject({ cwd, phase: 'generating' });
     const stops2 = new StopStore(store2, { now: () => T_BOOT });
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000, now: () => T_BOOT });
     await m2.coordinator.recovery.startRecovery();
@@ -704,7 +711,7 @@ describe('Manager 错误停止与自动重试', () => {
     });
     expect(dots2.dot(SID)).toBe('error');
     expect(store2.state.unread[SID]).toBe(true);
-    expect(m2.knownCwd(SID)).toBe(dir);
+    expect(m2.knownCwd(SID)).toBe(cwd);
     expect(dots2.allInflight()).toEqual({});
 
     await store2.idle();
@@ -766,6 +773,7 @@ describe('Manager 错误停止与自动重试', () => {
     const stops2 = new StopStore(store2);
     const m2 = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: dots2, sessions, stops: stops2, retryPollMs: 60_000 });
 
+    await m2.coordinator.recovery.startRecovery();
     expect(stops2.get(SID)).toBeNull();
     expect(dots2.dot(SID)).toBeNull();
     await m2.shutdown(100);

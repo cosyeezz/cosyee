@@ -1088,10 +1088,10 @@ it('热会话已经调用驱动、尚未收到开轮回执时，换号排空等�
   const prompt = live.prompt.bind(live);
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  vi.spyOn(live, 'prompt').mockImplementationOnce(async turn => { await gate; await prompt(turn); });
-  await manager['sendInternal'](SID, h.cwd, '等待开轮', CONFIG, { msgId: second });
+  const promptSpy = vi.spyOn(live, 'prompt').mockImplementationOnce(async turn => { await gate; await prompt(turn); });
   try {
-    await until(() => vi.mocked(live.prompt).mock.calls.length === 1);
+    await manager['sendInternal'](SID, h.cwd, '等待开轮', CONFIG, { msgId: second });
+    await until(() => promptSpy.mock.calls.length === 1);
     expect(box.messageState(SID, second)).toBe('delivering');
     expect(manager.coordinator.admit(SID, 'switch-account')).toEqual({ action: 'wait' });
     expect(runner.status).not.toBe('idle');
@@ -1166,7 +1166,7 @@ it.each(['定时', '跨机', '委派'])('%s受理后、调用方记账前断电�
     if (kind === '跨机') return manager.entries.peer({ sessionId: SID, cwd, config: CONFIG, text: kind, msgId: id,
       peer: { machine: 'remote', sessionId: key, title: '来源' }, isNew: false });
     if (kind === '委派') {
-      const n = { conversationId: 'dlg_a', toolUseId: 'tool_a', status: 'done' as const, description: kind, resultId: id, result: 'ok' };
+      const n = { conversationId: 'dlg_' + 'a'.repeat(24), taskId: 'task_' + 'a'.repeat(32), toolUseId: 'tool_a', status: 'done' as const, description: kind, resultId: id, result: 'ok' };
       const jobs = manager['jobsFor'](SID);
       jobs['notifications'].enqueue(n, false);
       expect(await manager['entries']['delegate'](SID, n, { allowSpawn: true })).toBe(true);
@@ -2404,18 +2404,19 @@ it('停止记录同时有待答卡片，外部通知不能提前放行', async (
   expect(h.stop?.state).toBe('stopped');
 });
 
-it('整理指令等待期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
-  const { h, manager, runner } = await idleHost();
+it('生成直接交接原文期间交接被取消，调用方不报告失败或覆盖接替者', async () => {
+  const { h, manager } = await idleHost();
   const fail = vi.spyOn(manager.handoffs, 'failHandoff');
-  const hold = runner.holdForHandoff.bind(runner);
   const next = { info: { state: 'wrapping' as const }, jobs: manager['jobsFor'](SID), cwd: h.cwd };
-  vi.spyOn(runner, 'holdForHandoff').mockImplementation(async id => {
-    await hold(id);
-    if (!id) return;
+  const ports = manager.handoffs['p'];
+  const build = ports.buildDirectHandoff;
+  ports.buildDirectHandoff = async () => {
     manager.handoffs.endHandoff(SID, manager['activeHandoffs'].get(SID)!, { state: 'cancelled' });
     manager['activeHandoffs'].set(SID, next);
-  });
-  const result = await manager.startHandoff(SID, { organize: { account: 'a', model: 'sonnet' }, target: { account: 'b', model: 'sonnet' } });
+    return '已被取消的交接原文';
+  };
+  const result = await manager.startHandoff(SID, { target: { account: 'b', model: 'sonnet' } })
+    .finally(() => { ports.buildDirectHandoff = build; });
   expect(result).toMatchObject({ ok: false, code: 409, error: '交接已取消' });
   expect(fail).not.toHaveBeenCalled();
   expect(manager['activeHandoffs'].get(SID)).toBe(next);

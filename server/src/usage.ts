@@ -117,7 +117,7 @@ export function quotaInfoToAgy(quota: QuotaInfo | null): AgyQuota | null {
 export interface VmQuotaBridge {
   namespaceOf(ref: AccountRef): string | null | undefined;
   egressInfo(ref: AccountRef): EgressInfo;
-  vmRunning(): Promise<boolean>;
+  vmRunning(ref: AccountRef): Promise<boolean>;
   quota(ref: AccountRef, signal: AbortSignal): Promise<QuotaInfo | null>;
 }
 
@@ -149,7 +149,7 @@ export async function fetchVmQuota(
     const egress = bridge.egressInfo(ref);
     if (!vmEgress(egress)) return null;
     if (manual ? egress.state !== 'ok' && egress.state !== 'idle' : egress.state !== 'ok') return null;
-    if (!(await bridge.vmRunning()) || controller.signal.aborted) return null;
+    if (!(await bridge.vmRunning(ref)) || controller.signal.aborted) return null;
     return bridge.quota(ref, controller.signal);
   };
   try {

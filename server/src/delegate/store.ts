@@ -3,6 +3,8 @@ import { isSafeId } from '../engine/shared/pathIds.js';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import type { DatabaseSync, StatementSync } from 'node:sqlite';
+import { DLG_RE, TASK_RE, RESULT_RE } from './format.js';
+import { appendSummary } from './jobTypes.js';
 import { DamagedRecord } from '../engine/shared/persisted.js';
 import {
   type DelegateJobState,
@@ -83,6 +85,7 @@ export function parseIndexEntry(v: unknown): DelegateIndexEntry | null {
   const route = parseStoredRunRoute(j.route);
   return {
     toolUseId: j.toolUseId,
+    ...(typeof j.taskId === 'string' && j.taskId.trim() ? { taskId: j.taskId } : {}),
     conversationId: j.conversationId,
     description: j.description,
     agent: j.agent,
@@ -92,18 +95,19 @@ export function parseIndexEntry(v: unknown): DelegateIndexEntry | null {
     ...(typeof j.endedAt === 'number' && Number.isFinite(j.endedAt) ? { endedAt: j.endedAt } : {}),
     ...(route ? { route } : {}),
     ...(typeof j.error === 'string' && j.error ? { error: j.error } : {}),
-    ...(j.wasForeground === true ? { wasForeground: true } : {}),
   };
 }
 
 function validJob(j: PersistedJob) {
-  return j && typeof j.conversationId === 'string' && typeof j.toolUseId === 'string'
-    && typeof j.description === 'string' && typeof j.agent === 'string' && typeof j.background === 'boolean'
+  return j && typeof j.conversationId === 'string' && DLG_RE.test(j.conversationId) && typeof j.toolUseId === 'string'
+    && typeof j.taskId === 'string' && TASK_RE.test(j.taskId) && j.background === true && !('wasForeground' in j)
+    && typeof j.description === 'string' && typeof j.agent === 'string'
     && JOB_STATES.has(j.state) && typeof j.startedAt === 'number';
 }
 
 function validNotice(n: DelegateNotification) {
-  return n && typeof n.conversationId === 'string' && typeof n.toolUseId === 'string'
+  return n && typeof n.conversationId === 'string' && DLG_RE.test(n.conversationId) && typeof n.toolUseId === 'string'
+    && typeof n.taskId === 'string' && TASK_RE.test(n.taskId) && typeof n.resultId === 'string' && RESULT_RE.test(n.resultId)
     && (n.status === 'done' || n.status === 'error' || n.status === 'stopped')
     && typeof n.description === 'string' && typeof n.result === 'string';
 }
@@ -124,7 +128,8 @@ export function parseJobsText(text: string): PersistedJobs | null {
         for (const item of j.followUps) {
           if (!item || typeof item.text !== 'string' || typeof item.steer !== 'boolean' ||
               (item.visible !== undefined && typeof item.visible !== 'boolean')) continue;
-          followUps.push({ text: item.text, steer: item.steer, ...(item.visible !== undefined ? { visible: item.visible } : {}) });
+          followUps.push({ text: item.text, steer: item.steer, ...(item.visible !== undefined ? { visible: item.visible } : {}),
+            ...(typeof item.mailId === 'string' && item.mailId && { mailId: item.mailId }) });
         }
       }
       const rawToolCalls = (j as Partial<PersistedJob>).toolCalls;
@@ -132,10 +137,13 @@ export function parseJobsText(text: string): PersistedJobs | null {
         typeof rawToolCalls === 'number' && Number.isFinite(rawToolCalls) && rawToolCalls >= 0
           ? Math.floor(rawToolCalls)
           : undefined;
-      const wasForeground = (j as Partial<PersistedJob>).wasForeground === true ? true : undefined;
       jobs.push({
         ...(followUps.length ? { followUps } : {}),
+        ...(typeof j.latestAppend?.text === 'string' && j.latestAppend.text.trim() &&
+          (j.latestAppend.mode === 'steer' || j.latestAppend.mode === 'queue')
+          ? { latestAppend: appendSummary(j.latestAppend.text, j.latestAppend.mode) } : {}),
         conversationId: j.conversationId,
+        taskId: j.taskId,
         toolUseId: j.toolUseId,
         description: j.description,
         agent: j.agent,
@@ -144,32 +152,34 @@ export function parseJobsText(text: string): PersistedJobs | null {
         startedAt: j.startedAt,
         ...(typeof j.endedAt === 'number' ? { endedAt: j.endedAt } : {}),
         ...(typeof j.error === 'string' ? { error: j.error } : {}),
-        ...(typeof (j as Partial<PersistedJob>).prompt === 'string' ? { prompt: (j as Partial<PersistedJob>).prompt } : {}),
+        ...(typeof j.prompt === 'string' ? { prompt: j.prompt } : {}),
+        ...(typeof j.prompt === 'string' && j.prompt.trim() && typeof j.pendingInitial?.visible === 'boolean'
+          ? { pendingInitial: { visible: j.pendingInitial.visible,
+              ...(typeof j.pendingInitial.mailId === 'string' && j.pendingInitial.mailId && { mailId: j.pendingInitial.mailId }) } } : {}),
         ...(typeof (j as Partial<PersistedJob>).cwd === 'string' ? { cwd: (j as Partial<PersistedJob>).cwd } : {}),
         ...((j as Partial<PersistedJob>).cwdExplicit === true ? { cwdExplicit: true } : {}),
         ...(route !== undefined ? { route } : {}),
         ...(typeof j.requestedAccountId === 'string' && j.requestedAccountId ? { requestedAccountId: j.requestedAccountId } : {}),
         ...(skills && skills.length ? { skills } : {}),
         ...(toolCalls !== undefined ? { toolCalls } : {}),
-        ...(wasForeground ? { wasForeground } : {}),
         ...(typeof (j as Partial<PersistedJob>).compactNote === 'string' && (j as Partial<PersistedJob>).compactNote
           ? { compactNote: (j as Partial<PersistedJob>).compactNote }
           : {}),
       });
     }
-    const parseNotifications = (list: unknown, requireResultId = false): DelegateNotification[] => {
+    const parseNotifications = (list: unknown): DelegateNotification[] => {
       const out: DelegateNotification[] = [];
       if (!Array.isArray(list)) return out;
       for (const n of list) {
-        if (!validNotice(n) || (requireResultId && (typeof n.resultId !== 'string' || !n.resultId))) {
-          continue;
-        }
+        if (!validNotice(n)) continue;
         out.push({
           conversationId: n.conversationId,
+          taskId: n.taskId,
+          ...('readOffset' in n && typeof n.readOffset === 'number' && Number.isSafeInteger(n.readOffset) && n.readOffset > 0 && { readOffset: n.readOffset }),
           toolUseId: n.toolUseId,
           status: n.status,
           description: n.description,
-          ...(typeof n.resultId === 'string' ? { resultId: n.resultId } : {}),
+          resultId: n.resultId,
           result: n.result,
           ...(typeof n.error === 'string' ? { error: n.error } : {}),
         });
@@ -177,7 +187,7 @@ export function parseJobsText(text: string): PersistedJobs | null {
       return out;
     };
     const pendingNotifications = parseNotifications(raw.pendingNotifications);
-    const unreadNotifications = parseNotifications(raw.unreadNotifications, true);
+    const unreadNotifications = parseNotifications(raw.unreadNotifications);
     return {
       jobs,
       pendingNotifications,
@@ -188,22 +198,12 @@ export function parseJobsText(text: string): PersistedJobs | null {
   }
 }
 
-// 仅在一次核验的同步收尾阶段使用，不随快照持久化。
-export interface ArchiveProof {
-  refs: readonly import('./notifications.js').NoticeRef[];
-  current(): boolean;
-  valid(): boolean;
-  covers(owner: string, id: string, conversation: string): boolean;
-}
 
 export interface DelegateCommit {
+  readResults?: readonly string[];
+  bindings?: readonly { id: string; record: DelegateIdRecord }[];
   results?: readonly { id: string; conversationId: string; text: string }[];
-  handoff?: { target: string; notices: PersistedJobs['pendingNotifications']; proof?: ArchiveProof };
-  /** 普通保存仅保护尚未签收的待投项，不携带交接权限。 */
-  preservePending?: {
-    refs: readonly import('./notifications.js').NoticeRef[];
-    before: readonly number[]; // 与本次待投快照逐项对齐的前置保护项数
-  };
+  handoff?: { target: string; notices: PersistedJobs['pendingNotifications'] };
 }
 
 export class DelegateStore {
@@ -213,7 +213,7 @@ export class DelegateStore {
   constructor(dir: string, private readonly now: () => number, private readonly managed?: (id: string) => boolean) {
     mkdirSync(dir, { recursive: true });
     const { DatabaseSync }: typeof import('node:sqlite') = createRequire(import.meta.url)('node:sqlite');
-    this.db = new DatabaseSync(path.join(dir, 'delegates-v2.sqlite'));
+    this.db = new DatabaseSync(path.join(dir, 'delegates-v3.sqlite'));
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
       CREATE TABLE IF NOT EXISTS controlled_owners(owner TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS sessions(owner TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
@@ -222,6 +222,8 @@ export class DelegateStore {
       CREATE TABLE IF NOT EXISTS jobs(owner TEXT, id TEXT, pos INTEGER, data TEXT, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS notices(owner TEXT, id TEXT, pos INTEGER, pending INTEGER, data TEXT, PRIMARY KEY(owner,id));
       CREATE TABLE IF NOT EXISTS results(owner TEXT, id TEXT, conversation TEXT, body TEXT, at INTEGER, PRIMARY KEY(owner,id));
+      CREATE TABLE IF NOT EXISTS result_receipts(owner TEXT, id TEXT, session TEXT, ready INTEGER, PRIMARY KEY(owner,id,session));
+      CREATE INDEX IF NOT EXISTS result_receipts_ready ON result_receipts(owner,id) WHERE ready=1;
       CREATE TABLE IF NOT EXISTS conversations(owner TEXT, id TEXT, data TEXT, at INTEGER, PRIMARY KEY(owner,id));
       CREATE INDEX IF NOT EXISTS result_time ON results(at);
       CREATE INDEX IF NOT EXISTS conversation_time ON conversations(at);
@@ -261,6 +263,7 @@ export class DelegateStore {
       for (const table of ['sessions', 'controlled_owners', 'jobs', 'notices', 'history', 'versions']) {
         this.sql(`DELETE FROM ${table} WHERE owner=?`).run(owner);
       }
+      this.sql('DELETE FROM result_receipts WHERE owner=? AND ready=0').run(owner);
       this.sql('DELETE FROM grants WHERE target=?').run(owner);
       this.sql('DELETE FROM delegate_transfers WHERE target=?').run(owner);
     });
@@ -273,10 +276,28 @@ export class DelegateStore {
 
   cleanup(cutoff: number): void {
     this.transaction(() => {
+      // 待投和未读共用 notices。移交后正文留在来源，会话映射可能已随通知移到目标。
+      this.db.exec(`CREATE TEMP TABLE retained(kind TEXT, owner TEXT, id TEXT, PRIMARY KEY(kind,owner,id)) WITHOUT ROWID;
+        WITH refs AS (
+          SELECT n.owner AS target, r.owner AS source, r.id, r.conversation
+          FROM notices n
+          LEFT JOIN results own ON own.owner=n.owner AND own.id=n.id
+          LEFT JOIN grants g ON g.target=n.owner AND g.kind='results' AND g.id=n.id
+          JOIN results r ON r.owner=coalesce(own.owner,g.source) AND r.id=n.id
+            AND r.conversation=json_extract(n.data,'$.conversationId')
+        )
+        INSERT OR IGNORE INTO retained
+          SELECT 'results',source,id FROM refs UNION ALL
+          SELECT 'conversations',target,conversation FROM refs UNION ALL
+          SELECT 'conversations',g.source,r.conversation FROM refs r JOIN grants g
+            ON g.target=r.target AND g.kind='conversations' AND g.id=r.conversation;`);
       for (const table of ['results', 'conversations']) {
-        this.sql(`DELETE FROM grants WHERE kind=? AND (source,id) IN (SELECT owner,id FROM ${table} WHERE at<?)`).run(table, cutoff);
-        this.sql(`DELETE FROM ${table} WHERE at<?`).run(cutoff);
+        const expired = `at<? AND NOT EXISTS (SELECT 1 FROM retained p
+          WHERE p.kind='${table}' AND p.owner=${table}.owner AND p.id=${table}.id)`;
+        this.sql(`DELETE FROM grants WHERE kind=? AND (source,id) IN (SELECT owner,id FROM ${table} WHERE ${expired})`).run(table, cutoff);
+        this.sql(`DELETE FROM ${table} WHERE ${expired}`).run(cutoff);
       }
+      this.db.exec('DROP TABLE temp.retained');
     });
   }
 
@@ -288,7 +309,6 @@ export class DelegateStore {
     this.sql('INSERT OR REPLACE INTO conversations VALUES(?,?,?,?)').run(owner, id, JSON.stringify(rec), this.now());
   }
 
-  // NULL 是有旧归属证据的引用；查无此行时不能回退到全局文件。
   lookup(kind: 'results' | 'conversations', owner: string, id: string): string | null | undefined {
     const column = kind === 'results' ? 'body' : 'data';
     const own = this.sql(`SELECT ${column} AS value FROM ${kind} WHERE owner=? AND id=?`).get(owner, id);
@@ -304,27 +324,36 @@ export class DelegateStore {
   }
 
   resultSource(owner: string, id: string, conversation: string) {
-    if (!isSafeId(id)) return undefined;
-    const row = this.sql('SELECT body IS NOT NULL AS stored FROM results WHERE owner=? AND id=? AND conversation=?')
+    if (!RESULT_RE.test(id) || !DLG_RE.test(conversation)) return false;
+    return !!this.sql('SELECT 1 FROM results WHERE owner=? AND id=? AND conversation=? AND body IS NOT NULL')
       .get(owner, id, conversation);
-    return !row ? undefined : row.stored ? 'sqlite' : 'archive';
   }
 
-  snapshotStamp(owner: string) {
-    return this.sql('SELECT stamp FROM sessions WHERE owner=?').get(owner)?.stamp;
+  hasResult(owner: string, id: string, conversation: string) {
+    return this.resultSource(owner, id, conversation);
   }
 
-  hasResult(owner: string, id: string, conversation: string, proof?: ArchiveProof) {
-    const source = this.resultSource(owner, id, conversation);
-    return source === 'sqlite' || (source === 'archive' && proof?.covers(owner, id, conversation) === true);
+  /** 检查本主会话可读的通知引用，不加载正文，也不能拿授权结果再向第三方转授。 */
+  canReadResult(owner: string, id: string, conversation?: string) {
+    if (!RESULT_RE.test(id)) return false;
+    // 已读结果可能已无通知；只检查当前归属或直接授权，不重新加载正文。
+    if (conversation === undefined) {
+      if (this.sql('SELECT 1 FROM results WHERE owner=? AND id=? AND body IS NOT NULL').get(owner, id)) return true;
+      return !this.blockedTarget(owner) && !!this.sql(`SELECT 1 FROM results r JOIN grants g ON r.owner=g.source AND r.id=g.id
+        WHERE g.target=? AND g.kind='results' AND r.id=? AND r.body IS NOT NULL LIMIT 1`).get(owner, id);
+    }
+    if (this.resultSource(owner, id, conversation)) return true;
+    if (this.blockedTarget(owner) || !DLG_RE.test(conversation)) return false;
+    return !!this.sql(`SELECT 1 FROM results r JOIN grants g ON r.owner=g.source AND r.id=g.id
+      WHERE g.target=? AND g.kind='results' AND r.id=? AND r.conversation=? AND r.body IS NOT NULL LIMIT 1`)
+      .get(owner, id, conversation);
   }
 
-  transferred(owner: string, target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[], proof?: ArchiveProof) {
+  transferred(owner: string, target: string, notices: readonly Pick<DelegateNotification, 'resultId' | 'conversationId' | 'toolUseId'>[]) {
     if (!this.loaded(owner) || this.blockedTarget(target) || !notices.length) return false;
     const grant = this.sql('SELECT 1 FROM grants WHERE source=? AND target=? AND id=? AND kind=?');
     return notices.every(n => grant.get(owner, target, n.conversationId, 'conversations') &&
-      (n.resultId ? grant.get(owner, target, n.resultId, 'results') && this.hasResult(owner, n.resultId, n.conversationId, proof)
-        : grant.get(owner, target, JSON.stringify([n.conversationId, n.toolUseId]), 'legacy-notice')));
+      n.resultId && grant.get(owner, target, n.resultId, 'results') && this.hasResult(owner, n.resultId, n.conversationId));
   }
 
   receivedFrom(target: string, source: string): boolean {
@@ -354,6 +383,9 @@ export class DelegateStore {
         if (typeof origin !== 'string' || !grant.run(target, origin, n.resultId, n.conversationId).changes) {
           throw new Error('委派结果归属无效');
         }
+        // 多次交接只移交尚未完成的回执引用，不把来源自身之后的任务带走。
+        this.sql('UPDATE result_receipts SET owner=? WHERE owner=? AND id=? AND ready=0').run(target, source, n.resultId);
+        this.sql('INSERT OR IGNORE INTO result_receipts VALUES(?,?,?,0)').run(target, n.resultId, source);
       }
       const keys = JSON.stringify([...ids]);
       this.sql('UPDATE conversations SET owner=? WHERE owner=? AND id IN (SELECT value FROM json_each(?))').run(target, source, keys);
@@ -365,22 +397,25 @@ export class DelegateStore {
     return true;
   }
 
-  save(owner: string, data: PersistedJobs, commit: DelegateCommit = {}, legacy = false): void {
-    const proof = commit.handoff?.proof;
-    if (this.deleted(owner) || (legacy && this.loaded(owner))) return;
+  save(owner: string, data: PersistedJobs, commit: DelegateCommit = {}): void {
+    if (this.deleted(owner)) return;
+    if (!data.jobs.every(validJob) || !data.pendingNotifications.every(validNotice) ||
+        !data.unreadNotifications?.every(validNotice) && data.unreadNotifications !== undefined) {
+      throw new DamagedRecord('委派记录缺少有效的会话、任务或结果编号');
+    }
     const now = this.now();
-    // 同一毫秒内的两次保存也必须使等待中的旧归档核验失效。
+    // 同一毫秒内的多次保存也要推进快照版本。
     this.sql('INSERT INTO sessions VALUES(?,?) ON CONFLICT(owner) DO UPDATE SET stamp=max(stamp+1,excluded.stamp)').run(owner, now);
     if (data.controlled) {
       this.sql('INSERT OR IGNORE INTO controlled_owners VALUES(?)').run(owner);
       this.sql('DELETE FROM grants WHERE target=?').run(owner);
     }
+    for (const b of commit.bindings ?? []) this.saveId(owner, b.id, b.record);
     for (const r of commit.results ?? []) this.saveResult(owner, r.id, r.conversationId, r.text);
     const jobs = this.sql(`INSERT INTO jobs VALUES(?,?,?,?) ON CONFLICT(owner,id) DO UPDATE SET
       pos=excluded.pos,data=excluded.data WHERE pos<>excluded.pos OR data<>excluded.data`);
     data.jobs.forEach((j, pos) => {
       jobs.run(owner, j.conversationId, pos, JSON.stringify(j));
-      if (legacy) this.sql('INSERT OR IGNORE INTO conversations VALUES(?,?,NULL,NULL)').run(owner, j.conversationId);
     });
     this.sql('DELETE FROM jobs WHERE owner=? AND id NOT IN (SELECT value FROM json_each(?))')
       .run(owner, JSON.stringify(data.jobs.map(j => j.conversationId)));
@@ -390,28 +425,41 @@ export class DelegateStore {
     const ids: string[] = [];
     for (const [pending, list] of [[1, data.pendingNotifications], [0, data.unreadNotifications ?? []]] as const) {
       list.forEach((n, pos) => {
-        const id = n.resultId || `legacy:${pos}`;
+        const id = n.resultId!;
         ids.push(id);
-        if (legacy && n.resultId) this.sql('INSERT OR IGNORE INTO results VALUES(?,?,?,NULL,NULL)').run(owner, id, n.conversationId);
         notices.run(owner, id, pos, pending, JSON.stringify(n));
       });
+    }
+    // EOF 与移除未读同事务。只有实际通知才有回执，不能靠分支可读的历史正文完成别人的消息。
+    for (const id of commit.readResults ?? []) {
+      this.sql(`INSERT OR IGNORE INTO result_receipts SELECT owner,id,owner,1 FROM notices
+        WHERE owner=? AND id=?`).run(owner, id);
+      this.sql('UPDATE result_receipts SET ready=1 WHERE owner=? AND id=? AND ready=0').run(owner, id);
     }
     this.sql('DELETE FROM notices WHERE owner=? AND id NOT IN (SELECT value FROM json_each(?))').run(owner, JSON.stringify(ids));
     const handoff = commit.handoff;
     if (handoff && !this.deleted(handoff.target) && !this.blockedTarget(handoff.target) && !this.sql('SELECT 1 FROM controlled_owners WHERE owner=?').get(owner)) {
       const grant = this.sql('INSERT OR REPLACE INTO grants VALUES(?,?,?,?)');
       for (const n of handoff.notices) {
-        if (n.resultId) {
-          // 同批新结果已写入；拒写后重试也必须重新检查，不能将消失的占位行当成普通正文。
-          if (!this.hasResult(owner, n.resultId, n.conversationId, proof)) throw new Error('旧委派结果不可读或归属已变更');
-          grant.run(handoff.target, owner, n.resultId, 'results');
-        } else {
-          // 会话授权可能来自另一条通知。旧通知另存精确签收凭证，不授予结果读取权限。
-          grant.run(handoff.target, owner, JSON.stringify([n.conversationId, n.toolUseId]), 'legacy-notice');
-        }
+        if (!validNotice(n) || !n.resultId || !this.hasResult(owner, n.resultId, n.conversationId)) throw new Error('委派结果不可读或归属已变更');
+        grant.run(handoff.target, owner, n.resultId, 'results');
         grant.run(handoff.target, owner, n.conversationId, 'conversations');
       }
-    } else if (proof) throw new Error('旧委派授权已阻断');
+    } else if (handoff) throw new Error('委派授权已阻断');
+  }
+
+  // 正常路径只查本批 EOF；重启仅扫描尚未跨库确认的引用。外库提交后才删，断电可幂等重放。
+  completeReceipts(complete: (session: string, id: string) => void, owner?: string, ids?: readonly string[]): void {
+    const rows = owner === undefined
+      ? this.sql('SELECT owner,id,session FROM result_receipts WHERE ready=1').all()
+      : this.sql(`SELECT owner,id,session FROM result_receipts WHERE ready=1 AND owner=?
+          AND id IN (SELECT value FROM json_each(?))`).all(owner, JSON.stringify(ids));
+    for (const row of rows) {
+      try {
+        complete(String(row.session), String(row.id));
+        this.sql('DELETE FROM result_receipts WHERE owner=? AND id=? AND session=? AND ready=1').run(row.owner!, row.id!, row.session!);
+      } catch (error) { console.warn('[delegate] 结果已读，回执待恢复:', error); }
+    }
   }
 
   read(owner: string): PersistedJobs | null {
@@ -450,7 +498,7 @@ export class DelegateStore {
       const data = JSON.stringify({ ...raw, conversationId: raw.conversationId || old?.conversationId || '',
         description: raw.description || old?.description || '', agent: raw.agent || old?.agent || '',
         startedAt: raw.startedAt > 0 ? raw.startedAt : old?.startedAt ?? raw.startedAt,
-        route: raw.route ?? old?.route, wasForeground: raw.wasForeground || old?.wasForeground || undefined });
+        route: raw.route ?? old?.route });
       if (row?.data === data) continue;
       this.sql('INSERT INTO history VALUES(?,?,?) ON CONFLICT(owner,id) DO UPDATE SET data=excluded.data').run(owner, raw.toolUseId, data);
       changed = true;

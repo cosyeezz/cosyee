@@ -27,7 +27,7 @@ import {
   type TopologyNode,
   type TopologySubscription,
 } from '@cosyee/shared';
-import { accountDisplayName, LoginInProgressError, type ManageClient } from '../../ui/manage/client';
+import { accountDisplayMeta, accountDisplayName, LoginInProgressError, type ManageClient } from '../../ui/manage/client';
 import { effectiveRoute, kindTitle } from '../../ui/manage/logic';
 import type { AccountDisplayMeta, ManageEnvironment } from '../../ui/manage/types';
 
@@ -854,7 +854,7 @@ export function createMockManageClient(
         disabled: row.disabled, loggedIn: row.login.status === 'loggedIn', isDefault: row.active,
         delegateDefaults: row.delegateDefault ? [kind] : [], displayGroup: row.displayGroupId,
         maxRuns: row.maxRuns, shown: row.showInQuota, movedTo: null, capabilities: getCapFor(kind), reloginProblem: null });
-      metaMap[`${row.family}:${row.id}`] = { row, ...accountDisplayName(row), plan: row.plan };
+      metaMap[`${row.family}:${row.id}`] = row.unifiedQuota ? accountDisplayMeta(row) : { row, ...accountDisplayName(row), plan: row.plan };
     }
   }
   const nowTs = Date.now();
@@ -1011,6 +1011,7 @@ export function createMockManageClient(
     return next;
   };
 
+  const catalogs = new Map<string, Awaited<ReturnType<ManageClient['accountModels']>>>();
   const client: MockManageClient = {
     initialFlowId,
 
@@ -1033,14 +1034,35 @@ export function createMockManageClient(
     removed: () => options.snapshot?.removed ?? [],
     async refresh() {},
     async localImports() { return []; },
-    async setShown() {},
-    async setMaxRuns() {},
+    async setShown(kind, id, shown) {
+      accounts = accounts.map(a => a.kind === kind && a.id === id ? { ...a, shown } : a);
+      const meta = metaMap[`${ACCOUNT_KIND_FAMILY[kind]}:${id}`];
+      if (meta?.row) meta.row = { ...meta.row, showInQuota: shown };
+      emitState();
+    },
+    async setMaxRuns(kind, id, maxRuns) {
+      accounts = accounts.map(a => a.kind === kind && a.id === id ? { ...a, maxRuns } : a);
+      emitState();
+    },
     async confirmInitialPlace() {},
     async purge() {},
     async dedupe() { return { removed: 0, skipped: 0 }; },
     async groups() { return options.snapshot?.displayGroups ?? []; },
     async changeGroup() {},
     async models() { return []; },
+    async accountModels(backend, account, edit) {
+      const key = `${backend}:${account}`;
+      const old = catalogs.get(key);
+      const aliases: Record<string, string> = { ...old?.aliases };
+      if (edit?.op === 'alias') aliases[edit.modelId] = edit.alias;
+      const models = ['demo/fast', 'demo/pro', 'local/pro'].map(value => {
+        aliases[value] ??= value.split('/')[1]!;
+        return { value, displayName: aliases[value] || value, efforts: ['low', 'high'] };
+      });
+      const data = { aliases, list: { models, current: null, at: edit?.op === 'alias' ? old!.list!.at : Date.now() } };
+      catalogs.set(key, data);
+      return data;
+    },
     async modelMap() { return { source: { label: '示例', autoUpdates: false }, models: [] }; },
     async groupModelMap(tag) { return { tag, models: null, members: 0, options: [] }; },
     async saveGroupModelMap() {},
@@ -1563,8 +1585,10 @@ export function createMockManageClient(
       emitState();
     },
 
-    async setDisplayGroup(_kind: AccountKind, accountId: string, group: string | null): Promise<void> {
-      accounts = accounts.map((a) => (a.id === accountId ? { ...a, displayGroup: group } : a));
+    async setDisplayGroup(kind: AccountKind, accountId: string, group: string | null): Promise<void> {
+      accounts = accounts.map(a => a.kind === kind && a.id === accountId ? { ...a, displayGroup: group } : a);
+      const meta = metaMap[`${ACCOUNT_KIND_FAMILY[kind]}:${accountId}`];
+      if (meta?.row) meta.row = { ...meta.row, displayGroupId: group };
       emitState();
     },
 

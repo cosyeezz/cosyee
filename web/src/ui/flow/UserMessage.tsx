@@ -4,7 +4,7 @@ import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from 'r
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import { getHighlightPlugins, useHighlightVersion } from './highlight';
-import { isElementRef, parsePeerHeader, parseSessionMsgFooter, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
+import { isElementRef, parseSessionMsgFooter, type Attachment, type PreviewInfo, type ReplySource } from '@cosyee/shared';
 import { Icon, type IconName } from '../icons/Icon';
 import { parseQuotes } from '../../core/quote';
 import { api } from '../../core/api';
@@ -222,19 +222,17 @@ export const UserMessage = memo(function UserMessage({
   replySources?: readonly ReplySource[];
   /** 点击引用块跳转到对应原文并短暂闪烁 */
   onJumpSource?: (source: ReplySource) => void;
-  /** 跨机协同来源（结构化标记；未传时退回解析旧版三行说明头） */
+  /** 跨机协同来源（结构化标记） */
   peer?: { machine: string; title?: string };
 }) {
-  // 其它机器委派来的任务：优先用结构化 peer prop；旧消息仍从文本信封头解析并剥离说明头
-  // 会话间消息（session_send）：来源取自末尾来源行，优先于会话级来源；正文去掉来源行
+  // 会话间消息（AgentAppend）：来源取自末尾来源行，优先于会话级来源；正文去掉来源行
   const sessionMsg = useMemo(() => parseSessionMsgFooter(fullText), [fullText]);
   const localMachine = useLocalMachine(sessionMsg !== null || Boolean(peerProp));
   // 来源会话标识：本机会话用当前标题，查不到（别的机器上的会话）用来源行里带的标题；都没有时只显示 id 前 8 位
   const sessionTitleOf = useSessionTitleLookup();
   const sessionMsgTitle = sessionMsg ? (resolveSessionTitle(sessionMsg.sessionId, sessionTitleOf) ?? sessionMsg.title) : '';
-  const parsedPeer = useMemo(() => (sessionMsg ? null : parsePeerHeader(fullText)), [sessionMsg, fullText]);
-  const peer = sessionMsg ? null : (peerProp ?? parsedPeer);
-  const text = sessionMsg ? sessionMsg.body : parsedPeer ? parsedPeer.body : fullText;
+  const peer = sessionMsg ? null : peerProp;
+  const text = sessionMsg?.body ?? fullText;
   const sessionMsgMachine = sessionMsg
     ? localMachine && sessionMsg.machine.toLowerCase() === localMachine.toLowerCase()
       ? '本机'

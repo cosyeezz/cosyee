@@ -1,5 +1,6 @@
 import { isLockedTool, type AccountRef, type DelegateTuningPolicy, type EngineContent, type EngineQueueItem, type ResourcePolicy, type ToolCategory } from '@cosyee/shared';
-import { EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
+import { bridgeId } from '../resources/catalog.js';
+import { resolvedTools, EngineFault, fault, type EngineSession, type ResourceRequest, type ResourceResolver } from '../contract.js';
 import { blockEditForReadOnly, normalizeTuning, sessionToolPolicy, toolAllowed, type EffectiveToolPolicy } from '../resources/tools.js';
 export { blockEditForReadOnly };
 
@@ -60,10 +61,12 @@ export async function resolveResources(resolver: ResourceResolver, request: Reso
     ...r, tools,
     skills: spec.persistence === 'ephemeral' && !Object.keys(request.policy?.skills ?? {}).length ? [] : r.skills,
     mcp: spec.persistence === 'ephemeral' && !request.policy?.mcp?.add?.length ? [] : r.mcp,
-    cosyeeTools: r.cosyeeTools.filter((t) => {
+    cosyeeTools: resolvedTools(r).filter((t) => {
       if (readOnlyBlocked && t.category === 'edit') return false;
       // 工具目录以 MCP id 下策略，反向调用使用裸名。两种形式的禁用都应生效。
-      const id = 'mcp__cosyee__' + t.name;
+      const id = bridgeId(t.name);
+      const locked = isLockedTool(id, request.type);
+      if (!toolAllowed({ ...tools, only: undefined }, id, t.category, locked, t.name)) return false;
       return allowed(tools, id, t.category, request.type)
         || allowed(tools, t.name, t.category, request.type);
     }),

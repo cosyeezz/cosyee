@@ -14,7 +14,7 @@ const GOOD_SKILL = [
   '# Demo Skill',
   '',
   '详见 [参考文档](references/guide.md)。',
-  '调用 MCP 工具 `mcp__cosyee__delegate` 委派任务。',
+  '调用 MCP 工具 `mcp__cosyee__AgentStart` 委派任务。',
 ].join('\n');
 
 describe('skillChecks 程序结构检查', () => {
@@ -108,10 +108,10 @@ describe('skillChecks 程序结构检查', () => {
     const incomplete = '---\nname: ok\ndescription: ok\n---\n调用 `mcp__cosyee` 处理。\n';
     expect(byId(runSkillChecks({ files: { 'SKILL.md': incomplete }, casesCount: 3 }), 'mcp_full_name').ok).toBe(false);
 
-    const shortName = '---\nname: ok\ndescription: ok\n---\n调用 MCP 工具 `delegate_send` 发送消息。\n';
+    const shortName = '---\nname: ok\ndescription: ok\n---\n调用 MCP 工具 `create_issue` 创建问题。\n';
     expect(byId(runSkillChecks({ files: { 'SKILL.md': shortName }, casesCount: 3 }), 'mcp_full_name').ok).toBe(false);
 
-    const fullName = '---\nname: ok\ndescription: ok\n---\n调用 MCP 工具 `mcp__cosyee__delegate_send` 发送消息。\n';
+    const fullName = '---\nname: ok\ndescription: ok\n---\n调用 MCP 工具 `mcp__github__create_issue` 创建问题。\n';
     expect(byId(runSkillChecks({ files: { 'SKILL.md': fullName }, casesCount: 3 }), 'mcp_full_name').ok).toBe(true);
   });
 

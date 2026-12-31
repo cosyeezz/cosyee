@@ -17,12 +17,7 @@ const BY_NAME: Record<string, IconName> = {
   ToolSearch: 'tool-search',
   WebFetch: 'tool-web',
   WebSearch: 'tool-web',
-  // 子代理工具：新版叫 Agent，旧版叫 Task（注意它不是任务清单）
-  Agent: 'tool-agent',
-  Task: 'tool-agent',
-  // 子代理的后续操作：继续发消息、列出、停止、读输出
-  SendMessage: 'tool-agent',
-  ListAgents: 'tool-agent',
+  // 通用后台任务
   TaskStop: 'tool-agent',
   TaskOutput: 'tool-agent',
   TodoWrite: 'tool-todo',
@@ -46,8 +41,6 @@ const BY_NAME: Record<string, IconName> = {
   Monitor: 'pulse',
   Sleep: 'hourglass',
   // 子代理与协作
-  ListPeers: 'tool-agent',
-  SubagentHandback: 'reply',
   Workflow: 'workflow',
   TeamCreate: 'users',
   TeamDelete: 'users',

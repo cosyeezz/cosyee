@@ -15,6 +15,12 @@ export const macPaths: PathMap = {
   toHost(path) { return macAbsolute(path) ? path : null; },
 };
 
+/** Additional grants must not shadow the sandbox runtime, account homes or an entire drive namespace. */
+export function validGuestDirectory(path: string) {
+  return macAbsolute(path) && !/^\/(?:home|root|usr|bin|sbin|lib(?:64)?|etc|proc|dev|sys|engine|cli|ipc|start\.json|run|var|opt)(?:\/|$)/.test(path)
+    && !/^\/(?:mnt(?:\/[a-z])?|tmp)$/i.test(path);
+}
+
 function valid(part: string) {
   return part && !/[<>:"\\|?*\x00-\x1f]|[. ]$/.test(part)
     && !/^(con|aux|prn|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i.test(part);

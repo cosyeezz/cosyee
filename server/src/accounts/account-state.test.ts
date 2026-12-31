@@ -107,9 +107,9 @@ describe('StateStore 账号切库', () => {
     const choice = { account: 'acc1', model: pi.model };
     const target = { ...choice, engine: 'pi', effort: pi.effort };
     const handoffPrefs = {
-      'pi:acc1': { organize: { ...choice, effort: 'custom_3' }, target: { ...choice, effort: 'none' } },
-      default: { organize: { account: 'default', ...claude }, target },
-      'pi:default': { organize: choice, target: choice },
+      'pi:acc1': { target: { ...choice, effort: 'none' } },
+      default: { target },
+      'pi:default': { target: choice },
     };
     put({
       piAccounts: { list: [{ ...account('acc1'), provider: 'demo', authType: 'oauth' }], active: 'acc1' },
@@ -120,6 +120,7 @@ describe('StateStore 账号切库', () => {
       },
       handoffPrefs: {
         ...handoffPrefs, 'pi:gone': handoffPrefs['pi:acc1'],
+        default: { organize: { account: 'gone', ...claude }, target },
         'pi:default': { organize: { ...choice, effort: 'bad/value' }, target: { ...choice, effort: '-bad' } },
       },
     });
@@ -142,12 +143,12 @@ describe('StateStore 账号切库', () => {
     check(next);
     next.save();
     await next.idle();
-    expect(disk()).toMatchObject({ migrationId, engineConfigs, sessionConfigs, handoffPrefs });
+    expect(disk()).toMatchObject({ migrationId, engineConfigs, sessionConfigs });
+    expect(disk().handoffPrefs).toEqual(handoffPrefs);
   });
 
   it('首次切换保留旧会话、pin/once、委派默认和其他引擎，重启在过滤偏好前读取 SQL', async () => {
     const pref = {
-      organize: { account: 'acc1', model: 'opus' },
       target: { engine: 'pi', account: 'acc1', model: 'vendor/model', effort: 'high' },
     };
     const sessionConfigs = { old: { engine: 'future', model: 'other', effort: 'high' } };
@@ -202,6 +203,27 @@ describe('StateStore 账号切库', () => {
     expect(next.state.accounts.sessions).toEqual(saved.accounts.sessions);
   });
 
+  it('首次切换只发布合法绑定，保留原文未知字段，未另存即可离线回退', () => {
+    const sessions = { history: 'gone', local: 'default', fixed: 'acc1' };
+    put({
+      unrelated: { keep: true },
+      accounts: {
+        list: [account('acc1')], extra: 42,
+        sessions: { ...sessions, fixed: false, 'bad/path': 'acc1', bad: 'no!', object: { token: 'mock-only' } },
+        pins: { fixed: { kind: 'once', account: 'acc1' } },
+      },
+    });
+    const store = open();
+    expect(store.state.accounts.sessions).toEqual(sessions);
+    expect(disk().accounts).toEqual({ extra: 42, sessions });
+    const { state } = store.accountDb.prepareRollback(disk());
+    expect(state.accounts.sessions).toEqual(sessions);
+    expect(state.unrelated).toEqual({ keep: true });
+    const backup = fs.readFileSync(database + '.legacy-v1.json', 'utf8');
+    expect(backup).not.toContain('mock-only');
+    expect(JSON.parse(backup).fields.accounts).not.toHaveProperty('sessions');
+  });
+
   it.each([undefined, 'delegate', 'native'])('旧 kind 与 mode=%s：首次重启保留 API 委派路线和组映射，不把凭据带进状态或备份', mode => {
     const item = account('acc1');
     fs.mkdirSync(item.dir);
@@ -210,10 +232,12 @@ describe('StateStore 账号切库', () => {
     fs.writeFileSync(groupsFile, JSON.stringify({ demo: { models: {} } }));
     put({
       accounts: { list: [item], subagent: { claude: item.id } },
-      subagents: { kind: 'claude', mode, claude: { model: 'opus' } },
+      subagents: { kind: 'claude', mode, claude: { model: 'opus', agents: { review: { model: 'sonnet' } } } },
     });
     const main = sanitize(disk());
     expect(main.subagents.delegate.default?.group).toBe('api');
+    expect(main.subagents.delegate.default?.model).toBe('opus');
+    expect(main.subagents.delegate.agents?.review).toMatchObject({ group: 'api', model: 'sonnet' });
     const store = open(file, undefined, groupsFile);
     expect(store.getDelegateDefaultAccounts()).toEqual({ api: 'acc1' });
     expect(store.state.subagents.delegate.default?.group).toBe('api');
@@ -472,6 +496,40 @@ describe('StateStore 账号切库', () => {
     expect(merged.accounts.list).toEqual([stable]);
     expect(merged.codexAccounts.list).toEqual([account('acc1', 'codex')]);
     expect(open().state.accounts.sessions.history).toBe('acc1');
+  });
+
+  it.each([false, true])('移除提交清理同族跨引擎交接两端，保留异族同名和历史（跳版=%s）', async gap => {
+    const keep = {
+      'codex:acc1': { target: { account: 'acc1', model: 'model' } },
+      default: { target: { engine: 'codex', account: 'acc1', model: 'model' } },
+    };
+    const handoffPrefs = {
+      ...keep,
+      acc1: { target: { account: 'default', model: 'opus' } },
+      'kirocli:acc1': { target: { account: 'default', model: 'model' } },
+      'codex:default': { target: { engine: 'kirocli', account: 'acc1', model: 'model' } },
+      acc2: { target: { account: 'acc1', model: 'opus' } },
+    };
+    put({ accounts: { list: [account('acc1'), account('acc2')], sessions: { history: 'acc1' } },
+      codexAccounts: { list: [account('acc1', 'codex')] }, handoffPrefs });
+    const store = open();
+    expect(store.state.handoffPrefs).toEqual(handoffPrefs);
+    const db = store.accountDb;
+    const save = vi.spyOn(store, 'save');
+    const writer = gap ? new AccountDatabase({ file: database, requireMigrated: true, expectedMigrationId: db.migrationId }) : db;
+    try {
+      writer.write([{ op: 'remove', key: { family: 'claude', id: 'acc1' }, at: 12 }]);
+    } finally {
+      if (gap) writer.close();
+    }
+    if (gap) store.setAccountDisabled('codex', 'default', true);
+    expect(store.state.handoffPrefs).toEqual(keep);
+    expect(save).toHaveBeenCalledTimes(1);
+    await store.idle();
+    expect(disk().handoffPrefs).toEqual(keep);
+    expect(disk().accounts.sessions).toEqual({ history: 'acc1' });
+    store.closeAccounts();
+    expect(open().state.handoffPrefs).toEqual(keep);
   });
 
   it('仅跨过版本时重建一次，并保留绑定', () => {

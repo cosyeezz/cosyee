@@ -17,7 +17,7 @@ afterEach(async () => {
 
 const GLOBAL = '【用户偏好】\n- 回复用中文';
 const APP_SEGS = assembleMainPrompt({
-  intentTools: false,
+  decisionTool: false,
   delegate: null,
   global: GLOBAL,
   caveman: null,
@@ -35,9 +35,9 @@ const FULL = [
 describe('splitSystemPrompt', () => {
   it('开场段、CLI 标题段与本应用追加段', () => {
     const segs = splitSystemPrompt(FULL, APP_SEGS);
-    expect(segs.map((s) => s.id)).toEqual(['cli:intro', 'cli:harness', 'cli:memory', 'cli:brand-new-section', 'app:reply', 'app:work', 'user:global']);
-    expect(segs.map((s) => s.source)).toEqual(['cli', 'cli', 'cli', 'cli', 'app', 'app', 'user']);
-    expect(segs.map((s) => s.lang)).toEqual(['en', 'en', 'en', 'en', 'zh', 'zh', 'zh']);
+    expect(segs.map((s) => s.id)).toEqual(['cli:intro', 'cli:harness', 'cli:memory', 'cli:brand-new-section', 'app:reply', 'app:delivery', 'app:work', 'user:global']);
+    expect(segs.map((s) => s.source)).toEqual(['cli', 'cli', 'cli', 'cli', 'app', 'app', 'app', 'user']);
+    expect(segs.map((s) => s.lang)).toEqual(['en', 'en', 'en', 'en', 'zh', 'zh', 'zh', 'zh']);
     for (const s of segs.filter((x) => x.lang === 'en')) expect(s.descZh).toBeTruthy();
     expect(segs.find((s) => s.id === 'cli:brand-new-section')!.descZh).toBe('暂无中文说明');
     expect(segs.find((s) => s.id === 'cli:harness')!.heading).toBe('# Harness');
@@ -89,7 +89,7 @@ describe('mainSystemPromptView', () => {
     const f = path.join(dir, 'e.jsonl');
     fs.writeFileSync(f, JSON.stringify({ type: 'user' }) + '\n');
     const baseSegs = assembleMainPrompt({
-      intentTools: false,
+      decisionTool: false,
       delegate: null,
       global: '',
       caveman: null,
@@ -99,7 +99,7 @@ describe('mainSystemPromptView', () => {
     const v = await mainSystemPromptView(f, baseSegs);
     expect(v.status).toBe('reconstructed');
     expect(v.note).toBe('CLI 内置部分要等第一条消息发出后才能看到');
-    expect(v.versions[0]!.segments.map((s) => s.id)).toEqual(['app:reply', 'app:work']);
+    expect(v.versions[0]!.segments.map((s) => s.id)).toEqual(['app:reply', 'app:delivery', 'app:work']);
     expect((await mainSystemPromptView(null, [])).versions).toEqual([]);
   });
 });

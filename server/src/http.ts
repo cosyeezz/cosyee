@@ -5,8 +5,9 @@ import { validAction, validHistory, type ObservabilityHost } from './observabili
 import type { EngineId } from './engine/types.js';
 import type { ProxyService } from './proxy/service.js';
 import { cliRoute } from './vm/cliRoute.js';
+import type { createLocalHubSession } from './hub/localSession.js';
 import { hubRoute } from './hub/routes.js';
-import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -58,6 +59,7 @@ import { TAILSCALE_MODE, cookieName, hostAllowedFor, isLoopbackAddr, originAllow
 import type { SessionQueries } from './session/types.js';
 import { delegateSystemPromptView } from './systemPrompt/delegate.js';
 import { mainSystemPromptView } from './systemPrompt/main.js';
+import { promptUnits } from './promptEngineering/catalog.js';
 import { PromptPreviewError, delegatePromptPreview, globalPreview, mainPromptPreview } from './systemPrompt/preview.js';
 import type { Speech } from './speech/index.js';
 import { TranslateInputError, type TranslateService } from './translate/service.js';
@@ -119,6 +121,12 @@ export interface HttpDeps {
   features?: ReturnType<typeof import('./features.js').featureApi>;
   engineApi?: Parameters<typeof import('./engine/consumers/routes.js').engineRoute>[0];
   hubApi?: Pick<import('./hub/api.js').HubApi, 'handle'>;
+  hubLocalSession?: ReturnType<typeof createLocalHubSession>;
+  hubProject?: (open: boolean) => HttpDeps['hubApi'];
+  /** 独立问答前台，与能操作任务的宿主分开注入。 */
+  hubFrontApi?: Pick<import('./hub/api.js').HubApi, 'handle'>;
+  /** 启动时未配置宿主，区别于已配置但尚未完成恢复。 */
+  hubDisabled?: boolean;
   observability?: ObservabilityHost;
   scheduler?: ScheduleService;
   /** 实际监听端口（listen 之后才知道，所以用函数） */
@@ -160,6 +168,7 @@ export interface HttpDeps {
   cliModels?: { get(refresh: boolean, session?: string | null, account?: string | null): Promise<CliModelList | null> };
   /** 委派后端的可用模型；不传则 GET /api/delegate/models 返回 404（旧测试） */
   delegateModels?: (cwd: string, refresh: boolean, backend: DelegateBackendId, account: string | null) => Promise<DelegateModelList>;
+  accountModels?: (backend: DelegateBackendId, account: string, change?: { op: 'refresh' } | { op: 'alias'; modelId: string; alias: string }) => Promise<{ list: DelegateModelList | null; aliases: Record<string,string> }>;
   /** 各委派后端现在装的 CLI 版本（未安装 / 读不到为 null）：对比上次探测启动成本时的版本 */
   delegateVersions?: () => Promise<Partial<Record<DelegateBackendId, string | null>>>;
   store: StateStore;
@@ -217,9 +226,10 @@ export interface HttpDeps {
   evolve?: EvolveService;
   /** 自我优化「网络」页（见 tailnet/watch.ts）；不传则 /api/evolve/network* 返回 404 */
   network?: NetworkService;
+  direct?: Pick<import('./tailnet/directService.js').DirectService, 'request'>;
   /** 内置代理（本地网关，见 proxy/service.ts）；不传则 /api/proxy/* 返回 404 */
   proxy?: ProxyService;
-  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle'>;
+  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle' | 'fleet'>;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
   /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
@@ -234,6 +244,7 @@ export interface HttpDeps {
   rdpOutgoing?: RdpOutgoingMonitor;
   /** 跨机协同机器发现（见 collab/peers.ts）；不传则 /api/collab/peers 返回 404 */
   collabPeers?: CollabPeers;
+  directPeer?: { handle(remoteAddress: string | undefined, input: unknown): Promise<unknown> };
   /** 跨机协作信箱（见 collab/mailbox.ts）；不传则 /api/collab/mail 返回 404 */
   collabMailbox?: Mailbox;
   /** Tailscale HTTPS 入口（https://<机器名>.<tailnet>.ts.net），没有时 null */
@@ -431,16 +442,14 @@ export function fromLocal(req: IncomingMessage): boolean {
   return !xff || isLoopbackAddr(xff);
 }
 
-/** 交接设置里的一组（账号 / 模型 / 思考程度）：不合法抛 400 */
-function parseHandoffChoice(v: unknown, name: 'organize' | 'target', engine: import('./engine/types.js').EngineId): HandoffChoice {
+/** 新会话设置（账号 / 模型 / 思考程度）：不合法抛 400 */
+function parseHandoffChoice(v: unknown, engine: import('./engine/types.js').EngineId): HandoffChoice {
   const o = v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
-  if (!o) throw new HttpError(400, `${name} 不合法`);
-  if (o.engine !== undefined && (!isMainEngineId(o.engine) || (name === 'organize' && o.engine !== engine))) {
-    throw new HttpError(400, `${name}.engine 不合法`);
-  }
-  if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, `${name}.account 不合法`);
-  if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, `${name}.model 不合法`);
-  if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, `${name}.effort 不合法`);
+  if (!o) throw new HttpError(400, 'target 不合法');
+  if (o.engine !== undefined && !isMainEngineId(o.engine)) throw new HttpError(400, 'target.engine 不合法');
+  if (typeof o.account !== 'string' || !o.account) throw new HttpError(400, 'target.account 不合法');
+  if (typeof o.model !== 'string' || !o.model) throw new HttpError(400, 'target.model 不合法');
+  if (o.effort !== undefined && typeof o.effort !== 'string') throw new HttpError(400, 'target.effort 不合法');
   try {
     // agy 模型按账号变化，这里只校验形状；实际交接时按目标账号的动态列表再校验。
     validateEngineConfig(o.engine ?? engine, { model: o.model, effort: (o.effort ?? defaultMainEffort(o.engine ?? engine)) as Effort });
@@ -448,12 +457,6 @@ function parseHandoffChoice(v: unknown, name: 'organize' | 'target', engine: imp
     throw new HttpError(400, e instanceof Error ? e.message : String(e));
   }
   return { account: o.account, model: o.model, ...(o.engine ? { engine: o.engine } : {}), ...(typeof o.effort === 'string' ? { effort: o.effort as Effort } : {}) };
-}
-
-async function validateHandoffModels(manager: HttpDeps['manager'], engine: import('./engine/types.js').EngineId, organize: HandoffChoice, target: HandoffChoice) {
-  if (!target.engine || target.engine === engine) return manager.validateEngineModels(engine, [organize, target]);
-  await manager.validateEngineModels(engine, [organize]);
-  await manager.validateEngineModels(target.engine, [target]);
 }
 
 function browserHandoffResponse(result: BrowserHandoffResult): BrowserHandoffResponse {
@@ -464,6 +467,8 @@ function browserHandoffResponse(result: BrowserHandoffResult): BrowserHandoffRes
 }
 
 export function createHandler(deps: HttpDeps) {
+  // 不同项目的任务号、卡号和快照版本均可能相同。只有同源 GET 可建立当前展示范围。
+  let displayedProject: { host: NonNullable<HttpDeps['hubApi']>; scope: string } | undefined;
   const lock = new PickLock();
 
   /** 子代理状态带上「CLI 版本自上次探测后变了」的后端；读版本失败不影响主体 */
@@ -2394,15 +2399,39 @@ export function createHandler(deps: HttpDeps) {
       }
     }
 
-    if (method === 'POST' && p === '/api/evolve/merge') {
-      const body = await readJson(req);
-      if (typeof body.file !== 'string' || !body.file.trim()) return sendJson(res, 400, { error: '缺少 file' });
-      if (typeof body.content !== 'string') return sendJson(res, 400, { error: '缺少 content' });
+    if (method === 'GET' && p === '/api/evolve/merge-preview') {
+      const file = q.get('file')?.trim();
+      if (!file) return sendJson(res, 400, { error: '缺少 file' });
       try {
-        evolve.mergeUpstream(body.file.trim(), body.content);
+        return sendJson(res, 200, evolve.previewUpstreamMerge(file));
+      } catch (e) {
+        if (e instanceof EvolveValidationError) return sendJson(res, e.status, { error: e.message });
+        throw e;
+      }
+    }
+
+    if (method === 'POST' && p === '/api/evolve/merge') {
+      const { file, mode, revision, content } = await readJson(req);
+      if (typeof file !== 'string' || !file.trim()) return sendJson(res, 400, { error: '缺少 file' });
+      try {
+        // 仅无 mode 且无 revision 时兼容旧正文请求，避免错误降级跳过版本核查。
+        if (mode === undefined && revision === undefined) {
+          if (typeof content !== 'string') return sendJson(res, 400, { error: '缺少 content' });
+          evolve.mergeUpstream(file.trim(), content);
+        } else {
+          if (mode !== 'auto' && mode !== 'manual') return sendJson(res, 400, { error: 'mode 必须是 auto 或 manual' });
+          if (typeof revision !== 'string' || !revision.trim()) return sendJson(res, 400, { error: '缺少 revision' });
+          if (mode === 'auto') {
+            if (content !== undefined) return sendJson(res, 400, { error: '自动合并不接受 content' });
+            evolve.mergeUpstream(file.trim(), { mode, revision });
+          } else {
+            if (typeof content !== 'string') return sendJson(res, 400, { error: '缺少 content' });
+            evolve.mergeUpstream(file.trim(), { mode, revision, content });
+          }
+        }
         return sendJson(res, 200, { ok: true });
       } catch (e) {
-        return sendJson(res, 400, {
+        return sendJson(res, e instanceof EvolveValidationError ? e.status : 400, {
           error: e instanceof Error ? e.message : String(e),
           ...(e instanceof EvolveValidationError && e.details?.length ? { details: e.details } : {}),
         });
@@ -2456,6 +2485,24 @@ export function createHandler(deps: HttpDeps) {
 
     if (method === 'GET' && p === '/api/evolve/metrics') {
       return sendJson(res, 200, await evolve.metrics(q.get('force') === '1'));
+    }
+
+    if (method === 'GET' && p === '/api/evolve/prompt-receipt') {
+      const sessionId = q.get('sessionId');
+      const messageId = q.get('messageId');
+      if (!sessionId || !isSafeId(sessionId) || !messageId || !isSafeId(messageId) || messageId.length > 256) {
+        throw new HttpError(400, '请提供有效的会话和消息编号');
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, { receipt: deps.manager.promptReceipt(sessionId, messageId) });
+    }
+
+    if (method === 'GET' && p === '/api/evolve/prompt-catalog') {
+      // Read only the registered factory definitions. Do not sync user copies or claim events here.
+      return sendJson(res, 200, { units: promptUnits.map(({ id, version, entries }) => ({
+        id, version, entries: entries.map(({ key, at, audience, event, text, order, mode }) =>
+          ({ key, at, audience, event, text, order, mode, editable: false })),
+      })) });
     }
 
     if (method === 'GET' && p === '/api/evolve/prompt-preview') {
@@ -2543,6 +2590,15 @@ export function createHandler(deps: HttpDeps) {
       };
       return sendJson(res, 200, info);
     }
+    if (method === 'POST' && p === '/api/collab/direct-peer') {
+      if (!deps.directPeer) throw new HttpError(404, '未启用直连协作');
+      if (req.headers.origin || req.headers['x-forwarded-for'] || req.headers['x-cosyee-agent-token'] !== undefined ||
+          !/^application\/json(?:;|$)/i.test(req.headers['content-type'] ?? '')) throw new HttpError(403, '仅允许节点间协作');
+      const input = await readJson(req, 4096, true);
+      try {
+        return sendJson(res, 200, await deps.directPeer.handle(req.socket.remoteAddress, input));
+      } catch { throw new HttpError(403, '直连协作请求未通过'); }
+    }
     if (method === 'POST' && p === '/api/collab/mail') {
       if (!deps.collabMailbox) throw new HttpError(404, '未找到');
       const raw = await readJson(req, 8 * 1024 * 1024);
@@ -2604,21 +2660,57 @@ export function createHandler(deps: HttpDeps) {
       return;
     }
     if (p === '/api/hub' || p.startsWith('/api/hub/')) {
-      if (!fromLocal(req) || (req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
-        throw new HttpError(403, '管家仅限本机界面会话');
+      if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '管家仅限界面会话');
       }
-      // 未配置令牌时，外层也会把匿名请求标为 session，不能据此代用户作决定。
-      if (deps.hubApi && !deps.authToken) throw new HttpError(403, '管家需要已认证的界面会话');
-      const reply = await hubRoute(deps.hubApi, method, req.url?.split('?', 1)[0] ?? '', () => readJson(req, BODY_LIMIT, true));
+      // 问答沿用普通界面的 Host、Origin 和令牌校验；任务宿主还要求本机认证。
+      let host = deps.hubApi;
+      if (host && !(deps.authToken ? fromLocal(req) : deps.hubLocalSession?.(req, res, deps.port()))) {
+        // 仅新桌面模式可转到独立问答；显式令牌模式保留原来的拒绝语义。
+        if (deps.authToken || !deps.hubLocalSession || !deps.hubFrontApi) {
+          throw new HttpError(403, '任务操作需要本机已认证的界面会话');
+        }
+        host = undefined;
+      }
+      let project: typeof displayedProject;
+      if (!host && !deps.authToken && deps.hubProject && deps.hubLocalSession?.(req, res, deps.port())) {
+        host = deps.hubProject(method === 'GET');
+        if (host !== displayedProject?.host) {
+          displayedProject = host && method === 'GET' ? { host, scope: randomUUID() } : undefined;
+        }
+        project = displayedProject;
+        if (host && !project && method === 'POST') throw new HttpError(409, '请先刷新当前管家项目');
+      }
+      if (method === 'POST' && req.headers['x-cosyee-hub-scope'] !== project?.scope) {
+        throw new HttpError(409, '管家项目已变化，请刷新后重新确认');
+      }
+      const api = host ?? deps.hubFrontApi;
+      const path = req.url?.split('?', 1)[0] ?? '';
+      if (!host && api && path === '/api/hub/action') throw new HttpError(403, '前台不处理任务');
+      const reply = await hubRoute(api, method, path, () => readJson(req, BODY_LIMIT, true),
+        () => !project || (project === displayedProject && deps.hubProject?.(false) === project.host));
+      if (project && reply.status === 200 && typeof reply.body === 'object' && reply.body) {
+        return sendJson(res, 200, { ...reply.body, scope: project.scope });
+      }
+      if (method === 'GET' && reply.status === 503 && deps.hubDisabled && !api) {
+        return sendJson(res, 503, { error: '当前服务未启用管家', code: 'HUB_DISABLED' });
+      }
       return sendJson(res, reply.status, reply.body);
     }
     if (p === '/api/vm-cli') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机命令行仅限界面会话');
-      return sendJson(res, 200, await cliRoute(deps.cliManager, method, url.searchParams.get('type')));
+      const fleet = deps.topology?.fleet;
+      const id = q.get('vmId') ?? 'legacy';
+      if (fleet ? !fleet.has(id) : q.has('vmId')) throw new HttpError(404, '指定虚拟机不存在');
+      const cli = fleet ? fleet.forVm(id).cliManager : deps.cliManager;
+      return sendJson(res, 200, await cliRoute(cli, method, q.get('type')));
     }
     if (p === '/api/vm-policy') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) throw new HttpError(403, '虚拟机策略仅限界面会话');
-      const vm = deps.vmPolicy;
+      const fleet = deps.topology?.fleet;
+      const id = q.get('vmId') ?? 'legacy';
+      if (fleet ? !fleet.has(id) : q.has('vmId')) throw new HttpError(404, '指定虚拟机不存在');
+      const vm = fleet ? fleet.forVm(id).vmLifecycle : deps.vmPolicy;
       if (!vm) throw new HttpError(503, '虚拟机策略不可用');
       if (method === 'PUT') {
         const { idleMinutes, resident, ...rest } = await readJson(req, 4096, true);
@@ -2648,13 +2740,46 @@ export function createHandler(deps: HttpDeps) {
       if (!reply) throw new HttpError(404, '未找到');
       return sendJson(res, reply.status, reply.body);
     }
-    if (Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
+    if (p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '虚拟机与网络仅限界面会话');
       }
       if (!deps.topology) throw new HttpError(503, '虚拟机与网络不可用');
-      const result = await deps.topology.handle(method, p, method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined);
-      return sendJson(res, result.status, result.body);
+      const body = method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined;
+      const fleet = deps.topology.fleet;
+      if (p === VM_INSTANCES_ROUTE && !fleet) throw new HttpError(503, '虚拟机管理不可用');
+      if (!fleet && q.has('vmId')) throw new HttpError(503, '指定虚拟机不可用');
+      try {
+        if (p === VM_INSTANCES_ROUTE && fleet) {
+          if (method === 'GET') {
+            const type = q.get('type'), accountId = q.get('accountId');
+            if (type === null && accountId === null) return sendJson(res, 200, await fleet.list());
+            if (!type || !accountId) throw new HttpError(400, '请选择账号');
+            return sendJson(res, 200, await fleet.list({ machine: 'local', type, accountId }));
+          }
+          if (method !== 'POST') throw new HttpError(405, '不支持的方法');
+          await fleet.action(body);
+          return sendJson(res, 200, { ok: true });
+        }
+        const id = q.get('vmId') ?? 'legacy';
+        if (fleet && p === TOPOLOGY_ROUTES.vm && method === 'POST') {
+          if (!body || !['start', 'stop', 'sleep'].includes(body.action) || body.force) throw new HttpError(400, '请通过虚拟机管理确认此操作');
+          await fleet.action({ action: body.action, id });
+          return sendJson(res, 200, await fleet.forVm(id).vm.status());
+        }
+        if (fleet && Array.isArray(body?.changes) && body.changes.some((change: { member?: { kind?: string } }) => change?.member?.kind === 'account')) {
+          throw new HttpError(403, '请在账号管理中配置运行位置和出口');
+        }
+        const topology = fleet ? fleet.forVm(id).topology : deps.topology;
+        const result = await topology.handle(method, p, body);
+        return sendJson(res, result.status, result.body);
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        if (error instanceof Error && 'error' in error && 'code' in error) {
+          return sendJson(res, error.code === 'CONFLICT' ? 409 : 400, { error: error.error });
+        }
+        throw new HttpError(503, '虚拟机操作失败，请检查实例状态');
+      }
     }
     if (p === '/api/tool-results/settings' || p === '/api/tool-results/stats') {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
@@ -2752,6 +2877,26 @@ export function createHandler(deps: HttpDeps) {
 
     // 桌面版退出前询问：有几个会话正在执行
     if (method === 'GET' && p === '/api/running') return sendJson(res, 200, { count: deps.manager.runningCount() });
+
+    if ((method === 'GET' || method === 'POST') && p === '/api/execution-mode') {
+      const id = q.get('sessionId') ?? undefined;
+      if (q.size !== (id === undefined ? 0 : 1) || (id !== undefined && !isSafeId(id))) {
+        throw new HttpError(400, '只接受单个合法的 sessionId');
+      }
+      if (method === 'POST') {
+        const body = await readJson(req, BODY_LIMIT, true);
+        const mode = body.mode;
+        if (Object.keys(body).length !== 1 || (mode !== 'standard' && mode !== 'ultra' && !(id && mode === 'inherit'))) {
+          throw new HttpError(400, '执行模式不合法');
+        }
+        const before = deps.store.executionMode(id);
+        if ((id ? before.override ?? 'inherit' : before.global) !== mode) {
+          deps.store.setExecutionMode(id, mode);
+          if (before.effective !== deps.store.executionMode(id).effective) deps.manager.onGlobalInjectionChanged(id);
+        }
+      }
+      return sendJson(res, 200, deps.store.executionMode(id));
+    }
 
     if (method === 'GET' && p === '/api/prompt-countdown') {
       return sendJson(res, 200, deps.store.getPromptCountdown());
@@ -2914,6 +3059,19 @@ export function createHandler(deps: HttpDeps) {
       throw new HttpError(404, '未找到');
     }
 
+    if (p === '/api/tailnet/direct' || p === '/api/tailnet/direct/experience') {
+      if (!fromLocal(req) || (req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
+        throw new HttpError(403, '仅允许本机界面操作直连优化');
+      }
+      if (!deps.direct) throw new HttpError(404, '直连优化不可用');
+      if (method !== 'GET' && method !== 'POST') throw new HttpError(405, '不支持的请求');
+      const body = method === 'POST' ? await readJson(req, 2048, true) : { peer: q.get('peer') };
+      try {
+        const result = await deps.direct.request(p.endsWith('/experience'), method === 'POST', body);
+        res.setHeader('Cache-Control', 'no-store');
+        return sendJson(res, 200, result);
+      } catch (e) { throw new HttpError(400, e instanceof Error ? e.message : '无法执行直连优化'); }
+    }
     if (p.startsWith('/api/tailnet/') || p === '/api/toolkit/agent/tailnet-cred') return tailnetRoutes(req, res, method, p, q);
     const schedulePrefix = [UI_SCHEDULE_PREFIX, TOOLKIT_SCHEDULE_PREFIX].find((prefix) => p.startsWith(prefix + '/'));
     if (schedulePrefix) {
@@ -3322,6 +3480,12 @@ export function createHandler(deps: HttpDeps) {
     }
 
     // 「交给新会话」的设置记忆：key = 原会话交接前的账号 id，前端按当前账号取用
+    if (method === 'GET' && (m = /^\/api\/sessions\/([^/]+)\/handoff-prefs$/.exec(p))) {
+      const id = decodeURIComponent(m[1]!);
+      if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
+      const { from, choice } = deps.manager.resetHandoff(id);
+      return sendJson(res, 200, { [handoffPrefKey(deps.manager.engineIdOf(id), from)]: choice });
+    }
     if (method === 'GET' && p === '/api/handoff-prefs') return sendJson(res, 200, deps.store.state.handoffPrefs ?? {});
     // 保存某原账号的交接设置（停止提示条「设置」：只保存，到点交接时使用，不立即执行）
     if (method === 'PUT' && (m = /^\/api\/handoff-prefs\/([^/]+)$/.exec(p))) {
@@ -3329,23 +3493,22 @@ export function createHandler(deps: HttpDeps) {
       const body = await readJson(req);
       const engine = body.engine ?? DEFAULT_MAIN_ENGINE;
       if (!isMainEngineId(engine)) throw new HttpError(400, 'engine 不合法');
-      const organize = parseHandoffChoice(body.organize, 'organize', engine);
-      const target = parseHandoffChoice(body.target, 'target', engine);
+      const target = parseHandoffChoice(body.target, engine);
       const known = (aid: string, e: typeof engine) => {
         // Kiro 账号记在 Claude 账号表里
         const family = MAIN_ENGINES[e].family;
         const accounts = family === 'claude' ? deps.store.state.accounts : deps.store.state[`${family}Accounts` as const];
         return aid === 'default' || accounts.list.some(a => a.id === aid);
       };
-      if (!known(account, engine) || !known(organize.account, engine) || !known(target.account, target.engine ?? engine)) {
+      if (!known(account, engine) || !known(target.account, target.engine ?? engine)) {
         throw new HttpError(400, '账号不存在');
       }
-      await validateHandoffModels(deps.manager, engine, organize, target);
-      deps.store.setHandoffPref(handoffPrefKey(engine, account), { organize, target });
+      await deps.manager.validateEngineModels(target.engine ?? engine, [target]);
+      deps.store.setHandoffPref(handoffPrefKey(engine, account), { target });
       return sendJson(res, 200, { ok: true });
     }
 
-    // 整理后交给新会话：校验通过后原会话切到整理账号 / 模型并注入交接指令，原会话用 session_send 新建会话（带上新会话设置）
+    // 交给新会话：只接收新会话设置，原会话保持当前绑定。
     if ((method === 'POST' || method === 'DELETE') && (m = /^\/api\/sessions\/([^/]+)\/handoff$/.exec(p))) {
       const id = decodeURIComponent(m[1]!);
       if (!isSafe(id)) throw new HttpError(400, '会话 id 不合法');
@@ -3357,11 +3520,11 @@ export function createHandler(deps: HttpDeps) {
       if (method === 'DELETE') return sendJson(res, 200, { ok: true, cancelled: deps.manager.cancelHandoff(id) });
       const body = await readJson(req);
       const engine = deps.manager.engineIdOf(id);
-      const organize = parseHandoffChoice(body.organize, 'organize', engine);
-      const target = parseHandoffChoice(body.target, 'target', engine);
-      // Manager 先冻结委派，再加载并校验对应账号的模型表。
-      const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice: { organize, target } },
-        { by: 'user' }, { background: true });
+      // 停止条只执行已保存的设置，不信任预览目标，也不把临时回退写回记忆。
+      const reset = body.reset === true ? deps.manager.resetHandoff(id) : null;
+      const choice = reset?.choice ?? { target: parseHandoffChoice(body.target, engine) };
+      const r = await deps.manager.coordinator.run({ type: 'handoff', sessionId: id, choice },
+        { by: 'user' }, { background: true, record: !reset, resetFrom: reset?.from });
       if (!r.ok) return sendJson(res, r.code, { error: r.error });
       deps.manager.changes.session(id, deps.manager.knownCwd(id));
       return sendJson(res, 202, r);
@@ -3767,6 +3930,22 @@ export function createHandler(deps: HttpDeps) {
       }
       const result = await deps.manager.applyToolProfile(body.patch as ToolProfilePatch, body.apply, sessionId, cwd);
       return sendJson(res, 200, { ok: true, ...result, state: await withProbeStale(result.state) });
+    }
+    if ((method === 'GET' || method === 'POST') && p === '/api/account-models' && deps.accountModels) {
+      requirePiModelSession(req);
+      const body = method === 'POST' ? await readJson(req, 8192, true) : null;
+      const backend = body ? body.backend : q.get('backend');
+      const account = body ? body.account : q.get('account');
+      if (!isDelegateBackendId(backend) || typeof account !== 'string' || !/^[A-Za-z0-9._-]{1,80}$/.test(account)) throw new HttpError(400, '请指定有效引擎和账号');
+      if (body && body.op !== 'refresh' && !(body.op === 'alias' && typeof body.modelId === 'string' && body.modelId &&
+          typeof body.alias === 'string' && body.alias.length <= 128 && !/[\u0000-\u001f\u007f]/.test(body.alias))) throw new HttpError(400, '模型或别名无效');
+      try {
+        return sendJson(res, 200, await deps.accountModels(backend, account, !body ? undefined : body.op === 'refresh'
+          ? { op: 'refresh' } : { op: 'alias', modelId: body.modelId, alias: body.alias }));
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        throw new HttpError(503, error instanceof Error ? error.message : '无法更新账号模型目录');
+      }
     }
     if (method === 'GET' && p === '/api/delegate/models' && deps.delegateModels) {
       const raw = q.get('cwd');

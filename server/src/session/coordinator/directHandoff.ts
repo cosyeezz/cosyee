@@ -1,4 +1,4 @@
-import { parsePeerHeader, parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE, SESSION_MSG_HANDOFF_NOTE_LEGACY } from '@cosyee/shared';
+import { parseSessionMsgFooter, SESSION_MSG_HANDOFF_NOTE } from '@cosyee/shared';
 import { open } from 'node:fs/promises';
 import path from 'node:path';
 import { HistoryFilter, realUserText, type ParsedHistory } from '../../engine/shared/history.js';
@@ -82,12 +82,12 @@ function userText(entry: Json, previous?: string) {
   const { text } = prompt;
   const footer = text.includes('⟦会话间消息｜') && parseSessionMsgFooter(text);
   if (footer) {
-    if (footer.sessionId === previous && (text.endsWith(SESSION_MSG_HANDOFF_NOTE) || text.endsWith(SESSION_MSG_HANDOFF_NOTE_LEGACY))) return 'continue';
+    if (footer.sessionId === previous && text.endsWith(SESSION_MSG_HANDOFF_NOTE)) return 'continue';
     return;
   }
   if (text.startsWith(HEADER)) return previous ? 'continue' : undefined;
   if (text.startsWith(HANDOFF_INSTRUCTION) || text.startsWith(HANDOFF_NOTES_COPIED_NOTE) || text.startsWith(HANDOFF_DECISIONS_NOTE) ||
-      /^(?:【(?:纪要|接力重点|未读委派结果)】|⟦会话间消息送达失败｜)/.test(text) || parsePeerHeader(text)) return;
+      /^(?:【(?:纪要|接力重点|未读委派结果)】|⟦会话间消息送达失败｜)/.test(text)) return;
   return { user: prompt.command ? text : raw, replies: [] };
 }
 

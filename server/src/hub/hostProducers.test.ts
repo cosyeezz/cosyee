@@ -62,7 +62,7 @@ async function exercise(test: 'proposal' | 'run' | 'stop' | 'swap' | 'change' | 
       front: { answer: async () => 'unknown', inspect: async () => 'unknown' },
       runners(registry) { channels = registry; return { resolve: () => ({ kind: 'denied' }) }; },
       evidence: {
-        git, original(k) {
+        git, claim: () => issue({ kind: 'proposal', file: 'design', wiring: ['list'] }), original(k) {
           const row = entries.get(k);
           if (row) return { ...binding(), revision: row.revision, request: { kind: 'tool', resource: row.resource } };
         },
@@ -140,6 +140,14 @@ async function exercise(test: 'proposal' | 'run' | 'stop' | 'swap' | 'change' | 
     assert.equal(proposal.artifact.digest, hash(bytes));
     assert.deepEqual(Buffer.from(lookup(proposal.artifact.ref)!.bytes), bytes);
     if (test === 'proposal') {
+      const request = { kind: 'proposal' as const, sessionId: task.owners.architect, taskId: 1, revision: 2, operationId: 'capture' };
+      const signal = new AbortController().signal;
+      await assert.rejects(host.captureFor!({ ...request, sessionId: task.owners.analyst }, signal, () => true));
+      await assert.rejects(host.captureFor!({ ...request, kind: 'run' }, signal, () => true));
+      await assert.rejects(host.captureFor!(request, signal, () => false));
+      const captured = await host.captureFor!(request, signal, () => true);
+      assert.deepEqual(Object.keys(captured).sort(), ['artifact', 'kind']);
+      assert.equal((captured.artifact as { digest: string }).digest, hash(bytes));
       await assert.rejects(host.capture(issue(file('../hub.sqlite'))));
       await assert.rejects(host.capture(issue(file(join(root, 'design')))));
       writeFileSync(join(workspace.path, 'design'), 'outside');
@@ -158,16 +166,19 @@ async function exercise(test: 'proposal' | 'run' | 'stop' | 'swap' | 'change' | 
       const name = join(root, test === 'change' ? 'design' : '.git/HEAD');
       const original = readFileSync(name);
       const code = 'process.stdout.write("ready");setInterval(()=>{},1000)';
-      const spawned = channel('tracing:child_process.spawn:end');
+      // Node 24.14 仅发布构造事件，此时还没有 spawnargs。等实际启动再筛选探针。
+      const spawned = channel('child_process');
       let changed = false;
       const observe = (event: unknown) => {
         const child = (event as { process: ChildProcess }).process;
-        if (child.spawnargs.at(-1) !== code) return;
-        child.once('spawn', () => child.stdout!.once('data', () => {
-          writeFileSync(name, test === 'head' ? 'ref: refs/heads/other\n' : 'changed');
-          writeFileSync(name, original);
-          changed = true;
-        }));
+        child.once('spawn', () => {
+          if (child.spawnargs.at(-1) !== code) return;
+          child.stdout!.once('data', () => {
+            writeFileSync(name, test === 'head' ? 'ref: refs/heads/other\n' : 'changed');
+            writeFileSync(name, original);
+            changed = true;
+          });
+        });
       };
       spawned.subscribe(observe);
       try {

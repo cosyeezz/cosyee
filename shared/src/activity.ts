@@ -10,7 +10,9 @@ export interface ActivitySubagent {
   background?: boolean;
   /** 委派以索引/内存任务表状态为准（running/resuming/paused 均映射为 running，另附 delegateState） */
   status: 'running' | 'done' | 'error';
-  delegateState?: 'resuming' | 'paused';
+  delegateState?: 'resuming' | 'paused' | 'stopped';
+  /** 委派返回的实际错误信息，缺失时不补造。 */
+  error?: string;
   model?: string;
   effort?: string;
   route?: DelegateRunRoute;
@@ -18,7 +20,7 @@ export interface ActivitySubagent {
   endedAt?: number;
   /** 所在轮次在全量活跃分支里的 0-based 绝对序号（与 history 分页 range.startTurn / 前端 turnOffset 一致） */
   turn: number;
-  /** 原生子代理 agent id */
+  /** 原生子代理 agent id，或委派本次工作的 task_id。 */
   taskId?: string;
 }
 
@@ -38,7 +40,7 @@ export interface ActivityMcpCall {
   calls: number;
 }
 
-/** 一条会话间消息（session_send）：out = 本会话发给对方，in = 对方发来 */
+/** 一条会话间消息（普通会话消息）：out = 本会话发给对方，in = 对方发来 */
 export interface ActivitySessionMsg {
   dir: 'out' | 'in';
   /** 对方会话 id */
@@ -55,7 +57,7 @@ export interface ActivitySessionMsg {
   error?: string;
   /** out：消息 id（成功时） */
   msgId?: string;
-  /** out：session_send 的 tool_use id */
+  /** out：普通会话消息 的 tool_use id */
   toolUseId?: string;
   at?: number;
   /** 所在轮次在全量活跃分支里的 0-based 绝对序号 */

@@ -997,8 +997,8 @@ describe('CodeBuddyAccounts', () => {
     // 模拟旧数据里的重复条目
     const dup = path.join(process.env.COSYEE_CODEBUDDY_ACCOUNTS_DIR!, 'dup0000001');
     writeCred(credFileIn(dup));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', directoryPlace: 'host', account: {
-      id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000,
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'host', directoryPlace: 'host', account: {
+      id: 'dup0000001', label: '', dir: dup, createdAt: Date.now() + 1000, identityHash: hashUid('uid-1')!,
     } }]);
     expect(acc.list().duplicates).toBe(1);
     expect(acc.list().list).toHaveLength(1);
@@ -1461,7 +1461,7 @@ describe('CodeBuddyAccounts', () => {
     expect(fs.existsSync(credFileIn(dir))).toBe(false);
   });
 
-  it('主账号引用的源拒绝移除和去重，主账号软移除后继续保护', async () => {
+  it('仍有主账号时预检和提交都拒绝；只剩历史引用后允许手动移除但不自动去重', async () => {
     const stopAccount = vi.fn(() => true);
     const { acc, store, local } = await setup({ stopAccount });
     writeCred(local);
@@ -1473,18 +1473,69 @@ describe('CodeBuddyAccounts', () => {
     const account = { id, dir, label: '', createdAt: Date.now() + 1000 };
     const main = { family: 'claude' as const, id: 'mainaccount' };
     store.accountDb.write([
-      { op: 'add', directoryPlace: 'host', family: 'codebuddy', account },
-      { op: 'add', directoryPlace: 'host', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
+      { op: 'add', place: 'host', directoryPlace: 'host', family: 'codebuddy', account: { ...account, identityHash: hashUid('uid-1')! } },
+      { op: 'add', place: 'host', directoryPlace: 'host', family: main.family, account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
         api: { kind: 'codebuddy', codebuddyAccountId: id, tag: 'custom' } },
     ]);
+    expect(flows.facade.previewRemove(id, 'codebuddy')).toMatchObject({ canRemove: false, reasons: [expect.stringContaining('主账号')] });
+    await expect(flows.facade.remove(id, 'codebuddy')).rejects.toThrow('主账号');
     await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
     expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
     store.accountDb.write([{ op: 'remove', key: main, at: Date.now() }]);
-    await expect(acc.remove(id)).rejects.toMatchObject({ status: 409 });
     expect(await acc.dedupe()).toEqual({ removed: 0, skipped: 1 });
-    expect(store.accountDb.get({ family: 'codebuddy', id })?.removedAt).toBeNull();
     expect(stopAccount).not.toHaveBeenCalled();
+    expect(flows.facade.previewRemove(id, 'codebuddy')).toMatchObject({ canRemove: true, reasons: [] });
+    await flows.facade.remove(id, 'codebuddy');
+    expect(store.accountDb.get({ family: 'codebuddy', id })?.removedAt).toEqual(expect.any(Number));
+    expect(store.accountDb.hasCodeBuddyReference(id)).toBe(true);
     expect(fs.readFileSync(credFileIn(dir), 'utf8')).toBe(before);
+  });
+
+  it('只剩历史关联的最后一个 CodeBuddy 账号可直接移除，停进程期间新增的关联仍受保护', async () => {
+    const id = 'source01', main = { family: 'claude', id: 'main01' } as const;
+    const stopAccount = vi.fn(() => true);
+    const { store, acc } = await setup({ stopAccount });
+    const db = store.accountDb, dir = path.join(tmp, id);
+    const source = { family: 'codebuddy', id } as const;
+    const account = { id, dir, label: '', createdAt: 1 };
+    writeCred(credFileIn(dir));
+    db.write([
+      { op: 'add', family: source.family, place: 'host', directoryPlace: 'host', account: { ...account, identityHash: hashUid('uid-1')! } },
+      { op: 'active', family: source.family, id },
+      { op: 'add', family: main.family, place: 'host', account: { ...account, id: main.id, dir: path.join(tmp, main.id) },
+        api: { kind: 'codebuddy', codebuddyAccountId: id } },
+      { op: 'remove', key: main, at: 2 },
+    ]);
+    expect(flows.facade.list('codebuddy')).toMatchObject([{ id, isDefault: true }]);
+    expect(flows.facade.previewRemove(id, 'codebuddy').canRemove).toBe(true);
+    stopAccount.mockImplementationOnce(() => {
+      db.write([{ op: 'restore', key: main, place: 'host' }]);
+      return true;
+    });
+    await expect(flows.facade.remove(id, 'codebuddy')).rejects.toMatchObject({ status: 409 });
+    expect(stopAccount).toHaveBeenCalledWith(id);
+    expect(db.byCodeBuddyReference(id)).toEqual([main]);
+    expect(db.get(source)?.removedAt).toBeNull();
+    db.write([{ op: 'remove', key: main, at: 3 }]);
+    await flows.facade.remove(id, 'codebuddy');
+    expect(flows.facade.list('codebuddy')).toEqual([]);
+    expect(store.state.codebuddyAccounts.list).toEqual([]);
+    expect(db.snapshot().active.codebuddy).toBeNull();
+    expect(db.get(main)?.removedAt).toBe(3);
+    expect(db.get(source)?.removedAt).toEqual(expect.any(Number));
+    expect(acc.verifySource(id)).toBe(false);
+
+    store.closeAccounts();
+    const reopened = await setup();
+    const next = reopened.store.accountDb;
+    expect(flows.facade.list('codebuddy')).toEqual([]);
+    expect(next.hasCodeBuddyReference(id)).toBe(true);
+    next.write([{ op: 'restore', key: main, place: 'host' }]);
+    expect(reopened.acc.verifySource(id)).toBe(false);
+    expect(reopened.acc.accountFor(id)).toBeNull();
+    next.write([{ op: 'restore', key: source, place: 'host', directoryPlace: 'host' }]);
+    expect(reopened.acc.verifySource(id)).toBe(true);
+    expect(flows.facade.previewRemove(id, 'codebuddy').canRemove).toBe(false);
   });
 
   it('探测说凭据失效：显示未登录，凭据文件变了以后作废这个结论', async () => {

@@ -7,6 +7,7 @@ import { IntentPanel } from './IntentPanel';
 import { MatchPanel } from './MatchPanel';
 import { Receipt } from './Receipt';
 import { ResultCard } from './ResultCard';
+import { RoutePanel } from './RoutePanel';
 import { canSupplement, type FlowEntry, type HubAction, type HubItem, type HubSubmission, type Workspace } from './types';
 
 function UserMsg({ children }: { children: ReactNode }) {
@@ -49,7 +50,7 @@ export function HubFlow({ live, flow, items, onOpen, onReply, onPick, workspaces
       <div className="cz-hub-flow cz-hub-flow--empty">
         <div className="cz-hub-empty">
           <p className="cz-hub-empty__title">交代一件事</p>
-          <p className="cz-hub-empty__text">{live ? '可以直接提问。要开始任务，请先选择工作空间。' : '管家会把它交给合适的会话和机器，结果回到这里。'}</p>
+          <p className="cz-hub-empty__text">{live ? (workspaces.some(w => !w.disabled) ? '可以直接提问，也可以描述任务，确认目标后再发送。' : '可以直接提问。') : '管家会把它交给合适的会话和机器，结果回到这里。'}</p>
         </div>
       </div>
     );
@@ -84,6 +85,8 @@ export function HubFlow({ live, flow, items, onOpen, onReply, onPick, workspaces
                 </div>
               </FrontMsg>
             );
+          case 'route':
+            return <RoutePanel key={e.key} entry={e} items={items} workspaces={workspaces} onAction={onAction} />;
           case 'match':
             return live ? <FrontMsg key={e.key}>{e.settled ?? '请在输入框选择要补充的任务或新建任务的工作空间。'}</FrontMsg> : <MatchPanel key={e.key} entry={e} items={items} workspaces={workspaces} rate={countdownRate} onAction={onAction} />;
           case 'intent':

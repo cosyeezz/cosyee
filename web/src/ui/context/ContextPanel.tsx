@@ -28,8 +28,8 @@ import { IDLE_COMPACT_DEFAULT, IDLE_COMPACT_MIN_TOKENS_MAX, IDLE_COMPACT_MIN_TOK
 import { COSYEE_TOOL_PREFIX, isCosyeeTool } from '../../core/reducer/util';
 import { useActivitySummary } from '../../core/activitySummary';
 import {
-  callsOf, COSYEE_MCP_SERVER, DELEGATE_TOOL, delegateAuxItems, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallsOf, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf,
-  type DelegateAuxItem, type SkillCalls, type ToolCalls, type ToolGroup, type ToolRow,
+  callsOf, COSYEE_MCP_SERVER, groupToolRows, sessionSkillCallCounts, sessionToolCallCounts, skillCallsOf, toolLabel, toolRows, totalCallsOf, totalSkillCallsOf,
+  type SkillCalls, type ToolCalls, type ToolGroup, type ToolRow,
 } from './tools';
 import { formatPercent, formatTokens } from './formatTokens';
 import { skillBaseName, skillInfo } from './skillCatalog';
@@ -107,8 +107,6 @@ export interface ContextPanelProps {
   };
   /** 「运行设置」小节，放在全局设置末尾；没有上下文数据时也显示 */
   featureSection?: ReactNode;
-  /** 「虚拟机与网络」小节，放在全局设置最下方；没有上下文数据时也显示 */
-  networkSection?: ReactNode;
   /** 本会话的出口与能力 */
   enginePanel?: ReactNode;
   /** 引擎不支持旧工具管理时，用它替换「工具」小节的只读列表 */
@@ -192,7 +190,7 @@ function shallowEqualProps(a: ContextPanelProps, b: ContextPanelProps): boolean 
 export const ContextPanel = memo(function ContextPanel({
   onCapabilities,
   showClaudeControls = true, usage: liveUsage, loading, onRefresh, onCompact, onJumpSkill, onOpenSkill, onMcpToggle, mcpBusy = null, tools: liveTools, onToolToggle, onOpenTool, cache: liveCache, turns: liveTurns, toolStats = null, compactDisabled = false, onCompactWindow, onIdleCompact, onCollapse,
-  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, networkSection, enginePanel, resourcePanel,
+  compactions: liveCompactions, pricing = BUILTIN_PRICES, subCosts: liveSubCosts = null, sessionUsage: liveSessionUsage = null, cliCost: liveCliCost, model: liveModel, billing = 'api', onJumpTurn, onOpenSubagent, accounts, subagents, toolDraft, evolve, accountTrail, sessionId, featureSection, enginePanel, resourcePanel,
 }: ContextPanelProps) {
   // 切换会话时新会话的上下文要晚到一点：这期间留着上一份（变淡），不闪成空态，也不从 0 重新滚一遍
   const live = useMemo(
@@ -309,12 +307,11 @@ export const ContextPanel = memo(function ContextPanel({
           </button>
           {capabilityButton}
         </div>
-        {(featureSection || networkSection) && (
+        {featureSection && (
           <div className="cz-ctx__fgroup cz-ctx__fgroup--global cz-ctx__fgroup--alone" role="group" aria-label="全局设置">
             <p className="cz-ctx__fgroup-label" aria-hidden="true">全局设置</p>
             <div className="cz-ctx__prefs">
               {featureSection}
-              {networkSection}
             </div>
           </div>
         )}
@@ -322,7 +319,7 @@ export const ContextPanel = memo(function ContextPanel({
     );
   }
 
-  // Cosyee 自带的 MCP 服务器不在这里列：它的工具（delegate 等）归到「工具」一节，按工具开关
+  // Cosyee 自带的 MCP 服务器不在这里列：它的工具（AgentStart 等）归到「工具」一节，按工具开关
   const servers = (usage.mcpServers ?? []).filter((s) => s.name !== COSYEE_MCP_SERVER);
   // 本会话收到过 init 就用它；非 Claude 引擎服务端 usage.tools 已按真实原生名 + 桥目录对齐，优先取 usage.tools 避免混入旧折叠别名
   const toolsManaged = usage.toolsManaged !== false;
@@ -345,17 +342,6 @@ export const ContextPanel = memo(function ContextPanel({
       .find((s) => s.name === COSYEE_MCP_SERVER)
       ?.tools.map((t) => [`${COSYEE_TOOL_PREFIX}${t.name}`, t]) ?? [],
   );
-  const delegateRow = toolList.find((t) => t.name === DELEGATE_TOOL);
-  const delegateAux = delegateRow
-    ? delegateAuxItems({
-        initTools: activeInitTools,
-        cosyeeTools: cosyeeDefs,
-        mcpTools: usage.mcpTools,
-        toolTokens: toolTokOf,
-        toolLoad: usage.toolLoad,
-        delegateEnabled: delegateRow.enabled,
-      })
-    : [];
   const sessionCalls = toolList.reduce((n, t) => {
     const c = callsOf(callCounts, t.name);
     return n + c.main + c.sub;
@@ -538,7 +524,6 @@ export const ContextPanel = memo(function ContextPanel({
                     bootToolSet={bootToolSet}
                     runningToolSet={runningToolSet}
                     cosyeeDefs={cosyeeDefs}
-                    delegateAux={delegateAux}
                     callCounts={callCounts}
                     allCounts={allCounts}
                     pendingTools={pendingTools}
@@ -563,7 +548,6 @@ export const ContextPanel = memo(function ContextPanel({
                     bootLoaded={bootToolSet ? bootToolSet.has(t.name) : undefined}
                     running={runningToolSet.has(t.name)}
                     def={cosyeeDefs.get(t.name)}
-                    auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
                     pending={pendingTools.has(t.name)}
                     onToggle={onToolToggle}
                     onOpen={onOpenTool}
@@ -619,7 +603,6 @@ export const ContextPanel = memo(function ContextPanel({
               onToggle={evolve?.onToggle}
             />
             {featureSection}
-            {networkSection}
           </div>
         </div>
 
@@ -1578,7 +1561,7 @@ const TOOL_GROUP_META: Record<ToolLoadClass, { title: string; tip: string }> = {
 };
 
 function ToolGroupSection({
-  group, toolLoad, toolCatalog, toolTokOf, tokensKnown, liveDisabledSet, bootToolSet, runningToolSet, cosyeeDefs, delegateAux, callCounts, allCounts, pendingTools, onToggle, onOpen,
+  group, toolLoad, toolCatalog, toolTokOf, tokensKnown, liveDisabledSet, bootToolSet, runningToolSet, cosyeeDefs, callCounts, allCounts, pendingTools, onToggle, onOpen,
 }: {
   group: ToolGroup;
   /** 草稿里改过、尚未生效的工具名 */
@@ -1591,7 +1574,6 @@ function ToolGroupSection({
   bootToolSet?: ReadonlySet<string> | null;
   runningToolSet?: ReadonlySet<string>;
   cosyeeDefs: ReadonlyMap<string, ContextMcpServer['tools'][number]>;
-  delegateAux: readonly DelegateAuxItem[];
   callCounts: ReadonlyMap<string, ToolCalls>;
   allCounts: Readonly<Record<string, number>> | undefined;
   onToggle?: (name: string, enabled: boolean) => void;
@@ -1600,7 +1582,6 @@ function ToolGroupSection({
   const [open, setOpen] = useState(true);
   const bodyId = useId();
   const meta = TOOL_GROUP_META[group.load];
-  const auxInGroup = delegateAux.filter((a) => a.load === group.load);
 
   let tokenSum = 0;
   let hasAnyTok = false;
@@ -1618,13 +1599,6 @@ function ToolGroupSection({
       if (t?.estimated) anyEstimated = true;
     }
   }
-  // 委派辅助工具按自身加载方式并入所在分组的 token 合计（delegate 停用时 a.tokens 为 null，不计入）
-  for (const a of auxInGroup) {
-    if (a.tokens !== null) {
-      tokenSum += a.tokens;
-      hasAnyTok = true;
-    }
-  }
 
   const tokenLabel = hasAnyTok ? `${anyEstimated ? '~' : ''}${formatTokens(tokenSum)}` : null;
 
@@ -1637,12 +1611,6 @@ function ToolGroupSection({
         <span className="cz-ctx__tip-why">
           共 {group.rows.length} 个（启用 {group.rows.filter((r) => r.enabled).length} 个
           {group.load === 'deferred' ? `，已加载 ${loadedCount} 个` : ''}）
-          {auxInGroup.length > 0 && (
-            <>
-              <br />
-              含委派辅助工具 {auxInGroup.length} 个（在 delegate 详情页里）
-            </>
-          )}
         </span>
       </div>
       {hasAnyTok && (
@@ -1704,7 +1672,6 @@ function ToolGroupSection({
               bootLoaded={bootToolSet ? bootToolSet.has(t.name) : undefined}
               running={runningToolSet?.has(t.name)}
               def={cosyeeDefs.get(t.name)}
-              auxTools={t.name === DELEGATE_TOOL ? delegateAux : undefined}
               pending={pendingTools?.has(t.name)}
               onToggle={onToggle}
               onOpen={onOpen}
@@ -1747,7 +1714,7 @@ function toolRuntimeLabel(runtime: ToolCatalogEntry['runtime'], enabled: boolean
 }
 
 function ToolItem({
-  tool, calls, total, tokens, tokensKnown = true, loadEntry, catalogEntry, liveBlocked = false, bootLoaded, running = false, def, auxTools, pending, onToggle, onOpen,
+  tool, calls, total, tokens, tokensKnown = true, loadEntry, catalogEntry, liveBlocked = false, bootLoaded, running = false, def, pending, onToggle, onOpen,
 }: {
   tool: ToolRow;
   /** 草稿里改过、尚未生效：加黄色描边与角点 */
@@ -1768,15 +1735,12 @@ function ToolItem({
   running?: boolean;
   /** Cosyee 自带工具：cosyee MCP 服务器报告的定义原文与 token */
   def?: { tokens: number | null; description?: string };
-  /** 仅 mcp__cosyee__delegate：随它一起启停的配套辅助工具 */
-  auxTools?: readonly DelegateAuxItem[];
   onToggle?: (name: string, enabled: boolean) => void;
   onOpen?: (name: string, el: HTMLElement | null) => void;
 }) {
   const here = calls.main + calls.sub;
   const info = toolInfo(tool.name);
   const label = toolLabel(tool.name);
-  const hasAux = tool.name === DELEGATE_TOOL && !!auxTools && auxTools.length > 0;
   const hostBlocked = catalogEntry?.lockedReason === 'host_blocked' || isHostBlockedTool(tool.name);
   const fixedBuiltin = !hostBlocked && (catalogEntry?.lockedReason === 'fixed_builtin' || isFixedBuiltinTool(tool.name));
   const runtime = !pending && !hostBlocked ? catalogEntry?.runtime : undefined;
@@ -1850,14 +1814,6 @@ function ToolItem({
         <div className='cz-ctx__tip-row'>
           <span className='cz-ctx__tip-k'>来源</span>
           <span className='cz-ctx__tip-why'>{sourceLabel}</span>
-        </div>
-      )}
-      {hasAux && (
-        <div className='cz-ctx__tip-row'>
-          <span className='cz-ctx__tip-k'>整套</span>
-          <span className='cz-ctx__tip-why'>
-            此开关代表整套 {1 + auxTools!.length} 个委派工具（含 {auxTools!.map((a) => toolLabel(a.name)).join(' / ')}），同开同关。
-          </span>
         </div>
       )}
       <div className='cz-ctx__tip-row'>
@@ -2076,7 +2032,7 @@ function categoryInfo(name: string): string {
   if (k.includes('system prompt')) return 'Claude Code 的基础系统提示词：行为规范、环境信息（目录、平台、git 状态等）。';
   if (k.includes('memory')) return '记忆文件：CLAUDE.md 与自动记忆（MEMORY.md）等，随系统提示词加载。';
   if (k.includes('skill')) return 'Skill 清单中名字与描述的 Token 统计，不代表当前策略或可见性。';
-  if (k.includes('agent')) return '自定义智能体清单：每个一行「名字: 描述」，列在 Agent 工具里供模型派发。';
+  if (k.includes('agent')) return '自定义智能体清单：每个一行「名字: 描述」。可派发的角色以 AgentList 为准。';
   if (k.includes('slash') || k.includes('command')) return '模型可以调用的斜杠命令清单。';
   if (k.includes('message')) return '对话内容：你的消息、模型回复、工具调用与结果、附件等。会话越长占用越多，压缩会话可以减少。';
   return `CLI 报告的上下文分类「${name}」。`;

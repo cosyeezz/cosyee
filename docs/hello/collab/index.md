@@ -1,2 +1,2 @@
-- 跨机协作信箱、机器身份与代理别名、按任务保序退避、可靠投递、关键任务重投、异步受理、追加轮重放目录、排队回执去重、A/B 协调器受理与重启恢复、跨机会话置顶豁免、协同工作空间、跨机委派 cwd 规范化、本机委派目标（selfPeer、派生 id #local） → mailbox.md
-- 会话间消息 session_send、本机或跨机新建、send 来源、信箱规范机器名与交接权限、工作目录与 createdBy、session.msg 协调器固定编号受理与断电重放、旧端交接纪要包接收、整理轮新建限制、失败通知去重、来源气泡、侧栏跨机与互动标记（collab-pc、talk）、会话 id 识别、往来面板 → session-send.md
+- 跨机协作信箱、机器身份与别名、保序退避、可靠投递、重投去重、受理与恢复、mailId 同号接回、断开与取消、置顶豁免、工作空间、cwd、selfPeer → mailbox.md
+- AgentStart independent 独立会话、AgentAppend 普通会话、预分配与受理回执、本机或跨机新建、来源与权限、createdBy、session.msg 断电重放、交接限制、失败通知、来源气泡、侧栏标记与往来面板 → session-send.md

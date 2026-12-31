@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { DELEGATE_BG_MARKER, type DelegateJobInfo, type ServerMsg } from '@cosyee/shared';
+import { type DelegateJobInfo, type ServerMsg } from '@cosyee/shared';
 
 const h = vi.hoisted(() => ({
   history: vi.fn(),
@@ -32,8 +32,8 @@ const CWD = 'F:\\w';
 const D = 'toolu_D';
 const bgEntries = [
   { type: 'user', message: { role: 'user', content: '后台做' } },
-  { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: D, name: 'mcp__cosyee__delegate', input: { description: '重构', prompt: 'p' } }] } },
-  { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: D, content: [{ type: 'text', text: DELEGATE_BG_MARKER }] }] } },
+  { type: 'assistant', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: D, name: 'mcp__cosyee__AgentStart', input: { description: '重构', prompt: 'p' } }] } },
+  { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: D, content: [{ type: 'text', text: JSON.stringify({ session_id: 'dlg_1', task_id: 'task_1', status: 'accepted' }) }] }] } },
   { type: 'system', subtype: 'turn_duration', durationMs: 10 },
 ];
 const job = (over: Partial<DelegateJobInfo> = {}): DelegateJobInfo => ({
@@ -87,14 +87,21 @@ describe('useSessionStream 委派快照', () => {
     expect(run().turn.answer).toBe('最终回答');
   });
 
-  it('历史载入后还没收到快照：后台委派保持运行；收到空快照 → 丢失', async () => {
+  it('快照未到与已知空快照区分，迟到的真实快照可恢复并显示超时原因', async () => {
     h.history.mockResolvedValueOnce({ version: 'v1', entries: bgEntries });
     await show(SID);
     expect(last!.delegatesKnown).toBe(false);
     expect(run().status).toBe('running');
     emit(msg([]));
     expect(last!.delegatesKnown).toBe(true);
-    expect(run().status).toBe('error');
+    expect(run().status).toBe('unconfirmed');
+    expect(run().turn.answer).toBe('');
+    emit(msg([job({ state: 'resuming', taskId: 'task_1' })]));
+    expect(run()).toMatchObject({ status: 'running', delegateState: 'resuming' });
+    const error = 'Pi 超过 15 分钟没有输出，已停止';
+    emit(msg([job({ state: 'error', taskId: 'task_1', error })]));
+    emit(msg([]));
+    expect(run()).toMatchObject({ status: 'error', turn: { reason: error } });
   });
 
   it('重连立即清旧等待，保留旧任务供展示，但不把旧快照重放到补拉的历史上', async () => {
@@ -111,7 +118,8 @@ describe('useSessionStream 委派快照', () => {
     expect(run().status).toBe('running');
     emit(msg([]));
     expect(last!.delegatesKnown).toBe(true);
-    expect(run().status).toBe('error');
+    expect(run().status).toBe('unconfirmed');
+    expect(run().turn.endedAt).toBeUndefined();
   });
 
   it('快照里仍在运行：保持运行，之后结束的快照落定', async () => {

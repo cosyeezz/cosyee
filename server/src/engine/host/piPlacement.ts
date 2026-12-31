@@ -5,11 +5,9 @@ import { vmAccountRoot } from '../../accounts/isolated.js';
 import { piAccountsRoot } from '../../paths.js';
 import { resolvePiInfo } from '../../delegate/pi.js';
 import { createPiAdapter, type PiCompactionModel } from '../adapters/pi/index.js';
-import { hasPiHistory } from '../adapters/acp/migrate.js';
 import { EngineFault, fault, type GuestInstall } from '../contract.js';
 import { isTesting } from '../runtime/diagnostic.js';
 import { resolveNodeBin } from '../runtime/nodeBin.js';
-import { legacyDelegate } from './delegateBackend.js';
 
 function rethrowPiFault(e: unknown): never {
   if (e instanceof EngineFault) throw e;
@@ -50,13 +48,6 @@ export function piPlacement(machine: string, source: () => PiAccounts | null,
   }
   const piAdapter = createPiAdapter({
     machine, install, locate: async () => locate(),
-    // 旧委派用 --session-id 落在账号自己的 sessions 下，按同一编号续接即可。
-    async legacy(id) {
-      const row = legacyDelegate('pi', id);
-      const home = row && current(row.accountId)?.dir;
-      if (!home || !await hasPiHistory(home, id)) return null;
-      return { kind: row.kind, accountId: row.accountId, cwd: row.cwd, native: { kind: 'uuid', id } };
-    },
     async prepare(id, opts) {
       const dir = current(id)?.dir;
       if (!dir) return;

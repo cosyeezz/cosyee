@@ -4,17 +4,17 @@ import { randomUUID } from 'node:crypto';
 import { isUnfinishedDelegate, type DelegateJobState, type DelegateNotification, type DelegateRunRoute, type SubagentRoute } from '@cosyee/shared';
 import {
   isValidConvId,
-  LEGACY_CONV_RE,
   MAX_ID_CACHE,
   MAX_JOBS,
   PERSIST_RESULT_MAX,
   PERSIST_TRUNC_MARK,
 } from './format.js';
-import { pendingFollowUps, type Gen, type QItem } from './jobTypes.js';
+import { pendingFollowUps, type Gen, type LatestAppend, type QItem } from './jobTypes.js';
 import type { DelegateIdRecord, DelegateIndexEntry, PersistedJob, PersistedJobs } from './record.js';
-import type { ArchiveProof, DelegateCommit } from './store.js';
+import type { DelegateCommit } from './store.js';
 
 export interface PersistableJob {
+  taskId?: string;
   conversationId: string;
   toolUseId: string;
   description: string;
@@ -25,6 +25,7 @@ export interface PersistableJob {
   endedAt?: number;
   error?: string;
   originalPrompt: string;
+  latestAppend?: LatestAppend;
   cwd: string;
   cwdExplicit?: boolean;
   persistedRoute: SubagentRoute | null;
@@ -32,7 +33,6 @@ export interface PersistableJob {
   gen: Pick<Gen, 'requestedAccountId' | 'sending'>;
   skillNames: string[];
   toolCalls: number;
-  wasForeground: boolean;
   compactNote?: string;
   queue: readonly QItem[];
 }
@@ -41,9 +41,9 @@ export interface PersistenceStorage {
   results?: { readResult(id: string): Promise<string | null> };
   ids?: { saveId(id: string, rec: DelegateIdRecord): Promise<void>; readId(id: string): Promise<DelegateIdRecord | null> };
   persist?: {
+    atomicBindings?: true;
     save(data: PersistedJobs, commit: DelegateCommit): Promise<void>;
     load(): PersistedJobs | null;
-    checkArchives?(refs: ArchiveProof['refs']): Promise<ArchiveProof> | undefined;
     upsertIndex?(entries: DelegateIndexEntry[]): Promise<void>;
   };
 }
@@ -63,6 +63,7 @@ interface DelegatePersistenceOptions {
 function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
   return {
     toolUseId: j.toolUseId,
+    ...(j.taskId && { taskId: j.taskId }),
     conversationId: j.conversationId,
     description: j.description,
     agent: j.agent.name,
@@ -72,20 +73,24 @@ function toIndexEntry(j: PersistableJob): DelegateIndexEntry {
     ...(j.endedAt !== undefined ? { endedAt: j.endedAt } : {}),
     ...(j.runRoute ? { route: j.runRoute } : {}),
     ...(j.error ? { error: j.error } : {}),
-    ...(j.wasForeground ? { wasForeground: true } : {}),
   };
 }
 
 export function toPersistedJob(j: PersistableJob): PersistedJob {
   const followUps: NonNullable<PersistedJob['followUps']> = [];
+  let pendingInitial: PersistedJob['pendingInitial'];
   if (isUnfinishedDelegate(j.state)) {
-    for (const item of pendingFollowUps(j)) {
-      const { text, steer, visible } = item;
-      followUps.push({ text, steer, ...(visible !== undefined ? { visible } : {}) });
+    for (const item of pendingFollowUps(j, true)) {
+      const { text, steer, visible, mailId } = item;
+      if (item.initial) pendingInitial = { visible: visible === true, ...(mailId && { mailId }) };
+      else followUps.push({ text, steer, ...(visible !== undefined ? { visible } : {}), ...(mailId && { mailId }) });
     }
   }
   return {
+    ...(pendingInitial && { pendingInitial }),
     ...(followUps.length ? { followUps } : {}),
+    ...(j.taskId && { taskId: j.taskId }),
+    ...(j.latestAppend && { latestAppend: j.latestAppend }),
     conversationId: j.conversationId,
     toolUseId: j.toolUseId,
     description: j.description,
@@ -102,7 +107,6 @@ export function toPersistedJob(j: PersistableJob): PersistedJob {
     ...(j.gen.requestedAccountId ? { requestedAccountId: j.gen.requestedAccountId } : {}),
     ...(j.skillNames.length ? { skills: j.skillNames } : {}),
     ...(j.toolCalls > 0 ? { toolCalls: j.toolCalls } : {}),
-    ...(j.wasForeground ? { wasForeground: true } : {}),
     ...(j.compactNote ? { compactNote: j.compactNote } : {}),
   };
 }
@@ -110,21 +114,22 @@ export function toPersistedJob(j: PersistableJob): PersistedJob {
 export class DelegatePersistence {
   /** result_id → 完整结果，只留最近的；更早的从 storage.results 取 */
   private readonly results = new Map<string, string>();
-  /** conversation_id → 后端会话映射 */
+  /** 子会话 session_id → 后端会话映射 */
   private readonly idMap = new Map<string, DelegateIdRecord>();
+  /** 换号失去/重建会话与在途输入回队/出队必须同批提交。只撤销已提交的那个版本。 */
+  private readonly pendingBindings = new Map<string, DelegateIdRecord>();
   /** 全文已随快照落盘的结果：快照里对应的通知正文只存开头 */
   private readonly savedResults = new Set<string>();
   /** 等下一次快照一起写的结果和交接授权 */
   private commit: { results: NonNullable<DelegateCommit['results']>; handoff?: DelegateCommit['handoff'] } = { results: [] };
-  // 只记交接出队前各邻项前方有几条受保护通知，不持有已确认的邻项。
-  private heldBefore?: WeakMap<Readonly<DelegateNotification>, number>;
-  private archiveWriting = false;
-  private archiveDirty = false;
-  private rejectedProof?: ArchiveProof;
+  private readonly readResults = new Set<string>();
+  private handoffWriting = false;
+  private handoffDirty = false;
   private saveFailed = false;
   private saveFailures = 0;
   private persistTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPersistP: Promise<void> = Promise.resolve();
+  private saveTail: Promise<void> | null = null;
   private lastIndexJson: string | null = null;
   private closed = false;
   private disposed = false;
@@ -150,13 +155,8 @@ export class DelegatePersistence {
       if (!n.resultId) continue;
       // unread 仅用于压缩后提醒，全文已单独落盘，快照里不重复存正文
       unreadNotifications.push({
-        conversationId: n.conversationId,
-        toolUseId: n.toolUseId,
-        status: n.status,
-        description: n.description,
-        resultId: n.resultId,
+        ...n,
         result: '',
-        ...(n.error ? { error: n.error } : {}),
       });
     }
     return {
@@ -164,12 +164,16 @@ export class DelegatePersistence {
       ...(this.o.controlled?.() && { controlled: true }),
       pendingNotifications: this.o.getPending().map((p) => {
         const n = p.n;
-        // 全文已单独落盘：快照里只留开头（通知注入只用开头的错误原因，全文靠 delegate_result 取）
+        // 全文已单独落盘：快照里只留开头（通知注入只用开头的错误原因，全文靠 AgentResult 取）
         if (n.result.length <= PERSIST_RESULT_MAX || !n.resultId || !this.savedResults.has(n.resultId)) return n;
         return { ...n, result: n.result.slice(0, PERSIST_RESULT_MAX) + PERSIST_TRUNC_MARK };
       }),
       ...(unreadNotifications.length ? { unreadNotifications } : {}),
     };
+  }
+
+  resultRead(id: string): void {
+    if (this.o.storage.persist) this.readResults.add(id);
   }
 
   schedulePersist(immediate: boolean): void {
@@ -193,17 +197,7 @@ export class DelegatePersistence {
   /** 普通刷新只等本轮收尾；严格屏障还要补写上次失败回滚的快照，单次调用不循环重试。 */
   async flushPersist(strict = false): Promise<void> {
     const failures = this.saveFailures;
-    const pending = this.commit.handoff;
-    if (strict && pending?.proof) {
-      // 拒写后先重读旧文件，再从当前内存生成快照，不能在 save 内等待。
-      const renewed = await this.o.storage.persist?.checkArchives?.(pending.proof.refs);
-      if (this.closed || this.disposed || this.commit.handoff !== pending || !renewed?.valid()) {
-        throw new Error('旧委派授权核验已失效');
-      }
-      pending.proof = renewed;
-      this.rejectedProof = undefined;
-    }
-    const dirty = () => this.saveFailed || this.commit.results.length > 0 || !!this.commit.handoff;
+    const dirty = () => this.saveFailed || this.readResults.size > 0 || this.pendingBindings.size > 0 || this.commit.results.length > 0 || !!this.commit.handoff;
     let retry = strict && this.o.storage.persist && dirty();
     let barrier: Promise<void>;
     do {
@@ -247,24 +241,14 @@ export class DelegatePersistence {
     this.disposed = true;
   }
 
-  setHandoff(target: string, notices: readonly DelegateNotification[], proof?: ArchiveProof): void {
-    if (this.archiveWriting || this.commit.handoff?.proof || (proof && (this.closed || this.disposed || !proof.valid()))) {
-      throw new Error('旧委派授权核验已失效');
-    }
-    if (proof) {
-      const held = new Set(notices);
-      this.heldBefore = new WeakMap();
-      let count = 0;
-      for (const { n } of this.o.getPending()) {
-        if (held.has(n)) count++;
-        else this.heldBefore.set(n, count);
-      }
-    }
-    this.commit.handoff = { target, notices: [...notices], ...(proof && { proof }) };
+  setHandoff(target: string, notices: readonly DelegateNotification[]): void {
+    if (!this.o.storage.persist) return;
+    if (this.hasPendingHandoff() || this.closed || this.disposed) throw new Error('委派交接尚未提交或已关闭');
+    this.commit.handoff = { target, notices: [...notices] };
   }
 
   hasPendingHandoff(): boolean {
-    return this.archiveWriting || !!this.commit.handoff;
+    return this.handoffWriting || !!this.commit.handoff;
   }
 
   /** 交接只携带快照内的会话和未读结果，不能依靠来源曾经读过的缓存跨越归属边界。 */
@@ -302,11 +286,17 @@ export class DelegatePersistence {
     return this.idMap.get(id);
   }
 
-  saveIdRecord(id: string, rec: DelegateIdRecord): void {
-    if (this.disposed) return;
+  saveIdRecord(id: string, rec: DelegateIdRecord, withSnapshot = false): void {
+    if (this.disposed || !isValidConvId(id)) return;
     if (rec.sessionId) this.o.authority?.()?.started(id, rec.sessionId);
     this.cacheId(id, rec);
+    if (!this.closed && this.o.storage.persist?.atomicBindings && (withSnapshot || this.pendingBindings.has(id))) {
+      this.pendingBindings.set(id, { ...rec });
+      this.schedulePersist(true);
+      return;
+    }
     this.o.storage.ids?.saveId(id, rec).catch((e) => this.warn('[delegate] 委派会话落盘失败:', e));
+    if (withSnapshot) this.schedulePersist(true);
   }
 
   async resolveIdRecord(id: string): Promise<DelegateIdRecord | null> {
@@ -314,7 +304,6 @@ export class DelegatePersistence {
     if (cached) return cached;
     if (!isValidConvId(id)) return null;
     if (this.o.storage.ids) {
-      // 旧的裸 UUID 也要能查到归属，否则别的会话凭编号就能续聊
       const port = this.o.storage.ids;
       const disk = await port.readId(id);
       if (port !== this.o.storage.ids) return this.resolveIdRecord(id);
@@ -325,11 +314,6 @@ export class DelegatePersistence {
         this.cacheId(id, disk);
       }
       return disk;
-    }
-    if (LEGACY_CONV_RE.test(id)) {
-      const legacy: DelegateIdRecord = { backend: 'agy', group: 'agy', sessionId: id, agent: 'general-purpose', cwd: '', createdAt: 0 };
-      this.cacheId(id, legacy);
-      return legacy;
     }
     return null;
   }
@@ -357,39 +341,50 @@ export class DelegatePersistence {
     const { persist } = this.o.storage;
     if (!persist) return;
     // save 的拒绝在微任务里才回滚；期间不能用无授权的第二份快照单独提交出队。
-    if (this.archiveWriting) { this.archiveDirty = true; return; }
-    const pending = this.commit.handoff;
-    // 失效的交接只留给严格刷新重新核验；普通保存不得连带提交授权或出队。
-    const held = pending?.proof && (pending.proof === this.rejectedProof || !pending.proof.current()) ? pending : undefined;
-    const commit: typeof this.commit & Pick<DelegateCommit, 'preservePending'> = held
-      ? { results: this.commit.results, preservePending: {
-          refs: held.notices,
-          // 快照会截断正文并复制对象，必须在复制前取位置。后追加的通知排在全部保护项之后。
-          before: this.o.getPending().map(({ n }) => this.heldBefore!.get(n) ?? held.notices.length),
-        } }
-      : this.commit;
-    const proof = commit.handoff?.proof;
-    this.archiveWriting = !!proof || !!held;
-    this.commit = held ? { results: [], handoff: held } : { results: [] };
+    if (this.handoffWriting) { this.handoffDirty = true; return; }
+    const commit = {
+      ...this.commit,
+      ...(this.readResults.size && { readResults: [...this.readResults] }),
+      ...(this.pendingBindings.size && { bindings: Array.from(this.pendingBindings, ([id, record]) => ({ id, record })) }),
+    };
+    this.handoffWriting = !!commit.handoff;
+    this.commit = { results: [] };
     for (const r of commit.results) this.savedResults.add(r.id);
     while (this.savedResults.size > MAX_JOBS * 4) this.savedResults.delete(this.savedResults.values().next().value!);
-    const save = (async () => persist.save(this.snapshotPersisted(), commit))().then(() => { this.saveFailed = false; }, (e) => {
+    // 空闲时直接进入 SQLite 同步事务；有在途写入时先冻结本次快照，再按提交顺序写入。
+    const previous = this.saveTail;
+    const save = (async () => {
+      const data = this.snapshotPersisted();
+      if (!previous) return persist.save(data, commit);
+      const snapshot = structuredClone(data);
+      await previous;
+      return persist.save(snapshot, commit);
+    })().then(() => {
+      for (const id of commit.readResults ?? []) this.readResults.delete(id);
+      for (const { id, record } of commit.bindings ?? []) {
+        if (this.pendingBindings.get(id) === record) this.pendingBindings.delete(id);
+      }
+      this.saveFailed = false;
+    }, (e) => {
       // 没写成的留给下一次快照，通知正文也改回全文
       for (const r of commit.results) this.savedResults.delete(r.id);
       this.commit = {
-        results: [...commit.results, ...this.commit.results].slice(-MAX_JOBS),
+        // MAX_JOBS 只限制近期缓存，尚未提交的全文不能随缓存淘汰。
+        results: [...commit.results, ...this.commit.results],
         handoff: this.commit.handoff ?? commit.handoff,
       };
-      if (proof) this.rejectedProof = proof;
       if (!this.saveFailed) this.warn('[delegate] 任务落盘失败，下次变更时重试:', e);
       this.saveFailures++;
       this.saveFailed = true;
     });
-    const tasks: Promise<void>[] = [this.archiveWriting ? save.then(() => {
-      this.archiveWriting = false;
-      if (!this.commit.handoff) this.heldBefore = undefined;
-      const dirty = this.archiveDirty;
-      this.archiveDirty = false;
+    this.saveTail = save;
+    void save.then(() => {
+      if (this.saveTail === save) this.saveTail = null;
+    });
+    const tasks: Promise<void>[] = [this.handoffWriting ? save.then(() => {
+      this.handoffWriting = false;
+      const dirty = this.handoffDirty;
+      this.handoffDirty = false;
       // closed 只拦新请求；关闸前已接收的变更仍由 flushPersist 等到补写完成。
       if (dirty && !this.disposed) this.writePersist();
     }) : save];

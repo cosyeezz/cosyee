@@ -45,18 +45,17 @@ describe('DelegateJobs 观测 operationId 边界（项4）', () => {
     const signal = new AbortController().signal;
 
     // 1. 新委派任务：conversationId 符合 DLG_RE (dlg_<24 hex>)，应写入 operationId
-    await jobs.callTool('delegate', { agent: 'research', description: 'd1', prompt: 'hi', run_in_background: false }, ctx, 'tu-1', signal);
+    await jobs.callTool('AgentStart', { type: 'research', description: 'd1', prompt: 'hi' }, ctx, 'tu-1', signal);
+    await jobs['table'].all[0]!.loopP;
     const exec1 = accepted.find(r => r.name === 'delegate.execute');
     expect(exec1?.ids?.operationId).toMatch(/^dlg_[0-9a-f]{24}$/);
 
-    // 2. 续跑旧格式 Agy 原生会话编号（符合 LEGACY_CONV_RE，不符合 DLG_RE）：不得写入 operationId
+    // 2. 原生 UUID 不得进入执行队列。
     accepted.length = 0;
     const legacyId = '11111111-2222-4333-8444-555555555555';
-    await jobs.callTool('delegate', { agent: 'research', description: 'd2', prompt: 'continue', conversation_id: legacyId, run_in_background: false }, ctx, 'tu-2', signal);
+    const rejected = await jobs.callTool('AgentAppend', { session_id: legacyId, message: 'continue' }, ctx, 'tu-2', signal);
+    expect(rejected.isError).toBe(true);
     const spans2 = accepted.filter(r => r.name === 'delegate.queue' || r.name === 'delegate.execute');
-    expect(spans2.length).toBeGreaterThanOrEqual(1);
-    for (const sp of spans2) {
-      expect(sp.ids?.operationId).toBeUndefined();
-    }
+    expect(spans2).toEqual([]);
   });
 });

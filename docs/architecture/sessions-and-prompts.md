@@ -24,7 +24,7 @@ Session 维护基础身份、生命周期、配置与关联引用。执行配置
 |---|---|
 | AgentList | 发现授权角色、机器、引擎、模型、账号及容量。禁止轮询任务进度。 |
 | AgentStart | 异步。mode 默认 delegate，可选 independent。type 为已启用可用角色名称，稳定排序动态枚举。平铺参数、短标题、自包含任务，skills 可选预加载。取消前台等待和 no_auto_skills。 |
-| AgentAppend | 按 Session ID 统一原 session_send 和 delegate_send，默认 steer，可选 queue。 |
+| AgentAppend | 按 session_id 分流到普通信箱或受管子会话；运行中子任务必须匹配 task_id。默认 steer，可选 queue。 |
 | AgentCancel | 请求取消与执行终态分开，已产生副作用不回滚。 |
 | AgentResult | 仅凭终态生成的结果 ID 读取，含可用部分结果。按返回 offset 分页，到结尾才清未读。无 limit、进度或等待查询。 |
 

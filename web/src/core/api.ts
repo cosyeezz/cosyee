@@ -2,7 +2,7 @@
 import type {
   ConfigReceipt, SessionPatch, CapabilityActivity, CapabilityEdit, CapabilityMatches, CapabilityOverview, CapabilityQuery, CapabilitySettingsInput,
   DecisionEndpoint, DecisionRegistryView, SharedSkillSelection, SkillScanRow, SkillSyncSelection, SkillSyncResult,
-  HandoffChoice, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, VideoSettings, VideoStatus, Workspace,
+  HandoffPref, HandoffPrefs, BrowserCard, BrowserHistoryItem, BrowserMarks, DelegateBackendId, BrowserHover, BrowserPickResult, BrowserProfileStatus, BrowserProfileTabs, BrowserStatus, DelegateModelList, Bootstrap, CliModelList, BrowseDir, ComponentId, ComponentList, ComponentStatus, ClientMsg, ContextUsage, DeletedSession, ExecResult, ExecStreamMsg, FilePreview, LedgerBackend, LedgerSummary, LedgerSummaryRange, LedgerWindowDetail, LedgerWindowKind, LedgerWindowList, PickedItem, PreviewInfo, PriceTable, ReplyMap, ServerMsg, SessionConfig, SessionDetail, SessionSummary, SessionUsage, SessionActivity as SessionActivitySummary, SkillContent, SkillDetail, SkillMode, SkillSaveResult, SpeechKind, SpeechSettingsPatch, SpeechSettingsView, SpeechStatus, SpeechTestOptions, SpeechTestResult, SpeechUsageKind, SpeechUsageView, SubagentAgentPromptResponse, SubagentState, ToolProfileApply, ToolProfilePatch, TtsPrepared, SubagentCost, ToolStats, RecentCalls, VideoSettings, VideoStatus, Workspace,
   AccountMutationResult, AccountRefreshRequest, AccountSnapshot,
   EvolveApplyInput, EvolveChange, EvolveGrowthOverview, EvolveIssue, EvolveIssueList, EvolveListResult, EvolveMemoryView, EvolveMetrics, EvolveReportInput, EvolveSkillRow, IssueLayer, IssueStatus, MonitorStats, NetworkFixPrompt, NetworkStatus, ProxyKernelKind, ProxyKernelView, ProxyMonitorView, ProxyRulesView, ProxySelfCheckResult, ProxySettings, ProxyStatus, SessionUsageByAccount,
   SkillOptSessionRef, SkillOptView, SkillStageActionInput, SkillStageStartInput, SkillConflictJob, SkillUpstreamInfo,
@@ -49,6 +49,7 @@ import type { CheckinAccount, CheckinOverview } from './checkin/types';
 import type { MailAccount, MailAccountInput, MailAliasInput, MailAliasPatch, MailArchivedListResponse, MailRoutingAlias, MailRoutingOverview, MailBatchRequest, MailBatchResult, MailCategoryFilter, MailDigestDetail, MailDigestKind, MailDigestSummary, MailFillField, MailListResponse, MailMessage, MailNotice, MailOAuthJob, MailOAuthStart, MailPreset, MailRevealField, MailSettings, MailSettingsPatch, MailSyncResponse, MailTestResult } from '@cosyee/shared';
 import type { AddressCountry, AddressGenerateInput, AddressPlaceList, AddressRecord, KeepLoginGroup, KeepLoginInput, KeepLoginItem } from '@cosyee/shared';
 import type { ScheduleJobSnapshot, ScheduleRunRecord, ScheduleTask, ScheduleTaskRun, ScheduleTaskSpec } from '@cosyee/shared';
+import { accountModelsChanged, type AccountModels, type ModelEdit } from './accountModels';
 import { isLoginPage, uiClientHeader } from './uiClient';
 import { clearVaultUnlock, vaultUnlockToken } from './vault/unlockToken';
 import { HISTORY_PAGE_TURNS } from './historyCache';
@@ -133,6 +134,7 @@ export function setAuthRejectedHandler(handler: AuthRejectedHandler | undefined)
   authRejectedHandler = handler;
 }
 let accountGeneration = 0;
+export const accountCacheEpoch = () => accountGeneration;
 export function advanceAuthEpoch() {
   accountGeneration++;
   authEpoch++;
@@ -159,7 +161,9 @@ async function req<T>(
     headers['x-cosyee-vault-unlock'] = token;
   }
   const accountRequest = /^\/api\/(?:accounts\/|(?:models|engines)(?:\?|$))/.test(url);
-  const scoped = accountRequest || /^\/api\/(?:handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$))/.test(url);
+  const catalogRequest = /^\/api\/account-models(?:\?|$)/.test(url);
+  if (catalogRequest) Object.assign(headers, uiClientHeader());
+  const scoped = accountRequest || catalogRequest || /^\/api\/(?:sessions\/[^/]+\/handoff-prefs|handoff-prefs(?:[/?]|$)|delegate\/models(?:\?|$))/.test(url);
   const generation = accountGeneration;
   const authEpochAtRequest = authEpoch;
   if (authBlocked && scoped) throw new ApiError('授权已失效，请重新授权', 403, {});
@@ -326,6 +330,7 @@ export interface EngineCapsInfo {
 /** /api/engines 返回的单个模型；efforts 可带动态档位（Pi 等引擎） */
 export interface EngineModelInfo {
   id: string;
+  displayName?: string;
   name: string;
   description?: string;
   note?: string;
@@ -440,6 +445,14 @@ export const api = {
   configureSession,
   vmCli: (type: VmEngineId, method: 'GET' | 'POST' | 'DELETE', signal?: AbortSignal) =>
     req<VmCliStatus>(method, `/api/vm-cli?type=${type}`, undefined, signal),
+  async accountModels(backend: EngineId, account: string, edit?: ModelEdit) {
+    const url = '/api/account-models';
+    const data = edit ? await req<AccountModels>('POST', url, { backend, account, ...edit })
+      : await req<AccountModels>('GET', `${url}?${new URLSearchParams({ backend, account })}`);
+    if (!data.aliases || (data.list !== null && !Array.isArray(data.list?.models))) throw new Error('模型目录无效');
+    if (edit) accountModelsChanged(backend, account, data);
+    return data;
+  },
   vmPolicy: (signal: AbortSignal) => req<VmPolicyView>('GET', '/api/vm-policy', undefined, signal),
   saveVmPolicy: (policy: VmPolicy) => req<VmPolicyView>('PUT', '/api/vm-policy', policy),
   engines: (account?: string, refresh = false, engine?: EngineId) => {
@@ -629,14 +642,15 @@ export const api = {
       ...(o.wait ? { wait: true } : {}),
       ...(o.force ? { force: true } : {}),
     }),
-  /** 交接设置：按原会话交接前的账号 id 记忆的「整理用 / 新会话用」两组选择 */
-  handoffPrefs: () => req<HandoffPrefs>('GET', '/api/handoff-prefs'),
+  /** 按来源引擎和账号记忆的新会话设置 */
+  handoffPrefs: (session?: string) => req<HandoffPrefs>('GET', session
+    ? `/api/sessions/${encodeURIComponent(session)}/handoff-prefs` : '/api/handoff-prefs'),
   /** 保存某原账号的交接设置（只保存，到点或「立即执行」时使用） */
-  saveHandoffPref: (account: string, pref: { organize: HandoffChoice; target: HandoffChoice }, engine?: EngineId) =>
-    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { ...pref, engine }),
-  /** 202 已受理；wrapping 为等待中的子代理数，0 表示只等主会话安全点，后续进度由会话订阅推送 */
-  handoffSession: (id: string, o: { organize: HandoffChoice; target: HandoffChoice }) =>
-    req<{ ok: true; wrapping?: number }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, o),
+  saveHandoffPref: (account: string, { target }: HandoffPref, engine?: EngineId) =>
+    req<{ ok: true }>('PUT', `/api/handoff-prefs/${encodeURIComponent(account)}`, { target, engine }),
+  /** 202 已受理；存在 wrapping（含 0）时仍在等主会话安全点，后续进度由会话订阅推送 */
+  handoffSession: (id: string, { target }: HandoffPref, reset = false) =>
+    req<{ ok: true; wrapping?: number }>('POST', `/api/sessions/${encodeURIComponent(id)}/handoff`, reset ? { target, reset } : { target }),
   /** 仅取消等待阶段的交接 */
   dismissHandoff: (id: string) =>
     req<{ ok: true }>('DELETE', `/api/sessions/${encodeURIComponent(id)}/handoff?dismiss=1`),

@@ -127,6 +127,7 @@ const FROZEN_CODEBUDDY_DENIED_ALL = [
   'SkillManage', 'REPL',
 ] as const;
 
+// Kiro 原生 delegate 由驱动排除，不属于 Cosyee 代理工具。
 const FROZEN_KIRO_EXCLUDED_ALL = [
   'invoke_sub_agent', 'delegate', 'run_workflow', 'subagent_*', 'update_session_information',
   'ask_user_question', 'skill',
@@ -362,7 +363,7 @@ export const ENGINE_POLICY_DIFFS: readonly BaselineDiffRule[] = [
     conditions: [
       { condition: 'default', sessions: ['chat'], reason: '主会话同基准' },
       { condition: 'readOnly', sessions: ['chat'], reason: '主会话同基准' },
-      { condition: 'locked', sessions: ['chat'], reason: '主会话同基准（桥侧 Skill/delegate 由 ToolBridge 放行）' },
+      { condition: 'locked', sessions: ['chat'], reason: '主会话同基准（桥侧 Skill 由 ToolBridge 放行）' },
       { condition: 'disable', sessions: ['chat'], reason: '主会话同基准（显式禁用的 fs_write 公共亦为拒绝）' },
       {
         condition: 'unattended',
@@ -705,7 +706,7 @@ describe('七引擎权限对照矩阵', () => {
         const defP = claudePolicy(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: defRes.resources }));
         if (session === 'chat') {
           expect(defP.defs.map(d => d.name)).toContain('vault_save');
-          expect(defP.defs.map(d => d.name)).toContain('confirm_intent');
+          expect(defP.defs.map(d => d.name)).not.toContain('confirm_intent');
         } else {
           expect(defP.defs.map(d => d.name)).toEqual(['tool_result_search']);
           expect(defP.deny).toEqual(expect.arrayContaining(['Agent', 'Skill', 'Workflow']));
@@ -780,14 +781,14 @@ describe('七引擎权限对照矩阵', () => {
 
         // locked（走生产 resolveWithHost）
         const lockTools: ToolPolicy = {
-          disable: ['Read', 'Bash', 'Edit', 'Write', 'Skill', 'mcp__cosyee__delegate', 'NotebookEdit'],
+          disable: ['Read', 'Bash', 'Edit', 'Write', 'Skill', 'mcp__cosyee__AgentStart', 'NotebookEdit'],
         };
         const lockRes = await resolveWithHost(workRoot, 'claude', session, { tools: lockTools });
         const lockP = claudePolicy(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }));
         if (session === 'chat') {
           expect(lockP.allows('Read')).toBe(true);
           expect(lockP.allows('Bash')).toBe(true);
-          expect(lockP.defs.some(d => d.name === 'delegate')).toBe(true);
+          expect(lockP.defs.some(d => d.name === 'AgentStart')).toBe(false);
         } else {
           expect(lockP.allows('Read')).toBe(false);
           expect(lockP.allows('Bash')).toBe(false);
@@ -1018,12 +1019,12 @@ describe('七引擎权限对照矩阵', () => {
         markCovered('codex', 'unattended', session);
 
         // locked（走生产 resolveWithHost）
-        const lockPolicy: ToolPolicy = { disable: ['exec_command', 'apply_patch', 'Skill', 'mcp__cosyee__delegate'] };
+        const lockPolicy: ToolPolicy = { disable: ['exec_command', 'apply_patch', 'Skill', 'mcp__cosyee__AgentStart'] };
         const lockRes = await resolveWithHost(workRoot, 'codex', session, { tools: lockPolicy });
         const lockBridge = new Bridge('codex', makeContext(workRoot), makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }), () => {});
         if (session === 'chat') {
           expect(lockBridge.permits('Skill')).toBe(true);
-          expect(lockBridge.permits('delegate')).toBe(true);
+          expect(lockBridge.permits('AgentStart')).toBe(false);
         } else {
           expect(lockBridge.permits('tool_result_search')).toBe(true);
         }
@@ -1268,7 +1269,7 @@ describe('七引擎权限对照矩阵', () => {
         markCovered('agy', 'unattended', session);
 
         // locked（走生产 resolveWithHost）
-        const lockPolicy: ToolPolicy = { disable: ['read_file', 'run_command', 'Skill', 'mcp__cosyee__delegate'] };
+        const lockPolicy: ToolPolicy = { disable: ['read_file', 'run_command', 'Skill', 'mcp__cosyee__AgentStart'] };
         const lockRes = await resolveWithHost(workRoot, 'agy', session, { tools: lockPolicy });
         const lockTools = agyAgentTools(makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: lockRes.resources }));
         const lockBridge = new Bridge('agy', makeContext(workRoot), makeSpec(workRoot, session, { engine: 'agy', unattended: session === 'delegate', resources: lockRes.resources }), () => {});
@@ -1276,7 +1277,7 @@ describe('七引擎权限对照矩阵', () => {
         expect(lockTools).toContain('run_command');
         if (session === 'chat') {
           expect(lockBridge.permits('Skill')).toBe(true);
-          expect(lockBridge.permits('delegate')).toBe(true);
+          expect(lockBridge.permits('AgentStart')).toBe(false);
         }
         compareAndCollectDiffs(observedDiffs, 'agy', 'locked', session, basePolicyFor(session, lockPolicy), allProbes, t =>
           t.bridge ? lockBridge.permits(t.bridgeName!) : lockTools.includes(t.id),
@@ -1564,7 +1565,7 @@ describe('七引擎权限对照矩阵', () => {
           }
 
           // locked（走生产 resolveWithHost）
-          const lockPolicy: ToolPolicy = { disable: ['read', 'bash', 'ls', 'Skill', 'mcp__cosyee__delegate'] };
+          const lockPolicy: ToolPolicy = { disable: ['read', 'bash', 'ls', 'Skill', 'mcp__cosyee__AgentStart'] };
           const lockRes = await resolveWithHost(workRoot, 'pi', session, { tools: lockPolicy });
           const lockSess = await driver.start(
             makeSpec(workRoot, session, { sessionId: `pi-lock-${session}`, cwd: cli.root, account: { accountId: 'a', home: cli.home, env: {} }, unattended: session === 'delegate', resources: lockRes.resources }),
@@ -1580,7 +1581,7 @@ describe('七引擎权限对照矩阵', () => {
               const listed = new Set(await pipe.listNames());
               if (session === 'chat') {
                 expect((await pipe.call('Skill')).allowed).toBe(true);
-                expect((await pipe.call('delegate')).allowed).toBe(true);
+                expect((await pipe.call('AgentStart')).allowed).toBe(false);
               } else {
                 expect((await pipe.call('tool_result_search')).allowed).toBe(true);
               }
@@ -1777,7 +1778,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('codebuddy', 'textOnly', session);
 
           // locked（走生产 resolveWithHost）
-          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__delegate', 'mcp__cosyee__request_compaction'] };
+          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__AgentStart', 'mcp__cosyee__request_compaction'] };
           const lockRes = await resolveWithHost(workRoot, 'codebuddy', session, { tools: lockPolicy });
           const lockEff = await readCodeBuddyEffectiveNative(dir, lockRes.resources.tools);
           const lockBridge = new ToolBridge(cli.ctx, makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }), () => {}, dir, 'codebuddy');
@@ -1785,7 +1786,7 @@ describe('七引擎权限对照矩阵', () => {
             const listed = new Set(await pipe.listNames());
             if (session === 'chat') {
               expect((await pipe.call('Skill')).allowed).toBe(true);
-              expect((await pipe.call('delegate')).allowed).toBe(true);
+              expect((await pipe.call('AgentStart')).allowed).toBe(false);
               expect((await pipe.call('request_compaction')).allowed).toBe(true);
             } else {
               expect((await pipe.call('tool_result_search')).allowed).toBe(true);
@@ -1932,7 +1933,8 @@ describe('七引擎权限对照矩阵', () => {
 
     it('默认 / 只读 / 无人值守 / 纯文本 / 锁定 / 委派放行 / only / disable（走生产装配）', async () => {
       const cli = new FakeCli('dsh');
-      const driver = createAcpDriver('dsh', cli.ctx, { command: process.execPath, args: ['fake-dsh'] });
+      // 让版本准入也走 FakeCli 的 node --version，不读取运行 Vitest 的 Node 版本。
+      const driver = createAcpDriver('dsh', cli.ctx, { command: 'node', args: ['fake-dsh'] });
       try {
         for (const session of SESSIONS) {
           const dir = await mkdtemp(path.join(workRoot, `dsh-${session}-`));
@@ -2036,7 +2038,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('dsh', 'textOnly', session);
 
           // locked（走生产 resolveWithHost）
-          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__delegate'] };
+          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__AgentStart'] };
           const lockRes = await resolveWithHost(workRoot, 'dsh', session, { tools: lockPolicy });
           const lockEff = await readDshEffectivePlugins(dir, lockRes.resources.tools);
           expect(lockEff.disabledList).toEqual(sortedBasePlugins);
@@ -2045,7 +2047,7 @@ describe('七引擎权限对照矩阵', () => {
             const listed = new Set(await pipe.listNames());
             if (session === 'chat') {
               expect((await pipe.call('Skill')).allowed).toBe(true);
-              expect((await pipe.call('delegate')).allowed).toBe(true);
+              expect((await pipe.call('AgentStart')).allowed).toBe(false);
             } else {
               expect((await pipe.call('tool_result_search')).allowed).toBe(true);
             }
@@ -2296,7 +2298,7 @@ describe('七引擎权限对照矩阵', () => {
           markCovered('kirocli', 'textOnly', session);
 
           // locked（走生产 resolveWithHost）
-          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__delegate'] };
+          const lockPolicy: ToolPolicy = { disable: ['Skill', 'mcp__cosyee__AgentStart'] };
           const lockRes = await resolveWithHost(workRoot, 'kirocli', session, { tools: lockPolicy });
           const lockEff = await readKiroEffectiveNative(makeSpec(workRoot, session, { unattended: session === 'delegate', resources: lockRes.resources }));
           expect(lockEff.excludedSet.has('Skill')).toBe(false);
@@ -2305,7 +2307,7 @@ describe('七引擎权限对照矩阵', () => {
             const listed = new Set(await pipe.listNames());
             if (session === 'chat') {
               expect((await pipe.call('Skill')).allowed).toBe(true);
-              expect((await pipe.call('delegate')).allowed).toBe(true);
+              expect((await pipe.call('AgentStart')).allowed).toBe(false);
             } else {
               expect((await pipe.call('tool_result_search')).allowed).toBe(true);
             }
@@ -2385,6 +2387,7 @@ describe('七引擎权限对照矩阵', () => {
         expect(tuneEff.allowsNative('update_session_information')).toBe(true);
         expect(tuneEff.allowsNative('fs_write')).toBe(false);
         expect(tuneEff.allowsNative('invoke_sub_agent')).toBe(false);
+        expect(tuneEff.allowsNative('delegate')).toBe(false);
         expect(tuneEff.allowsNative('ask_user_question')).toBe(false);
         expect(tuneEff.allowsNative('enter_plan_mode')).toBe(false);
         expect(tuneEff.allowsNative('skill')).toBe(false);

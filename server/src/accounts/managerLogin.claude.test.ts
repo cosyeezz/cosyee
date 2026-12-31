@@ -61,7 +61,7 @@ function setup(timeout = 5000) {
     beginLogin: value => { ctx = value; return mapped.beginLogin(value); } });
   const setNetworkBinding = vi.fn(), clearNetworkBinding = vi.fn();
   const facade = createAccountFacade({ db, loginTargets: new LoginTargets(() => {}), loginTimeoutMs: timeout, adapters: { claude: adapter } as Record<AccountKind, AccountAdapter>,
-    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }) }),
+    routeResolver: createRouteResolver({ placeOf: ref => db.placeOf({ family: 'claude', id: ref.accountId }), vmIdOf: ref => db.vmIdOf({ family: 'claude', id: ref.accountId }) }),
     vmLifecycle: { acquire: async () => { leases++; return { release: () => { leases--; } }; } } as never,
     checkUsage: () => ({ running: 0, boundSessions: 1, isDefault: false, delegateDefault: [] }),
     management: {} as never, updateLimit: vi.fn(), onDelegateDefaultChanged: vi.fn(), purgeAccount: vi.fn(), checkRoute: () => ({ ok: true }),
@@ -123,7 +123,7 @@ it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])(
   subscription(base, 'one');
   h.db.seedPlaces([{ key, place: 'host' }]);
   if (mode === '过期') h.db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
-  const { flowId } = h.start(undefined, { place: 'vm', via: 'direct' });
+  const { flowId } = h.start(undefined, { place: 'vm', vmId: 'legacy', via: 'direct' });
   await h.wait(flowId, 'waiting'); h.finish();
   await h.wait(flowId, 'duplicate');
   if (mode === '确认前登记变化') h.db.write([{ op: 'patch', key, patch: { identityHash: 'b'.repeat(64) } }]);
@@ -144,7 +144,7 @@ it.each(['缺失', '过期', '确认前登记变化', '确认前凭据变化'])(
 
 it.each(['取消', '关闭', '同名并发', '移除原账号'])('Claude 核验暂存目录期间%s回滚网络绑定、暂存和登记', async mode => {
   const h = setup();
-  const route = { place: 'vm', via: 'direct' } as const;
+  const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
   let origin: string | undefined;
   if (mode === '移除原账号') {
     const first = h.start();
@@ -171,7 +171,7 @@ it.each(['取消', '关闭', '同名并发', '移除原账号'])('Claude 核验�
     if (mode === '同名并发') {
       const dir = h.dir + 'other';
       subscription(dir, 'one');
-      h.db.write([{ op: 'add', place: 'vm', directoryPlace: 'vm', family: 'claude',
+      h.db.write([{ op: 'add', place: 'vm', vmId: 'legacy', directoryPlace: 'vm', family: 'claude',
         account: { id: 'duplicate1', dir, label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
     }
     const before = h.db.snapshot();
@@ -275,7 +275,7 @@ it('Claude 重登退出后才恢复；写库失败、身份变化与取消不覆
 
 it('Claude 虚拟机重登取消和写库失败都恢复原件', async () => {
   const h = setup();
-  const route = { place: 'vm', via: 'direct' } as const;
+  const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
   const first = h.start(undefined, route);
   await h.wait(first.flowId, 'waiting'); h.finish();
   const id = await h.wait(first.flowId, 'done');
@@ -310,7 +310,7 @@ it('Claude 取消后可再登录，执行中阻止并发句柄' , async () => {
 for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚'])('Claude 从 ' + place + ' 换位置：%s', async mode => {
   const h = setup();
   const to = place === 'host' ? 'vm' : 'host';
-  const first = h.start(undefined, place === 'host' ? { place } : { place, via: 'direct' });
+  const first = h.start(undefined, place === 'host' ? { place } : { place, vmId: 'legacy', via: 'direct' });
   await h.wait(first.flowId, 'waiting'); h.finish();
   const id = await h.wait(first.flowId, 'done');
   const key = { family: 'claude', id } as const;
@@ -319,14 +319,14 @@ for (const place of ['host', 'vm'] as const) it.each(['空', '重复', '回滚']
   expect(h.db.placeOf(key)).toBe(place);
   h.db.write([{ op: 'patch', key, patch: { maxRuns: 3 } }]);
   expect(h.facade.previewRemove(id, 'claude').usage.boundSessions).toBe(1);
-  const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, via: 'direct' } : { place: to }, 'claude');
+  const result = await h.facade.setRoute(id, to === 'vm' ? { place: to, vmId: 'legacy', via: 'direct' } : { place: to }, 'claude');
   if (result.status !== 'login-started') throw new Error('需要登录');
   const { flowId } = result.flow;
   await h.wait(flowId, 'waiting');
   expect((await h.manager.inspectClaudeDir(h.db.get(key)!.dir!, place)).loggedIn).toBe(true);
   if (mode !== '空') {
     subscription(h.dir + 'other', 'one');
-    h.db.write([{ op: 'add', place: to, directoryPlace: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
+    h.db.write([{ op: 'add', place: to, vmId: to === 'vm' ? 'legacy' : undefined, directoryPlace: to, family: 'claude', account: { id: 'duplicate1', dir: h.dir + 'other',
       label: 'other', createdAt: 1, identityHash: 'a'.repeat(64) } }]);
   }
   const before = h.db.snapshot();

@@ -28,7 +28,7 @@
 // - tools 归属：实测日志显示 usage_update 在该次请求产出的 tool_call 之前到达（模型响应结束先报 usage_update，紧接着派发工具调用）；
 //   因此 usage_update 之后、下一次 usage_update 之前到达的 tool_call 归属到最近一个点（同 id 重发更新 tools）；
 //   若极少数情况下 tool_call 先于首次 usage_update 到达，则暂存到下一条 usage_update 补挂。
-// - id 规则：`agy:${sessionId}:${turnId}:${seq}`，turnId 每次 promptOnce 唯一，跨 delegate_send 续跑与重启不冲突。
+// - id 规则：`agy:${sessionId}:${turnId}:${seq}`，turnId 每次 promptOnce 唯一，跨 AgentAppend 续跑与重启不冲突。
 import { type CachePoint, resolveContextWindow } from '@cosyee/shared';
 
 type Obj = Record<string, unknown>;

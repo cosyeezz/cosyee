@@ -17,6 +17,14 @@ export interface BindingWrite {
   rollback?: boolean;
 }
 
+export function selectedVmId(route: Route): string {
+  if (route.place !== 'vm' || !route.vmId || route.vmId.trim() !== route.vmId)
+    throw fault('CONFLICT', '请先指定虚拟机');
+  if (route.via !== 'direct' && (route.via !== 'node' || !route.nodeId?.trim()))
+    throw fault('CONFLICT', '请明确选择直连或指定线路');
+  return route.vmId;
+}
+
 export interface LoginTarget extends AccountRef {
   execution: VmLoginExecution | null;
   dir: string;

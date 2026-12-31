@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { ControlTracker } from './control.js';
-import { EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
+import { resolvedTools, EngineFault, fault, type DriverAccount, type DriverContext, type DriverProcess, type DriverStart } from '../../contract.js';
 import { resolveNodeBin } from '../../runtime/nodeBin.js';
 import { delegateLaunch } from './delegate.js';
 import { policy, promptText, type Json } from './resources.js';
@@ -183,7 +183,7 @@ export async function launch(ctx: DriverContext, spec: DriverStart, compact: boo
         if (!(e instanceof EngineFault && e.code === 'UNSUPPORTED')) throw e;
       }
     }
-    if (spec.resources.cosyeeTools.length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
+    if (resolvedTools(spec.resources).length && !process.env.MCP_TOOL_TIMEOUT) env.MCP_TOOL_TIMEOUT = '3600000';
     const proc = execute(ctx, args, spec.cwd, { ...spec.account, env }, ephemeral ? undefined : spec.sessionId);
     const scoped = delegateLaunch.getStore();
     const launch = scoped && scoped.accountId === spec.account.accountId && (!scoped.sessionId || scoped.sessionId === spec.sessionId)

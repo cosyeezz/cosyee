@@ -4,7 +4,7 @@ import type { DelegateCtx, Gen, Job } from './jobTypes.js';
 import { routePool, type QuotaMemory } from './quota.js';
 import type { DelegateIdRecord } from './record.js';
 import type { DelegateRouting } from './routing.js';
-import { accountCandidates, groupLabel, modelForAccount, type RouteDeps } from './routes.js';
+import { accountCandidates, groupLabel, accountModelError, type RouteDeps } from './routes.js';
 
 type Routing = Pick<DelegateRouting, 'checkResumeAccount' | 'inferGroup' | 'effectiveRouteDeps' | 'switchAccount'>;
 type Switched = Awaited<ReturnType<Routing['switchAccount']>>;
@@ -45,11 +45,10 @@ export function prepareResume(input: {
   const { ids } = switchCandidates(group, runner.id, model, deps);
   const next = ids.find(id => {
     if (id === current) return false;
-    if (job.persistedRoute?.model && modelForAccount(job.persistedRoute, id, deps) === null) return false;
+    if (job.persistedRoute && accountModelError(job.persistedRoute, id, deps)) return false;
     // 仅因额度换号时，不能挑另一个也已用尽的账号。
     if (!unlisted && available && blocked) {
-      const target = job.persistedRoute ? modelForAccount(job.persistedRoute, id, deps) : model;
-      if (quota.check({ backend: runner.id, accountId: id, model: target })) return false;
+      if (quota.check({ backend: runner.id, accountId: id, model })) return false;
     }
     return true;
   });

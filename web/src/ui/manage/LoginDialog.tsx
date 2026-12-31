@@ -21,7 +21,7 @@ import { LoginLinkActions } from '../sidebar/LoginLinkActions';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
-import { RouteMenu } from './RouteMenu';
+import { RouteMenu, useRoutes } from './RouteMenu';
 import {
   isFlowActive,
   kindTitle,
@@ -30,7 +30,6 @@ import {
   parseProgressRatio,
   placeLabel,
   KINDS,
-  routeLabel,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
 
@@ -318,6 +317,7 @@ function DraftLoginDialog({
   onClose: () => void;
 }) {
   const { reloginProviders, remoteLogin } = KIND_UI[draft.kind];
+  const routes = useRoutes();
   const missingProvider = !!reloginProviders && !!draft.accountId && !draft.pi;
   const methods = useMemo(
     () => missingProvider ? [] : methodsForPlace(capabilities, draft.route.place).filter(m => !draft.pi || m.id === draft.pi.method),
@@ -498,7 +498,7 @@ function DraftLoginDialog({
         <Select aria-label="账号类型" value={draft.kind} disabled={busy} onValueChange={switchKind}
           options={KINDS.map(k => ({ value: k.kind, label: k.title }))} />
       </label>}
-      <p className="cz-mg-login__route">{routeLabel(draft.route, env.nodes)}</p>
+      <p className="cz-mg-login__route">{routes.info(draft.route).label}</p>
       {!currentMethod ? (
         <DialogError>
           {missingProvider ? '无法确认原登录方式，请刷新后重试' : capabilities?.places.includes(draft.route.place)
@@ -616,12 +616,9 @@ export interface LoginDialogProps {
   onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
-  onSetDefault?: () => void;
   onHide: () => void;
   /** 主动取消/放弃流程 */
   onCancel: (flowId: string) => Promise<void>;
-  /** 节点不通时去代理节点页添加，回来继续这次登录 */
-  onAddNode: () => void;
 }
 
 function LoginBalance({ client, kind, id }: { client?: ManageClient; kind: AccountKind; id: string }) {
@@ -637,6 +634,7 @@ function LoginBalance({ client, kind, id }: { client?: ManageClient; kind: Accou
 }
 
 export function LoginDialog(props: LoginDialogProps) {
+  const routes = useRoutes();
   const {
     flow,
     openFlowId,
@@ -659,9 +657,8 @@ export function LoginDialog(props: LoginDialogProps) {
     onRetry,
     onUpdateRoute,
     onResolveDuplicate,
-    onHide, onSetDefault,
+    onHide,
     onCancel,
-    onAddNode,
   } = props;
 
   if (!flow && openFlowId) {
@@ -752,8 +749,8 @@ export function LoginDialog(props: LoginDialogProps) {
     case 'need-vm':
       body = (
         <p className="cz-adlg__text">
-          第一次在虚拟机里登录，要先装一个专用的 Linux 虚拟机。
-          {env.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
+          请先为所选虚拟机安装运行环境。
+          {flow.route.place === 'vm' && flow.route.vmId && routes.views.get(flow.route.vmId)?.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
         </p>
       );
       foot = () => (
@@ -842,20 +839,12 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = () => (
         <>
-          <Button
-            disabled={busy}
-            onClick={() => void onUpdateRoute(flow.flowId, { place: 'vm', via: 'direct' })}
-          >
-            改用直连
-          </Button>
           <RouteMenu
             capabilities={capabilities}
-            nodes={env.nodes}
             label="换节点"
             current={flow.route}
             nodesOnly
             onPick={(r) => void onUpdateRoute(flow.flowId, r)}
-            onAddNode={onAddNode}
           >
             <Button disabled={busy}>
               换节点
@@ -930,7 +919,7 @@ export function LoginDialog(props: LoginDialogProps) {
             </p>
           )}
           <p className="cz-adlg__note">
-            选「改用这一处」会把默认账号、分组、标签和停用状态一并转过来，原来的登录文件保留不动。
+            选「改用这一处」会把分组、标签和停用状态一并转过来，原来的登录文件保留不动。
           </p>
         </div>
       );
@@ -978,7 +967,6 @@ export function LoginDialog(props: LoginDialogProps) {
       );
       foot = (d) => (
         <>
-          {onSetDefault && <Button onClick={() => d.leave(onSetDefault)}>设为默认账号</Button>}
           <Button variant="primary" data-autofocus onClick={d.close}>完成</Button>
         </>
       );
@@ -1015,7 +1003,7 @@ export function LoginDialog(props: LoginDialogProps) {
       footer={foot}
       className="cz-mg-login"
     >
-      <p className="cz-mg-login__route">{routeLabel(flow.route, env.nodes)}</p>
+      <p className="cz-mg-login__route">{routes.info(flow.route).label}</p>
       {body}
       {error && <DialogError>{error}</DialogError>}
       {pollError && <DialogError role="status">读取登录进度失败，正在重试：{pollError}</DialogError>}

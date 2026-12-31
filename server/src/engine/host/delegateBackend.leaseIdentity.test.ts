@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DelegateBackendId, OrphanProcess } from '@cosyee/shared';
 import { REQUIRED_CAPS } from '@cosyee/shared';
 import { browserCallerInfo, browserCallerOf, clearBrowserCallers, sessionCallerOf } from '../../browser/caller.js';
@@ -25,7 +25,7 @@ import { fakeAdapter } from '../runtime/fake-adapter.js';
 import { createHostTestRegistry } from '../runtime/testing.js';
 import { bindLocalDelegates } from './bindLocalDelegates.js';
 import { acpEnvironment } from './localProcess.js';
-import { legacyDelegate, type DelegateProcessInfo, type GenericDelegateBackend } from './delegateBackend.js';
+import type { DelegateProcessInfo, GenericDelegateBackend } from './delegateBackend.js';
 
 const cleanups: (() => Promise<void> | void)[] = [];
 const noGit: GitRunner = async () => { throw new Error('no git'); };
@@ -409,8 +409,8 @@ describe('委派租约复核与父会话/任务身份透传', () => {
 
     const ctx = makeCtx(cwd, 'codex', backend, routeDeps);
     const resA = await jobsA.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '任务A', prompt: 'run A', run_in_background: true },
+      'AgentStart',
+      { type: 'implement', description: '任务A', prompt: 'run A' },
       ctx,
       'tu-call-A',
       new AbortController().signal,
@@ -423,7 +423,8 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     const leaseA = backend.processFor(runHistory[0]!.sessionId);
     expect(leaseA).toMatchObject({ pid: delegateWorker.pid, activeSessions: 1, exclusive: true });
     const convA = runHistory[0]!.convId!;
-    expect(convA).toBeTruthy();
+    const receiptA = JSON.parse(resA.content[0].text);
+    expect(receiptA).toMatchObject({ status: 'accepted', task_id: convA, session_id: expect.stringMatching(/^dlg_/) });
 
     // 核对 A 的线程注入身份与 jobs.ts 登记一致
     const startA = delegateWorker.starts[0]!;
@@ -433,12 +434,12 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     expect(browserCallerInfo(browserCallerOf(convA))).toMatchObject({
       caller: browserCallerOf(convA),
       kind: 'delegate',
-      conversationId: convA,
+      conversationId: receiptA.session_id,
       parentCaller: sessionCallerOf('parent-main'),
     });
 
     // 强停 A（先采样再 abort），暂停在 before 快照
-    expect(jobsA.stopByToolUse('tu-call-A')).toBe(true);
+    expect(jobsA.stopByToolUse('tu-call-A', convA)).toBe(true);
     await Promise.race([beforeEntered.promise, tick(4000).then(() => { throw new Error('beforeEntered timeout'); })]);
     await waitUntil(() => finishedA.length > 0);
     await waitUntil(() => browserCallerInfo(browserCallerOf(convA)) === null);
@@ -447,8 +448,8 @@ describe('委派租约复核与父会话/任务身份透传', () => {
 
     // 启动 B，复用同一常驻 worker #1
     const resB = await jobsB.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '任务B', prompt: 'run B', run_in_background: true },
+      'AgentStart',
+      { type: 'implement', description: '任务B', prompt: 'run B' },
       ctx,
       'tu-call-B',
       new AbortController().signal,
@@ -461,6 +462,8 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     expect(runHistory[1]!.pids).toEqual([delegateWorker.pid]);
 
     const convB = runHistory[1]!.convId!;
+    const receiptB = JSON.parse(resB.content[0].text);
+    expect(receiptB).toMatchObject({ status: 'accepted', task_id: convB, session_id: expect.stringMatching(/^dlg_/) });
     const leaseB = backend.processFor(runHistory[1]!.sessionId);
     expect(leaseB).toMatchObject({ pid: delegateWorker.pid, activeSessions: 1, exclusive: true });
     expect(leaseA?.sole?.()).toBe(false);
@@ -473,7 +476,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     expect(browserCallerInfo(browserCallerOf(convB))).toMatchObject({
       caller: browserCallerOf(convB),
       kind: 'delegate',
-      conversationId: convB,
+      conversationId: receiptB.session_id,
       parentCaller: sessionCallerOf('parent-main'),
     });
 
@@ -570,16 +573,18 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     });
 
     const ctx = makeCtx(base.cwd, 'codex', backend, routeDeps);
-    await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '切换租约', prompt: 'run', run_in_background: true },
+    const res = await jobs.callTool(
+      'AgentStart',
+      { type: 'implement', description: '切换租约', prompt: 'run' },
       ctx,
       'tu-switch',
       new AbortController().signal,
     );
     await turnStarted.promise;
     await tick(30);
-    expect(jobs.stopByToolUse('tu-switch')).toBe(true);
+    const receipt = JSON.parse(res.content[0].text);
+    expect(receipt).toMatchObject({ status: 'accepted', task_id: expect.any(String) });
+    expect(jobs.stopByToolUse('tu-switch', receipt.task_id)).toBe(true);
     await tick(180);
     expect(orphans).toHaveLength(0);
   }, 15_000);
@@ -631,7 +636,7 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     })));
   });
 
-  it('接管旧委派会话时，子进程同样带发起会话与任务身份', async () => {
+  it('委派会话不存在时不重试认领，也不启动子进程', async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), 'cosyee-lease-adopt-'));
     cleanups.push(() => rm(tmp, { recursive: true, force: true }));
     const cwd = path.join(tmp, 'work');
@@ -640,26 +645,18 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     await mkdir(home, { recursive: true });
     const fake = createFakeCodexSpawn({ basePid: 57001 });
     const adapter = makeAdapter('codex', home, cwd, (ctx) => createCodexDriver({ ...ctx, spawn: fake.spawn }));
-    adapter.adopt = async (id) => {
-      const row = legacyDelegate('codex', id);
-      return row ? { ...row, native: { kind: 'thread', id: row.nativeId } } : null;
-    };
+    const adopt = vi.fn(async () => null);
+    adapter.adopt = adopt;
     const registry = createHostTestRegistry([adapter]);
     const table = { codex: undefined } as unknown as Record<DelegateBackendId, GenericDelegateBackend>;
     const stopWatch = await bindLocalDelegates(registry, table);
     cleanups.push(async () => { stopWatch(); await registry.dispose(); });
-    await table.codex!.run({
+    await expect(table.codex!.run({
       cwd, prompt: '继续', sessionId: 'old-thread', accountId: 'a', parentSessionId: 'parent-old', taskId: 'dlg_old',
-      legacy: { backend: 'codex', sessionId: 'old-thread', accountId: 'a', cwd },
-      signal: new AbortController().signal, onUpdate: () => {},
-    } as unknown as Parameters<GenericDelegateBackend['run']>[0]);
-    const start = fake.workers.flatMap(w => w.starts).at(-1)!;
-    expect(start.threadId).toBe('old-thread');
-    expect(start.config).toMatchObject({
-      'shell_environment_policy.set.COSYEE_SESSION_ID': 'parent-old',
-      'shell_environment_policy.set.COSYEE_TASK_ID': 'dlg_old',
-      'shell_environment_policy.set.COSYEE_BROWSER_CALLER': 'dlg_old',
-    });
+      signal: new AbortController().signal,
+    })).rejects.toThrow();
+    expect(adopt.mock.calls.length).toBeLessThanOrEqual(1);
+    expect(fake.workers.flatMap(w => w.starts)).toHaveLength(0);
   }, 15_000);
 
   it('真实 CodexPool：A 强停后 worker 没再租出时，仍上报 A 自己的残留', async () => {
@@ -692,16 +689,18 @@ describe('委派租约复核与父会话/任务身份透传', () => {
       },
       onOrphans: (info) => { orphans.push(info); },
     });
-    await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '残留', prompt: 'run', run_in_background: true },
+    const res = await jobs.callTool(
+      'AgentStart',
+      { type: 'implement', description: '残留', prompt: 'run' },
       makeCtx(cwd, 'codex', backend, routeDeps),
       'tu-sole',
       new AbortController().signal,
     );
     await waitUntil(() => fake.workers.some(w => w.turns.length > 0));
     await tick(50);
-    expect(jobs.stopByToolUse('tu-sole')).toBe(true);
+    const receipt = JSON.parse(res.content[0].text);
+    expect(receipt).toMatchObject({ status: 'accepted', task_id: expect.any(String) });
+    expect(jobs.stopByToolUse('tu-sole', receipt.task_id)).toBe(true);
     await waitUntil(() => orphans.length > 0);
     expect(orphans).toHaveLength(1);
     expect(orphans[0]!.procs.map(p => p.pid)).toEqual([99004]);
@@ -754,8 +753,8 @@ describe('委派租约复核与父会话/任务身份透传', () => {
 
     const ctx = makeCtx(cwd, 'agy', backend, routeDeps);
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'Agy身份', prompt: 'hello', run_in_background: true },
+      'AgentStart',
+      { type: 'implement', description: 'Agy身份', prompt: 'hello' },
       ctx,
       'tu-agy',
       new AbortController().signal,
@@ -768,12 +767,14 @@ describe('委派租约复核与父会话/任务身份透传', () => {
     // 首个进程可能只用来查模型，按带身份的那次启动核对进程号
     const agyPid = 53001 + fake.envs.indexOf(env);
     expect(env.COSYEE_SESSION_ID).toBe('parent-agy');
+    const receipt = JSON.parse(res.content[0].text);
+    expect(receipt).toMatchObject({ status: 'accepted', task_id: seenConv, session_id: expect.stringMatching(/^dlg_/) });
     expect(env.COSYEE_TASK_ID).toBe(seenConv);
     expect(env.COSYEE_BROWSER_CALLER).toBe(browserCallerOf(seenConv));
     expect(callerDuringRun).toMatchObject({
       caller: browserCallerOf(seenConv),
       kind: 'delegate',
-      conversationId: seenConv,
+      conversationId: receipt.session_id,
       parentCaller: sessionCallerOf('parent-agy'),
     });
     expect(procDuringRun).toMatchObject({ pid: agyPid, activeSessions: 1, exclusive: true });

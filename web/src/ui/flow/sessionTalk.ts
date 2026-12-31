@@ -1,6 +1,7 @@
-// 会话往来：本会话经 session_send 与其他会话的收发记录（纯函数）。
+// 会话往来：本会话经 AgentStart / AgentAppend 与其他会话的收发记录（纯函数）。
 // 已加载轮次从 turns 实时收集（发送状态跟着工具结果走），更早没加载的轮次用服务端汇总补齐；按对方会话分组成「一段对话」。
 import {
+  canonicalCosyeeToolName,
   parseSessionMsgFailures,
   parseSessionSendMsgId,
   parseSessionSendNewId,
@@ -10,8 +11,6 @@ import {
   type Turn,
 } from '@cosyee/shared';
 import { isTurnActive, toolContentToText } from './format';
-
-export const SESSION_SEND_TOOL = 'mcp__cosyee__session_send';
 
 export interface TalkMsg extends ActivitySessionMsg {
   /** 列表 key：发出的用 tool_use id，收到的用「轮序号:序号」 */
@@ -63,16 +62,23 @@ export function collectSessionMsgs(turns: readonly Turn[], turnOffset = 0): Talk
     }
     const active = isTurnActive(turn);
     for (const s of turn.steps) {
-      if (s.kind !== 'tool' || s.name !== SESSION_SEND_TOOL) continue;
+      if (s.kind !== 'tool') continue;
+      const name = canonicalCosyeeToolName(s.name);
+      const start = name === 'mcp__cosyee__AgentStart';
+      const append = name === 'mcp__cosyee__AgentAppend';
+      if (!start && !append) continue;
       const input = (s.input && typeof s.input === 'object' ? s.input : {}) as Record<string, unknown>;
-      let peer = typeof input.session_id === 'string' ? input.session_id.trim() : '';
+      let peer = append && typeof input.session_id === 'string' ? input.session_id.trim() : '';
+      if (start && input.mode !== 'independent') continue;
+      if (append && (!peer || peer.startsWith('dlg_'))) continue;
+      const body = start ? input.prompt : input.message;
       const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
       const m: TalkMsg = {
         key: s.id,
         dir: 'out',
         peer,
         ...(machine ? { machine } : {}),
-        text: typeof input.message === 'string' ? input.message : '',
+        text: typeof body === 'string' ? body : '',
         mode: input.mode === 'queue' ? 'queue' : 'steer',
         status: 'sending',
         toolUseId: s.id,
@@ -86,8 +92,8 @@ export function collectSessionMsgs(turns: readonly Turn[], turnOffset = 0): Talk
           if (rt.trim()) m.error = rt.trim();
         } else {
           m.status = 'sent';
-          // 不传 session_id 时对方是新建出来的会话，id 在结果文本里
-          if (!peer) peer = parseSessionSendNewId(rt) ?? '';
+          // 独立会话的 ID 由启动回执分配。
+          if (start) peer = parseSessionSendNewId(rt) ?? '';
           m.peer = peer;
           const id = parseSessionSendMsgId(rt);
           if (id) {

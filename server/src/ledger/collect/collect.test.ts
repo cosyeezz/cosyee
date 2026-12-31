@@ -427,7 +427,8 @@ describe('额度快照采集（Claude / Codex / agy / Kiro）', () => {
 
   it('Codex noteRateLimits 正确写入 primary(300m) / secondary(10080m) 快照', ({ onTestFinished }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-ledger-'));
-    const store = new StateStore(path.join(dir, 'state.json'));
+    const store = new StateStore(path.join(dir, 'state.json'), { defaultDirs: { codex: dir } });
+    store.accountDb.seedPlaces([{ key: { family: 'codex', id: 'default' }, place: 'host' }]);
     const accounts = new CodexAccounts({
       store,
       baseHome: () => dir,
@@ -552,6 +553,22 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
     run: async () => ({ stopReason: 'end_turn', response: 'ok', sessionId: 'th-1', accountId: 'cx-1', toolCalls: 0 }),
   };
 
+  async function startAndFinish(jobs: DelegateJobs, toolUseId: string) {
+    const res = await jobs.callTool(
+      'AgentStart',
+      { type: 'Explore', description: 'check', prompt: 'hello' },
+      { cwd: '/repo', backend: dummyBackend, agents: { cwd: '/repo', configDir: os.tmpdir(), disabled: [] } },
+      toolUseId,
+      new AbortController().signal,
+    );
+    expect(res.isError, JSON.stringify(res)).not.toBe(true);
+    const receipt = JSON.parse(res.content[0].text);
+    expect(receipt.status).toBe('accepted');
+    await vi.waitFor(() => expect(jobs.list()[0]).toMatchObject({
+      conversationId: receipt.session_id, taskId: receipt.task_id, state: 'done',
+    }));
+  }
+
   it('无 onEvents/progress 时仍将 onUsage 写入账本（含 reasoning），且不触发前端事件', async () => {
     const jobs = new DelegateJobs({
       sessionId: 'parent-sess',
@@ -576,14 +593,7 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
       },
     });
 
-    const res = await jobs.callTool(
-      'delegate',
-      { agent: 'Explore', description: 'check', prompt: 'hello', run_in_background: false },
-      { cwd: '/repo', backend: dummyBackend, agents: { cwd: '/repo', configDir: os.tmpdir(), disabled: [] } },
-      '', // 无 toolUseId → 无 progress
-      new AbortController().signal,
-    );
-    expect(res.isError).not.toBe(true);
+    await startAndFinish(jobs, ''); // 无 toolUseId → 无 progress
 
     const rec = sink.byKey.get('codex\0codex:th-1:turn-1:1');
     expect(rec).toMatchObject({
@@ -623,15 +633,11 @@ describe('DelegateJobs 无 progress 时也入账且不破坏前端事件行为',
       },
     });
 
-    await jobs.callTool(
-      'delegate',
-      { agent: 'Explore', description: 'check', prompt: 'hello', run_in_background: false },
-      { cwd: '/repo', backend: dummyBackend, agents: { cwd: '/repo', configDir: os.tmpdir(), disabled: [] } },
-      'toolu_dlg_1',
-      new AbortController().signal,
-    );
+    await startAndFinish(jobs, 'toolu_dlg_1');
 
-    expect(sink.byKey.has('codex\0codex:th-2:turn-1:1')).toBe(true);
+    expect(sink.byKey.get('codex\0codex:th-2:turn-1:1')).toMatchObject({
+      session: 'parent-sess', layer: 'delegate', toolUseId: 'toolu_dlg_1', account: 'cx-2',
+    });
     expect(emitted.some((e) => (e as { subtype?: string }).subtype === 'cosyee_usage')).toBe(true);
   });
 });

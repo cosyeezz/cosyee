@@ -146,7 +146,7 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
     return {
       callTool: (call, o) => run(() => {
         const s = check(call.sessionId);
-        supported(s.tools.has(call.name) && this.options.callTool);
+        supported(s.tools.has(call.name) && s.acceptsAgentCall(call) && this.options.callTool);
         return this.options.callTool(call, o);
       }, o?.signal),
       toolResult: async (output, o) => {
@@ -160,6 +160,9 @@ export class RuntimeRegistry implements EngineRegistry, EngineSessionLookup {
         return this.options.api(id);
       }),
       call: (op, payload, o) => run(() => {
+        if (op === 'capability.active') {
+          return o?.sessionId ? check(o.sessionId).authorizeCapability(payload) : Promise.resolve(false);
+        }
         if (o?.sessionId !== undefined) check(o.sessionId);
         const adapter = this.local(ref.type).adapter;
         supported(adapter.hostCall);

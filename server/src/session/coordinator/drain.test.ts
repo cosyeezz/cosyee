@@ -478,14 +478,18 @@ describe('DrainController 与主会话排空', () => {
 
     // 模拟一个后台委派完成通知在排空期间到达：deliverNotification 应被拦截，不注入
     const jobs = (h.manager as any).jobsFor(SID1);
+    const conversationId = 'dlg_' + 'a'.repeat(24);
+    // 补投要求本会话可以读取结果；缺失正文的引用应保留而不能投递。
     const fakeNotification = {
-      conversationId: 'conv-d1',
+      conversationId,
+      taskId: 'task_' + 'b'.repeat(32),
+      resultId: jobs.persistence.storeResult('all good', conversationId),
       toolUseId: 'tu-del-1',
       status: 'done' as const,
       description: 'check',
-      result: 'all good',
     };
     jobs.notifications.enqueue(fakeNotification, false);
+    expect(jobs.pendingNotifications()).toHaveLength(1);
     const deliveredDuringDrain = await (h.manager as any).entries.delegate(SID1, fakeNotification, { allowSpawn: true });
     expect(deliveredDuringDrain).toBe(false);
     expect(r.injected).toEqual([]);
@@ -493,9 +497,10 @@ describe('DrainController 与主会话排空', () => {
 
     // 放弃排空后，待送达委派通知被自动放行注入
     ctrl.cancel();
-    await tick();
-    expect(r.injected.length + r.sends.length - before).toBe(1);
-    expect(jobs.pendingNotifications().length).toBe(0);
+    await vi.waitFor(() => {
+      expect(r.injected.length + r.sends.length - before).toBe(1);
+      expect(jobs.pendingNotifications().length).toBe(0);
+    });
   });
 });
 
@@ -709,6 +714,9 @@ describe('Manager.resumeSession 主会话续接（account / restart / deliver-on
       '执行账号已切换，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。\n\n补充说明',
     );
     expect(accTool.toLowerCase()).not.toContain('cosyee');
+    expect(resumePromptText('tool-running', ['  补充说明 ', ' ', '{{fact:original}}'])).toBe(
+      '服务已重启，从中断处继续。上次的工具调用在执行中被中断，结果可能不完整，先核实再继续。\n\n补充说明\n\n{{fact:original}}',
+    );
   });
 
   it('waiting-user 不续跑不发消息；account 模式 tool-running 附核实说明', async () => {

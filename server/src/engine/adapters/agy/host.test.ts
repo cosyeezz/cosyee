@@ -43,12 +43,10 @@ it('定位每次重新读取；指定的文件不存在或卸载后返回空', (
   expect(locateAgy({ COSYEE_AGY: dir })).toBeUndefined();
 });
 
-it('旧会话和账号变化由宿主注入；没接启动位置时登录报不支持', async () => {
+it('账号变化由宿主注入；没接启动位置时登录报不支持', async () => {
   const off = () => {};
-  const { host } = setup([entry('a')], { watch: () => off,
-    legacy: id => id === 's' ? { accountId: 'a', cwd: dir, nativeId: 'n' } : null });
+  const { host } = setup([entry('a')], { watch: () => off });
   const engine = createAgyAdapter(host);
-  expect(await engine.adopt!('s')).toEqual({ native: { kind: 'session', id: 'n' }, accountId: 'a', cwd: dir, kind: 'delegate' });
   expect(await engine.adopt!('x')).toBeNull();
   expect(engine.watchAccounts!(() => {})).toBe(off);
   await expect(engine.login!('a')).rejects.toMatchObject({ code: 'UNSUPPORTED' });

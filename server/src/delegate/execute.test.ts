@@ -67,7 +67,7 @@ function setup(queue = false) {
     now: Date.now, disposed: () => false, onEvents: rows => { events.push(String(rows[0]?.subtype)); },
     prevRunWaitMs: 10, maxJobMs: 100, warnAfterMs: 20, longJobMs: 30, silentJobMs: 40,
   }, host);
-  const start = (requestedAccountId?: string) => execution.start(job, '任务', ctx, { background: true, routed: route, requestedAccountId });
+  const start = (requestedAccountId?: string, fromRestart = false) => execution.start(job, '任务', ctx, { background: true, routed: route, requestedAccountId, fromRestart });
   const attach = () => execution.start(job, '任务', ctx, { background: true, routed: route, attach: true });
   return { job, ctx, route, start, attach, host, state, routing, persistence, events, slot, waiting };
 }
@@ -223,6 +223,19 @@ it('开始运行时登记看门狗，清理后注销', async () => {
   expect(watching()).toBe(true);
   clearRun(s.job);
   expect(watching()).toBe(false);
+});
+
+it.each([0, 1])('同任务重启前的工具次数不算本次活动，本次新增 %i 次', async extra => {
+  const s = setup();
+  s.job.toolCalls = 48;
+  const gen = s.start(undefined, true);
+  await s.job.loopP;
+  s.job.toolCalls += extra;
+  await vi.advanceTimersByTimeAsync(40);
+  expect(s.job.toolCalls).toBe(48 + extra);
+  if (extra) expect(s.host.reportLongRun).not.toHaveBeenCalledWith(s.job, gen, 'silent');
+  else expect(s.host.reportLongRun).toHaveBeenCalledWith(s.job, gen, 'silent');
+  clearRun(s.job);
 });
 
 it('远端不设运行上限，仍有提醒和监控', async () => {

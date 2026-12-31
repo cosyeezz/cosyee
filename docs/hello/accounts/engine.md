@@ -9,6 +9,12 @@ paths:
   - server/src/engine/host/delegateBackend.ts
   - server/src/engine/adapters/codex/migrate.ts
   - server/src/engine/validate.ts
+  - server/src/accounts/modelCatalog.ts
+  - server/src/accounts/modelCatalogStore.ts
+  - server/src/accounts/modelCatalogMigration.ts
+  - server/src/engine/host/bindLocalDelegates.ts
+  - web/src/core/accountModels.ts
+  - web/src/ui/manage/AccountModelsDialog.tsx
   - server/src/accounts/pi.ts
   - server/src/accounts/pi-status.ts
   - web/src/ui/manage/AccountTools.tsx
@@ -22,6 +28,12 @@ paths:
   - web/src/ui/header/modelPick.ts
   - web/src/app/useSessionAccount.tsx
 ---
+
+## 账号模型目录、别名与迁移
+
+- `AccountModelCatalog` 按账号族、账号 ID、backend、完整模型 ID 隔离；`AccountDatabase` 的 `account_models` 表独立于 Claude/API 的模型映射。按账号代次读取、并发探测合并、非空结果事务替换；旧项下架保留别名，首次用末段，清空后展示完整 ID。失败不更新时间。探测入口为 `GenericDelegateBackend.models`，配置换代和首次就绪见 `bindLocalDelegates`，旧账号可按需初始化。
+- 账号管理「可用模型」使用可信界面 `GET /api/account-models?backend=…&account=…` 读目录和别名，POST `op: refresh` 或 `op: alias`（`modelId`、`alias`）。主会话、委派和换号只用真实 ID，展示用 `displayName`。手动刷新失败先查账号位置、登录状态和引擎探测，不能把旧缓存当新结果。
+- `migratePiRoutes` 在启动和目录写入后检查旧 Pi 配置，只有候选账号目录齐全且唯一命中才写回完整 ID；不改历史或存活会话。无法确认时保留原配置，请重新选择。详见 `docs/architecture/account-models.md`。
 
 ## 概要
 
@@ -53,8 +65,8 @@ paths:
 
 ## 踩坑
 
-- Agy 换号后找不到会话 → 数据库在原账号目录 → 239c89a4 先迁移再加载。若已开始排空且在 switching 阶段失败，有旧配置时尝试恢复绑定与配置，由原账号整理交接给目标账号（`performAccountSwitch`）。
-- Agy 可选模型保存默认值却报错 → 11ddcdb5 后 POST /api/defaults 与 parseHandoffChoice 仍传静态 agyModels（仅 gemini-4-hydrogen-low）。现在 `/api/defaults` 按目标引擎和账号校验。保存[交接设置](handoff.md)也经 `validateHandoffModels` 分别校验整理和新会话所选的非 Claude 模型。
+- Agy 换号后找不到会话 → 数据库在原账号目录 → 239c89a4 先迁移再加载。若已开始排空且在 switching 阶段失败，有旧配置时尝试恢复绑定与配置，直接交接给目标账号，不执行原账号整理轮，也不覆盖手动偏好（`performAccountSwitch`）。
+- Agy 可选模型保存默认值却报错 → 11ddcdb5 后 POST /api/defaults 与 parseHandoffChoice 仍传静态 agyModels（仅 gemini-4-hydrogen-low）。现在 `/api/defaults` 按目标引擎和账号校验。保存[交接设置](handoff.md)时仅经 `validateEngineModels` 校验新会话目标，来源引擎和账号只作为记忆键。
 
 ## 关键变更
 

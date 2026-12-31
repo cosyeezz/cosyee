@@ -103,16 +103,10 @@ Cosyee 业务、模板与上层策略只使用下列逻辑名。表中列的是�
 - **重启或断链**：先对账会话身份、任务和尝试、操作版本、持久消息与原生回执，再补缺失步骤。相同消息或结果通知重复到达要去重，未知的写操作先核实，不以重新投递替代对账。新通知不能覆盖旧结果的未读标记。
 - **无权或资源不可用**：不再暴露越权正文、旧工具或不可选角色；保留可核查的任务事实，向有权方说明限制。资源不足时重新发现或由调用者改选，不私自换目标。读失败不能伪装成已读，不能用通知摘要替代原始证据。
 
-## 现状差距
+## 实现入口
 
-当前工作树只读核对。下列旧实现用于定位迁移边界，不作为新协议的定义；引用测试源码不代表本轮运行过测试。
-
-| 环节 | 现有证据 | 与目标的差距 |
-|---|---|---|
-| 名称登记 | [五个名称](../../server/src/engine/tools/registry.ts#L44-L45)和[权限元数据](../../server/src/engine/tools/registry.ts#L305-L314)存在 | 不能由登记推出已经暴露、可执行或已按引擎回传映射。现有[宿主测试](../../server/src/engine/host/appTools.test.ts#L569-L581)反而要求五项不出现在资源中、调用被拒 |
-| 下发与分发 | [资源组装](../../server/src/engine/host/appResources.ts#L101-L129)仍提供旧委派定义；[执行分发](../../server/src/engine/host/appTools.ts#L260-L322)仍走 `delegate` 系列和 `session_send` | 要一并迁移定义、动态枚举、注册、权限、分发和回执。`AgentAppend` 统一旧 `delegate_send` 与 `session_send`，不把旧会话编号直接当成新任务标识 |
-| 指引与角色 | [运行入口](../../server/src/systemPrompt/runtime.ts#L81-L110)检查 `allowed('delegate')`；[分工生成](../../server/src/delegate/texts.ts#L581-L608)按固定核心角色拼接；[旧工具描述](../../server/src/delegate/mcp.ts#L82-L166)含分工与旧参数 | 统一角色事实与四个视图，移出工具中的分工规则，删去前台等待和旧选项；从适配器回执解析实际工具名 |
-| 两层限制 | [原生工具禁用策略](../../server/src/engine/host/appResources.ts#L37-L42)区分 SDK、其他路径和驱动自行封禁的 ACP；[工具会话门禁](../../server/src/engine/tools/session.ts#L150-L156)与[宿主分发](../../server/src/engine/host/appTools.ts#L264-L271)的检查入口不同 | 不能用配置或一条入口的限制代替所有路径的验证。须按各 CLI 实测原生禁用、子代理越界拒绝、撤权和旧句柄失效 |
+- [工具登记](../../server/src/engine/tools/registry.ts)、[参数定义](../../server/src/delegate/agentSchemas.ts)、[角色与通道](../../server/src/delegate/mcp.ts)、[引擎登记名](../../server/src/engine/shared/agentToolNames.ts)、[宿主下发](../../server/src/engine/host/appResources.ts)与[执行分流](../../server/src/engine/host/appTools.ts)共同约束五项工具。独立会话经[信箱路由](../../server/src/engine/host/agentRoute.ts)，不创建委派任务。
+- [角色与任务执行](../../server/src/delegate/tools.ts)、[通知](../../server/src/delegate/notifications.ts)、[结果存储和授权](../../server/src/delegate/store.ts)以及[主会话同步](../../server/src/engine/host/mainEngine.ts)分别处理授权、受理、终态、分页和恢复。下表是验收要求，不代表每个引擎都已实机验证。
 
 ## 验收
 

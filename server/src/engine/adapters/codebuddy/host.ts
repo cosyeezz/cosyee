@@ -16,8 +16,8 @@ export interface CodeBuddyHostOptions {
   watch?(cb: () => void): () => void;
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
-  /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
+  /** 关停或数据库换代后丢弃旧驱动的迟到通知。 */
+  accountsOpen?(): boolean;
   /** 额度快照写入历史账本（不受当前账号代次限制，缺失代次也照记） */
   recordQuotaHistory?(accountId: string, q: CodeBuddyQuota): void;
   locate(env?: NodeJS.ProcessEnv): Pick<Cli, 'command' | 'args'> | undefined;
@@ -45,15 +45,11 @@ export function createCodeBuddyHost(o: CodeBuddyHostOptions): AdapterOptions {
       if (!o.install) throw fault('ENGINE_UNAVAILABLE', '没有 CodeBuddy 的沙箱安装信息');
       return o.install();
     },
-    async legacy(id) {
-      const row = o.legacy?.(id);
-      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
-    },
     accountGeneration(ref) {
       return o.accounts.accountFor(ref.accountId)?.generation;
     },
     observeQuota(ref, window, generation) {
-      if (window.usedPercent === null) return;
+      if (window.usedPercent === null || o.accountsOpen?.() === false) return;
       const q: CodeBuddyQuota = { model: window.id, percent: window.usedPercent, resetAt: window.resetsAt ?? null };
       o.recordQuotaHistory?.(ref.accountId, q);
       // 更新“当前额度”必须带进程创建时捕获的代次；代次缺失时不写当前额度，只记历史账本。

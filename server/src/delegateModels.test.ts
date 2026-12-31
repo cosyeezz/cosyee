@@ -1,7 +1,7 @@
 import { DEFAULT_SUBAGENTS, type SubagentConfig } from '@cosyee/shared';
 import { describe, expect, it } from 'vitest';
 import { groupModels, parseAvailable, resolveModelId, splitModelId, toModelList } from './delegate/models.js';
-import { migrateSubagents, parseSubagents, sanitizeSubagents } from './workspaces.js';
+import { parseSubagents, sanitizeSubagents } from './workspaces.js';
 
 const available = parseAvailable({
   availableModels: [
@@ -53,7 +53,7 @@ describe('agy 模型 id', () => {
   });
 });
 
-describe('子代理配置与迁移', () => {
+describe('子代理配置校验', () => {
   it('sanitize 落回默认；parse 有非法字段就拒绝', () => {
     expect(sanitizeSubagents(null)).toEqual({ delegate: { default: null } });
     const ok: SubagentConfig = {
@@ -66,7 +66,7 @@ describe('子代理配置与迁移', () => {
     };
     expect(sanitizeSubagents(ok)).toEqual(ok);
     expect(parseSubagents(ok)).toEqual(ok);
-    // 旧配置读取忽略 mode/native；旧 native 写请求被 parseSubagents 拒绝，旧 delegate 请求兼容
+    // 磁盘只读现行字段；写请求不接受旧格式。
     const legacy = {
       ...ok,
       mode: 'native',
@@ -74,7 +74,7 @@ describe('子代理配置与迁移', () => {
     };
     expect(sanitizeSubagents(legacy)).toEqual(ok);
     expect(parseSubagents(legacy)).toBeNull();
-    expect(parseSubagents({ ...legacy, mode: 'delegate' })).toEqual(ok);
+    expect(parseSubagents({ ...ok, mode: 'delegate' })).toBeNull();
     const withNulls: SubagentConfig = {
       delegate: { default: { backend: 'agy', group: 'agy', model: null, effort: null } },
     };
@@ -94,60 +94,5 @@ describe('子代理配置与迁移', () => {
     ]) {
       expect(parseSubagents(bad)).toBeNull();
     }
-  });
-
-  it('migrateSubagents：老数据从 agentModels + nativeAgents 迁移，已有 subagents 优先', () => {
-    // 空对象 -> 默认基础配置（不含出厂预设，预设由 StateStore 一次性迁移补齐）
-    expect(migrateSubagents({})).toEqual({ delegate: { default: null } });
-    // nativeAgents: false 且有 agy 账号 -> 只迁移 agy 默认路线，旧 agentModels.claude 丢弃
-    expect(
-      migrateSubagents({
-        nativeAgents: false,
-        agyAccounts: { list: [{ id: 'agy1', label: 'A', dir: '/tmp/agy1', createdAt: 1 }], active: 'agy1' },
-        agentModels: {
-          claude: { model: 'opus', effort: 'high' },
-          agy: { model: 'gemini-4-neon', effort: 'low' },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: { backend: 'agy', group: 'agy', model: 'gemini-4-neon', effort: 'low' } },
-    });
-    // nativeAgents: false 但无 agy 账号 -> 空委派配置（不再有原生模式）
-    expect(
-      migrateSubagents({
-        nativeAgents: false,
-        agentModels: {
-          claude: { model: 'opus', effort: 'high' },
-          agy: { model: 'gemini-4-neon', effort: 'low' },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
-    // nativeAgents: true -> 空委派配置
-    expect(
-      migrateSubagents({
-        nativeAgents: true,
-        agentModels: { claude: { model: 'haiku', effort: 'low' }, agy: { model: null, effort: null } },
-      }),
-    ).toEqual({
-      delegate: { default: null },
-    });
-    // 已有 subagents（旧 kind 结构）时忽略更老的 nativeAgents / agentModels，按 kind 迁移
-    expect(
-      migrateSubagents({
-        nativeAgents: false,
-        agentModels: { claude: { model: 'opus', effort: 'max' }, agy: { model: 'old', effort: 'low' } },
-        accounts: { subagent: { claude: 'acc1' } },
-        subagents: {
-          kind: 'claude',
-          native: { model: 'sonnet', effort: 'medium' },
-          claude: { model: 'haiku', effort: 'low' },
-          agy: { model: null, effort: null },
-        },
-      }),
-    ).toEqual({
-      delegate: { default: { backend: 'claude', group: 'claude', model: 'haiku', effort: 'low' } },
-    });
   });
 });

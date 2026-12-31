@@ -37,7 +37,7 @@
 | `onAccepted` | 消息已入队或已投递时调用一次，运行记录随即显示会话编号 |
 | `unavailable` | 只用于确定没有投递。拿不准就返回 `unknown` |
 
-`sessionId` 的含义随引擎不同：Claude 是会话编号，其他引擎是旧委派保存的原生会话编号。后者接不上时返回 `not-found`。
+`sessionId` 指任务已绑定的会话。缺失时返回 `not-found`，不据此认领或重建会话。
 
 模型和强度：Claude 不传，沿用会话自己的设置。其他引擎原样传任务里的值，没填就不传。旧执行器在没填强度时，Codex 跟随模型，其他引擎按 `none`；要保持一致，由实现方补这个默认值。
 
@@ -50,7 +50,7 @@
 - 投递记录 `reserved` 持续 60 秒、已收下但 10 秒内找不到回合、交给会话后 15 秒内库里找不到，都返回 `unknown`。
 - Claude：`Manager.deliverScheduledTurn` 在原会话以 `later`、`source:'system'` 投递，带 `auto` 标记。找不到会话、交接、换号、额度压缩、全局或单会话暂存/排空（含等待重启）、有未结投递、缺账号绑定或账号占用冲突时直接返回 unavailable，不排进暂存，避免重启后与新 `runId` 重复执行。模型和强度沿用会话已保存的设置。
 - 计划模式会话里，仅 Claude 引擎的 `auto` 消息在开轮前临时关驱动计划模式，本轮结束、失败或驱动退出时恢复计划模式。本轮期间公开状态 `settings.permissionMode` 显示 `auto`（刷新取快照一致），但运行时记下临时事件序号，宿主据此只走不落盘的 `onTemporaryMode` 同步界面、不调 `hooks.onMode`、不改写会话保存的配置；宿主工具的计划模式判断按本轮自动权限（不拦写操作）。用户期间关计划模式须等驱动确认成功后再清 `autoTurn` 并转为正式保存配置，失败则保留标志待恢复。暂扣到旧队列文件的 `auto` 标记随条目保存。
-- 其他引擎：经新引擎委派后端续接，消息编号用 `runId`。新引擎里没有该会话时按任务记录的后端、会话、目录和账号接管旧委派会话，任何一项不一致都接不上。会话正有一轮在跑时等它空闲；被别处抢先占用（“正在执行中”）且未投递时重试。报错时库里没有这条消息就返回 unavailable（报错文案含“账号”记 `account`，否则 `not-found`），有就记 failed。委派回合不跨重启续跑，重启后只认已结束的回合，其余返回 `unknown`。
+- 其他引擎：经新引擎委派后端续接已绑定的会话，消息编号与任务编号均用 `runId`。只允许在原会话、目录与账号核验通过后执行。会话正有一轮在跑时等它空闲；被别处抢先占用（“正在执行中”）且未投递时重试。报错时库里没有这条消息就返回 unavailable（报错文案含“账号”记 `account`，否则 `not-found`），有就记 failed。委派回合不跨重启续跑，重启后只认已结束的回合，其余返回 `unknown`。
 - 取消：先用引擎会话只撤回或只中断这条消息所在的回合，再撤回宿主暂扣的同一条消息；消息已收下但尚未进入等待阶段时中止同样会执行撤回。
 
 已知取舍：
@@ -111,6 +111,6 @@
 - main 写下的任务执行前后 `spec` 列逐字不变。
 - 接在 `createScheduledAgent` 后面时，失败不改走新执行器。
 
-会话层实现：`server/src/engine/host/legacySession.test.ts`（临时 SQLite 加假 Manager 和假委派后端：幂等、重启后有标记不补发、拒收删标记、暂扣不重投、中断与报错、中止只撤这条并归还账号、宽限后不明、委派续接参数与接管信息、等空闲、占用重试、未投递与已投递报错）；`server/src/engine/runtime/autoPlan.test.ts`（计划模式临时自动并恢复、期间用户关计划、非计划模式不切换）；`server/src/queueStore.test.ts`（`auto` 标记落盘）。
+会话层实现：`server/src/engine/host/legacySession.test.ts`（临时 SQLite 加假 Manager 和假委派后端：幂等、重启后有标记不补发、拒收删标记、暂扣不重投、中断与报错、中止只撤这条并归还账号、宽限后不明、委派续接参数与运行编号、等空闲、占用重试、未投递与已投递报错）；`server/src/engine/runtime/autoPlan.test.ts`（计划模式临时自动并恢复、期间用户关计划、非计划模式不切换）；`server/src/queueStore.test.ts`（`auto` 标记落盘）。
 
 未测：`server.ts` 装配后的端到端、`Manager.deliverScheduledTurn` 各拒收分支、真实 CLI、真实旧任务数据。

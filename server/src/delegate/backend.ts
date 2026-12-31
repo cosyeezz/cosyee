@@ -65,12 +65,12 @@ export interface BackendRunOptions {
   onPid?: (pid: number) => void;
   /** 来源会话（跨机协同委派给远端机器时带上，用于远端归组与提示头） */
   origin?: { sessionId: string; title: string };
-  /** 跨机协同任务 id（= conversation_id，用于信箱持久化与续接） */
+  /** 跨机协同任务 id（= session_id，用于信箱持久化与续接） */
   taskId?: string;
   /** 本轮消息编号，用作幂等键；不传随机生成 */
   messageId?: string;
-  /** 定时任务绑定的旧委派会话：新引擎里没有记录时按它接管，后端、会话、目录和账号须一致 */
-  legacy?: { backend: string; sessionId: string; accountId?: string; cwd: string };
+  /** 远端任务和本轮邮件已在本机同事务提交，此后只需接回。 */
+  onEnqueued?: () => void;
   /** 重启恢复模式：只等待远端结果与订阅进度，不重新发信 */
   attach?: boolean;
 }

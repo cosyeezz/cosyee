@@ -30,8 +30,6 @@ export interface KiroHostOptions {
   credentialIdOf?(accountId: string): number | null;
   /** 旧账号服务没有订阅接口，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
-  /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
   env?: NodeJS.ProcessEnv;
@@ -46,7 +44,6 @@ export interface KiroHost {
   /** 只查文件，不起进程 */
   locate: NonNullable<AdapterOptions['locate']>;
   install: AdapterOptions['install'];
-  legacy: NonNullable<AdapterOptions['legacy']>;
   watchAccounts?: AdapterOptions['watchAccounts'];
 }
 
@@ -165,10 +162,6 @@ export function createKiroHost(o: KiroHostOptions): KiroHost {
     async install() {
       if (!o.install) throw fault('ENGINE_UNAVAILABLE', '没有 Kiro 的沙箱安装信息');
       return o.install();
-    },
-    async legacy(id) {
-      const row = o.legacy?.(id);
-      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
     },
     ...(o.watch && { watchAccounts: o.watch }),
   };

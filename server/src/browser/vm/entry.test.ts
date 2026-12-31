@@ -17,14 +17,19 @@ const local = {
   session: vi.fn(() => { throw Error('不得启动宿主机'); }), stopProfile: vi.fn(),
 };
 const entries: VmBrowserEntry[] = [];
-function setup(bind = true, inject = true) {
+function guest(bind = true) {
   const vm = new FakeVmHost(), network = new FakeNetwork(), sandbox = new FakeSandboxHost();
   const browserEgress = new FakeEgress();
   const sim = createGuestLink();
   sandbox.linkImpl = () => sim.link;
   if (bind) browserEgress.set(profile, 'ns-1');
   const vmUse = { async acquire(_use: unknown, opts: { start: boolean; signal?: AbortSignal }) { if (opts.start) await vm.ensure({ signal: opts.signal }); return { release() {} }; } };
-  const entry = new VmBrowserEntry(local as unknown as BrowserManager, inject ? { vm, vmUse, network, sandbox, browserEgress } : undefined);
+  return { vm, vmUse, network, sandbox, browserEgress, sim };
+}
+function setup(bind = true, inject = true) {
+  const services = guest(bind);
+  const { sim, sandbox, browserEgress } = services;
+  const entry = new VmBrowserEntry(local as unknown as BrowserManager, inject ? services : undefined);
   entries.push(entry);
   const user = (action: string, body = {}) => entry.request('POST', '/api/browser/tab', { action, ...body }, false, () => true);
   const agent = (action: string, body = {}) => entry.request('POST', '/api/browser/agent/vm', { caller, action, ...body }, true);
@@ -129,6 +134,76 @@ describe('虚拟机浏览器入口', () => {
     const id = 'login-claude-acc1';
     const real = 'https://claude.ai/oauth/authorize?state=secret';
     const page = `http://127.0.0.1:17878/api/manage/logins/job1/open`;
+
+    it('两机同名出口：登录、HTTP、画面和关闭只访问各自的机器', async () => {
+      const a = guest(), b = guest(false);
+      for (const vm of [a, b]) vm.browserEgress.set(id, 'same');
+      const entry = new VmBrowserEntry(local as unknown as BrowserManager, a, undefined, p => p === id ? b : a);
+      entries.push(entry);
+      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
+      await entry.request('POST', '/api/browser/tab', { action: 'new', url }, false);
+      await entry.openLogin('job1');
+      expect(a.sim.actions).not.toContainEqual(expect.objectContaining({ url: real }));
+      expect(b.sim.actions).toContainEqual(expect.objectContaining({ url: real }));
+      const ws = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      await entry.attach(ws as unknown as WebSocket, id, 'full');
+      ws.emit('message', JSON.stringify({ type: 'cast_visible', visible: true }));
+      await vi.waitFor(() => expect(ws.send.mock.calls.some(([data]) => JSON.parse(data).type === 'frame')).toBe(true));
+      await expect(entry.request('GET', '/api/browser/profile-tabs', {}, false)).resolves.toMatchObject({
+        profiles: [{ id: profile, running: true }, { id, running: true }],
+      });
+      await entry.request('POST', `/api/browser/profiles/${id}/stop`, {}, false);
+      expect(b.sandbox.closeCalls).toBe(1);
+      expect(a.sandbox.closeCalls).toBe(0);
+      await end();
+      await entry.close();
+      expect(a.sandbox.closeCalls).toBe(1);
+    });
+
+    it('同名出口换机后旧登录和画面失效，退出清理原机；解析失败不回落默认机', async () => {
+      const a = guest(), b = guest();
+      for (const vm of [a, b]) vm.browserEgress.set(id, 'same');
+      let selected: typeof a | undefined = b;
+      const entry = new VmBrowserEntry(local as unknown as BrowserManager, a, undefined, () => selected);
+      entries.push(entry);
+      const end = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
+      await entry.openLogin('job1');
+      const ws = Object.assign(new EventEmitter(), { readyState: 1, send: vi.fn(), close: vi.fn() });
+      await entry.attach(ws as unknown as WebSocket, id, 'full');
+      selected = a;
+      ws.emit('message', JSON.stringify({ type: 'cast_visible', visible: true }));
+      expect(ws.close).toHaveBeenCalled();
+      await expect(entry.openLogin('job1')).rejects.toMatchObject({ status: 403 });
+      await expect(entry.request('POST', '/api/browser/tab', { profile: id, action: 'new' }, false)).rejects.toMatchObject({ status: 403 });
+      await end();
+      expect(b.sandbox.closeCalls).toBe(1);
+      selected = undefined;
+      entry.beginLogin('claude', 'acc1', '工作', 'job2', () => real);
+      expect(entry.usesGuest(id)).toBe(true);
+      await expect(entry.openLogin('job2')).rejects.toMatchObject({ status: 403 });
+      expect(a.sandbox.openCalls).toHaveLength(0);
+    });
+
+    it('无需默认机；旧登录退出不关闭换机后的新登录，解绑重绑不触碰宿主', async () => {
+      const a = guest(false), b = guest(false);
+      for (const vm of [a, b]) vm.browserEgress.set(id, 'same');
+      let selected = a;
+      const entry = new VmBrowserEntry(local as unknown as BrowserManager, undefined, undefined, () => selected);
+      entries.push(entry);
+      const endA = entry.beginLogin('claude', 'acc1', '工作', 'job1', () => real);
+      await entry.openLogin('job1');
+      selected = b;
+      const endB = entry.beginLogin('claude', 'acc1', '工作', 'job2', () => url);
+      await entry.openLogin('job2');
+      await endA();
+      await vi.waitFor(() => expect(a.sandbox.closeCalls).toBe(1));
+      expect(b.sandbox.closeCalls).toBe(0);
+      b.browserEgress.set(id, null);
+      b.browserEgress.set(id, 'new');
+      await endB();
+      expect(b.sandbox.closeCalls).toBe(1);
+      expect(local.stopProfile).not.toHaveBeenCalledWith(id);
+    });
 
     it('管理登录不能经未授权的通用浏览器入口打开', async () => {
       const { entry, sim, browserEgress } = setup();

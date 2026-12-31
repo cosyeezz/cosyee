@@ -14,5 +14,5 @@ export function optionalText(value: unknown) {
 
 export function notices(value: unknown) {
   return value === undefined || (Array.isArray(value) && value.every(n => object(n) && text(n.conversationId)
-    && text(n.toolUseId) && optionalText(n.resultId)));
+    && text(n.toolUseId) && optionalText(n.resultId) && optionalText(n.taskId)));
 }

@@ -15,24 +15,18 @@ const base = {
   defaults: { model: 'm1', effort: 'medium' as const },
   models: { a: MODELS },
 };
-const pref = { organize: { account: 'b', model: 'm1', effort: 'high' as const }, target: { account: 'b', model: 'm2' } };
+const legacyPref = { organize: { account: 'gone', model: 'removed' }, target: { account: 'b', model: 'm2' } };
 
 describe('handoffDefaults', () => {
-  it('无记忆：整理取会话当前模型，新会话取原账号默认模型', () => {
+  it('无记忆：新会话取原账号默认模型，不取会话当前模型', () => {
     expect(handoffDefaults({ ...base, session: { model: 'm1', effort: 'high' } })).toEqual({
-      organize: { account: 'a', model: 'm1', effort: 'high' },
       target: { account: 'a', model: 'm2', effort: 'low' },
     });
   });
-  it('无记忆也无会话配置：两组都取原账号默认', () => {
-    const d = handoffDefaults(base);
-    expect(d.organize).toEqual({ account: 'a', model: 'm2', effort: 'low' });
-    expect(d.target).toEqual(d.organize);
-  });
-  it('有记忆：原样取记忆（拷贝，不共享引用）', () => {
-    const d = handoffDefaults({ ...base, pref });
-    expect(d).toEqual(pref);
-    expect(d.organize).not.toBe(pref.organize);
+  it('历史偏好只拷贝目标，不共享引用', () => {
+    const d = handoffDefaults({ ...base, pref: legacyPref });
+    expect(d).toStrictEqual({ target: legacyPref.target });
+    expect(d.target).not.toBe(legacyPref.target);
   });
   it('Pi 动态模型：无记忆时按模型 defaultEffort 取默认档，记忆里的动态值保留', () => {
     const models = {
@@ -53,26 +47,17 @@ describe('handoffDefaults', () => {
     expect(handoffDefaults({
       from: 'a', memory: {}, defaults: { model: '', effort: 'medium' }, models, engine: 'pi',
       session: { model: 'removed', effort: 'high' },
-    }).organize).toEqual({ account: 'a', model: 'p/a', effort: 'none' });
+    }).target).toEqual({ account: 'a', model: 'p/a', effort: 'none' });
   });
 });
 
 describe('resetHandoffChoices', () => {
-  it('Agy 立即整理沿用原强度，像到点执行一样由驱动选变体', () => {
-    const choices = resetHandoffChoices({
-      ...base, engine: 'agy', session: { model: 'a', effort: 'high' },
-      models: { a: { map: null, list: [{ value: 'a', displayName: 'A', efforts: ['low', 'xhigh'] }] } },
-    });
-    expect(choices.organize).toEqual({ account: 'a', model: 'a', effort: 'high' });
+  it('到点交接：忽略旧整理配置，保留跨引擎目标', () => {
+    const target = { ...legacyPref.target, engine: 'agy' as const };
+    expect(resetHandoffChoices({ ...base, pref: { ...legacyPref, target } })).toStrictEqual({ target });
   });
-  it('到点交接：整理与新会话都取记忆（记忆的新会话账号 / 模型生效）', () => {
-    expect(resetHandoffChoices({ ...base, pref, session: { model: 'm1', effort: 'high' } })).toEqual({
-      organize: pref.organize,
-      target: pref.target,
-    });
-  });
-  it('没有记忆：整理 = 原账号 + 会话当前模型', () => {
-    expect(resetHandoffChoices({ ...base, session: { model: 'm1', effort: 'high' } }).organize).toEqual({ account: 'a', model: 'm1', effort: 'high' });
+  it('没有记忆：只返回原账号默认目标', () => {
+    expect(resetHandoffChoices(base)).toStrictEqual({ target: { account: 'a', model: 'm2', effort: 'low' } });
   });
 });
 
@@ -82,14 +67,14 @@ describe('handoffSummaryText', () => {
     ['agy', '新会话 b·m2'],
   ] as const)('从 %s 交给 Agy 仅跨引擎时显示类型名', (source, expected) => {
     expect(handoffSummaryText(
-      { organize: { account: 'a', model: 'm1' }, target: { engine: 'agy', account: 'b', model: 'm2' } },
+      { target: { engine: 'agy', account: 'b', model: 'm2' } },
       (id) => id, (_, model) => model, source,
     )).toBe(expected);
   });
 
   it('只显示新会话账号和模型', () => {
     const text = handoffSummaryText(
-      { organize: { account: 'a', model: 'm1' }, target: { account: 'b', model: 'm2' } },
+      { target: { account: 'b', model: 'm2' } },
       (id) => ({ a: '个人', b: '团队' })[id] ?? id,
       (_acct, m) => m.toUpperCase(),
     );
@@ -115,21 +100,19 @@ describe('Codex 交接默认', () => {
     models,
   };
 
-  it('无记忆：整理保留会话当前的持久档位，新会话取原账号默认', () => {
+  it('无记忆：新会话取原账号默认，不继承会话持久档位', () => {
     expect(handoffDefaults({ ...codexBase, memory: undefined, session: { model: 'astra', effort: 'persistent' } })).toEqual({
-      organize: { account: 'a', model: 'astra', effort: 'persistent' },
       target: { account: 'a', model: 'astra', effort: 'default' },
     });
   });
 
-  it('记忆 / 会话档位不被模型支持时回 default', () => {
+  it('记忆档位不被模型支持时回 default', () => {
     expect(handoffDefaults({
       ...codexBase,
       memory: { a: { model: 'mini', effort: 'persistent' } },
       defaults: { model: 'mini', effort: 'default' },
       session: { model: 'mini', effort: 'persistent' },
     })).toEqual({
-      organize: { account: 'a', model: 'mini', effort: 'default' },
       target: { account: 'a', model: 'mini', effort: 'default' },
     });
   });

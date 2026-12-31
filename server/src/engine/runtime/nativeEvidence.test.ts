@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { nativeEvidence, nativeFile } from './nativeEvidence.js';
+import { nativeEvidence, nativeFile, nativeOutputEvidence } from './nativeEvidence.js';
 import type { RecordData } from './store.js';
 
 const dir = () => mkdtempSync(join(tmpdir(), 'cosyee-evidence-'));
@@ -41,6 +41,37 @@ it('末行残缺、坏行、空文件、缺文件、空编号都查不清', asyn
     expect(await nativeEvidence(file, 'claude', ['m'])).toBe('unknown');
   }
   expect(await nativeEvidence(history([claude('o')]), 'claude', [])).toBe('unknown');
+});
+
+it('按原生历史批量核实，旧流、工具结果及跨压缩输出不确认插话', async () => {
+  const assistant = (id: string, text = 'ok') => ({ type: 'message', id, message: { role: 'assistant', content: [{ type: 'text', text }] } });
+  const groups = [['a', 'b'], ['c'], ['d']];
+  const rows = [pi('a'), assistant('old'), pi('c'), assistant('old'), assistant('empty', ''),
+    { type: 'message', message: { role: 'toolResult', content: 'ok' } }];
+  expect(await nativeOutputEvidence(history(rows), 'pi', groups)).toEqual(['a', 'b']);
+  expect(await nativeOutputEvidence(history([...rows, assistant('new'), pi('d')]), 'pi', groups)).toEqual(['a', 'b', 'c']);
+  expect(await nativeOutputEvidence(history([...rows, { type: 'compaction' }, assistant('new')]), 'pi', groups)).toEqual(['a', 'b']);
+  expect(await nativeOutputEvidence(history(rows, ''), 'pi', groups)).toEqual([]);
+});
+
+it('Claude 截断窗口里的残流不确认，前一条主流明确结束后可恢复', async () => {
+  const output = (id: string) => ({ type: 'assistant', message: { id, role: 'assistant', content: 'ok', stop_reason: 'end_turn' } });
+  const rows = [{ padding: 'x'.repeat(2 ** 21) }, claude('a'), output('old')];
+  expect(await nativeOutputEvidence(history(rows), 'claude', [['a']])).toEqual([]);
+  expect(await nativeOutputEvidence(history([...rows, output('new')]), 'claude', [['a']])).toEqual(['a']);
+});
+
+it('元消息、回放、合成消息和无编号工具不确认', async () => {
+  const rows = [pi('a'), ...['isMeta', 'isReplay', 'isSynthetic', 'isCompactSummary'].map(flag => ({
+    type: 'message', id: flag, [flag]: true, message: { role: 'assistant', content: 'ok' },
+  })), { type: 'message', id: 'tool', message: { role: 'assistant', content: [{ type: 'toolCall', name: 'read' }] } }];
+  expect(await nativeOutputEvidence(history(rows), 'pi', [['a']])).toEqual([]);
+});
+
+it('大历史只核对尾部，被截去的输入不能推断为未投递', async () => {
+  const file = history([claude('old'), { padding: 'x'.repeat(2 ** 21) }, claude('new')]);
+  expect(await nativeEvidence(file, 'claude', ['old'])).toBe('unknown');
+  expect(await nativeEvidence(file, 'claude', ['new'])).toBe('present');
 });
 
 it('原生文件：找到给路径，确认没有给 null，编号不合法或重名给 undefined', async () => {

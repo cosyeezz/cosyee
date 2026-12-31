@@ -14,12 +14,17 @@ import type { RunGrant, RunObservation, RunPort } from './runCollector.js';
 import type { RegisteredTree } from './workspace.js';
 
 type Attach = Parameters<HubRuntimeHost['attachChannel']>;
-type Probe = { kind: 'proposal'; file: string; wiring: readonly string[] } | {
-  kind: 'run'; code: string; expectedStdout: string; timeoutMs: number;
+type Probe = { kind: 'proposal'; file: string; text?: string; wiring: readonly string[] } | {
+  kind: 'run'; code: string; expectedStdout: string; timeoutMs: number; method?: string; unobserved?: string;
   criterion: string; wiring: string; covers: readonly string[];
 };
 /** 管理器独立登记精确资源及只读探针。更换目标必须换资源，撤权同步 abort。 */
+export interface EvidenceRequest {
+  taskId: number; revision: number; sessionId: string; operationId: string; kind: 'proposal' | 'run';
+}
 export interface EvidenceAuthority extends Omit<ExecutionHost, 'perform'> {
+  /** 按宿主登记的探针签发原调用，不接受模型提供的探针、脚本或路径。 */
+  claim?(request: Readonly<EvidenceRequest>, signal: AbortSignal): symbol | undefined;
   git: string;
   grantFor(tree: RegisteredTree): RunGrant | undefined;
   probe(resource: HubResource): { plan: Probe; retired: AbortSignal } | undefined;
@@ -130,14 +135,15 @@ async function execute(plan: Extract<Probe, { kind: 'run' }>, cwd: string, signa
   const durationMs = performance.now() - start;
   timeout ||= durationMs >= plan.timeoutMs;
   const stdout = Buffer.concat(out), stderr = Buffer.concat(err), exitCode = child.exitCode;
-  const reason = timeout ? 'timeout' : child.signalCode ? `signal ${child.signalCode}` : exitCode !== 0 ? `exit ${exitCode}`
+  const failure = timeout ? 'timeout' : child.signalCode ? `signal ${child.signalCode}` : exitCode !== 0 ? `exit ${exitCode}`
     : !stdout.equals(Buffer.from(plan.expectedStdout)) ? 'stdout mismatch' : undefined;
+  const reason = failure ?? plan.unobserved;
   // 一行宿主头，随后按长度保留两路原字节；登记库对整个帧再做 SHA-256。
   const header = { argv, cwd, git, exitCode, signal: child.signalCode, durationMs, timeout, reason,
     stdout: stdout.length, stderr: stderr.length, stdoutDigest: sha(stdout), stderrDigest: sha(stderr) };
   const bytes = Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), stdout, stderr]);
-  return { bytes, ...header, digest: sha(bytes), assertions: [!reason], entryObserved: true,
-    method: 'node -e / exact stdout', criterion: plan.criterion, wiring: plan.wiring, covers: [...plan.covers] };
+  return { bytes, ...header, digest: sha(bytes), assertions: [!failure], entryObserved: !plan.unobserved && !failure,
+    method: plan.method ?? 'node -e / exact stdout', criterion: plan.criterion, wiring: plan.wiring, covers: [...plan.covers] };
 }
 
 export class HubProposalSource implements ProposalPort {
@@ -191,7 +197,7 @@ export function createEvidence(authority: EvidenceAuthority) {
     if (grant && grant.taskId === id && grant.workspaceId === workspace && grant.architectSessionId === task.owners.architect
       && grant.requirement === task.requirement && isDeepStrictEqual(grant.semantics, artifactSemantics(task))) return structuredClone(grant);
   });
-  async function produce(key: symbol) {
+  async function produce(key: symbol, call?: { request: Readonly<EvidenceRequest>; signal: AbortSignal; current(): boolean }) {
     check(active && pending.size < 4);
     const { context, collect, stop } = active;
     const original = authority.original(key);
@@ -199,12 +205,14 @@ export function createEvidence(authority: EvidenceAuthority) {
     const resource = original.request.resource, probe = authority.probe(resource);
     check(probe && !probe.retired.aborted);
     const plan = structuredClone(probe.plan);
+    if (call) check(call.current() && call.request.kind === plan.kind && call.request.taskId === original.taskId &&
+      call.request.revision === original.revision && call.request.sessionId === original.ownerId && original.sessionId === original.ownerId);
     check(plan.kind === 'proposal' ? resource.effect === 'read' : plan.kind === 'run' && resource.effect === 'test');
     const cancel = new AbortController();
-    const signal = AbortSignal.any([stop.signal, probe.retired, cancel.signal]);
+    const signal = AbortSignal.any([stop.signal, probe.retired, cancel.signal, ...(call ? [call.signal] : [])]);
     let pin: { tree: RegisteredTree; actual: RunGrant } | undefined;
     function guarded<T>(action: (tree: RegisteredTree, grant: RunGrant) => T) {
-      check(!signal.aborted);
+      check(!signal.aborted && (!call || call.current()));
       let result!: T;
       const gate = new HubExecutionGate(context.store, context.workspaces, {
         original: k => authority.original(k), current: k => authority.current(k), grant: (k, t) => authority.grant(k, t),
@@ -233,7 +241,11 @@ export function createEvidence(authority: EvidenceAuthority) {
       const before = await inspect();
       const result = await guarded((tree, grant) => {
         check(before.head === grant.commit);
-        if (plan.kind === 'proposal') return design(tree.path, plan.file);
+        if (plan.kind === 'proposal') {
+          if (plan.text === undefined) return design(tree.path, plan.file);
+          check(!plan.file && !!plan.text.trim() && Buffer.byteLength(plan.text) <= 262144);
+          return Buffer.from(plan.text);
+        }
         check(!before.dirty && context.store.get(tree.taskId)?.contract === grant.contract);
         unwatch = monitor(tree.path, before, cancel);
         return execute(plan, tree.path, signal, before);
@@ -262,8 +274,8 @@ export function createEvidence(authority: EvidenceAuthority) {
       active = { context, collect, stop };
       return () => { if (active?.stop === stop) active = undefined; stop.abort(); };
     },
-    async capture(key: symbol) {
-      const job = produce(key);
+    async capture(key: symbol, call?: Parameters<typeof produce>[1]) {
+      const job = produce(key, call);
       pending.add(job);
       try { return await job; } finally { pending.delete(job); }
     },

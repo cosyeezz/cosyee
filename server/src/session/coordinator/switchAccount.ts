@@ -555,10 +555,8 @@ export class SwitchAccount {
           fallback = true;
           this.active.delete(id);
           this.p.wakeHandoff(id);
-          const { model, effort } = this.p.sessionStore.configOf(id) ?? previous;
-          const organize = { account: from, model, effort };
           try {
-            const result = await this.p.handoffSession(id, { organize, target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
+            const result = await this.p.handoffSession(id, { target: { account: target, model: opts.model ?? previous.model, effort: opts.effort ?? previous.effort } }, { record: false });
             if (result.ok) return result;
           } catch { /* 不回显后端异常 */ }
           finally { this.p.coordinator.syncFlowHolds(id); }

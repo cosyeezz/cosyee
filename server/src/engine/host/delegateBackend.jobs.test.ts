@@ -7,7 +7,7 @@ import {
   type DelegateNotification,
 } from '@cosyee/shared';
 import type { GitRunner } from '../../delegate/context.js';
-import { DelegateJobs, type DelegateJobsOptions } from '../../delegate/jobs.js';
+import { DelegateJobs } from '../../delegate/jobs.js';
 import type { DelegateCtx } from '../../delegate/jobTypes.js';
 import { WorkspaceLimiter } from '../../delegate/limiter.js';
 import { delegateQuota } from '../../delegate/quota.js';
@@ -45,15 +45,9 @@ function sig() {
   return new AbortController().signal;
 }
 
-function extractConvId(res: Json): string {
-  const text: string = res?.content?.[0]?.text ?? '';
-  const match = /conversation_id:\s*(dlg_[0-9a-f]+)/.exec(text);
-  if (!match) throw new Error(`未找到 conversation_id: ${text}`);
-  return match[1]!;
-}
-
-function textOf(res: Json): string {
-  return res?.content?.[0]?.text ?? '';
+interface TaskRef {
+  session_id: string;
+  task_id: string;
 }
 
 interface PromptHook {
@@ -161,6 +155,24 @@ async function setupIntegration(opts: {
     await registry.dispose();
   });
 
+  async function call(name: string, args: Json, toolUseId: string): Promise<Json> {
+    const res = await jobs.callTool(name, args, ctx, toolUseId, sig());
+    const text = res.content[0].text;
+    expect(res.isError, text).not.toBe(true);
+    return JSON.parse(text);
+  }
+
+  async function result(ref: TaskRef, status: DelegateNotification['status'] = 'done') {
+    await waitUntil(() => finished.some(n => n.taskId === ref.task_id), 8000);
+    const notices = finished.filter(n => n.taskId === ref.task_id);
+    expect(notices).toHaveLength(1);
+    const notice = notices[0]!;
+    expect(notice).toMatchObject({ conversationId: ref.session_id, status });
+    const page = await call('AgentResult', { result_id: notice.resultId }, `read-${ref.task_id}`);
+    expect(page).toMatchObject({ result_id: notice.resultId, eof: true, body: notice.result });
+    return page.body as string;
+  }
+
   return {
     base,
     registry,
@@ -173,19 +185,28 @@ async function setupIntegration(opts: {
     compactCalls,
     routeDeps,
     ctx,
-    async delegate(prompt: string, toolUseId: string, extra: Json = {}) {
-      return jobs.callTool('delegate', {
-        agent: 'general-purpose',
-        description: prompt,
-        prompt,
-        ...extra,
-      }, ctx, toolUseId, sig());
+    result,
+    async start(prompt: string, toolUseId: string): Promise<TaskRef> {
+      const receipt = await call('AgentStart', { type: 'general-purpose', description: prompt, prompt }, toolUseId);
+      expect(receipt).toMatchObject({ status: 'accepted', session_id: expect.any(String), task_id: expect.any(String) });
+      return { session_id: receipt.session_id, task_id: receipt.task_id };
+    },
+    async append(previous: TaskRef, toolUseId: string): Promise<TaskRef> {
+      const receipt = await call('AgentAppend', { session_id: previous.session_id, message: '继续' }, toolUseId);
+      expect(receipt).toMatchObject({
+        status: 'accepted', session_id: previous.session_id, task_id: expect.any(String), message_id: expect.any(String),
+      });
+      expect(receipt.task_id).not.toBe(previous.task_id);
+      return { session_id: receipt.session_id, task_id: receipt.task_id };
+    },
+    async cancel(ref: TaskRef) {
+      expect(await call('AgentCancel', ref, 'tu-stop')).toMatchObject({ ...ref, status: 'cancel_requested' });
     },
   };
 }
 
 describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
-  it('从 delegate 调用到结果、事件、用量与续接同一会话', async () => {
+  it('AgentStart 异步受理，AgentResult 读取结果与用量，AgentAppend 续接同一会话', async () => {
     const s = await setupIntegration();
     s.base.script([
       { kind: 'text', text: '开始处理' },
@@ -193,14 +214,11 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
       { kind: 'text', text: '完成处理' },
       { kind: 'end' },
     ]);
-    const res = await s.delegate('实现功能', 'tu-ok', { run_in_background: true });
-    const cid = extractConvId(res);
-    await waitUntil(() => s.finished.length === 1);
-
-    expect(s.finished[0]!.status).toBe('done');
-    const result = s.finished[0]!.result;
+    const first = await s.start('实现功能', 'tu-ok');
+    const result = await s.result(first);
     expect(result).toContain('完成处理');
-    expect(result).toContain(cid);
+    expect(result).toContain(`session_id: ${first.session_id}`);
+    expect(result).toContain(`task_id: ${first.task_id}`);
     expect(result).toContain('/proj/a.ts');
     expect(result).toContain('input_tokens: 2');
     expect(result).toContain('output_tokens: 1');
@@ -221,10 +239,9 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
 
     // 续接同一会话：仍只有一条引擎会话记录，再次启动驱动时带原 native
     s.base.script([{ kind: 'text', text: '续接完成' }, { kind: 'end' }]);
-    const continued = await s.jobs.callTool('delegate', {
-      conversation_id: cid, prompt: '继续', run_in_background: false,
-    }, s.ctx, 'tu-continue', sig());
-    expect(textOf(continued)).toContain('续接完成');
+    const next = await s.append(first, 'tu-continue');
+    expect(await s.result(next)).toContain('续接完成');
+    expect(s.finished[1]!.resultId).not.toBe(s.finished[0]!.resultId);
     const sessions = await s.registry.sessions({ type: 'codex' });
     expect(sessions).toHaveLength(1);
     expect(sessions[0]!.account.accountId).toBe('a');
@@ -236,9 +253,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     const s = await setupIntegration({ type });
     s.base.script([{ kind: 'fail', code: 'QUOTA_EXCEEDED' }]);
     s.base.script([{ kind: 'text', text: '换号完成' }, { kind: 'end' }]);
-    await s.delegate('换号', 'tu-move', { run_in_background: true });
-    await waitUntil(() => s.finished.length === 1);
-    expect(s.finished[0].result).toContain('换号完成');
+    const task = await s.start('换号', 'tu-move');
+    expect(await s.result(task)).toContain('换号完成');
     const rows = await s.registry.sessions({ type });
     expect(rows).toHaveLength(1);
     const { sessionId, cwd, account } = rows[0];
@@ -253,11 +269,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
       const s = await setupIntegration({ failMigration: true });
       s.base.script([{ kind: 'fail', code }]);
       s.base.script([{ kind: 'text', text: '换号后完成' }, { kind: 'end' }]);
-      await s.delegate(`失败映射 ${code}`, `tu-${code}`, { run_in_background: true });
-      await waitUntil(() => s.finished.length === 1);
-
-      expect(s.finished[0]!.status).toBe('done');
-      const result = s.finished[0]!.result;
+      const task = await s.start(`失败映射 ${code}`, `tu-${code}`);
+      const result = await s.result(task);
       expect(result).toContain('换号后完成');
       expect(result).toContain('账号 a');
       expect(result).toContain('账号 b');
@@ -279,10 +292,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
       const s = await setupIntegration();
       s.base.script([{ kind: 'fail', code }]);
       s.base.script([{ kind: 'text', text: '重试后完成' }, { kind: 'end' }]);
-      await s.delegate(`重试 ${code}`, `tu-${code}`, { run_in_background: true });
-      await waitUntil(() => s.finished.length === 1);
-      expect(s.finished[0]!.status).toBe('done');
-      const result = s.finished[0]!.result;
+      const task = await s.start(`重试 ${code}`, `tu-${code}`);
+      const result = await s.result(task);
       expect(result).toContain('重试后完成');
       expect(result).toContain('第 1 次重试');
       const sessions = await s.registry.sessions({ type: 'codex' });
@@ -294,9 +305,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     for (const code of ['MODEL_UNAVAILABLE', 'INVALID_ARGUMENT'] as const) {
       const s = await setupIntegration();
       s.base.script([{ kind: 'fail', code }]);
-      await s.delegate(`致命 ${code}`, `tu-${code}`, { run_in_background: true });
-      await waitUntil(() => s.finished.length === 1);
-      expect(s.finished[0]!.status).toBe('error');
+      const task = await s.start(`致命 ${code}`, `tu-${code}`);
+      await s.result(task, 'error');
       expect(s.finished[0]!.error).toContain('模拟失败');
       expect(s.starts).toHaveLength(1);
       const sessions = await s.registry.sessions({ type: 'codex' });
@@ -305,32 +315,24 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     }
   });
 
-  it('前台调用取消映射为已取消，会话回合中断且可续接', async () => {
+  it('AgentCancel 指定任务取消，会话回合中断且可续接', async () => {
     const s = await setupIntegration();
     s.base.script([{ kind: 'gate', id: 'cancel-gate' }, { kind: 'text', text: '迟到文字' }, { kind: 'end' }]);
-    const ac = new AbortController();
-    const pending = s.jobs.callTool('delegate', {
-      agent: 'general-purpose', description: '取消', prompt: '取消测试', run_in_background: false,
-    }, s.ctx, 'tu-cancel', ac.signal);
+    const task = await s.start('取消测试', 'tu-cancel');
     await waitUntil(() => s.base.lastRequest()?.messages.some((m) =>
       m.content.some((c) => c.type === 'text' && c.text.includes('取消测试'))) === true);
-    ac.abort();
-    const res = await pending;
-    expect(res.isError).toBe(true);
-    expect(textOf(res)).toBe('已取消');
+    await s.cancel(task);
+    expect(await s.result(task, 'stopped')).not.toContain('迟到文字');
     await waitUntil(() => s.jobs.list()[0]?.state === 'stopped');
     const sessions = await s.registry.sessions({ type: 'codex' });
     expect(sessions).toHaveLength(1);
     const session = await s.registry.session(sessions[0]!.sessionId);
     await waitUntil(() => session.state().lastTurn?.outcome === 'interrupted');
-    expect(s.finished).toHaveLength(0);
 
     s.base.release('cancel-gate');
     s.base.script([{ kind: 'text', text: '取消后续接' }, { kind: 'end' }]);
-    const continued = await s.jobs.callTool('delegate', {
-      conversation_id: s.jobs.list()[0]!.conversationId, prompt: '继续', run_in_background: false,
-    }, s.ctx, 'tu-cancel-continue', sig());
-    expect(textOf(continued)).toContain('取消后续接');
+    const next = await s.append(task, 'tu-cancel-continue');
+    expect(await s.result(next)).toContain('取消后续接');
     expect(await s.registry.sessions({ type: 'codex' })).toHaveLength(1);
   });
 
@@ -339,7 +341,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     cleanups.push(() => { record.mockRestore(); });
     const s = await setupIntegration();
     s.base.script([{ kind: 'text', text: '完成' }, { kind: 'end' }]);
-    await s.delegate('子任务', 'tu-ledger', { run_in_background: false });
+    const task = await s.start('子任务', 'tu-ledger');
+    await s.result(task);
     expect(record).toHaveBeenCalledTimes(1);
     expect(record.mock.calls[0][0]).toMatchObject({ backend: 'codex', layer: 'delegate', toolUseId: 'tu-ledger', input: 2, output: 1 });
   });
@@ -374,10 +377,8 @@ describe('GenericDelegateBackend + 真实 DelegateJobs 集成', () => {
     s.base.script([{ kind: 'text', text: '交接笔记内容' }, { kind: 'end' }]);
     s.base.script([{ kind: 'text', text: '续接完成' }, { kind: 'end' }]);
 
-    await s.delegate('大任务', 'tu-compact', { run_in_background: true });
-    await waitUntil(() => s.finished.length === 1, 8000);
-    expect(s.finished[0]!.status).toBe('done');
-    const result = s.finished[0]!.result;
+    const task = await s.start('大任务', 'tu-compact');
+    const result = await s.result(task);
     expect(result).toContain('续接完成');
     expect(result).not.toContain('交接笔记内容');
 

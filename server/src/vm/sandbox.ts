@@ -1,4 +1,7 @@
+import type { VmDirectory } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
+import { cosyeeHome } from '../paths.js';
+import { checkDirectoryAccess, overlapsHost, validateDirectories } from './directories.js';
 import { lstat, mkdir, realpath, rmdir } from 'node:fs/promises';
 import { connect as tcp } from 'node:net';
 import { resolve, win32 } from 'node:path';
@@ -20,6 +23,7 @@ type Open = Parameters<SandboxHost['open']>[0];
 type BrowserOpen = Parameters<NonNullable<SandboxHost['openBrowser']>>[0];
 export interface SandboxOptions {
   vm: VmHost;
+  directories?: () => VmDirectory[];
   /** Return only the running VM's boot plan, not pending authorizations. */
   macMounts?(): MacMountPlan;
   /** Capture the owning VM generation before acquire; never look up a replacement on failure. */
@@ -278,6 +282,28 @@ function macCleanup(options: SandboxOptions, revoked: AbortSignal, generation: s
 
 type MacCleanup = ReturnType<typeof macCleanup>;
 
+// A cached driver can start after mount() returns. Recheck at dispatch, not just at host.open().
+function guardedLink(link: Link, current: () => void): Link {
+  return {
+    get id() { return link.id; },
+    get state() {
+      // Placement retries a closed site once, after awaiting release of the original handle.
+      if (link.state !== 'closed') {
+        try { current(); } catch { return 'closed'; }
+      }
+      return link.state;
+    },
+    async call<T>(method: string, params: unknown, options?: Parameters<Link['call']>[2]) {
+      if ((method.startsWith('driver.') && method !== 'driver.dispose' && method !== 'driver.release')
+        || method === 'vm.spawn' || method === 'vm.fetch' || method === 'session.prompt') current();
+      return link.call<T>(method, params, options);
+    },
+    handle: link.handle.bind(link), emit: link.emit.bind(link), on: link.on.bind(link),
+    openStream: link.openStream.bind(link), onStream: link.onStream.bind(link),
+    onState: link.onState.bind(link), close: link.close.bind(link),
+  };
+}
+
 async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, forget: () => void,
   current: () => MacMountPlan | undefined, revoked: AbortSignal, mac?: MacCleanup): Promise<SandboxHandle> {
   const { vm, vmUse, network } = o;
@@ -321,7 +347,14 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     const track = async (item: SandboxMount, account: boolean) => plan
       ? { mount: await plan.prepare(spec.key, item, account), created: [] as string[] }
       : prepareTracked(item);
-    const prepared = await Promise.allSettled(spec.site.mounts.map(item => track(item, true)));
+    const dirs = o.directories ? await validateDirectories(o.directories(), cosyeeHome()) : [];
+    if (dirs.length + spec.site.mounts.length > 256 || dirs.some(dir =>
+      spec.site.mounts.some(item => overlapsHost(dir.host, item.host)))) throw invalid();
+    current();
+    const prepared = await Promise.allSettled([
+      ...spec.site.mounts.map(item => track(item, true)),
+      ...dirs.map(({ host, guest, readOnly }) => track({ host, guest, mode: readOnly ? 'ro' : 'rw' }, false)),
+    ]);
     if (mac) current();
     const rejected = prepared.find((item): item is PromiseRejectedResult => item.status === 'rejected');
     if (rejected) {
@@ -429,7 +462,7 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     current();
     if (!link || closing) throw unavailable();
     const handle: SandboxHandle = {
-      link, close, grantSkillPort: grantSkillPort && (port => { current(); return grantSkillPort!(port); }),
+      link: o.directories ? guardedLink(link, current) : link, close, grantSkillPort: grantSkillPort && (port => { current(); return grantSkillPort!(port); }),
       mount(batch) {
         const result = tail.then(async () => {
           current();
@@ -441,6 +474,12 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
           let keepCreated = false;
           try {
             for (const item of batch) {
+              if (o.directories && !plan && drvfs.toGuest(item.host) === item.guest) {
+                checkDirectoryAccess(item.host, cosyeeHome(), true);
+                // A second writable alias must not undo an explicit read-only grant (or vice versa).
+                if (dirs.some(dir => dir.readOnly !== (item.mode === 'ro') && overlapsHost(dir.host, item.host))
+                  || spec.site.mounts.some(site => overlapsHost(site.host, item.host))) throw invalid();
+              }
               const preparedItem = await track(item, false);
               current();
               const mount = preparedItem.mount;
@@ -630,7 +669,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & {
       && (!plan || !sameMacGrants(plan, desired.plan, key))) throw stale();
     return plan;
   }
-  const live = new Map<string, { generation?: string | number; identity: string; handle: Promise<SandboxHandle>;
+  const live = new Map<string, { generation?: string | number; identity: string; directories?: string; handle: Promise<SandboxHandle>;
     current(): MacMountPlan | undefined; revoke(): Promise<void> }>();
   const browserLive = new Map<string, { identity: string; handle: Promise<SandboxHandle> }>();
   return {
@@ -653,6 +692,10 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & {
       const key = JSON.stringify([generation, spec.namespaceId, spec.key]);
       const identity = JSON.stringify([spec.type, spec.site, spec.skillPort]);
       const prior = live.get(key);
+      if (prior && options.directories && prior.directories !== JSON.stringify(options.directories())) {
+        await prior.revoke();
+        return this.open(spec);
+      }
       if (prior) {
         prior.current();
         if (identity !== prior.identity) throw fault('CONFLICT', '账号挂载已变化，请先关闭旧沙箱');
@@ -661,6 +704,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & {
         return existing;
       }
       const initial = running(spec.key);
+      const directoryIdentity = JSON.stringify(options.directories?.());
       const revoked = new AbortController();
       const mac = initial ? macCleanup(options, revoked.signal, generation) : undefined;
       const current = () => {
@@ -668,6 +712,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & {
         if (revoked.signal.aborted) throw stale();
         if (mac?.closing) throw fault('SESSION_CLOSED', '沙箱已关闭');
         try {
+          if (options.directories && JSON.stringify(options.directories()) !== directoryIdentity) throw stale();
           if (mac && mac.generation !== options.macGeneration?.()) throw stale();
           const plan = running(spec.key);
           if (initial && (!plan || !sameMacGrants(initial, plan, spec.key))) throw stale();
@@ -691,7 +736,7 @@ export function createSandboxHost(options: SandboxOptions): SandboxHost & {
         forget();
         throw err instanceof EngineFault ? err : unavailable();
       });
-      live.set(key, { generation, identity, handle, current, async revoke() {
+      live.set(key, { generation, identity, directories: directoryIdentity, handle, current, async revoke() {
         revoked.abort();
         // An internal close can finish before the opening lease is released. Wait for
         // the public verdict here, never from close() itself (open may await close).

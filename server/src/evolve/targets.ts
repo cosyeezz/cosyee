@@ -235,7 +235,7 @@ export function targetOfFile(file: string, opts: { includeEvolve?: boolean } = {
   if (dir === 'delegate') {
     if (DELEGATE_GUIDANCE_FILES.includes(file)) return 'delegate:guidance';
     if (DELEGATE_PROGRESS_FILES.includes(file)) return 'delegate:progress';
-    if (DELEGATE_TOOLS_FILES.includes(file)) return 'tool:delegate';
+    if (DELEGATE_TOOLS_FILES.includes(file)) return 'tool:request_compaction';
     if (DELEGATE_CONFIG_FILES.includes(file)) return 'config:delegate';
     const m = /^delegate\/prompts\/agents\/([^/]+)\.md$/.exec(file);
     if (m && BUILTIN_AGENT_SET.has(m[1]!)) return `agent:${m[1]!}`;

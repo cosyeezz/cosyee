@@ -32,7 +32,9 @@ function Bar({ row }: { row: BoardRow }) {
 }
 
 function Big({ row }: { row: BoardRow }) {
-  if (row.money) return <span className="cz-qb-pct is-money" data-tone={row.low ? 'danger' : 'ok'}>{row.money}</span>;
+  if (row.money) return <div className="cz-qb-wallets">
+    {row.money.map((amount, i) => <span key={i} className="cz-qb-pct is-money" data-tone={row.low ? 'danger' : 'ok'}>{amount}</span>)}
+  </div>;
   if (row.fail) return <span className="cz-qb-pct is-fail" title={row.issue ?? '额度读取失败'}>—</span>;
   if (row.left === null) return <span className="cz-qb-pct is-loading"><span className="cz-qb-skel" /></span>;
   return (

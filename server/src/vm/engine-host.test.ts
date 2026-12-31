@@ -125,6 +125,9 @@ describe('打包依赖清单与宿主打包', () => {
     for (const bad of [
       'server/src/claude/manager.ts',
       'server/src/paths.ts',
+      'server/src/capabilities/mcpSource.ts',
+      'server/src/capabilities/preferences.ts',
+      'server/src/capabilities/service.ts',
       'server/src/delegate/jobs.ts',
       'server/src/workspaces.ts',
       'server/src/sessions/index.ts',
@@ -196,6 +199,7 @@ describe('打包依赖清单与宿主打包', () => {
       const manifest = await bundleHost(out, transport, drivers);
       for (const expected of [
         'engine-host/drivers.ts', 'engine-host/browser-guest.ts',
+        'server/src/engine/resources/capabilityDriver.ts',
         'server/src/engine/adapters/claude/driver.ts', 'server/src/engine/adapters/agy/driver.ts',
         'server/src/engine/adapters/codex/driver.ts', 'server/src/engine/adapters/pi/driver.ts',
       ]) expect(manifest.some(name => name.endsWith(expected)), expected).toBe(true);

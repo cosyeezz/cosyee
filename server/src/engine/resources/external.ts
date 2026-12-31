@@ -1,29 +1,12 @@
 import path from 'node:path';
 import { engineTools } from '@cosyee/shared';
 import type { EngineMcpInfo, McpServerSpec, ResourcePolicy } from '@cosyee/shared';
-import { pathKey } from '../../paths.js';
+import { collectMcpSources } from '../../capabilities/mcpSource.js';
 import { fault, type DriverInventory, type ResourceRequest } from '../contract.js';
 import { resolveMcpCommand } from './command.js';
-import { object, readJson, type Json, type ResourceWatch } from './files.js';
+import { readJson, type Json, type ResourceWatch } from './files.js';
 
 type Mcp = NonNullable<ResourcePolicy['mcp']>;
-type Source = EngineMcpInfo['source'];
-
-function parse(name: string, raw: unknown, env: NodeJS.ProcessEnv): McpServerSpec | undefined {
-  const v = object(raw);
-  const type = v.type ?? v.transport;
-  const expand = (s: string) => s.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g,
-    (original, key: string, fallback?: string) => env[key] || (fallback ?? original));
-  const strings = (input: unknown) => Object.fromEntries(Object.entries(object(input)).flatMap(([key, value]) =>
-    ['string', 'number', 'boolean'].includes(typeof value) ? [[key, expand(String(value))]] : []));
-  if ((type === undefined || type === 'stdio') && typeof v.command === 'string' && v.command.trim()) {
-    const args = Array.isArray(v.args) ? v.args.filter((a): a is string => typeof a === 'string').map(expand) : [];
-    return { name, transport: 'stdio', command: expand(v.command), args, env: strings(v.env) };
-  }
-  if ((type === 'http' || type === 'sse') && typeof v.url === 'string' && v.url.trim()) {
-    return { name, transport: type, url: expand(v.url), headers: strings(v.headers) };
-  }
-}
 
 // 磁盘旧配置可容错读取，策略中的 spec 会直接传入驱动，不能只校验容错解析后的副本。
 function validSpec(spec: McpServerSpec) {
@@ -50,41 +33,62 @@ export function mergeServers(
   r: ResourceRequest, json: Json, projectFile: Json, policy: Mcp, env: NodeJS.ProcessEnv,
   source: 'application' | 'legacy' = 'application',
 ) {
-  const servers = new Map<string, { source: Source; spec: McpServerSpec; error?: string }>();
-  const disabled = new Set<string>();
-  // Codex 沿用自己的 CLI 配置，不把 Claude 的私有服务带到另一引擎。
-  if (r.spec.persistence === 'durable' && (source === 'legacy' || engineTools(r.type).privateMcp)) {
-    const key = pathKey(r.cwd);
-    const project = object(Object.entries(object(json.projects)).find(([dir]) => pathKey(dir) === key)?.[1]);
-    for (const list of [project.disabledMcpServers, project.disabledMcpjsonServers]) {
-      if (Array.isArray(list)) for (const name of list) if (typeof name === 'string') disabled.add(name);
-    }
-    const merge = (input: unknown, source: Source) => {
-      for (const [name, raw] of Object.entries(object(input))) {
-        if (!name.trim() || name === 'cosyee') continue;
-        const spec = parse(name, raw, env);
-        if (spec) servers.set(name, { source, spec });
-        else servers.delete(name);
-      }
-    };
-    merge(json.mcpServers, 'user');
-    if (r.cwd) {
-      // strict-mcp-config 不再弹原生信任框，项目文件必须有本账号的显式授权。
-      const approved = new Set(Array.isArray(project.enabledMcpjsonServers) ? project.enabledMcpjsonServers : []);
-      const projectServers = object(projectFile.mcpServers);
-      merge(Object.fromEntries(Object.entries(projectServers).filter(([key]) => source === 'legacy' || approved.has(key))), 'project');
-    }
-    merge(project.mcpServers, 'project');
+  return collectMcpSources({cwd:r.cwd, account:json, projectFile, policy, env,
+    readAccount:r.spec.persistence === 'durable' && (source === 'legacy' || engineTools(r.type).privateMcp),
+    legacyProjectTrust:source === 'legacy'});
+}
+
+// 配置合并后与 VM RPC 共用判断；只返回固定提示，不把地址、字段值带进清单和错误。
+function credentialName(name: string) {
+  const normalized = name.replace(/[-_.\s]/g, '');
+  return /auth|bearer|cookie|token|secret|password|passwd|passphrase|credential|signature|sessionId/i.test(normalized)
+    || /(?:api|access|private|client|subscription)key/i.test(normalized)
+    || /(?:^|[-_.])(key|sig|pwd|pass|session|jwt|pat)$/i.test(name.trim());
+}
+
+function credentialUrl(url: URL) {
+  if (url.username || url.password) return true;
+  for (const key of url.searchParams.keys()) if (credentialName(key) || /^code$/i.test(key)) return true;
+  return false;
+}
+
+// 自定义头无法从名称判断是否用于鉴权，只允许 MCP 协商所需的固定媒体类型。
+function safeGuestHeader([name, value]: [string, string]) {
+  switch (name.toLowerCase()) {
+    case 'accept':
+      return /^(?:application\/json|text\/event-stream)(?:[ \t]*,[ \t]*(?:application\/json|text\/event-stream))?$/i.test(value);
+    case 'content-type':
+      return /^application\/json(?:;[ \t]*charset=utf-8)?$/i.test(value);
+    default: return false;
   }
-  for (const spec of policy.add ?? []) {
-    servers.set(spec.name, { source: 'session', spec: structuredClone(spec) });
-    disabled.delete(spec.name);
-  }
-  for (const name of policy.remove ?? []) servers.delete(name);
-  return { servers, disabled };
+}
+
+function sensitiveArgument(arg: string) {
+  // 只需检查选项名，同时覆盖 --token=value 和 --password value，不读取或记录后续值。
+  const option = /^\s*-{1,2}([^=:\s]+)/.exec(arg);
+  if (option?.[1] && credentialName(option[1])) return true;
+  if (!arg.includes('://')) return false;
+  // URL 既可能是独立参数，也可能在 --endpoint= 后面。
+  const url = URL.parse(arg.replace(/^\s*[^=:\s]+=/, ''));
+  return !url || credentialUrl(url);
+}
+
+export function guestMcpRestriction(spec: McpServerSpec) {
+  const sensitive = (fields?: Record<string, string>) => Object.entries(fields ?? {}).some(([name, value]) => {
+    if (credentialName(name) || /^\s*(?:basic|bearer)\s+/i.test(value)) return true;
+    const url = value.includes('://') && URL.parse(value);
+    return url && credentialUrl(url);
+  });
+  const url = 'url' in spec ? URL.parse(spec.url) : undefined;
+  if (url === null) return '该 MCP 地址无效，虚拟机会话无法连接';
+  if (('headers' in spec && !Object.entries(spec.headers ?? {}).every(safeGuestHeader))
+    || ('args' in spec && spec.args?.some(sensitiveArgument)) || ('env' in spec && sensitive(spec.env))
+    || (url && credentialUrl(url))) return '该 MCP 可能包含认证凭据，不能传入虚拟机';
 }
 
 function guestServer(spec: McpServerSpec, paths: NonNullable<ResourceRequest['paths']>, roots: string[]): McpServerSpec | string {
+  const restriction = guestMcpRestriction(spec);
+  if (restriction) return restriction;
   if (spec.transport !== 'stdio') {
     const host = URL.parse(spec.url)?.hostname.toLowerCase().replace(/\.$/, '');
     if (!host) return '该 MCP 地址无效，虚拟机会话无法连接';

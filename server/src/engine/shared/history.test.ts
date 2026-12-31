@@ -91,10 +91,9 @@ describe('标题与活动时间', () => {
     expect(realUserText(mk([{ type: 'tool_result', tool_use_id: 't', content: 'x' }]))).toBeNull();
     expect(realUserText(mk([{ type: 'text', text: '你好' }]))).toEqual({ text: '你好', command: false });
     // 委派任务完成通知是 Cosyee 注入的系统消息，不能当标题 / 预览
-    expect(realUserText(mk('<cosyee-delegate-notification>\nDelegate job x done\n</cosyee-delegate-notification>'))).toBeNull();
     expect(realUserText(mk('<delegate-notification>\nDelegate job x done\n</delegate-notification>'))).toBeNull();
     const n = scanLines([
-      JSON.stringify(mk('<cosyee-delegate-notification>x</cosyee-delegate-notification>', { timestamp: '2026-01-01T00:00:00Z' })),
+      JSON.stringify(mk('<delegate-notification>x</delegate-notification>', { timestamp: '2026-01-01T00:00:00Z' })),
       JSON.stringify(mk('真正的问题', { timestamp: '2026-01-01T00:00:01Z' })),
     ]);
     expect(n.firstPrompt).toBe('真正的问题');
@@ -144,7 +143,7 @@ describe('历史过滤', () => {
           ? { type: 'attachment', attachment, uuid: 'u1', parentUuid: 'p1', timestamp: 'T', sessionId: 'S' }
           : { parentUuid: 'p1', isSidechain: false, attachment, type: 'attachment', uuid: 'u1', timestamp: 'T', cwd: '/x', rendered: [{ content: 'R' }], sessionId: 'S' },
       );
-    const note = '<cosyee-delegate-notification>\nconversation_id: c\n</cosyee-delegate-notification>';
+    const note = '<delegate-notification>\nsession_id: c\ntask_id: t\n</delegate-notification>';
     for (const text of ['先别改，讨论一下', note]) {
       const want = [{
         type: 'attachment', uuid: 'u1', parentUuid: 'p1', sessionId: 'S', timestamp: 'T',
@@ -573,7 +572,7 @@ describe('DetailScan（会话详情统计）', () => {
       // 系统通知插话：不算用户消息，但仍保留链节点
       j({
         type: 'attachment', uuid: 'att-note', parentUuid: 'a1', timestamp: '2026-01-01T00:00:02Z',
-        attachment: { type: 'queued_command', commandMode: 'prompt', prompt: '<cosyee-delegate-notification>done</cosyee-delegate-notification>' },
+        attachment: { type: 'queued_command', commandMode: 'prompt', prompt: '<delegate-notification>done</delegate-notification>' },
       }),
       // 真实用户插话（数组格式）
       j({

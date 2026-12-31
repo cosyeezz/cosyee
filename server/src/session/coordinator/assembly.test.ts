@@ -307,7 +307,7 @@ it('run 三命令共用真实会话：换号取消后可交接，交接期间压
   expect(h.manager.cancelSessionSwitch(SID)).toBe(true);
   expect(await switching).toEqual({ status: 'cancelled' });
   const handoff = c.run({ type: 'handoff', sessionId: SID, choice: {
-    organize: { account: 'acca', model: 'sonnet' }, target: { account: 'accb', model: 'sonnet' },
+    target: { account: 'accb', model: 'sonnet' },
   } }, user);
   await until(() => c.state(SID) === 'handing-off');
   expect(await c.run({ type: 'compact', sessionId: SID }, user)).toEqual({
@@ -325,7 +325,7 @@ it.each(['换号', '交接'])('%s等待安全点时关停，不迁移、不改�
   await until(() => f.received().length === 2 && m['runners'].get(SID)?.turnId);
   const migrate = vi.spyOn(h.dual, 'switchAccount');
   const action = mode === '换号' ? m.switchSessionAccount(SID, 'accb', { force: false }) : m.handoffSession(SID, {
-    organize: { account: 'acca', model: 'sonnet', effort: 'low' }, target: { account: 'accb', model: 'sonnet', effort: 'low' },
+    target: { account: 'accb', model: 'sonnet', effort: 'low' },
   });
   await until(() => mode === '换号' ? m.coordinator.waiting(SID) : m['activeHandoffs'].get(SID)?.pausing);
   const tail = h.send('排队消息');

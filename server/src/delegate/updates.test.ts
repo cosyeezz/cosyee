@@ -96,6 +96,18 @@ it('工具重复开始只计一次，结果补差；结束沿用开始的文件�
   expect(host.persistence.schedulePersist).toHaveBeenCalledTimes(1);
 });
 
+it.each(['queue', 'steer'] as const)('%s 入队即请求保存，早于控制器中断', mode => {
+  const { job, tried, host, updates } = setup();
+  host.persistence.getId.mockReturnValue({ sessionId: 'session' });
+  host.persistence.schedulePersist.mockImplementation(() => {
+    expect(job.queue).toEqual([{ text: '追加', visible: true, steer: mode === 'steer' }]);
+    expect(tried.ctl.signal.aborted).toBe(false);
+  });
+  expect(updates.append(job, '追加', mode)).toBe(mode);
+  expect(host.persistence.schedulePersist.mock.calls).toEqual([[true]]);
+  expect(tried.ctl.signal.aborted).toBe(mode === 'steer');
+});
+
 it('路线相同不重发，实际模型变化后发一次，回退不重复存提示', () => {
   const { item, route, updates, cb } = setup();
   route();

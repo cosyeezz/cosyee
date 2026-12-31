@@ -20,7 +20,7 @@ for (const [engine, route, panel, optional, native, billing, isolated] of matrix
   it(`${engine}：目录不授予权限，隔离路线独立于账号族`, () => {
     const scope = {engine, account:'a', environment:'local', project:'p', session:'s'};
     expect(idleDeclarations(scope,true).length > 0).toBe(panel);
-    expect(tool(scope,{name:'confirm_intent',description:'确认',inputSchema:{}})?.route).toBe(route);
+    expect(tool(scope,{name:'record_decision',description:'纪要',inputSchema:{}})?.route).toBe(route);
     expect(filterDisabledToolsForEngine(['Skill','ExitPlanMode','invoke_subagent','read_file','AskUserQuestion','ls','mcp__other__x','unknown'],engine)).toEqual(optional);
     expect(isToolApplicableToEngine('mcp__other__x',engine,new Set())).toBe(false);
     expect(isToolApplicableToEngine('Skill',engine,new Set(['Skill']))).toBe(false);

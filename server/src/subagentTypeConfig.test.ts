@@ -15,6 +15,7 @@ import type { BackendResult, BackendRunOptions, DelegateBackend } from './delega
 import { createDelegateBackend } from './engine/host/delegateBackend.js';
 import { CLAUDE_DELEGATE_DISALLOWED_TOOLS } from './engine/host/claudeDelegateProtocol.js';
 import { DelegateJobs } from './delegate/jobs.js';
+import { runTask } from './delegate/taskFixture.js';
 import { DELEGATE_TOOL_NAME, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
 import { createHandler, type HttpDeps } from './http.js';
 import { testSessions } from './session/sessionFixture.js';
@@ -56,18 +57,6 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
   it('合法的 agents 覆写通过校验并落盘；全 null 项与非法项静默丢弃不导致 400', () => {
     const input = {
       ...base,
-      native: {
-        agents: {
-          Explore: { model: 'haiku', effort: 'low' },
-          Plan: { model: null, effort: 'high' },
-          'all-null': { model: null, effort: null },
-          'bad name': { model: 'opus', effort: 'high' },
-          'bad(paren)': { model: 'opus', effort: 'high' },
-          'bad-model': { model: 'gpt-5', effort: 'high' },
-          'bad-effort': { model: 'opus', effort: 'ultra' },
-          'not-obj': 'opus',
-        },
-      },
       delegate: {
         default: { backend: 'claude', group: 'claude', model: 'sonnet', effort: 'medium' },
         agents: {
@@ -97,8 +86,8 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     });
   });
 
-  it('顶层 delegate.agents 非对象返回 null（400）；旧 native 字段忽略', () => {
-    expect(parseSubagents({ ...base, native: { model: 'sonnet', agents: [] } })).toEqual(base);
+  it('顶层 delegate.agents 非对象或含旧 native 字段时返回 null（400）', () => {
+    expect(parseSubagents({ ...base, native: { model: 'sonnet', agents: [] } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { ...base.delegate, agents: null } })).toBeNull();
     expect(parseSubagents({ ...base, delegate: { ...base.delegate, agents: 'bad' } })).toBeNull();
   });
@@ -119,7 +108,7 @@ describe('配置校验与落盘（agents 类型覆写）', () => {
     // 老配置落盘与重载兼容
     const dir = mkTmp();
     const sf = path.join(dir, 'state.json');
-    fs.writeFileSync(sf, JSON.stringify({ subagents: base, subagentPresets: 2 }));
+    fs.writeFileSync(sf, JSON.stringify({ subagents: base }));
     const store = stores.track(new StateStore(sf));
     expect(store.state.subagents).toEqual(base);
   });
@@ -341,32 +330,27 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     };
 
     // 1. Explore -> 命中 override
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, defaults, agents: scope }, 'tu1', new AbortController().signal);
+    const ctx = { cwd, backend, defaults, agents: scope };
+    await runTask(jobs, ctx, 'tu1', { description: 'd', prompt: 'p', type: 'Explore' });
     expect(runs[0]!.defaults).toEqual({ model: 'haiku', effort: 'low' });
     expect(events.find((e) => e.subtype === 'cosyee_agent_params' && e.tool_use_id === 'tu1')).toMatchObject({ model: 'haiku', effort: 'low' });
 
     // 2. fm-only -> 无 override，命中 frontmatter（优先于 cfg.claude）
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'fm-only', run_in_background: false }, { cwd, backend, defaults, agents: scope }, 'tu2', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu2', { description: 'd', prompt: 'p', type: 'fm-only' });
     expect(runs[1]!.defaults).toEqual({ model: 'haiku', effort: 'low' });
 
     // 3. fm-inherit -> frontmatter model: inherit 优先于 cfg.claude.model，落到 parentModel (opus)
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'fm-inherit', run_in_background: false }, { cwd, backend, defaults, agents: scope }, 'tu3', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu3', { description: 'd', prompt: 'p', type: 'fm-inherit' });
     expect(runs[2]!.defaults).toEqual({ model: 'opus', effort: 'medium' });
 
     // 4. general-purpose -> 无 override 无 frontmatter -> 用 cfg.claude；若 cfg.claude 为 null -> 落到 parent
-    const r4 = await jobs.callTool(
-      'delegate',
-      { description: 'd', prompt: 'p', agent: 'general-purpose', run_in_background: false },
-      { cwd, backend, defaults: { model: null, effort: null, parentModel: 'opus', parentEffort: 'high' }, agents: scope },
-      'tu4',
-      new AbortController().signal,
-    );
+    const r4 = await runTask(jobs, {
+      ...ctx, defaults: { model: null, effort: null, parentModel: 'opus', parentEffort: 'high' },
+    }, 'tu4', { description: 'd', prompt: 'p', type: 'general-purpose' });
     expect(runs[3]!.defaults).toEqual({ model: 'opus', effort: 'high' });
 
-    // 5. 续接（delegate_send）不传 defaults，不改模型
-    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(r4.content[0].text)![1]!;
-    await jobs.callTool('delegate_send', { conversation_id: cid, message: 'follow up' }, { cwd, backend, defaults, agents: scope }, 'tu5', new AbortController().signal);
-    for (let i = 0; i < 50 && runs.length < 5; i++) await new Promise((r) => setTimeout(r, 10));
+    // 5. AgentAppend 续接不传 defaults，不改模型
+    await runTask(jobs, ctx, 'tu5', { session_id: r4.outcome!.conv!, message: 'follow up' });
     expect(runs[4]!.sessionId).toBe('claude-sid-1');
     expect(runs[4]!.defaults).toBeUndefined();
   });
@@ -393,11 +377,12 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     };
 
     // 1. Explore -> 命中 override
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, defaults, agents: scope }, 'tu1', new AbortController().signal);
+    const ctx = { cwd, backend, defaults, agents: scope };
+    await runTask(jobs, ctx, 'tu1', { description: 'd', prompt: 'p', type: 'Explore' });
     expect(runs[0]!.defaults).toEqual({ model: 'gemini-3-flash', effort: 'low' });
 
     // 2. claude-fm -> 忽略 frontmatter 的 opus，使用 cfg.agy.model (gemini-3-pro) 与 cfg.agy.effort (medium)
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'claude-fm', run_in_background: false }, { cwd, backend, defaults, agents: scope }, 'tu2', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu2', { description: 'd', prompt: 'p', type: 'claude-fm' });
     expect(runs[1]!.defaults).toEqual({ model: 'gemini-3-pro', effort: 'medium' });
   });
 
@@ -453,37 +438,36 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     };
 
     // 1. Explore（内置只读）
-    const rExp = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, agents: scope }, 'tu1', new AbortController().signal);
+    const ctx = { cwd, backend, agents: scope };
+    const rExp = await runTask(jobs, ctx, 'tu1', { description: 'd', prompt: 'p', type: 'Explore' });
     const expRes = await claudeResources(runs[0]!);
     const expDisallowed = [...(expRes?.disable ?? [])];
     expect(expDisallowed).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
 
     // 续接 Explore 参数不变
-    const expCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rExp.content[0].text)![1]!;
-    await jobs.callTool('delegate_send', { conversation_id: expCid, message: 'more' }, { cwd, backend, agents: scope }, 'tu1b', new AbortController().signal);
-    for (let i = 0; i < 50 && runs.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+    await runTask(jobs, ctx, 'tu1b', { session_id: rExp.outcome!.conv!, message: 'more' });
     const expResumeRes = await claudeResources({ ...runs[1]!, sessionId: undefined });
     expect([...(expResumeRes?.disable ?? [])]).toEqual(expDisallowed);
 
     // 2. Plan（内置只读）
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Plan', run_in_background: false }, { cwd, backend, agents: scope }, 'tu2', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu2', { description: 'd', prompt: 'p', type: 'Plan' });
     const planRes = await claudeResources(runs[2]!);
     expect([...(planRes?.disable ?? [])]).toEqual(expDisallowed);
 
     // 3. general-purpose（可写）：只有 NATIVE_SUBAGENT_TOOLS + 委派噪声工具
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'general-purpose', run_in_background: false }, { cwd, backend, agents: scope }, 'tu3', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu3', { description: 'd', prompt: 'p', type: 'general-purpose' });
     const gpRes = await claudeResources(runs[3]!);
     expect([...(gpRes?.disable ?? [])]).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS]);
     expect(gpRes?.only).toBeUndefined();
 
     // 4. narrow（自定义 tools + disallowedTools）
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'narrow', run_in_background: false }, { cwd, backend, agents: scope }, 'tu4', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu4', { description: 'd', prompt: 'p', type: 'narrow' });
     const narrowRes = await claudeResources(runs[4]!);
     expect(narrowRes?.only).toEqual(['Read', 'Grep', 'Glob']);
     expect([...(narrowRes?.disable ?? [])]).toEqual([...NATIVE_SUBAGENT_TOOLS, ...CLAUDE_DELEGATE_DISALLOWED_TOOLS, 'Bash', 'WebFetch']);
 
     // 5. star（tools: * 不传 --tools）
-    await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'star', run_in_background: false }, { cwd, backend, agents: scope }, 'tu5', new AbortController().signal);
+    await runTask(jobs, ctx, 'tu5', { description: 'd', prompt: 'p', type: 'star' });
     const starRes = await claudeResources(runs[5]!);
     expect(starRes?.only).toBeUndefined();
 
@@ -504,9 +488,9 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
     const scope = { configDir: path.join(dir, 'cfg'), cwd, disabled: ['Explore'] };
 
     // 委派拦截
-    const res = await jobs.callTool('delegate', { description: 'd', prompt: 'p', agent: 'Explore', run_in_background: false }, { cwd, backend, agents: scope }, 'tu1', new AbortController().signal);
+    const res = await runTask(jobs, { cwd, backend, agents: scope }, 'tu1', { description: 'd', prompt: 'p', type: 'Explore' });
     expect(res.isError).toBe(true);
-    expect(res.content[0].text).toContain('turned off in settings');
+    expect(res.error).toContain('角色不可用或未获授权');
     expect(runs).toHaveLength(0);
 
     // 单份角色名单
@@ -536,7 +520,7 @@ describe('委派后端优先级、续接、只读限制、自定义 tools 映射
 });
 
 describe('多窗口同步（subagents.changed 广播）', () => {
-  it('子代理、智能体和 delegate 每次提交各广播一次；无关工具或拒绝写入不广播', async () => {
+  it('子代理、智能体和 AgentStart 每次提交各广播一次；无关工具或拒绝写入不广播', async () => {
     const dir = mkTmp();
     const store = stores.track(new StateStore(path.join(dir, 'state.json')));
     const dots = new DotState(store);
@@ -593,13 +577,13 @@ describe('多窗口同步（subagents.changed 广播）', () => {
     await manager.applyToolProfile({ agents: { Explore: true } }, 'live');
     expect(countSub()).toBe(4);
 
-    // 3. 普通工具不广播；锁定的 delegate 停用被拒绝，重复启用仍广播。
+    // 3. 普通工具不广播；停用和启用 AgentStart 都广播。
     await manager.applyToolProfile({ tools: { NotebookEdit: false } }, 'live');
     expect(countSub()).toBe(4);
-    await expect(manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live')).rejects.toMatchObject({ status: 400 });
-    expect(countSub()).toBe(4);
-    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: true } }, 'live');
+    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live');
     expect(countSub()).toBe(5);
+    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: true } }, 'live');
+    expect(countSub()).toBe(6);
   });
 
   it('ComponentUpdater 更新成功后触发 onUpdated 回调', async () => {
@@ -718,8 +702,8 @@ describe('routeStatus 原因', () => {
     expect(s2.routeStatus?.default?.ok).toBe(true);
     expect('effective' in s2).toBe(false);
 
-    // 3. mcp__cosyee__delegate 已锁定，不能经接口停用
-    await expect(manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live')).rejects.toMatchObject({ status: 400 });
+    // 3. 停用 AgentStart 不改变路线可用性
+    await manager.applyToolProfile({ tools: { [DELEGATE_TOOL_NAME]: false } }, 'live');
     const s3 = manager.subagentState();
     expect(s3.routeStatus?.default?.ok).toBe(true);
 

@@ -216,7 +216,6 @@ export function createLegacySessionPort(deps: LegacySessionDeps): LegacySessionP
         const result = await backend.run({
           cwd: r.cwd, cwdExplicit: true, prompt: r.prompt, signal: r.signal, readOnly: r.readOnly,
           sessionId: s, accountId: r.accountId, resume, defaults: resume, messageId: r.runId, taskId: r.runId,
-          legacy: { backend: engine, sessionId: s, accountId: r.accountId, cwd: r.cwd },
           onSession: (_sid, accountId) => { if (!accepted) { accepted = true; r.onAccepted(accountId); } },
         });
         return fromResult(result);

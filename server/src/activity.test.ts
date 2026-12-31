@@ -3,16 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  DELEGATE_BG_MARKER,
   DELEGATE_ROUTE_SUBTYPE,
   type DelegateRunRoute,
   formatDelegateNotification,
 } from '@cosyee/shared';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionActivityService, computeSessionActivity } from './activity.js';
 import type { BackendRunOptions, DelegateBackend } from './delegate/backend.js';
 import type { GitRunner } from './delegate/context.js';
 import { DelegateJobs } from './delegate/jobs.js';
+import { parseIndexEntry } from './delegate/store.js';
 import { DelegateRecorder, type DelegateIndexEntry } from './delegate/recordFixture.js';
 import { encodeCwd } from './engine/shared/pathIds.js';
 import { testSessions } from './session/sessionFixture.js';
@@ -37,7 +37,72 @@ function makeSessionLayout(root: string, sid = SID, cwd = CWD): { projectsDir: s
   return { projectsDir, sessionFile, subDir };
 }
 
-describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填）', () => {
+describe('委派活动按 task_id 换代', () => {
+  const entry: DelegateIndexEntry = {
+    toolUseId: 'start', conversationId: 'dlg_test', description: '检查', agent: 'Explore',
+    background: true, state: 'stopped', startedAt: 1000,
+  };
+  const first = 'task_' + 'a'.repeat(32);
+  const second = 'task_' + 'b'.repeat(32);
+
+  it('旧索引可缺 taskId，合法编号保留', () => {
+    expect(parseIndexEntry(entry)).toEqual(entry);
+    expect(parseIndexEntry({ ...entry, taskId: 42 })).toEqual(entry);
+    expect(parseIndexEntry({ ...entry, taskId: first })?.taskId).toBe(first);
+  });
+
+  it.each([true, false])('续接清除旧终态，两种通知均拒绝迟到的旧任务（首条附件：%s）', attachment => {
+    const hf = new HistoryFilter();
+    let line = 0;
+    const push = (event: Record<string, unknown>) => {
+      const parentUuid = line ? `u${line}` : null;
+      line++;
+      hf.push(jline({ ...event, uuid: `u${line}`, parentUuid, timestamp: new Date(line * 1000).toISOString() }), line);
+    };
+    const message = (role: string, content: unknown) => push({ type: role, message: { role, content } });
+    const call = (id: string, name: string, task_id: string, status = 'accepted') => {
+      const session_id = entry.conversationId;
+      message('assistant', [{ type: 'tool_use', id, name, input: id === 'start' ? {} : { session_id } }]);
+      message('user', [{ type: 'tool_result', tool_use_id: id, content: [
+        { type: 'text', text: JSON.stringify({ status, session_id, task_id }) },
+      ] }]);
+    };
+    const notify = (taskId: string, status: 'error' | 'stopped', queued: boolean) => {
+      const prompt = formatDelegateNotification({ ...entry, taskId, status, resultId: 'res_test', result: '', error: '失败原因' });
+      if (queued) push({ type: 'attachment', attachment: { type: 'queued_command', commandMode: 'prompt', prompt } });
+      else message('user', prompt);
+    };
+    const row = (delegateIndex: DelegateIndexEntry[] = [], liveDelegates: DelegateIndexEntry[] = []) =>
+      computeSessionActivity(hf.parsed(), { version: 'v', delegateIndex, liveDelegates }).subagents[0]!;
+    message('user', '开始');
+    call('start', 'AgentStart', first);
+    expect(row()).toMatchObject({ taskId: first, status: 'running' });
+    notify(first, 'error', attachment);
+    expect(row()).toMatchObject({ status: 'error', error: '失败原因', endedAt: 4000 });
+    call('append', 'mcp__cosyee__AgentAppend', second);
+    notify(first, 'error', !attachment);
+    expect(row()).toMatchObject({ taskId: second, status: 'running', startedAt: 6000 });
+    expect(row().error).toBeUndefined();
+    expect(row().endedAt).toBeUndefined();
+    notify(second, 'stopped', !attachment);
+    call('queued', 'AgentAppend', second, 'queued');
+    expect(row()).toMatchObject({ taskId: second, status: 'done', delegateState: 'stopped', endedAt: 8000 });
+    const disk: DelegateIndexEntry = { ...entry, taskId: 'third', state: 'error', error: '索引错误' };
+    expect(row([disk])).toMatchObject({ taskId: 'third', status: 'error', error: '索引错误' });
+    expect(row([disk]).endedAt).toBeUndefined();
+    expect(row([disk]).delegateState).toBeUndefined();
+    const live = row([disk], [entry]);
+    expect(live).toMatchObject({ taskId: 'third', status: 'done', delegateState: 'stopped' });
+    expect(live.error).toBeUndefined();
+    expect(row([{ ...entry, state: 'error' }]).error).toBeUndefined();
+    const resumed = row([disk], [{ ...entry, taskId: 'fourth', state: 'resuming' }]);
+    expect(resumed).toMatchObject({ taskId: 'fourth', status: 'running', delegateState: 'resuming' });
+    expect(resumed.error).toBeUndefined();
+    expect(resumed.endedAt).toBeUndefined();
+  });
+});
+
+describe('DelegateRecorder index.json（不淘汰委派索引）', () => {
   let tmp: string;
 
   beforeEach(() => {
@@ -75,6 +140,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
         agent: 'Explore',
         background: true,
         state: 'done',
+        taskId: 'task_' + 'a'.repeat(32),
         startedAt: 1000,
         endedAt: 2500,
       },
@@ -83,12 +149,11 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
         conversationId: 'dlg_000000000000000000000002',
         description: 'second task',
         agent: 'Plan',
-        background: false,
+        background: true,
         state: 'error',
         startedAt: 3000,
         endedAt: 3500,
         error: 'boom',
-        wasForeground: true,
       },
     ]);
 
@@ -97,6 +162,7 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     expect(entries[0]).toMatchObject({
       toolUseId: 'tu_1',
       state: 'done',
+      taskId: 'task_' + 'a'.repeat(32),
       endedAt: 2500,
       route,
     });
@@ -104,7 +170,6 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
       toolUseId: 'tu_2',
       state: 'error',
       error: 'boom',
-      wasForeground: true,
     });
 
     const mtime = await rec.indexMtime(SID);
@@ -115,122 +180,24 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     expect(await rec.readIndex(SID)).toEqual([]);
   });
 
-  it('旧会话无 index.json 时首次读取用 jobs.json + <toolUseId>.jsonl 里的 cosyee_delegate_route 回填一次', async () => {
-    const rec = new DelegateRecorder(tmp);
-    const sidDir = path.join(tmp, SID);
-    fs.mkdirSync(sidDir, { recursive: true });
-
-    // 写入旧版 jobs.json（无 index.json）
-    await rec.saveJobs(SID, {
-      jobs: [
-        {
-          conversationId: 'dlg_000000000000000000000011',
-          toolUseId: 'tu_legacy_1',
-          description: 'legacy job',
-          agent: 'Explore',
-          background: true,
-          state: 'done',
-          startedAt: 10_000,
-          endedAt: 20_000,
-        },
-      ],
-      pendingNotifications: [],
-    });
-
-    // 写入该任务的 .jsonl，含两次 route 事件（应取最后一条）
-    fs.writeFileSync(
-      path.join(sidDir, 'tu_legacy_1.jsonl'),
-      [
-        jline({
-          type: 'system',
-          subtype: DELEGATE_ROUTE_SUBTYPE,
-          backend: 'codex',
-          account_id: 'acc_a',
-          model: 'gpt-5.3',
-          timestamp: '2026-01-01T00:00:10.000Z',
-        }),
-        jline({
-          type: 'system',
-          subtype: DELEGATE_ROUTE_SUBTYPE,
-          backend: 'codex',
-          account_id: 'acc_b',
-          model: 'gpt-5.4',
-          effort: 'medium',
-          timestamp: '2026-01-01T00:00:15.000Z',
-        }),
-      ].join('\n') + '\n',
-    );
-
-    // 另外放一条已被旧版 MAX_JOBS 淘汰、但 .jsonl 仍在的记录
-    fs.writeFileSync(
-      path.join(sidDir, 'tu_evicted_old.jsonl'),
-      [
-        jline({
-          type: 'system',
-          subtype: DELEGATE_ROUTE_SUBTYPE,
-          backend: 'agy',
-          account_id: 'default',
-          model: 'gemini-3-pro',
-          timestamp: '2026-01-01T00:00:01.000Z',
-        }),
-        jline({
-          type: 'assistant',
-          timestamp: '2026-01-01T00:00:05.000Z',
-          message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'ok' }] },
-        }),
-      ].join('\n') + '\n',
-    );
-
-    const indexPath = path.join(sidDir, 'index.json');
-    expect(fs.existsSync(indexPath)).toBe(false);
-
-    const list = await rec.readIndex(SID);
-    expect(fs.existsSync(indexPath)).toBe(false);
-    expect(await new DelegateRecorder(tmp).readIndex(SID)).toEqual(list);
-    expect(list).toHaveLength(2);
-
-    const legacy = list.find((e) => e.toolUseId === 'tu_legacy_1');
-    expect(legacy).toMatchObject({
-      conversationId: 'dlg_000000000000000000000011',
-      description: 'legacy job',
-      agent: 'Explore',
-      background: true,
-      state: 'done',
-      startedAt: 10_000,
-      endedAt: 20_000,
-      route: { backend: 'codex', accountId: 'acc_b', model: 'gpt-5.4', effort: 'medium' },
-    });
-
-    const evicted = list.find((e) => e.toolUseId === 'tu_evicted_old');
-    expect(evicted).toMatchObject({
-      toolUseId: 'tu_evicted_old',
-      state: 'done',
-      route: { backend: 'agy', accountId: 'default', model: 'gemini-3-pro' },
-      startedAt: Date.parse('2026-01-01T00:00:01.000Z'),
-      endedAt: Date.parse('2026-01-01T00:00:05.000Z'),
-    });
-
-    // 删掉 .jsonl 后再次读取仍直接命中 index.json，不丢数据
-    fs.unlinkSync(path.join(sidDir, 'tu_legacy_1.jsonl'));
-    const list2 = await rec.readIndex(SID);
-    expect(list2.find((e) => e.toolUseId === 'tu_legacy_1')?.route?.model).toBe('gpt-5.4');
-  });
-
   it('DelegateJobs 超过 50 条委派时 jobs.json 仍受 MAX_JOBS=50 限制，但 index.json 完整保留全部条目', async () => {
     const rec = new DelegateRecorder(tmp);
     const backend = {
       id: 'codex',
+      available: () => true,
       label: 'Codex',
       run: async (_opts: BackendRunOptions) => ({
         sessionId: 'b_sess',
-        text: 'done',
+        response: 'done',
         stopReason: 'end_turn',
       }),
       models: async () => ({ models: [], at: 0 }),
     } as unknown as DelegateBackend;
 
+    let completed = 0;
     const jobs = new DelegateJobs({
       sessionId: SID,
+      onFinish: () => { completed++; },
       git: (async () => { throw new Error('no git'); }) as GitRunner,
       persist: {
         save: (data) => rec.saveJobs(SID, data),
@@ -242,13 +209,14 @@ describe('DelegateRecorder index.json（不淘汰委派索引与旧会话回填�
     const total = 55;
     for (let i = 1; i <= total; i++) {
       await jobs.callTool(
-        'delegate',
-        { description: `task-${i}`, prompt: `do ${i}`, agent: 'Explore', run_in_background: false },
+        'AgentStart',
+        { description: `task-${i}`, prompt: `do ${i}`, type: 'research' },
         { cwd: CWD, backend, agents: { cwd: CWD, configDir: tmp, disabled: [] } },
         `tu_many_${i}`,
         new AbortController().signal,
       );
     }
+    await vi.waitFor(() => expect(completed).toBe(total), { timeout: 4000 });
     await jobs.flushPersist();
 
     const persisted = rec.readJobs(SID);
@@ -312,7 +280,7 @@ describe('SessionActivity 计算与缓存', () => {
             { type: 'tool_use', id: 'tu_mcp_1', name: 'mcp__github__list_issues', input: {} },
             { type: 'tool_use', id: 'tu_mcp_2', name: 'mcp__github__list_issues', input: {} },
             { type: 'tool_use', id: 'tu_mcp_3', name: 'mcp__linear__get_issue', input: {} },
-            { type: 'tool_use', id: 'tu_cosyee_aux', name: 'mcp__cosyee__delegate_result', input: { result_id: 'res_1' } },
+            { type: 'tool_use', id: 'tu_cosyee_aux', name: 'mcp__cosyee__AgentResult', input: { result_id: 'res_1' } },
             { type: 'tool_use', id: 'tu_skill_ok', name: 'Skill', input: { skill: 'cosyee:hello' } },
             { type: 'tool_use', id: 'tu_skill_err', name: 'Skill', input: { skill: 'broken-skill' } },
             { type: 'tool_use', id: 'tu_agent_0', name: 'Agent', input: { description: '探索代码', subagent_type: 'Explore', model: 'sonnet' } },
@@ -390,7 +358,7 @@ describe('SessionActivity 计算与缓存', () => {
           id: 'msg_2',
           role: 'assistant',
           content: [
-            { type: 'tool_use', id: 'tu_del_bg', name: 'mcp__cosyee__delegate', input: { description: '后台实现', agent: 'general-purpose' } },
+            { type: 'tool_use', id: 'tu_del_bg', name: 'mcp__cosyee__AgentStart', input: { description: '后台实现', type: 'general-purpose' } },
             { type: 'tool_use', id: 'tu_task_legacy', name: 'Task', input: { description: '旧版任务', subagent_type: 'Plan' } },
           ],
         },
@@ -403,7 +371,7 @@ describe('SessionActivity 计算与缓存', () => {
         message: {
           role: 'user',
           content: [
-            { type: 'tool_result', tool_use_id: 'tu_del_bg', content: `${DELEGATE_BG_MARKER}\nconversation_id: dlg_bg1` },
+            { type: 'tool_result', tool_use_id: 'tu_del_bg', content: JSON.stringify({ session_id: 'dlg_bg1', task_id: 'task_1', status: 'accepted' }) },
             { type: 'tool_result', tool_use_id: 'tu_task_legacy', content: 'ok' },
           ],
         },
@@ -417,6 +385,7 @@ describe('SessionActivity 计算与缓存', () => {
         message: {
           role: 'user',
           content: formatDelegateNotification({
+            taskId: 'task_' + 'a'.repeat(32), resultId: 'res_' + 'a'.repeat(32),
             conversationId: 'dlg_bg1',
             toolUseId: 'tu_del_bg',
             status: 'done',
@@ -569,16 +538,16 @@ describe('SessionActivity 计算与缓存', () => {
       { server: 'linear', tool: 'get_issue', calls: 1 },
     ]);
 
-    // toolCalls：Agent 与 Task 统一记为 Agent.main；delegate 记为 mcp__cosyee__delegate.main；原生子代理工具记入 sub
+    // toolCalls：Agent 与 Task 统一记为 Agent.main；delegate 记为 mcp__cosyee__AgentStart.main；原生子代理工具记入 sub
     expect(act.toolCalls).toEqual({
       Read: { main: 1, sub: 1 },
       Grep: { main: 0, sub: 1 },
       mcp__github__list_issues: { main: 2, sub: 0 },
       mcp__linear__get_issue: { main: 1, sub: 0 },
-      mcp__cosyee__delegate_result: { main: 1, sub: 0 },
+      mcp__cosyee__AgentResult: { main: 1, sub: 0 },
       Skill: { main: 2, sub: 2 },
       Agent: { main: 2, sub: 0 },
-      mcp__cosyee__delegate: { main: 1, sub: 0 },
+      mcp__cosyee__AgentStart: { main: 1, sub: 0 },
     });
 
     // 缓存命中：文件与索引 mtime 未变，返回同一引用
@@ -655,7 +624,7 @@ describe('SessionActivity 计算与缓存', () => {
           message: {
             id: `m_${i}`,
             role: 'assistant',
-            content: [{ type: 'tool_use', id: tu, name: 'mcp__cosyee__delegate', input: { description: `d-${i}`, agent: 'Explore' } }],
+            content: [{ type: 'tool_use', id: tu, name: 'mcp__cosyee__AgentStart', input: { description: `d-${i}`, agent: 'Explore' } }],
           },
         }),
       );
@@ -677,7 +646,7 @@ describe('SessionActivity 计算与缓存', () => {
     expect(act.subagents).toHaveLength(total);
     expect(act.subagents[0]).toMatchObject({ toolUseId: 'tu_d_0', turn: 0, status: 'done' });
     expect(act.subagents[54]).toMatchObject({ toolUseId: 'tu_d_54', turn: 54, status: 'running' });
-    expect(act.toolCalls['mcp__cosyee__delegate']).toEqual({ main: total, sub: 0 });
+    expect(act.toolCalls['mcp__cosyee__AgentStart']).toEqual({ main: total, sub: 0 });
   });
 
   it('真实 fixture（transcript-sample.jsonl + subagent-transcript）可正确合并原生子代理 meta 与时间戳', async () => {
@@ -719,8 +688,8 @@ describe('computeSessionActivity：会话间消息', () => {
       jline({
         type: 'assistant', uuid: 'a0', parentUuid: 'u0', timestamp: ts(1),
         message: { id: 'm0', role: 'assistant', content: [
-          { type: 'tool_use', id: 'tu_ok', name: 'mcp__cosyee__session_send', input: { session_id: PEER, machine: 'pc-b', message: '你好', mode: 'queue' } },
-          { type: 'tool_use', id: 'tu_bad', name: 'mcp__cosyee__session_send', input: { session_id: PEER, message: '再问一次' } },
+          { type: 'tool_use', id: 'tu_ok', name: 'mcp__cosyee__AgentAppend', input: { session_id: PEER, machine: 'pc-b', message: '你好', mode: 'queue' } },
+          { type: 'tool_use', id: 'tu_bad', name: 'mcp__cosyee__AgentAppend', input: { session_id: PEER, message: '再问一次' } },
         ] },
       }),
       jline({
@@ -751,7 +720,7 @@ describe('computeSessionActivity：会话间消息', () => {
     expect(msgs[2]).toMatchObject({ peer: PEER, machine: 'pc-b', title: '对方' });
   });
 
-  it('session_send 不传 session_id（新建会话）也收集，对方 id 取自结果文本', async () => {
+  it.each(['AgentStart','mcp__cosyee__AgentStart'])('%s 独立会话与子代理分开记录，启动受理不算完成', async name => {
     const NEW_ID = 'bbbbbbbb-0000-4000-8000-000000000002';
     const ts = (s: number) => new Date(1_700_000_000_000 + s * 1000).toISOString();
     const lines = [
@@ -759,19 +728,23 @@ describe('computeSessionActivity：会话间消息', () => {
       jline({
         type: 'assistant', uuid: 'a0', parentUuid: 'u0', timestamp: ts(1),
         message: { id: 'm0', role: 'assistant', content: [
-          { type: 'tool_use', id: 'tu_new', name: 'mcp__cosyee__session_send', input: { message: '开个新会话' } },
+          { type: 'tool_use', id: 'tu_new', name, input: { mode:'independent', prompt:'开个新会话' } },
+          { type: 'tool_use', id: 'child', name: 'mcp__cosyee__AgentStart', input: {type:'research',description:'核对'} },
+          { type: 'tool_use', id: 'append', name: 'mcp__cosyee__AgentAppend', input: {session_id:'dlg_child',message:'纠偏'} },
         ] },
       }),
       jline({
         type: 'user', uuid: 'r0', parentUuid: 'a0', timestamp: ts(2),
         message: { role: 'user', content: [
-          { type: 'tool_result', tool_use_id: 'tu_new', content: `消息 id：aaaaaaaa-0000-4000-8000-000000000009；已新建会话，sessionId：${NEW_ID}` },
+          { type: 'tool_result', tool_use_id: 'child', content:'accepted' },
+          { type: 'tool_result', tool_use_id: 'tu_new', content: `消息 id：aaaaaaaa-0000-4000-8000-000000000009；新建请求已入信箱，预分配 sessionId：${NEW_ID}` },
         ] },
       }),
     ];
     const hf = new HistoryFilter();
     lines.forEach((l, i) => hf.push(l, i + 1));
     const act = computeSessionActivity(hf.parsed(), { version: 'v' });
+    expect(act.subagents).toMatchObject([{subagentType:'research',delegate:true,status:'running',background:true}]);
     const msgs = act.sessionMsgs!;
     expect(msgs).toHaveLength(1);
     expect(msgs[0]).toMatchObject({ dir: 'out', peer: NEW_ID, text: '开个新会话', status: 'sent', msgId: 'aaaaaaaa-0000-4000-8000-000000000009' });

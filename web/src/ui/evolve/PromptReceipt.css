@@ -1,0 +1,15 @@
+.cz-receipt { font-size: var(--fs-xs); overflow-wrap: anywhere; }
+.cz-receipt .cz-pp-seg__head { font: inherit; }
+.cz-receipt .cz-pp-seg__meta { color: var(--text-2); }
+.cz-receipt__query { display: flex; gap: var(--sp-2); }
+.cz-receipt__query .ui-input { flex: 1; min-width: 0; }
+.cz-receipt__result {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-1) var(--sp-3);
+  color: var(--text-2);
+  line-height: 1.55;
+  font-variant-numeric: tabular-nums;
+}
+.cz-receipt__result b { color: var(--text); }
+.cz-receipt [role="alert"] { color: var(--danger-text); }

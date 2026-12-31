@@ -13,6 +13,7 @@ import { toPendingPrompt } from '../../claude/promptStore.js';
 import { SearchStreak } from '../../claude/searchStreak.js';
 import { DELEGATE_TOOL_NAME } from '../../delegate/mcp.js';
 import { searchStreakReminder } from '../../delegate/texts.js';
+import { eventText } from '../../promptEngineering/catalog.js';
 import { enabledDelegateCoreAgents } from '../../systemPrompt/assemble.js';
 import { changeNotice, type Announced } from '../../claude/notices.js';
 import { EngineFault, fault, type EngineSession } from '../contract.js';
@@ -78,7 +79,6 @@ export interface V2MainEngine extends MainEngine {
   readonly turnId?: string;
   readonly configPending?: boolean;
   configureLive(patch: Parameters<ConfigPorts['live']>[1], current: () => boolean): ReturnType<ConfigPorts['live']>;
-  intent: SessionCards['intent'];
   compactChoice: SessionCards['compact'];
   cancelIntent(id: string): boolean;
   resumeInterrupted(turnId: string, text: string, allowed: () => boolean, separateTail?: boolean): Promise<boolean>;
@@ -179,12 +179,19 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
   let ran = false;
   /** 流程内的回合不外报，先记着第一个，流程结束且没有后续回合时补报 */
   let swallowed: TurnEndInfo | undefined;
-  let pendingDelegateSync: object | undefined;
+  // isNew 描述原生会话。换绑后即使原生记录全新，Cosyee 会话仍可能有工作。
+  let pendingDelegateSync: object | undefined = options.delegateStatus && (init.isNew === false || init.delegateJobs) ? {} : undefined;
+  let delegateModel = init.config.model;
+  function confirmedModel(model: string | undefined) {
+    if (!model) return;
+    if (delegateModel && model !== delegateModel && options.delegateStatus) pendingDelegateSync = {};
+    delegateModel = model;
+  }
   let continuationId: string | undefined;
   let afterCompact: { attempt?: CompactionRecord; emptyTurn: boolean; run(s: Session): Promise<boolean>; cancel(): void } | undefined;
   let recoveryClaim: { record: CompactionRecord; epoch: number; bindingEpoch: string } | undefined;
   let releaseOwner: { record: CompactionRecord; epoch: number; session: Session; bindingEpoch: string;
-    compactReleased?: boolean; resumed?: boolean } | undefined;
+    compactReleased?: boolean; resumed?: boolean; reloading?: boolean } | undefined;
   function cancelResume(attempt?: CompactionRecord) {
     if (attempt && afterCompact?.attempt !== attempt) return;
     afterCompact?.cancel();
@@ -343,7 +350,10 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       try { lane.wakeHead(sessionId); }
       catch (error) { console.warn('解扣后唤醒队首失败', error); }
     } else if (!owner?.compactReleased) {
-      lane.finishCompact(sessionId);
+      const record = owner?.record;
+      const resumeQueued = !!record?.resume && !parked && any && !owner?.resumed &&
+        (record.origin === 'request' || record.requested === true || record.origin === 'threshold');
+      lane.finishCompact(sessionId, resumeQueued);
       if (owner) owner.compactReleased = true;
     }
     // compact 已提交时只重试剩余的 restart；不能把有排队消息当作已放行。
@@ -368,6 +378,24 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     if (!interrupted && target.store.hasAnyInflight(sessionId)) return;
     if (record.work?.delivery?.state === 'unknown' && !target.store.seen(sessionId, record.work.delivery.messageId)) return;
     const valid = guard(() => !compactPaused() && compaction.injecting === record && target.registry.isCurrent(target));
+    // 不能等队列排空才刷新启动参数：先在同一 Session 内换驱动，仍由原 inject 持有暂扣和续接权。
+    const owner = releaseOwner;
+    if (owner?.record === record && dirty && compactedAt > liveChangedAt && !parked && record.origin !== 'quota' &&
+        (record.resume || interrupted || lane.hasPending(sessionId)) && !list().length && !active().length) {
+      // 委派由宿主管理，不随驱动退出；驱动自己的后台任务和待答卡片不能丢。
+      const current = () => valid() && owner === releaseOwner && admitDelivery(record);
+      const inputs = options.inputs?.();
+      owner.reloading = true;
+      await target.reloadAfterCompact(current);
+      owner.reloading = false;
+      if (!current()) return;
+      startInputs = inputs;
+      seenInputs = JSON.stringify(inputs);
+      dirty = false;
+      liveChangedAt = 0;
+      liveDisabled = [];
+      checkInputs();
+    }
     const persist = (work: NonNullable<CompactionRecord['work']>) => {
       if (compareWrite(record, { ...record, work }) !== true) throw fault('CANCELLED', '压缩待办已替换');
       record.work = work;
@@ -658,11 +686,13 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
         return;
       case 'closed':
         evolveMonitor.onEvent(event);
-        if (event.data.error && !prior.error && (prior.status !== 'idle' || status !== 'idle' || !!prior.turn || compaction.active)) stop(event.data.error);
+        if (!releaseOwner?.reloading && event.data.error && !prior.error &&
+            (prior.status !== 'idle' || status !== 'idle' || !!prior.turn || compaction.active)) stop(event.data.error);
         // configure 可能内部关闭并重开驱动。用命令尾部的最新状态区分换代和终止。
         if (!closing) void chain.then(() => {
           // 停止回合只能靠退出进程时，运行时会自己重启，把排队消息发出去。
-          if (!closing && state.status === 'exited' && !(session instanceof Session && session.resuming)) shutdown();
+          // 换代启动失败时旧驱动已经关闭，仍由 inject 的退避重试持有会话和暂扣。
+          if (!closing && state.status === 'exited' && !releaseOwner?.reloading && !(session instanceof Session && session.resuming)) shutdown();
         });
         return;
       default: return;
@@ -741,7 +771,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     compaction.reset();
     cards?.cancel();
     legacy = [];
-    pendingDelegateSync = swallowed = undefined;
+    swallowed = undefined;
     syncCards();
     options.onRewound?.();
   }
@@ -914,6 +944,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       ? (configured.fields.model.actual ?? latest.model) : latest.model;
     const actualEffort = configured?.fields.effort && !configured.fields.effort.error
       ? ((configured.fields.effort.actual ?? 'default') as Effort) : ((latest.effort ?? 'default') as Effort);
+    if (configured?.fields.model && !configured.fields.model.error) confirmedModel(actualModel);
     applied = { ...next, model: actualModel, effort: actualEffort };
     if (configured && desiredSeq === seq) config = { ...config, model: actualModel, effort: actualEffort };
   }
@@ -1004,17 +1035,27 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
     const changed = now && told ? changeNotice(told, now, { wireTools: null }) : null;
     const expanded = system ? text : [...(changed ? [changed] : []), ...prefix, expand(text)].join('\n');
     const content: EngineMessage['content'] = [{ type: 'text', text: expanded }];
+    const driverPrefix = !system && item.meta?.resumeAfterCompact === true && !text.trimStart().startsWith('/')
+      ? `${eventText('delivery/continuation', 'resume', 'main')}\n\n` : undefined;
     if (!system) host.appendImages?.(text, content);
     const sync = !system && !text.startsWith('/') ? pendingDelegateSync : undefined;
+    let synchronized = false;
     if (sync) {
       try {
         const status = options.delegateStatus?.()?.trim();
+        synchronized = true;
         if (status) content.unshift({ type: 'text', text: `${status}\n\n` });
-      } catch (error) { console.warn('压缩后同步委派状态失败', error); }
+      } catch (error) {
+        console.warn('同步委派状态失败', error);
+        content.unshift({ type: 'text', text: '【委派状态未知】本次未能读取在办任务和未读结果。不要据此重复派工，稍后会重试同步。\n\n' });
+      }
     }
-    const body = { ...item, content, meta: { ...item.meta, ...(expanded !== text || content.length > 1 ? { displayText: text } : {}) } };
-    return { body, committed() {
-      if (sync === pendingDelegateSync) pendingDelegateSync = undefined;
+    const meta = { ...item.meta };
+    delete meta.resumeBatch;
+    delete meta.resumeAfterCompact;
+    const body = { ...item, content, meta: { ...meta, ...(driverPrefix || expanded !== text || content.length > 1 ? { displayText: text } : {}), ...(driverPrefix ? { compactDisplayOriginal: true } : {}) } };
+    return { body, driverPrefix, committed() {
+      if (synchronized && sync === pendingDelegateSync) pendingDelegateSync = undefined;
       streak.reset();
       if (now) init.announced?.set(now);
       if (!prefix.length) return;
@@ -1270,7 +1311,6 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
       return result;
     },
     queueItems: queue, promptItems: list,
-    intent: (text, tool) => cards && !closing ? cards.intent(text, tool) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     compactChoice: prompt => cards && !closing ? cards.compact(prompt) : Promise.reject(fault('SESSION_CLOSED', '会话不可用')),
     cancelIntent: id => cards?.cancelIntent(id) ?? false,
     reply(id: string, reply: PromptReply) {
@@ -1345,6 +1385,7 @@ export function createV2MainEngine(options: V2MainOptions): LocalMainEngine {
           check();
           options.onConfigured(info, result);
         }
+        if (fields.model && !fields.model.error) confirmedModel(next.model);
         applied = next;
         if (desiredSeq === seq) config = next;
         return result;

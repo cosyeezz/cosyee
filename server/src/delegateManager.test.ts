@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DelegateJobInfo, ServerMsg } from '@cosyee/shared';
 import { Manager } from './claude/manager.js';
+import { createEntries } from './session/coordinator/entries.js';
 import type { DelegateJobs } from './delegate/jobs.js';
 import { DelegateRecorder } from './delegate/recordFixture.js';
 import { DotState } from './state.js';
@@ -13,7 +14,11 @@ import { TestStores } from '../test-setup/state-stores.js';
 import { fakeMainHost } from './engine/testing/fakeMain.js';
 
 const stores = new TestStores();
-const makeDots = () => new DotState(stores.track(new StateStore(path.join(dir, 'state.json'))));
+const makeDots = () => {
+  const file = path.join(dir, 'state.json');
+  fs.writeFileSync(file, '{}');
+  return new DotState(stores.track(new StateStore(file, { groupsFile: null })));
+};
 
 let dir: string;
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dm-')); });
@@ -38,7 +43,7 @@ const jobInfo = (state: DelegateJobInfo['state']): DelegateJobInfo => ({
 
 describe('Manager 的委派任务表', () => {
   it('探测进程与对话进程用同一张会话任务表：打开会话后马上发消息，探测进程会转正', () => {
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots() } as never) as any;
     const make = (probe: boolean) => m.createRunner(SID, dir, false, { model: 'sonnet', effort: 'medium' }, probe).init.delegateJobs as DelegateJobs;
     const probe = make(true);
     expect(probe).toBeDefined();
@@ -47,7 +52,7 @@ describe('Manager 的委派任务表', () => {
 
   it('过程事件既写盘也广播', async () => {
     const rec = new DelegateRecorder(dir);
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots(), delegateRecord: rec } as never) as any;
     const sent: any[] = [];
     m.emit = (_id: string, msg: unknown) => sent.push(msg);
     m.jobsFor(SID).o.onEvents([{ type: 'user', parent_tool_use_id: 'toolu_1', message: { content: 'x' } }]);
@@ -87,7 +92,7 @@ describe('Manager 的委派任务表', () => {
   });
 
   it('切换账号（resetAll）不停掉后台委派，完成后照常通知', async () => {
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots() } as never) as any;
     m.cwdOf.set(SID, dir);
     const notified: any[] = [];
     m.notifyDelegate = (_id: string, n: unknown) => notified.push(n);
@@ -102,8 +107,8 @@ describe('Manager 的委派任务表', () => {
     };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
-    const r = await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
-    expect(JSON.stringify(r)).toContain('conversation_id: dlg_');
+    const r = await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
+    expect(JSON.parse(r.content[0].text)).toMatchObject({ status: 'accepted', session_id: expect.stringMatching(/^dlg_/), task_id: expect.any(String) });
     // 首条 prompt 前要跑 git 收集上下文：等后端真正收到调用
     for (let i = 0; i < 200 && !finish; i++) await new Promise((res) => setTimeout(res, 10));
     expect(finish).toBeTypeOf('function');
@@ -177,11 +182,14 @@ describe('Manager 的委派任务表', () => {
       toolUseId: 'toolu_1',
       status: 'done' as const,
       description: 'task',
+      taskId: `task_${'a'.repeat(32)}`,
       resultId: `res_${'a'.repeat(32)}`,
       result: 'done',
     };
-    // 模拟通知入队并触发 notifyDelegate
+    // 补投需要按原归属从持久化存储读取正文。
+    n.resultId = jobs['persistence'].storeResult(n.result, n.conversationId);
     jobs['notifications'].enqueue(n, false);
+    await jobs.flushPersist(true);
     await m.notifyDelegate(SID, n);
     expect(injected).toEqual([]);
     expect(jobs.pendingNotifications()).toHaveLength(1);
@@ -192,8 +200,7 @@ describe('Manager 的委派任务表', () => {
     const receipt = await m.coordinator.run({ type: 'configure', sessionId: SID, config: { model: 'sonnet', effort: 'medium' } }, { by: 'user' });
     expect(receipt.configured.fields).toMatchObject({ model: { ok: true }, effort: { ok: true } });
     await m.send({ send: () => {} }, { t: 'send', id: '00000000-0000-4000-8000-000000000001', sessionId: SID, cwd: dir, text: 'hi', isNew: false });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(injected).toHaveLength(1);
+    await expect.poll(() => injected.length).toBe(1);
     expect(injected[0]).toContain(n.resultId);
     expect(jobs.pendingNotifications()).toHaveLength(0);
     await jobs.flushPersist();
@@ -202,17 +209,17 @@ describe('Manager 的委派任务表', () => {
 
   it('notifyDelegate：引擎受理后才确认；等待期间不重复投同一条，拒绝时保留，会话删除后不再写任务表', async () => {
     const rec = new DelegateRecorder(dir);
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots(), delegateRecord: rec } as never) as any;
     m.cwdOf.set(SID, dir);
     const calls: { id?: string; resolve(): void; reject(e: Error): void }[] = [];
-    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null });
+    m.runners.set(SID, { sessionId: SID, cwd: dir, alive: true, accountId: null, promptItems: () => [] });
     m.dual.local.mailbox.accept = async ({ messageId }: { messageId: string }) => {
       await new Promise<void>((resolve, reject) => calls.push({ id: messageId, resolve, reject }));
       return { messageId, duplicate: false };
     };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const add = (c: string) => {
-      const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', resultId: `res_${c.repeat(32)}`, result: 'ok' };
+      const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', taskId: `task_${c.repeat(32)}`, resultId: `res_${c.repeat(32)}`, result: 'ok' };
       jobs['notifications'].enqueue(n, false);
       return n;
     };
@@ -248,13 +255,14 @@ describe('Manager 的委派任务表', () => {
     const rec = new DelegateRecorder(dir);
     let foundCwd: string | null = null;
     const sessions = { findCwd: async () => foundCwd };
-    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, sessions, delegateRecord: rec } as never) as any;
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots(), sessions, delegateRecord: rec } as never) as any;
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const n = {
       conversationId: `dlg_${'b'.repeat(24)}`,
       toolUseId: 'toolu_2',
       status: 'done' as const,
       description: 'task',
+      taskId: `task_${'b'.repeat(32)}`,
       resultId: `res_${'b'.repeat(32)}`,
       result: 'ok',
     };
@@ -276,11 +284,55 @@ describe('Manager 的委派任务表', () => {
     expect(jobs.pendingNotifications()).toHaveLength(0);
   });
 
+  it.each(['受理', '永久拒收', '再次替换', '转受管'])('重启并发补投：冷启动后复核配置并按结果去重（%s）', async outcome => {
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots(), delegateRecord: new DelegateRecorder(dir) } as never) as any;
+    m.cwdOf.set(SID, dir);
+    const jobs = m.jobsFor(SID) as DelegateJobs;
+    const add = (c: string) => {
+      const n = { conversationId: `dlg_${c.repeat(24)}`, toolUseId: `toolu_${c}`, status: 'done' as const, description: 'task', taskId: `task_${c.repeat(32)}`, resultId: `res_${c.repeat(32)}`, result: 'ok' };
+      jobs['notifications'].enqueue(n, true);
+      return n;
+    };
+    const a = add('a'), b = add('b');
+    const port = m.entryPorts();
+    const sent: string[] = [];
+    const runner = { sessionId: SID, cwd: dir, alive: true, accountId: 'default', engine: 'claude' };
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let checks = 0;
+    port.resolveConfig = async () => {
+      const check = ++checks;
+      if (check === 2) await gate;
+      if (check === 3 && outcome === '再次替换') m.runners.set(SID, { ...runner });
+      if (check === 3 && outcome === '转受管') port.controlledOwner = () => true;
+      return { model: `model-${check}`, effort: 'medium' };
+    };
+    port.send = async (_id: string, _cwd: string, _text: string, config: { model: string }, opts: { msgId: string }) => {
+      sent.push(`${opts.msgId}:${config.model}`);
+      if (opts.msgId === a.resultId) m.runners.set(SID, runner);
+      else if (outcome === '永久拒收') throw new Error('信箱拒收');
+    };
+    const entries = createEntries(port);
+    const deliver = (n: typeof a) => entries.delegate(SID, n, { allowSpawn: true });
+    const first = deliver(a), second = deliver(b);
+    expect(await first).toBe(true);
+    expect(await deliver({ ...b })).toBe(true);
+    release();
+    expect(await second).toBe(outcome === '受理');
+    expect(checks).toBe(3);
+    expect(sent).toEqual([`${a.resultId}:model-1`, ...(['受理', '永久拒收'].includes(outcome) ? [`${b.resultId}:model-3`] : [])]);
+    expect(jobs.pendingNotifications().map(p => p.n.resultId)).toEqual(outcome === '受理' ? [] : [b.resultId]);
+    await jobs.flushPersist();
+  });
+
   it('服务重启恢复 / 续跑完成的通知允许拉起 runner 投递（allowSpawn: true）', async () => {
     const rec = new DelegateRecorder(dir);
+    // 启动恢复本身就会触发补投，必须在创建 Manager 前模拟存储故障。
+    const readResult = rec.readResult.bind(rec);
+    rec.readResult = async () => null;
     const dlgId = `dlg_${'e'.repeat(24)}`;
     await rec.saveJobs(SID, {
-      jobs: [{ conversationId: dlgId, toolUseId: 'toolu_9', description: 'bg', agent: 'general-purpose', background: true, state: 'running', startedAt: 100 }],
+      jobs: [{ conversationId: dlgId, taskId: `task_${'9'.repeat(32)}`, toolUseId: 'toolu_9', description: 'bg', agent: 'general-purpose', background: true, state: 'running', startedAt: 100 }],
       pendingNotifications: [],
     });
 
@@ -298,12 +350,19 @@ describe('Manager 的委派任务表', () => {
       return r;
     };
 
-    // 1. 恢复 jobs.json（running 变成 interrupted + pending），同步恢复阶段不拉起进程
+    // 1. 恢复任务快照（running 变成 interrupted + pending），同步恢复阶段不拉起进程
     const jobs = m.jobsFor(SID) as DelegateJobs;
     expect(jobs.list()[0]).toMatchObject({ state: 'error', error: 'Interrupted because the service restarted' });
     expect(jobs.pendingNotifications()).toHaveLength(1);
     await jobs.flushPersist();
     expect(createdRunners).toBe(0);
+
+    // 补投不能依赖仍在内存的结果：存储暂时不可读时不投递，恢复后再发一次。
+    await expect.poll(() => m.flushing.has(SID)).toBe(false);
+    await m.flushPending(SID, { allowSpawn: true });
+    expect(createdRunners).toBe(0);
+    expect(jobs.pendingNotifications()).toHaveLength(1);
+    rec.readResult = readResult;
 
     // 2. flushPending(allowSpawn: true) 会为恢复的 fromRestart 通知拉起主会话 runner 并投递
     await m.flushPending(SID, { allowSpawn: true });
@@ -313,6 +372,35 @@ describe('Manager 的委派任务表', () => {
     expect(injected).toHaveLength(1);
     expect(injected[0]).toContain(dlgId);
     expect(jobs.pendingNotifications()).toHaveLength(0);
+  });
+
+  it('弱补投挂起时合并续跑和扫描的拉起请求，强补投失败不再自重试', async () => {
+    const rec = new DelegateRecorder(dir);
+    const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots: makeDots(), delegateRecord: rec } as never) as any;
+    m.cwdOf.set(SID, dir);
+    await m.coordinator.recovery.startRecovery();
+    const jobs = m.jobsFor(SID) as DelegateJobs;
+    const conversationId = `dlg_${'b'.repeat(24)}`;
+    const n = {
+      conversationId, toolUseId: 'toolu_upgrade', status: 'done' as const, description: 'upgrade',
+      taskId: `task_${'b'.repeat(32)}`, resultId: jobs['persistence'].storeResult('ok', conversationId), result: 'ok',
+    };
+    jobs['notifications'].enqueue(n, true);
+    const attempts: boolean[] = [];
+    m.deliverNotification = async (_id: string, _n: unknown, { allowSpawn }: { allowSpawn: boolean }) => {
+      attempts.push(allowSpawn);
+      if (attempts.length === 2) await m.flushPending(SID, { allowSpawn: true });
+      return false;
+    };
+
+    // 首轮已取快照、正在等待落盘；同一同步栈内发起两个强请求。
+    const first = m.flushPending(SID, { allowSpawn: false });
+    const restart = m.notifyDelegate(SID, n, { fromRestart: true });
+    const scan = m.flushPending(SID, { allowSpawn: true });
+    await Promise.all([first, restart, scan]);
+    await expect.poll(() => m.flushing.has(SID)).toBe(false);
+    expect(attempts).toEqual([false, true]);
+    expect(jobs.pendingNotifications()).toHaveLength(1);
   });
 
   it('notifyDelegate：续跑完成（fromRestart: true）在主会话未运行时自动拉起 runner 并投递通知', async () => {
@@ -337,9 +425,11 @@ describe('Manager 的委派任务表', () => {
       toolUseId: 'toolu_resumed',
       status: 'done' as const,
       description: 'resumed task',
+      taskId: `task_${'f'.repeat(32)}`,
       resultId: `res_${'f'.repeat(32)}`,
       result: 'resumed ok',
     };
+    n.resultId = jobs['persistence'].storeResult(n.result, n.conversationId);
     jobs['notifications'].enqueue(n, true);
 
     await m.notifyDelegate(SID, n, { fromRestart: true });
@@ -356,18 +446,22 @@ describe('Manager 的委派任务表', () => {
     const dots = makeDots();
     const m = new Manager({ sessionStore: testSessionStore(), dual: fakeMainHost().dual, dots, delegateRecord: rec } as never) as any;
     let aborted = false;
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
     const backend = {
       id: 'fake', label: 'fake', available: () => true, models: async () => ({ models: [] }),
       run: (o: any) => new Promise((_res, rej) => {
         o.signal.addEventListener('abort', () => { aborted = true; rej(new Error('已取消')); });
+        started();
       }),
     };
     const jobs = m.jobsFor(SID) as DelegateJobs;
     const ctx = { cwd: dir, backend, agents: { configDir: dir, cwd: dir, disabled: [] } };
-    await jobs.callTool('delegate', { agent: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
+    await jobs.callTool('AgentStart', { type: 'general-purpose', description: 'd', prompt: 'p' }, ctx as never, 'toolu_bg', new AbortController().signal);
     await jobs.flushPersist();
     expect(rec.readJobs(SID)?.jobs[0]?.state).toBe('running');
-    for (let i = 0; i < 100 && !(jobs as any).table.all[0].cur; i++) await new Promise((r) => setTimeout(r, 5));
+    // cur 在启动后端前即存在；等待后端实际登记取消监听，不能用调度耗时推断。
+    await ready;
 
     m.forgetSession(SID);
     expect(aborted).toBe(true);

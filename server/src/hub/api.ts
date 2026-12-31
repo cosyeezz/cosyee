@@ -6,11 +6,13 @@ interface HubApiDeps {
   transition: (task: HubTask, actor: Actor, command: Command, now: number) => Change;
   workspaceAllowed: (id: string) => boolean;
   readSnapshot: () => unknown;
+  mergeAvailable?: boolean;
   now: () => number;
   /** 只在首次提交完成后通知；重放不重复触发外部工作。 */
   notify: (saved: HubTask) => void;
   /** 同步登记问答/澄清；端口负责同库操作号去重、冲突检查和通知。 */
   routeAuto?: (op: Operation, text: string) => void;
+  routeAction?: (key: string, target?: import('./intentRouter.js').IntentTarget) => void;
 }
 
 type Card = Extract<Command, { key: string }>;
@@ -101,7 +103,12 @@ export class HubApi {
     });
   }
 
-  private send(body: unknown) {
+  /** 内部分流确认不递归读取快照；将复核版本一直传到存储 CAS 使用的同一个任务对象。 */
+  sendReviewed(body: unknown, revision: number | undefined) {
+    this.send(body, revision);
+  }
+
+  private send(body: unknown, revision?: number) {
     const b = fields(body, 'clientId', 'text', 'target');
     const original = text(b.text);
     const target = fields(b.target, 'kind', 'workspaceId', 'itemId');
@@ -123,7 +130,11 @@ export class HubApi {
       case 'task': {
         fields(target, 'kind', 'itemId');
         const id = taskNumber(target.itemId);
-        return this.once(op, () => this.apply(op, this.deps.store.get(id) ?? reject(409), { type: 'supplement', text: original }));
+        return this.once(op, () => {
+          const task = this.deps.store.get(id) ?? reject(409);
+          if (revision !== undefined && task.revision !== revision) reject(409);
+          return this.apply(op, task, { type: 'supplement', text: original });
+        });
       }
       default: reject(400);
     }
@@ -131,6 +142,16 @@ export class HubApi {
 
   private action(body: unknown) {
     const b = fields(body, 'clientId', 'action');
+    if (this.deps.routeAction && (b.action as { type?: unknown } | null)?.type === 'route') {
+      text(b.clientId);
+      const a = fields(b.action, 'type', 'key', 'op', 'target');
+      if (a.op === 'confirm' && !('target' in a)) return this.deps.routeAction(text(a.key));
+      if (a.op !== 'pick') reject(400);
+      const target = fields(a.target, 'kind', 'workspaceId', 'itemId');
+      if (target.kind === 'task' && !('workspaceId' in target)) return this.deps.routeAction(text(a.key), { kind: 'task', itemId: taskNumber(target.itemId) });
+      if (target.kind === 'new' && !('itemId' in target)) return this.deps.routeAction(text(a.key), { kind: 'new', workspaceId: text(target.workspaceId) });
+      reject(400);
+    }
     const command = card(b.action);
     // key 就是不可复用的目标；重放不能依赖已经收起的卡或最新 revision。
     const op = operation({ role: 'user' }, text(b.clientId), command, this.deps.now());
@@ -155,6 +176,7 @@ export class HubApi {
   private apply(op: Operation, task: HubTask, command: Command): HubTask {
     // HTTP 重放不返回历史任务，只由 handle 重新读取当前授权快照。
     if (op.actor.role === 'user' && !this.deps.workspaceAllowed(task.workspaceId)) reject(403);
+    if (command.type === 'deliver' && command.op === 'merge' && this.deps.mergeAvailable === false) reject(503);
     const expected = task.revision;
     const change = this.deps.transition(task, op.actor, command, op.at);
     return this.deps.store.commit(op, expected, command, change);

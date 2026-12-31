@@ -1,6 +1,6 @@
 // 出错轮下方的停止提示条：显示自动重试倒计时 / 进行态 / 失败或停止原因。
 // 能交接时（传了 onHandoff + onHandoffNow）用下拉选动作 +「立即执行」，额度等待时还可借其它账号压缩。
-// 选整理到新会话执行时多出「设置」（打开交接设置）；额度等待倒计时时下拉前写「到点后」，到点由服务端按所选执行，不弹框。
+// 选「交给新会话」时多出「设置」（只配置新会话）；额度等待倒计时时下拉前写「到点后」，到点由服务端按所选执行，不弹框。
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import type { CompactTarget, StopInfo, StopResetAction } from '@cosyee/shared';
 import { formatCountdown } from './format';
@@ -39,10 +39,12 @@ export interface StopNoticeProps {
   onResolveDelivery?: (messageId: string, action: DeliveryAction) => void;
   onRetryNow?: () => void;
   onRetryCancel?: () => void;
-  /** 打开交接设置（「设置」按钮）；与 onHandoffNow 都传时出现「重试 / 整理到新会话执行」下拉 */
+  /** 打开交接设置（「设置」按钮）；与 onHandoffNow 都传时出现「重试 / 交给新会话」下拉 */
   onHandoff?: () => void;
-  /** 按交接设置立即整理到新会话执行；失败时 reject，原因显示在提示条里 */
+  /** 按目标设置立即交给新会话执行；失败时 reject，原因显示在提示条里 */
   onHandoffNow?: () => Promise<void> | void;
+  handoffLoading?: boolean;
+  onRetryPrefs?: () => void;
   /** 打开切换账号框（传了才在下拉里出现「切换账号执行」） */
   onSwitchNow?: () => void;
   compactAccounts?: readonly { account: string; label: string }[];
@@ -52,7 +54,7 @@ export interface StopNoticeProps {
   onCompactNow?: (target: CompactTarget) => void;
   /** 额度等待中改「到点后」的动作；不传时不显示下拉。返回的 Promise 失败时下拉退回原值 */
   onResetAction?: (action: ResetAction, compact?: CompactTarget) => Promise<void> | void;
-  /** 选「整理到新会话执行」时下方的说明小字，如「整理 工作账号·Opus → 新会话 工作账号·Sonnet」 */
+  /** 选「交给新会话」时下方的目标摘要，如「新会话 工作账号·Sonnet」 */
   handoffSummary?: string | null;
   /** 选「切换账号执行」时下方的说明小字，如「切换 个人 Pro·Sonnet 4.6」 */
   switchSummary?: string | null;
@@ -67,7 +69,7 @@ function singleLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
-export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, onChooseNetwork, now }: StopNoticeProps) {
+export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, onRetryNow, onRetryCancel, onHandoff, onHandoffNow, handoffLoading, onRetryPrefs, onSwitchNow, compactAccounts, compactChoices, compactModelState, onNeedCompactModels, onCompactNow, onResetAction, handoffSummary, switchSummary, onChooseNetwork, now }: StopNoticeProps) {
   const needsTick = now === undefined && stop.state === 'waiting' && stop.retryAt != null;
   const [tick, setTick] = useState(() => Date.now());
   useEffect(() => {
@@ -80,7 +82,7 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
   const curNow = now ?? tick;
   const rawReason = stop.reason.trim();
   const reasonLine = singleLine(rawReason);
-  // 能交接时的统一操作：下拉 +「立即执行」+（选整理时）「设置」
+  // 能交接时的统一操作：下拉 +「立即执行」+（选交接时）「设置」
   const inProgress = stop.state === 'retrying' || stop.state === 'compacting';
   const pick = !!onHandoff && !!onHandoffNow && !inProgress && !stop.undelivered;
   // 额度等待且知道重置时刻：倒计时写「后重置」，下拉前写「到点后」，所选动作存到服务端
@@ -92,6 +94,7 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
     : !stop.undelivered && needsNetwork(rawReason) ? onChooseNetwork : undefined;
   const lead = `cz-flow__stop-btn${fix ? '' : ' cz-flow__stop-btn--primary'}`;
 
+  const concurrency = stop.kind === 'concurrency' ? '当前账号并发已达上限' : '';
   let text = '';
   let title: string | undefined;
 
@@ -101,7 +104,8 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
     if (stop.kind === 'rate_limit') {
       text = '已达额度上限 · 正在自动重试';
     } else {
-      text = stop.attempts > 0 ? `正在自动重试（第 ${stop.attempts} 次）` : '正在自动重试';
+      const progress = stop.attempts > 0 ? `正在自动重试（第 ${stop.attempts} 次）` : '正在自动重试';
+      text = concurrency ? `${concurrency} · ${progress}` : progress;
     }
     title = rawReason || text;
   } else if (stop.state === 'waiting') {
@@ -117,9 +121,12 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
         text = `已达额度上限 · ${retryPart}`;
       } else {
         const nth = stop.attempts + 1;
-        text = `请求异常中断 · ${retryPart}（第 ${nth} 次）`;
+        text = `${concurrency || '请求异常中断'} · ${retryPart}（第 ${nth} 次）`;
       }
     }
+    title = rawReason || text;
+  } else if (concurrency) {
+    text = `${concurrency} · ${stop.state === 'gave_up' ? '自动重试次数已用完' : '已取消自动重试'}`;
     title = rawReason || text;
   } else if (stop.state === 'gave_up') {
     text = reasonLine ? `多次自动重试失败 · ${reasonLine}` : '多次自动重试失败';
@@ -212,7 +219,8 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
       onSwitchNow?.();
       return;
     }
-    if (runBusy) return;
+    if (runBusy || handoffLoading) return;
+    if (onRetryPrefs) return onRetryPrefs();
     setRunBusy(true);
     try {
       await onHandoffNow?.();
@@ -324,10 +332,10 @@ export const StopNotice = memo(function StopNotice({ stop, onResolveDelivery, on
               <button
                 type="button"
                 className={lead}
-                disabled={runBusy || saving || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow) || (cur === 'compact' && !onCompactNow)}
+                disabled={runBusy || saving || (cur === 'handoff' && handoffLoading) || (cur === 'retry' && !onRetryNow) || (cur === 'switch' && !onSwitchNow) || (cur === 'compact' && !onCompactNow)}
                 onClick={() => void runNow()}
               >
-                {runBusy ? '正在交接…' : cur === 'switch' && !resetPick ? '切换账号…' : '立即执行'}
+                {runBusy ? '正在交接…' : cur === 'handoff' && onRetryPrefs ? '重试读取' : cur === 'switch' && !resetPick ? '切换账号…' : '立即执行'}
               </button>
               {cur === 'handoff' && (
                 <button type="button" className="cz-flow__stop-btn" onClick={onHandoff} disabled={runBusy}>

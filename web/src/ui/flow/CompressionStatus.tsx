@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { CompressionProgress } from '@cosyee/shared';
+import { Icon } from '../icons/Icon';
+import { Badge } from '../kit/Badge';
 import { formatDuration } from './format';
 
 const triggers = {
@@ -10,6 +12,20 @@ const phases = {
   waiting: '等待主会话到达安全点', check: '正在做压缩前检查', compact: '正在压缩上下文',
   restore: '正在恢复上下文', inject: '正在带回纪要', done: '压缩完成', failed: '压缩未完成',
 };
+
+/** 只有本地压缩轮、还没有引擎进度时，也使用同一个阶段标题。 */
+export function CompressionHeading({ label, icon = 'compact' }: { label: string; icon?: 'compact' | 'check' | 'alert' }) {
+  return (
+    <div className="cz-flow__compression-heading" role="status" aria-atomic="true" data-active={icon === 'compact' || undefined}>
+      <i className="cz-flow__compression-rail" aria-hidden="true" />
+      <Badge className="cz-flow__compression-phase">
+        <Icon name={icon} />
+        <strong key={label}>{label}</strong>
+      </Badge>
+      <i className="cz-flow__compression-rail" aria-hidden="true" />
+    </div>
+  );
+}
 
 function CompressionElapsed({ startedAt }: { startedAt: number }) {
   const [now, setNow] = useState(Date.now);
@@ -27,19 +43,22 @@ export function CompressionStatus({ progress, waiting = 0 }: { progress: Compres
   const pre = before?.toLocaleString('zh-CN');
   const result = post != null ? `${pre ? `${pre} → ` : '压缩后 '}${post} tokens` : pre ? `压缩前 ${pre} tokens` : null;
   return (
-    <div className="cz-flow__divider cz-flow__compression" data-phase={phase}>
-      <span className="cz-flow__compression-origin">
-        {active && <i className="cz-flow__compact-dot" aria-hidden="true" />}
-        {triggers[origin]}
-      </span>
-      <span role="status" aria-atomic="true">
-        <strong>{phases[phase]}</strong>
-        {attempt != null && attempt > 1 && ` · 第 ${attempt} 次尝试`}
-        {active && waiting > 0 && ` · ${waiting} 条消息等待发送`}
-        {!active && (error || result) && ` · ${error || result}`}
-      </span>
-      {active && Number.isFinite(startedAt) && startedAt > 0 && <CompressionElapsed key={startedAt} startedAt={startedAt} />}
-      {active && <span className="cz-flow__compression-hint">“停止”会请求中断当前任务，不保证取消压缩</span>}
+    <div className="cz-flow__compression" data-phase={phase}>
+      <CompressionHeading label={phases[phase]} icon={active ? 'compact' : phase === 'done' ? 'check' : 'alert'} />
+      <div className="cz-flow__compression-meta">
+        <span>{triggers[origin]}</span>
+        {active && Number.isFinite(startedAt) && startedAt > 0 && <CompressionElapsed key={startedAt} startedAt={startedAt} />}
+        <span className="cz-flow__compression-detail" aria-live="polite">
+          {attempt != null && attempt > 1 && <span>第 {attempt} 次尝试</span>}
+          {active && waiting > 0 && <span>{waiting} 条消息等待发送</span>}
+          {!active && (error || result) && <span>{error || result}</span>}
+        </span>
+      </div>
+      {active && (
+        <span className="cz-flow__compression-hint">
+          <span>“停止”会请求中断当前任务，</span><span>不保证取消压缩</span>
+        </span>
+      )}
     </div>
   );
 }

@@ -57,9 +57,9 @@ function findTool(turns: Turn[], at: number, id: string): GrowthItem {
       }
     }
     const run = t.subagents.find((r) => r.toolUseId === id);
-    if (run) {
+    if (run?.delegate) {
       const out = run.turn.answer || [...run.turn.steps].reverse().find((s) => s.kind === 'text')?.text || '';
-      return { id, label: `${run.delegate === true ? 'delegate' : 'Agent'}: ${run.title}`, tokens: textTokens(run.turn.userText) + textTokens(out) };
+      return { id, label: `AgentStart: ${run.title}`, tokens: textTokens(run.turn.userText) + textTokens(out) };
     }
   }
   return { id, label: '（会话流里已找不到这次调用）', tokens: 0 };

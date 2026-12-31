@@ -49,6 +49,10 @@ paths:
 
 ## 概要
 
+- `runtime/session.ts` 的 `receiptTrace(messageId)` 只查询当前有效句柄，优先返回 `promptEngineering/receiptTrace.ts` 最近 256 条脱敏尝试，缺失时只认同会话已有的 prompt 或已消费插话历史。启动装配绑定驱动代次；受理证据不证明模型采用系统段。
+
+引擎、运行时和宿主通过 `contract.ts:resolvedTools()` 读 `CapabilityToolSpec`。旧类型别名已移除，序列化键 `cosyeeTools` 暂留，不并行传第二份工具。即使没有活动来源也要隐藏启动证明和外部策略 ID；审批按 `invocation.ts` 的私有快照复核，不能用过滤后的公开策略替代。`resources/capabilityTools.ts` 在交付前投影，`resources/mcp.ts` 仅列举启动与实时授权均匹配且定义未变的工具；ACP 按连接隔离请求和取消。本机 `runtime/placement.ts` 与客体 `engine-host/drivers.ts` 共用 `capabilityDriver`，由执行端连接来源，向适配器投影工具并移除原始服务器；启动时的 `capabilityEpoch` 不进入适配器。外部服务器仍有兼容配置通路，详见 `docs/architecture/unified-capabilities.md`。
+
 主会话压缩：`CompactAdvisor` 跟踪用量和窗口，判断自动交接阈值，不再按阶梯向模型发送压缩建议。`session/coordinator/compaction.ts` 等安全点后无参直调引擎原生压缩入口，不传重点；连续 10 分钟无有效进度超时，不是总时限。成功后解扣、核对续接并清除压缩记录，不注入纪要或主动插话。仅在下一次正常投递时按需同步委派状态。交接不等待纪要整理。正常会话分叉保留，与纪要无关。
 
 - 服务外手工脚本在 `server/scripts/`：`picker-try.ts` 调原生选择框，`searchTiming.ts` 由调用方注入 runner 对比宿主与虚拟机的 Git、rg 耗时。`searchTiming.test.ts` 只用假 runner；三者不在服务端 tsconfig 覆盖范围。
@@ -64,7 +68,7 @@ paths:
 - 浏览器网络/沙箱在契约中为可选 `attachBrowser`、`openBrowser`，`browser/vm/network.ts` 的本地接口用 `NonNullable` 要求实现必填；I 组已生产实现 `NamespaceNetworks.attachBrowser`（`server/src/egress/network.ts`、`gateway.ts`）：只在浏览器身份 netns 建 TUN 并挂到所属 Namespace 网关，核验 IPv6 关闭、只有 lo+TUN、唯一默认路由经 TUN，任何失败报可重试 `EGRESS_BLOCKED`、绝不回退直连，随 Namespace 停止/切换/重置/关闭联动；`openBrowser` 已完成（提交 55b91f8e，补测试待复验）。Kiro 地址类型统一为契约的 `KiroEndpoint`/`KiroEndpoints`；kirocli 局部命名 `KiroAccess`/`KiroAccessProvider`。
 - 账号门面按 `AccountAdapter.vmLogin` 声明启动临时登录沙箱（见 `accounts/facade-login.md`），不要求存在正式账号。`EngineAdapter.login(accountId,{signal,mode})` 是引擎侧已有账号的登录能力。Claude 走 `AccountSites.login` 并拒绝任何 `mode`。Codex 和 Agy 通过共用适配器声明并实现 `login`，调用 `spawnLogin` 时分别默认使用 `chatgpt` 和 `agy` 模式。两者均需注入 `HostOptions.placement`，缺省时调用 `login` 报 `UNSUPPORTED`。Codex 的三种登录均支持本机和 VM。虚拟机账号只挂载隔离目录；`deviceAuth` 在虚拟机打开登录页，`apiKey` 不开浏览器，`chatgpt` 在本机打开授权页、经 `Placement.forwardLogin` 申请 1455 回环转发，进程退出、取消或启动失败都会释放。Pi、CodeBuddy、DSH 和 Kiro CLI 共用的 ACP 适配器仅在注入 `login` 函数时才声明并暴露该能力。
 - `server/src/engine/runtime/loginForward.ts` 的 `forwardLogin(link,port,onStop?)` 是唯一宿主回传实现。正式账号由 `RuntimePlacement.forwardLogin` 校验位置并持有租约；临时登录直接使用本次沙箱 Link。`withLoginForward` 绑定进程退出、启动失败和取消，临时登记在协议结束、超时或服务关停时撤销，Link 关闭也独立释放。宿主只在 `127.0.0.1:<port>` 监听，经 Link `vm.login` 流转发到沙箱同号端口；直连放置为空操作；端口占用报 `CONFLICT`、端口非法报 `INVALID_ARGUMENT`、出口或沙箱不可用报 `EGRESS_BLOCKED`；释放幂等，随 `releaseAccount`/`release` 联动关闭。沙箱侧 `engine-host/ports.ts` 的 `serveLogin` 用端口白名单（默认只放行 1455），最多 64 个并发连接、300 秒空闲超时。不放宽白名单：DeepSeek 虚拟机网页登录与 Codex 共用固定回调端口 1455，本机网页登录仍用动态端口，临时沙箱拒绝未授权动态回传。`vm.loopback` 是客体访问宿主，方向相反。
-- 虚拟机发行版名默认 `cosyee-engine-v2`，整机唯一；同机再开一份服务要用 `COSYEE_ENGINE_VM_NAME` 换名（`server/src/engine/host/virtualPlacement.ts`），否则两份服务争用同一台。`server/src/vm/vm.ts` 开机后用 `hold()` 挂一个 `cat` 占位进程，否则 WSL 空闲约 15 秒就自动关机；停止虚拟机或服务退出时关掉它的 stdin。
+- `server/src/vm/instances.ts` 的 `VmRegistry` 用稳定 ID 登记实例。只有 `legacy` 继承原发行版名（默认 `cosyee-engine-v2` 或测试环境指定名）；新实例使用 `cosyee-engine-vm-<id>` 和独立磁盘。`engine/host/vmFleet.ts` 共享账号互斥锁，按账号选定实例及沙箱，不能凭同名节点换机。`server/src/vm/vm.ts` 开机后用 `hold()` 挂一个 `cat` 占位进程，否则 WSL 空闲约 15 秒就自动关机；停止虚拟机或服务退出时关掉它的 stdin。
 - `engine-host` 已纳入 server 的 typecheck（`server/tsconfig.json` 的 include 增加 `../engine-host`），新增 `engine-host/drivers.ts` 与 `build.ts`；`npm run build:engine-host` 输出到 `server/dist/engine-host`，server 的 `predev` 会自动构建；独立服务端包（`server/scripts/bundle.mjs`）和桌面包（`desktop/scripts/build.mjs`）都会产出 `engine-host/`。`engine-host/bundle.ts` 的 `dependencies()` 改为白名单校验（独立白名单见 `engine-host/allowlist.ts`），除 `engine-host/`、`server/src/engine/{adapters,shared,transport,resources}/`、`shared/src/` 外，仅允许白名单列出的引擎单文件（`HOST_BUNDLE_ALLOWED_ENGINE_FILES`）、`server/src/` 文件（`HOST_BUNDLE_ALLOWED_SERVER_FILES`）、Node 内置模块与外部包（`ws` 打包入内，`bufferutil`/`utf-8-validate` 为可选外部依赖），禁止 `engine/host/`、`engine/consumers/` 与存储模块进入宿主包，越界时标明引入方，未再使用的白名单条目由 `server/src/vm/engine-host.test.ts` 报错。`server/src/vm/engineHost.ts` 的 `locateEngineHost` 先找打包态（`server.mjs` 同目录的 `engine-host/`），再找开发态（`server/dist/engine-host/`），都找不到报 `ENGINE_UNAVAILABLE`；`openSandbox` 未传 `bundle` 时自动定位。
 - Agy（C）适配器已落地自定义 Agent 显式工具白名单（主 9/委派 5/无人值守去 `ask_question`，策略哈希 Agent 文件只增不删）、恢复策略不一致时摘要迁移、手动压缩宿主摘要+换新原生会话、同会话 `usage_update.used` 回落 ≥50% 发 `compaction`（`trigger:'auto'`）观测、`--log-file` 回退/unknown component 终止、外部 MCP 整服裁剪规则和 `Bridge.elicit` 按 5.10 节映射；方案与限制见 `docs/engine-v2/wiring/C.md`，证据见 `docs/engine-v2/wiring/agy-acp-evidence.md`。
 - 七驱动与陌生引擎（7+1）共用测试注册中心，`cross-engine-smoke.test.ts` 核对账号、站点目录、会话查询与注销隔离。2026-12-19 自测五项变异均命中。假 CLI 和协议替身仅验证契约，四种运行位置仍待端到端验证，见 `docs/engine-v2/wiring/step2-engine-matrix.md`。
@@ -94,7 +98,7 @@ paths:
 
 - 安装：版本固定在 `engine/host/virtualPlacement.ts` 的常量（现为 2.1.357），取 npm 平台包 `@anthropic-ai/claude-code-linux-x64` 里的原生程序，按 sha512 校验。入口包 `@anthropic-ai/claude-code` 在虚拟机里是占位脚本，不能用。下载在账号自己的网络命名空间里进行，节点不通就报错，不改走虚拟机默认网络。升级时版本和校验值要一起改。
 - 账号：选择虚拟机的新 Claude 账号放在 `engine-isolated/accounts/claude/<id>`，由 `accounts/isolated.ts` 判断。凭据在沙箱里挂到 `/storage`；`/home/self/.claude` 是临时目录，沙箱关闭就没了。本机已有的 Claude 账号、CodeBuddy 和 Kiro 桥接账号一律拒绝。
-- 登录顺序：加号只登记，不起进程；在「虚拟机与网络」选好节点；再点重新登录。登录命令在虚拟机里跑，界面拿到的是本实例的 `/api/accounts/login/<loginId>/open`。必须用「Claude 登录 · 账号名」这个浏览器身份打开，用其他身份返回 409 并提示该选哪个。真正的登录地址不下发给界面，也不写日志。
+- 登录顺序：先在账号管理选择运行位置和直连或具体线路，再进入配置；虚拟机登录使用该实例的临时沙箱。登录命令在虚拟机里跑，界面拿到的是本实例的 `/api/accounts/login/<loginId>/open`。必须用「Claude 登录 · 账号名」这个浏览器身份打开，用其他身份返回 409 并提示该选哪个。真正的登录地址不下发给界面，也不写日志。
 - 首次打开虚拟机浏览器要下载运行环境，实测约 4 分钟。登录页可能出现人机验证，只能由用户本人完成。
 - 资源：不带入本机用户级设置、插件和 MCP，项目 `.mcp.json` 也不带入。
 - 出口核验：网关进程退出立即断网；单次核验超时不断网，连续三次失败才断。下载占满带宽时核验会超时，按一次失败就断网会让安装必定失败。

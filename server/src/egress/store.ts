@@ -154,6 +154,13 @@ export class TopologyStore {
     }
   }
 
+  /** 启动门禁不能把损坏的状态按允许启动处理。兼容旧版明确写入的 on:false。 */
+  async readWakeAllowed(): Promise<boolean> {
+    const { on } = await this.readVmFileRaw();
+    if (on !== undefined && typeof on !== 'boolean') throw new VmPolicyReadError();
+    return on !== false;
+  }
+
   /** 用户最后一次手动开关虚拟机的选择；从没设过或文件损坏都按“开”。 */
   async readVmOn(): Promise<boolean> {
     try {

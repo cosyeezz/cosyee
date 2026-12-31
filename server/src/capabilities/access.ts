@@ -28,7 +28,10 @@ export function scopeKey(s: Binding) {
   return digest([...key,s.generation]);
 }
 export function capabilityId(s: Binding, d: DefinitionIdentity) {
-  return digest([scopeKey(s),d.origin,d.provider ?? '',d.range,d.kind,d.name.normalize('NFC')]);
+  return scopedCapabilityId(scopeKey(s), d);
+}
+export function scopedCapabilityId(key: string, d: DefinitionIdentity) {
+  return digest([key,d.origin,d.provider ?? '',d.range,d.kind,d.name.normalize('NFC')]);
 }
 export function compatibilityMode(mode: unknown, fallback: CapabilityMode='disabled'): CapabilityMode {
   switch (mode) {

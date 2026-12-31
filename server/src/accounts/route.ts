@@ -1,4 +1,4 @@
-import { DIRECT_NAMESPACE_ID, hasImplicitHostDefault, isMainEngineId, supportsVm, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
+import { DIRECT_NAMESPACE_ID, isMainEngineId, supportsVm, type AccountPlace, type AccountRef, type Route } from '@cosyee/shared';
 import {
   EngineFault, fault, type EgressBindings, type RouteResolver,
 } from '../engine/contract.js';
@@ -15,6 +15,7 @@ export interface RouteResolverDeps {
    * - undefined：账号不存在
    */
   placeOf(ref: AccountRef): AccountPlace | null | undefined;
+  vmIdOf?(ref: AccountRef): string | undefined;
   /** 账号位置变化订阅 */
   onPlaceChange?(cb: (refs: AccountRef[]) => void): () => void;
   /** 来自 TopologyService.bindings 的网络绑定查询与通知 */
@@ -97,11 +98,9 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
       if (!isMainEngineId(ref.type)) throw fault('UNSUPPORTED', '未登记的引擎类型');
       const place = deps.placeOf(ref);
       if (place === undefined) {
-        // 默认 Claude 账号（没有目录行的本机登录）按本机处理，不报“账号不存在”。
-        if (ref.accountId === 'default' && hasImplicitHostDefault(ref.type)) return { place: 'host' };
         throw fault('ACCOUNT_NOT_FOUND', '账号不存在');
       }
-      if (place === null) {
+      if (place !== 'host' && place !== 'vm') {
         throw fault('ACCOUNT_UNAVAILABLE', '请先选择运行位置');
       }
       if (place === 'host') {
@@ -112,13 +111,16 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
         throw fault('UNSUPPORTED', `引擎 ${ref.type} 暂不支持在虚拟机中运行`);
       }
 
+      const vmId = deps.vmIdOf?.(ref);
+      if (deps.vmIdOf && !vmId?.trim()) throw fault('ACCOUNT_UNAVAILABLE', '请先选择虚拟机');
+      const vm = { place: 'vm' as const, ...(vmId && { vmId }) };
       const problem = deps.networkProblem?.();
       if (problem) {
         throw fault('EGRESS_BLOCKED', problem);
       }
 
       if (!deps.bindings) {
-        return { place: 'vm', via: 'unset' };
+        return { ...vm, via: 'unset' };
       }
 
       let namespaceId: string | null;
@@ -130,10 +132,10 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
       }
 
       if (!namespaceId) {
-        return { place: 'vm', via: 'unset' };
+        return { ...vm, via: 'unset' };
       }
       if (namespaceId === DIRECT_NAMESPACE_ID) {
-        return { place: 'vm', via: 'direct' };
+        return { ...vm, via: 'direct' };
       }
 
       let nodeId: string | null | undefined;
@@ -145,9 +147,9 @@ export function createRouteResolver(deps: RouteResolverDeps): RouteResolver {
       }
 
       if (nodeId) {
-        return { place: 'vm', via: 'node', nodeId };
+        return { ...vm, via: 'node', nodeId };
       }
-      return { place: 'vm', via: 'unset' };
+      return { ...vm, via: 'unset' };
     },
 
     onChange(cb) {

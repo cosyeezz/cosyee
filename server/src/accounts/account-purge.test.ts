@@ -8,6 +8,11 @@ import { KiroProxyManager } from '../kiro/proxy.js';
 import { KiroAccountAdmin } from '../kiro/service-admin.js';
 import { API_FILE, writeApiConfig } from './api-config.js';
 import { emptyFields } from './account-migration.js';
+import { forceDeleteAccount, preflightForceDeleteAccount } from './forceDelete.js';
+import { Accounts } from './index.js';
+import { CodexAccounts } from './codex.js';
+import { StateStore } from '../workspaces.js';
+import { AccountSnapshotIndex } from './account-snapshot.js';
 import { AccountDatabase, type AccountKey, type AccountRecord } from './database.js';
 import {
   accountUseCount, acquireAccountDiagnosticUse, acquireAccountUse, assertAccountAvailable, createAccountPurge,
@@ -334,6 +339,94 @@ function tombstone(target = key) {
   db.write([{ op: 'remove', key: target, at: 10 }]);
   return db;
 }
+
+describe('强删账号', () => {
+  const ref = { machine: 'local', type: 'claude', accountId: key.id };
+  it('整机预检遇到被引用的源账号时不写入，实际强删仍复核新增占用', async () => {
+    const db = database(), vmId = 'test-vm';
+    const source = { ...ref, type: 'codebuddy', accountId: 'source' };
+    db.write([
+      { op: 'add', family: 'codebuddy', place: 'vm', vmId,
+        account: { id: source.accountId, dir: path.join(root, 'source'), label: '', createdAt: 1 } },
+      { op: 'add', family: key.family, place: 'vm', vmId, account: { id: key.id, dir, label: '', createdAt: 1 },
+        api: { kind: 'codebuddy', codebuddyAccountId: source.accountId } },
+    ]);
+    const write = vi.spyOn(db, 'write');
+    expect(() => preflightForceDeleteAccount(ref, { db, vmId: 'other' })).toThrow('绑定');
+    preflightForceDeleteAccount(ref, { db, vmId });
+    expect(() => preflightForceDeleteAccount(source, { db, vmId })).toThrow('关联的主账号');
+    const lease = acquireAccountUse(db, key)!;
+    const purgeAccount = vi.fn(async () => {});
+    try {
+      expect(() => preflightForceDeleteAccount(ref, { db, vmId })).toThrow('仍在使用');
+      await expect(forceDeleteAccount(ref, { db, vmId, purgeAccount })).rejects.toThrow('仍在使用');
+      expect(write).not.toHaveBeenCalled();
+      expect(purgeAccount).not.toHaveBeenCalled();
+    } finally {
+      lease.release();
+    }
+  });
+
+  it('最后一个隔离账号即使被设为当前与委派默认也可删除，重开不复活', async () => {
+    const db = database();
+    const vmId = 'test-vm';
+    db.write([
+      { op: 'add', family: key.family, account: { id: key.id, dir, label: 'test', createdAt: 1 }, place: 'vm', vmId },
+      { op: 'active', family: key.family, id: key.id },
+      { op: 'delegate', group: 'claude', id: key.id },
+    ]);
+    const purgeAccount = createAccountPurge(db, { inspect: () => ({ ...protection(), external: 'none' }) });
+    await expect(forceDeleteAccount(ref, { db, purgeAccount, vmId: 'another' })).rejects.toThrow('绑定');
+    await expect(forceDeleteAccount({ ...ref, type: 'kirocli' }, { db, purgeAccount })).rejects.toThrow('不存在');
+    intact(dir);
+    expect(db.snapshot().delegateDefaults.claude).toBe(key.id);
+    const lease = acquireAccountUse(db, key, 'collection')!;
+    const pending = forceDeleteAccount(ref, { db, purgeAccount, vmId });
+    expect(db.get(key)?.removedAt).not.toBeNull();
+    lease.release();
+    await pending;
+    expect(fs.existsSync(dir)).toBe(false);
+    intact(shared);
+    db.close();
+    const reopened = database();
+    expect(reopened.get(key)).toBeUndefined();
+    expect(reopened.hasReservedId(key)).toBe(true);
+    expect(reopened.snapshot().active.claude).toBeNull();
+    expect(reopened.snapshot().delegateDefaults.claude).toBeUndefined();
+    const index = new AccountSnapshotIndex(reopened.snapshot());
+    expect(index.snapshot().rows).toEqual([]);
+    expect(index.activeId('claude')).toBeNull();
+  });
+
+  it('空库的旧选择器不补 default，未绑定任务提示选择账号', async () => {
+    const store = Object.create(StateStore.prototype, {
+      accountDb: { value: database() }, state: { value: emptyFields() },
+    }) as StateStore;
+    const claude = new Accounts({ store, boundAccount: () => null, running: () => 0, stop: async () => {}, onChanged: vi.fn(), resolveClaude: () => null });
+    const codex = new CodexAccounts({ store, onChanged: vi.fn(), resolveCodex: () => null });
+    try {
+      expect(claude.activeId()).toBe('');
+      expect(claude.subagentClaudeId()).toBe('');
+      expect(claude.resolveForFork('unbound')).toBeNull();
+      expect(() => claude.resolve('unbound')).toThrow('添加或选择账号');
+      expect(codex.activeId()).toBeNull();
+      expect(codex.activeLoggedIn()).toBe(false);
+      expect(() => codex.active()).toThrow('添加或选择账号');
+    } finally {
+      claude.dispose(); codex.dispose();
+    }
+  });
+
+  it('本机默认只解除引用，不删除共享凭据', async () => {
+    const db = database();
+    const purgeAccount = vi.fn();
+    db.write([{ op: 'delegate', group: 'claude', id: 'default' }]);
+    await forceDeleteAccount({ ...ref, accountId: 'default' }, { db, purgeAccount });
+    expect(db.get({ family: 'claude', id: 'default' })?.hiddenIdentity).toBe('removed:local');
+    expect(db.snapshot().delegateDefaults.claude).toBeUndefined();
+    expect(purgeAccount).not.toHaveBeenCalled();
+  });
+});
 
 describe('临时账号库彻底清理', () => {
   it('仅现有墓碑可清理，正常操作和历史 ID 不枚举目录，成功后保留 ID 并释放目录', async () => {

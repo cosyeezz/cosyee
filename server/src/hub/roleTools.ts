@@ -1,8 +1,9 @@
-import { DELEGATE_TOOLS } from '../delegate/mcp.js';
+import { agentTools } from '../delegate/mcp.js';
 import { assignmentTool } from './assignmentRuntime.js';
 import { canImplement } from './rules.js';
-import type { CosyeeToolSpec } from '../engine/contract.js';
+import type { CapabilityToolSpec } from '../engine/contract.js';
 import type { createRoleReader } from './roleReader.js';
+import { readRoleArtifact } from './artifactRegistry.js';
 import { HubApi } from './api.js';
 import { artifactTransition, type ArtifactRegistry } from './artifacts.js';
 import { HubError, type Command, type Role } from './contract.js';
@@ -18,6 +19,9 @@ export interface HubRoleCall extends HubRoleBinding { operationId: string }
 export interface HubRoleDeps extends Omit<ConstructorParameters<typeof HubApi>[0], 'transition'> {
   /** 运行通道由总装注入同库 reader；可替换的接口仅用于隔离夹具。 */
   artifacts: ArtifactRegistry;
+  /** 仅由总装显式开放，复用核验所用的本机只读登记库。 */
+  artifactReader?: ArtifactRegistry;
+  files?: ReturnType<typeof import('./fileTools.js').createFileTools>;
   /** 核对原调用关联的信及收件人；无关联明确返回 null，未知抛错。重放保留原关联。 */
   verifiedLetter(call: Readonly<HubRoleCall>, role: Role): string | null;
 }
@@ -34,18 +38,42 @@ const artifact = fields({
   ref: text('宿主登记的本任务工件编号，不是路径或网址。'),
   digest: text('登记内容的 SHA-256 十六进制摘要，原样引用。'),
 }, '与本次版本对应的已登记材料。');
+const readArtifact: CapabilityToolSpec = {
+  name: 'hub_read_artifact', category: 'read', inputSchema: artifact,
+  description: '用当前任务提案的 artifact 或交付证据的 log 查一件材料。架构师提审或交回前也可用采集回执核对。设计返回正文 content 和接线 wiring；实测返回提交 commit、基线 base、交付版次 version 和可原样放入交付 evidence 数组的一项 evidence。entryObserved 和 covers 只供核对，不写入交付。不返回原始日志。',
+};
+function artifactArgs(args: unknown) {
+  if (args && typeof args === 'object' && !Array.isArray(args) && Reflect.ownKeys(args).length === 2) {
+    const ref = Object.getOwnPropertyDescriptor(args, 'ref')?.value;
+    const digest = Object.getOwnPropertyDescriptor(args, 'digest')?.value;
+    if (nonempty(ref) && ref.length <= 4096 && !ref.includes('\0') && typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest)) {
+      return { ref, digest };
+    }
+  }
+  throw new HubError(400, '请原样提供工件编号和摘要');
+}
 const wiring = list('按契约逐项列出真实接线。', text('入口、调用与挂载位置、返回路径、旧路径处置及验证方法。'));
 const requirement = version('本次基线的需求版本。');
 const both: Role[] = ['analyst', 'architect'];
 function tool(type: Exclude<Command['type'], 'intent' | 'supplement' | 'decide' | 'deliver'>,
   roles: Role[], description: string, properties: Record<string, Schema>, optional: Record<string, Schema> = {}) {
   const schema = fields(properties, '未标为可选的字段均必填。');
-  const spec: CosyeeToolSpec = {
+  const spec: CapabilityToolSpec = {
     name: `hub_${type}`, category: 'task', inputSchema: { ...schema, properties: { ...properties, ...optional } },
     description: `${description}仅作用于本次绑定的任务版本，不共享会话上下文。同步返回该操作的落库版本，不代表对方已收到、执行或合并。`,
   };
   return { type, roles, spec, required: schema.required, optional };
 }
+
+// 角色通道不持有普通会话的发现范围；只声明参数形状，不授予路由选择权。
+const assignmentTools: CapabilityToolSpec[] = agentTools([], { delegate: true, independent: false })
+  .filter(spec => assignmentTool(spec.name)).map(({ name, description, inputSchema }) => {
+    if (name === 'AgentStart') {
+      const { type, description: title, prompt, mode, skills } = inputSchema.properties!;
+      inputSchema = { ...inputSchema, properties: { type: text(type.description!), description: title, prompt, mode, skills } };
+    }
+    return { name, description, inputSchema, category: 'task' };
+  });
 
 const tools = [
   tool('baseline', ['analyst'], '登记或修订需求基线，生成待用户确认的意图。', {
@@ -129,22 +157,34 @@ export function createHubRoleTools(deps: HubRoleDeps, reader?: ReturnType<typeof
     if (role) return { role, task };
   }
   return {
-    definitions(binding: HubRoleBinding, assignments = false): CosyeeToolSpec[] {
+    definitions(binding: HubRoleBinding, assignments = false): CapabilityToolSpec[] {
       const found = owner(binding);
       if (!found || found.task.revision !== binding.revision || ['merging', 'merged', 'abandoned'].includes(found.task.phase)) return [];
       const specs = tools.filter(t => t.roles.includes(found.role)).map(t => structuredClone(t.spec));
       if (assignments && canImplement(found.task, { role: found.role, sessionId: binding.sessionId })) {
-        for (const spec of DELEGATE_TOOLS) if (assignmentTool(spec.name)) {
-          specs.push({ ...structuredClone(spec), category: 'task' });
-        }
+        specs.push(...structuredClone(assignmentTools));
       }
       if (reader) specs.push(structuredClone(reader.spec));
+      if (deps.artifactReader) specs.push(structuredClone(readArtifact));
+      if (deps.files) specs.push(...deps.files.definitions(found.task, binding.sessionId));
       return specs;
     },
-    execute(call: HubRoleCall, name: string, args: unknown) {
+    execute(call: HubRoleCall, name: string, args: unknown, current?: () => boolean) {
       try {
         const found = owner(call);
         if (!found || !nonempty(call.operationId)) return deny();
+        if (deps.files && current && (name === 'hub_read_file' || name === 'hub_replace_file')) {
+          if (found.task.revision !== call.revision) return deny();
+          deps.verifiedLetter(call, found.role);
+          return deps.files.execute(call, name, args, current);
+        }
+        if (deps.artifactReader && name === readArtifact.name) {
+          if (found.task.revision !== call.revision || ['merging', 'merged', 'abandoned'].includes(found.task.phase)) return deny();
+          deps.verifiedLetter(call, found.role);
+          const result = readRoleArtifact(deps.artifactReader, found.task, found.role, artifactArgs(args));
+          if (current && !current()) return deny();
+          return result;
+        }
         if (reader && name === reader.spec.name) {
           if (['merging', 'merged', 'abandoned'].includes(found.task.phase)) return deny();
           deps.verifiedLetter(call, found.role);

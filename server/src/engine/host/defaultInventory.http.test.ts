@@ -224,26 +224,27 @@ it('账号设置失效时为空，不换账号；未单独设置表示内置默�
 
 it('禁用策略生效，各引擎自带的子代理工具不出现', async () => {
   const s = await setup();
+  const agents = ['AgentList', 'AgentStart', 'AgentAppend', 'AgentCancel', 'AgentResult'];
   for (const type of ['claude', 'codex', 'pi', 'agy']) {
     s.off.splice(0);
     const before = await s.names('tools', s.one, type);
-    expect(before).toEqual(expect.arrayContaining(['delegate', 'delegate_send', 'CapabilitySearch', 'record_decision']));
+    expect(before).toEqual(expect.arrayContaining([...agents, 'CapabilitySearch', 'record_decision']));
     for (const native of ['Agent', 'Task', 'spawn_agent', 'invoke_subagent', 'swarm']) expect(before).not.toContain(native);
     expect(before.some(name => name.startsWith('vault_'))).toBe(false);
     const locked = { claude: 'WebFetch', codex: 'exec_command', pi: 'bash', agy: 'run_command' }[type]!;
-    const optional = ['session_send', ...(type === 'claude' ? ['NotebookEdit'] : [])];
+    const optional = ['AgentAppend', ...(type === 'claude' ? ['NotebookEdit'] : [])];
     expect(before).toEqual(expect.arrayContaining([locked, ...optional]));
-    // 核心原生工具和委派是锁定项，与会话内一样不受停用设置影响。
-    s.off.push(locked, 'mcp__cosyee__delegate', ...optional.map(name => name === 'session_send' ? 'mcp__cosyee__' + name : name));
+    // 核心原生工具锁定，代理工具可逐项停用。
+    s.off.push(locked, ...optional.map(name => name === 'AgentAppend' ? 'mcp__cosyee__' + name : name));
     expect(await s.names('tools', s.one, type)).toEqual(before.filter(name => !optional.includes(name)));
   }
   for (const type of ['codebuddy', 'dsh', 'kirocli']) {
     s.off.splice(0);
     const before = await s.names('tools', s.one, type);
-    expect(before).toEqual(expect.arrayContaining(['delegate', 'delegate_send', 'CapabilitySearch', 'record_decision', 'session_send']));
+    expect(before).toEqual(expect.arrayContaining([...agents, 'CapabilitySearch', 'record_decision']));
     for (const native of ['Agent', 'Task', 'spawn_agent', 'subagent', 'swarm']) expect(before).not.toContain(native);
-    s.off.push('mcp__cosyee__delegate', 'mcp__cosyee__session_send');
-    expect(await s.names('tools', s.one, type)).toEqual(before.filter(name => name !== 'session_send'));
+    s.off.push('mcp__cosyee__AgentAppend');
+    expect(await s.names('tools', s.one, type)).toEqual(before.filter(name => name !== 'AgentAppend'));
   }
   s.skills['cosyee:toolkit'] = 'off';
   expect(await s.names('skills', s.one)).toEqual(['one-skill', 'same']);

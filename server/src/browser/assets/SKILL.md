@@ -44,7 +44,7 @@ description: 内置浏览器（真实有界面 Chrome，登录状态长期保存
 
 - `{{W}} tabs list [--json]`：列出可见页签的 targetId、归属、我的/暂停标记、标题和网址。JSON 返回 `profile`、`caller` 和 `tabs`，其中 `active` 表示面板当前查看的页。
 - `{{W}} tabs view <targetId> [text|snapshot|screenshot [路径]]`：只想看就用它，暂停的页也能看。不切页、不接管。JSON 的 `content` 是正文（默认）或无障碍树，`truncated` 表示是否截断。只有截图可指定路径，省略时存临时 PNG，返回 `path` 和 `bytes`。
-- `{{W}} tabs give <targetId> <主会话 id|委派 conversation_id|parent|user>`：原页不重载。主会话可分配自己、用户或自己委派的子代理的页。子代理只能把自己的页交给父会话（`parent`）或同父子代理。
+- `{{W}} tabs give <targetId> <主会话 id|受管子会话 session_id|parent|user>`：原页不重载。主会话可分配自己、用户或自己委派的子代理的页。子代理只能把自己的页交给父会话（`parent`）或同父子代理。
 - `{{W}} tabs take <targetId>`：接管并切到该页。主会话可接管的范围同上；子代理只能切到自己的页。超出范围先请对方 `give`，对方也无权移交时请用户在面板分配。
 
 `give` / `take` 返回 JSON，`changed` 表示归属是否改变。若 `bound: false`，接收代理可用 `{{W}} tab <targetId>` 切过去。接手后重新 `snapshot -i`。**委派结束前主动把借来的页交回原主人**，例如 `{{W}} tabs give <targetId> parent`。无权直接归还时告知父会话，保留原页；结束时服务端自动归还仍在手里的借页（原主人已不在则归用户），关闭自己新开且未交出的页。

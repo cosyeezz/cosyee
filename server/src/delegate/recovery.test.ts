@@ -103,7 +103,8 @@ describe('委派每轮失败决策', () => {
   });
 
   it('回退后清空失败账号和重试次数', () => {
-    const { turn, candidates } = setup();
+    const { turn, candidates, fallbackRoute } = setup();
+    fallbackRoute.mockReturnValueOnce(route('c', 'chain'));
     candidates.mockReturnValueOnce({ ids: ['a'], route: null });
     turn.next(failure('transient'), facts, candidates);
     expect(turn.next(failure('quota'), facts, candidates).kind).toBe('fallback');
@@ -126,7 +127,8 @@ describe('委派每轮失败决策', () => {
   });
 
   it('报错当回答，有文字也能回退', () => {
-    const { turn, candidates, chainInfo } = setup();
+    const { turn, candidates, chainInfo, fallbackRoute } = setup();
+    fallbackRoute.mockReturnValueOnce(route('c', 'chain'));
     const decision = result('end_turn', ' model not found ');
     if (decision.kind !== 'failure') throw new Error('应识别为失败');
     expect(decision.message).toBe('model not found');
@@ -137,7 +139,7 @@ describe('委派每轮失败决策', () => {
 
   it('默认路线再失败传 afterDefault 和失败链，仍能转备选类型', () => {
     const { turn, candidates, fallbackRoute } = setup();
-    expect(turn.next(failure('fatal'), facts, candidates).kind).toBe('fallback');
+    expect(turn.next(failure('fatal'), { ...facts, tried: { ...tried, model: null } }, candidates).kind).toBe('fallback');
     fallbackRoute.mockReturnValueOnce(route('d', 'chain'));
     expect(turn.next(failure('fatal'), { ...facts, accountId: 'c', own: false }, candidates).kind).toBe('fallback');
     const own = { group: 'codex', own: true };
@@ -148,11 +150,10 @@ describe('委派每轮失败决策', () => {
     expect(turn.fallback?.to).toBe('chain');
   });
 
-  it('同账号默认模型回退只用一次', () => {
+  it.each(['accountDefault', 'default'] as const)('指定模型失败后拒绝隐式回退 %s', kind => {
     const { turn, candidates, fallbackRoute } = setup();
-    fallbackRoute.mockReturnValue(route('a', 'accountDefault'));
-    expect(turn.next(failure('fatal'), facts, candidates).kind).toBe('fallback');
-    expect(turn.next(failure('fatal'), { ...facts, tried: { ...tried, model: null } }, candidates).kind).toBe('end');
+    fallbackRoute.mockReturnValue(route('b', kind));
+    expect(turn.next(failure('fatal'), facts, candidates).kind).toBe('end');
     expect(fallbackRoute).toHaveBeenCalledTimes(1);
   });
 

@@ -13,13 +13,9 @@ import { BackendError, type BackendResult, type BackendRunOptions, type Delegate
 import { ClaudeStreamTranslator } from './engine/host/claudeDelegateProtocol.js';
 import { DelegateJobs } from './delegate/jobs.js';
 import { DELEGATE_TOOL_NAME, DELEGATE_TOOL_NAMES, NATIVE_SUBAGENT_TOOLS } from './delegate/mcp.js';
-import type { RunnerInit } from './claude/runnerTypes.js';
-import type { ResourceRequest } from './engine/contract.js';
-import { definitions } from './engine/host/appResources.js';
 import type { DelegateIdRecord, PersistedJobs } from './delegate/record.js';
 import { startServer } from './server.js';
 import { testDual, testSessionStore } from './engine/testing/testDual.js';
-import { testResourceRequest } from './engine/testing/specFixture.js';
 
 
 const noGit = async () => {
@@ -134,7 +130,7 @@ process.stdin.on('end', () => {
     expect(tr.finalText).toBe('hello');
   });
 
-  it('Bug 5: 首轮在后端 A 未拿到 sessionId 就失败，切到后端 B 用 delegate_send 重试后应更新记录的 backend 为 B', async () => {
+  it('Bug 5: 首轮在后端 A 未拿到 sessionId 就失败，切到后端 B 用 AgentAppend 重试后应更新记录的 backend 为 B', async () => {
     const savedIds = new Map<string, DelegateIdRecord>();
     const claudeRuns: BackendRunOptions[] = [];
     const agyRuns: BackendRunOptions[] = [];
@@ -172,19 +168,20 @@ process.stdin.on('end', () => {
 
     // 1. claude 首次启动失败，未拿到 sessionId
     const r1 = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'd', prompt: 'p1', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: 'd', prompt: 'p1' },
       { cwd: tmp, backend: claudeB, backendFor, agents: baseScope },
       't1',
       new AbortController().signal,
     );
-    expect(r1.isError).toBe(true);
-    const cid = jobs.list()[0]!.conversationId;
+    expect(r1.isError).toBeUndefined();
+    const cid = JSON.parse(r1.content[0].text).session_id;
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('error'));
 
-    // 2. 切到 agy 后用 delegate_send 重试，成功创建 agy 会话
+    // 2. 切到 agy 后用 AgentAppend 重试，成功创建 agy 会话
     await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: 'p2' },
+      'AgentAppend',
+      { session_id: cid, message: 'p2' },
       { cwd: tmp, backend: agyB, backendFor, agents: baseScope },
       't2',
       new AbortController().signal,
@@ -196,8 +193,8 @@ process.stdin.on('end', () => {
 
     // 3. 再次续接时（即使当前切回 claude），应按记录找回 agy 而不是把 agy-sess-1 传给 claude
     await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: 'p3' },
+      'AgentAppend',
+      { session_id: cid, message: 'p3' },
       { cwd: tmp, backend: claudeB, backendFor, agents: baseScope },
       't3',
       new AbortController().signal,
@@ -433,7 +430,7 @@ rl.on('line', (line) => {
   if (msg.type === 'control_request' && msg.request && msg.request.subtype === 'initialize') {
     process.stdout.write(JSON.stringify({
       type: 'control_response',
-      response: { subtype: 'success', request_id: msg.request_id, response: { models: [] } },
+      response: { subtype: 'success', request_id: msg.request_id, response: { models: [{ value: 'sonnet', displayName: 'Sonnet', description: 'Sonnet' }] } },
     }) + '\n');
     process.stdout.write(JSON.stringify({
       type: 'system',
@@ -486,18 +483,28 @@ setInterval(() => {}, 1000);
 
       // 主代理无任何会话，直接用 server 内部的 claude 委派后端启动一个委派进程
       const claudeBackend = (srv.manager as any).delegateBackends.claude as DelegateBackend & { runningCount(accountId?: string): number };
+      // 登录与默认账号切换都会刷新后端，等当前账号的模型目录就绪再启动任务。
+      await vi.waitFor(async () => {
+        const catalog = await claudeBackend.models({ cwd: srvDir, accountId: accId });
+        expect(catalog.models.length).toBeGreaterThan(0);
+      }, { timeout: 6000, interval: 100 });
       const ac = new AbortController();
-      let started = false;
+      let boundAccount: string | undefined;
       const runP = claudeBackend.run({
         cwd: srvDir,
         routeAccountId,
         prompt: 'wait',
         signal: ac.signal,
-        onSession: () => { started = true; },
+        onSession: (_, id) => { boundAccount = id; },
       });
-      for (let i = 0; i < 100 && !started; i++) await new Promise((r) => setTimeout(r, 20));
-      expect(started).toBe(true);
-      expect(claudeBackend.runningCount(accId)).toBe(1);
+      // V2 会话绑定先于委派进程登记，等两者都就绪再检查占用。
+      await Promise.race([
+        runP.then(() => { throw new Error('委派进程提前结束'); }),
+        vi.waitFor(() => {
+          expect(boundAccount).toBe(accId);
+          expect(claudeBackend.runningCount(accId)).toBe(1);
+        }, { timeout: 3000 }),
+      ]);
       const operationCount = () => accountUseCount(srv.store.accountDb, { family: 'claude', id: accId }, 'operation');
       expect(operationCount()).toBeGreaterThan(0);
 
@@ -509,15 +516,23 @@ setInterval(() => {}, 1000);
       });
       expect(delBusy.status).toBe(409);
 
-      // 运行中尝试修改该账号 API 配置 -> 必须返回 409 拒绝
+      // 登录入口只受理请求，修改 API 配置的占用检查在异步流程中执行。
       const editBusy = await login(accId);
-      expect(editBusy.status).toBe(409);
+      expect(editBusy.status).toBe(200);
+      const { flowId: editId } = await editBusy.json();
+      await vi.waitFor(async () => {
+        const view = await (await fetch(`${base}/api/manage/logins/${editId}`, { headers })).json();
+        expect(view.status).toBe('failed');
+        expect(view.error).toContain('正在执行');
+      });
 
       // 取消先结束逻辑运行，子进程 close 后才释放账号占用。
       ac.abort();
       await expect(runP).rejects.toThrow('已取消');
-      expect(claudeBackend.runningCount(accId)).toBe(0);
-      await vi.waitFor(() => expect(operationCount()).toBe(0));
+      await vi.waitFor(() => {
+        expect(claudeBackend.runningCount(accId)).toBe(0);
+        expect(operationCount()).toBe(0);
+      }, { timeout: 3000 });
 
       const delOk = await fetch(`${base}/api/manage/accounts/api/${accId}/remove`, {
         method: 'POST',
@@ -542,7 +557,7 @@ setInterval(() => {}, 1000);
     }
   }, 15_000);
 
-  it('端到端集成：DelegateJobs 续接（sessionId）、原后端不可用、stop 不发通知与重复 stop、超时、steer / queue', async () => {
+  it('端到端集成：DelegateJobs 续接（sessionId）、原后端不可用、取消只发一次通知、超时、steer', async () => {
     let claudeAvail = true;
     const claudeB: DelegateBackend = {
       id: 'claude',
@@ -584,89 +599,86 @@ setInterval(() => {}, 1000);
     });
     const scope = { configDir: '', cwd: tmp, disabled: [] };
 
-    // 1. 新建任务走 claude，随后切换默认后端为 agy，delegate_send 仍找回 claude 并传 --resume
+    // 1. 新建任务走 claude，随后切换默认后端为 agy，AgentAppend 仍找回 claude 并传 --resume
     const r1 = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'first', prompt: 'STEP1', run_in_background: false },
+      'AgentStart',
+      { type: 'general-purpose', description: 'first', prompt: 'STEP1' },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-1',
       new AbortController().signal,
     );
     expect(r1.isError).toBeUndefined();
-    const cid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(r1.content[0].text)![1]!;
-    expect(r1.content[0].text).toContain('resumed=null|body=STEP1');
+    const cid = JSON.parse(r1.content[0].text).session_id;
+    await vi.waitFor(() => expect(finished[0]?.result).toContain('resumed=null|body=STEP1'));
 
     const r2 = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: 'STEP2' },
+      'AgentAppend',
+      { session_id: cid, message: 'STEP2' },
       { cwd: tmp, backend: agyB, backendFor, agents: scope },
       'tu-2',
       new AbortController().signal,
     );
     expect(r2.isError).toBeUndefined();
-    for (let i = 0; i < 100 && finished.length < 1; i++) await new Promise((r) => setTimeout(r, 20));
-    expect(finished).toHaveLength(1);
-    expect(finished[0].status).toBe('done');
-    expect(finished[0].result).toContain('resumed=claude-sess-e2e|body=STEP2');
+    await vi.waitFor(() => expect(finished[1]?.status).toBe('done'));
+    expect(finished[1].result).toContain('resumed=claude-sess-e2e|body=STEP2');
 
     // 2. 原后端不可用时续接报错
     claudeAvail = false;
     await jobs.callTool(
-      'delegate_send',
-      { conversation_id: cid, message: 'STEP3' },
+      'AgentAppend',
+      { session_id: cid, message: 'STEP3' },
       { cwd: tmp, backend: agyB, backendFor, agents: scope },
       'tu-3',
       new AbortController().signal,
     );
-    for (let i = 0; i < 100 && finished.length < 2; i++) await new Promise((r) => setTimeout(r, 20));
-    expect(finished[1].status).toBe('error');
-    expect(finished[1].result).toContain('当前不可用');
+    await vi.waitFor(() => expect(finished[2]?.status).toBe('error'));
+    expect(finished[2].result).toContain('当前不可用');
     claudeAvail = true;
 
-    // 3. 后台任务被 delegate_stop 停止：不发通知，重复 stop 安全返回
+    // 3. AgentCancel 只产生一条停止通知，重复请求返回已有终态
     const rHang = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'hang', prompt: 'SLOW_HANG', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'hang', prompt: 'SLOW_HANG' },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-hang',
       new AbortController().signal,
     );
-    const hangCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rHang.content[0].text)![1]!;
+    const { session_id: hangCid, task_id } = JSON.parse(rHang.content[0].text);
     for (let i = 0; i < 100 && !jobs.list().find((j) => j.conversationId === hangCid)?.tail; i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
-    const stop1 = await jobs.callTool('delegate_stop', { conversation_id: hangCid }, { cwd: tmp, backend: claudeB, backendFor, agents: scope }, 'tu-s1', new AbortController().signal);
-    expect(stop1.content[0].text).toContain('Stopped delegate');
-    const stop2 = await jobs.callTool('delegate_stop', { conversation_id: hangCid }, { cwd: tmp, backend: claudeB, backendFor, agents: scope }, 'tu-s2', new AbortController().signal);
-    expect(stop2.content[0].text).toContain('already stopped');
-    await new Promise((r) => setTimeout(r, 80));
-    expect(finished).toHaveLength(2); // stop 后没有新通知
+    const target = { session_id: hangCid, task_id };
+    const stop1 = await jobs.callTool('AgentCancel', target, { cwd: tmp, backend: claudeB, backendFor, agents: scope }, 'tu-s1', new AbortController().signal);
+    expect(JSON.parse(stop1.content[0].text)).toMatchObject({ status: 'cancel_requested', rollback: false });
+    const stop2 = await jobs.callTool('AgentCancel', target, { cwd: tmp, backend: claudeB, backendFor, agents: scope }, 'tu-s2', new AbortController().signal);
+    expect(JSON.parse(stop2.content[0].text)).toMatchObject({ status: 'already_terminal', state: 'stopped' });
+    expect(finished).toHaveLength(4);
+    expect(finished[3]).toMatchObject({ status: 'stopped', taskId: task_id });
 
     // 4. 运行中 steer 打断并带 --resume 重跑
     const rSteer = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'steer', prompt: 'SLOW_HANG', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'steer', prompt: 'SLOW_HANG' },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-st',
       new AbortController().signal,
     );
-    const steerCid = /conversation_id: (dlg_[0-9a-f]{24})/.exec(rSteer.content[0].text)![1]!;
+    const { session_id: steerCid, task_id: steerTask } = JSON.parse(rSteer.content[0].text);
     for (let i = 0; i < 100 && !jobs.list().find((j) => j.conversationId === steerCid)?.tail; i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
     const sendSteer = await jobs.callTool(
-      'delegate_send',
-      { conversation_id: steerCid, message: 'REDIRECTED', mode: 'steer' },
+      'AgentAppend',
+      { session_id: steerCid, task_id: steerTask, message: 'REDIRECTED', mode: 'steer' },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-st2',
       new AbortController().signal,
     );
-    expect(sendSteer.content[0].text).toContain('interrupted and restarts');
-    for (let i = 0; i < 100 && finished.length < 3; i++) await new Promise((r) => setTimeout(r, 20));
-    expect(finished[2].status).toBe('done');
-    expect(finished[2].result).toContain('working...');
-    expect(finished[2].result).toContain('interrupted by a new message');
-    expect(finished[2].result).toContain('resumed=claude-sess-e2e|body=REDIRECTED');
+    expect(JSON.parse(sendSteer.content[0].text)).toMatchObject({ status: 'steer_requested', task_id: steerTask });
+    await vi.waitFor(() => expect(finished[4]?.status).toBe('done'));
+    expect(finished[4].result).toContain('working...');
+    expect(finished[4].result).toContain('interrupted by a new message');
+    expect(finished[4].result).toContain('resumed=claude-sess-e2e|body=REDIRECTED');
 
     // 5. 超时自动停止并通知（独立 DelegateJobs 设短 maxJobMs，避免并发负载下误伤前面步骤）
     const timeoutFinished: any[] = [];
@@ -676,8 +688,8 @@ setInterval(() => {}, 1000);
       onFinish: (n) => timeoutFinished.push(n),
     });
     await timeoutJobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'timeout', prompt: 'SLOW_HANG', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'timeout', prompt: 'SLOW_HANG' },
       { cwd: tmp, backend: claudeB, backendFor, agents: scope },
       'tu-to',
       new AbortController().signal,
@@ -688,7 +700,7 @@ setInterval(() => {}, 1000);
     expect(timeoutFinished[0].result).toContain('超时');
   }, 15_000);
 
-  it('续聊时传 agent 参数在内存 job 下也生效并同步更新 idRecord 与持久化 jobs；不传则沿用原 agent', async () => {
+  it('AgentList 动态发现磁盘角色；AgentAppend 保留工具限制和持久化角色，禁用后拒绝续聊', async () => {
     const ws = fs.mkdtempSync(path.join(tmp, 'resume-agent-'));
     const agentsDir = path.join(ws, '.claude', 'agents');
     fs.mkdirSync(agentsDir, { recursive: true });
@@ -725,143 +737,39 @@ setInterval(() => {}, 1000);
     });
     const scope = { configDir: '', cwd: ws, disabled: [] as string[] };
 
-    // 1. 新建：general-purpose
-    const r1 = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'first', prompt: 'p1', run_in_background: false },
-      { cwd: ws, backend: stubBackend, agents: scope },
-      'tu-1',
-      new AbortController().signal,
-    );
-    expect(r1.isError).toBeUndefined();
-    const cid = jobs.list()[0]!.conversationId;
-    expect(savedIds.get(cid)?.agent).toBe('general-purpose');
-    await jobs.flushPersist();
-    expect(persisted!.jobs[0]!.agent).toBe('general-purpose');
+    const ctx = { cwd: ws, backend: stubBackend, agents: scope };
+    const list = async () => {
+      const result = await jobs.callTool('AgentList', {}, ctx, 'list', new AbortController().signal);
+      return JSON.parse(result.content[0].text).roles as { type: string; description: string }[];
+    };
+    expect(await list()).toContainEqual(expect.objectContaining({ type: 'narrow-reviewer', description: expect.stringContaining('Restricted reviewer') }));
+    const first = await jobs.callTool('AgentStart', {
+      type: 'narrow-reviewer', description: 'first', prompt: 'p1',
+    }, ctx, 'tu-1', new AbortController().signal);
+    const { session_id, task_id } = JSON.parse(first.content[0].text);
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
+    expect(savedIds.get(session_id)?.agent).toBe('narrow-reviewer');
 
-    // 2. 内存非 restored job 续聊并显式切换 agent -> 生效且更新 idRecord 与 persisted
-    const r2 = await jobs.callTool(
-      'delegate',
-      { conversation_id: cid, description: 'second', prompt: 'p2', agent: 'narrow-reviewer', run_in_background: false },
-      { cwd: ws, backend: stubBackend, agents: scope },
-      'tu-2',
-      new AbortController().signal,
-    );
-    expect(r2.isError).toBeUndefined();
+    const next = await jobs.callTool('AgentAppend', { session_id, message: 'p2' }, ctx, 'tu-2', new AbortController().signal);
+    const receipt = JSON.parse(next.content[0].text);
+    expect(receipt.session_id).toBe(session_id);
+    expect(receipt.task_id).not.toBe(task_id);
+    await vi.waitFor(() => expect(jobs.list()[0]?.state).toBe('done'));
     expect(runs[1]!.sessionId).toBe('claude-sid-resume-1');
     expect(runs[1]!.tools).toEqual(['Read', 'Grep']);
     expect(runs[1]!.disallowedTools).toEqual(['Bash']);
-    expect(savedIds.get(cid)?.agent).toBe('narrow-reviewer');
     await jobs.flushPersist();
-    expect(persisted!.jobs[0]!.agent).toBe('narrow-reviewer');
+    expect(persisted!.jobs[0]).toMatchObject({ agent: 'narrow-reviewer', taskId: receipt.task_id });
 
-    // 3. 再次续聊不传 agent -> 沿用 narrow-reviewer
-    const r3 = await jobs.callTool(
-      'delegate',
-      { conversation_id: cid, description: 'third', prompt: 'p3', run_in_background: false },
-      { cwd: ws, backend: stubBackend, agents: scope },
-      'tu-3',
-      new AbortController().signal,
-    );
-    expect(r3.isError).toBeUndefined();
-    expect(runs[2]!.tools).toEqual(['Read', 'Grep']);
-    expect(runs[2]!.disallowedTools).toEqual(['Bash']);
+    scope.disabled.push('narrow-reviewer');
+    expect((await list()).map(role => role.type)).not.toContain('narrow-reviewer');
+    const denied = await jobs.callTool('AgentAppend', { session_id, message: 'p3' }, ctx, 'tu-3', new AbortController().signal);
+    expect(denied.isError).toBe(true);
+    expect(runs).toHaveLength(2);
+    expect(savedIds.get(session_id)?.agent).toBe('narrow-reviewer');
 
-    // 4. 续聊传入被禁用的 agent -> 拒绝，不改原记录
-    const r4 = await jobs.callTool(
-      'delegate',
-      { conversation_id: cid, description: 'fourth', prompt: 'p4', agent: 'Explore', run_in_background: false },
-      { cwd: ws, backend: stubBackend, agents: { ...scope, disabled: ['Explore'] } },
-      'tu-4',
-      new AbortController().signal,
-    );
-    expect(r4.isError).toBe(true);
-    expect(r4.content[0].text).toContain('turned off in settings');
-    expect(savedIds.get(cid)?.agent).toBe('narrow-reviewer');
-
-    // 5. 续聊切到内置 Explore -> 同步更新 idRecord
-    const r5 = await jobs.callTool(
-      'delegate',
-      { conversation_id: cid, description: 'fifth', prompt: 'p5', agent: 'Explore', run_in_background: false },
-      { cwd: ws, backend: stubBackend, agents: scope },
-      'tu-5',
-      new AbortController().signal,
-    );
-    expect(r5.isError).toBeUndefined();
-    expect(savedIds.get(cid)?.agent).toBe('Explore');
-    // 切到只读 Explore 也不额外禁用工具（只读只靠提示词）
-    expect(runs[3]!.disallowedTools).toBeUndefined();
-    expect(runs[3]!.agentReadOnly).toBe(true);
-    expect(runs[3]!.tools).toBeUndefined();
-  });
-
-  it('appResources.definitions 动态按最新磁盘智能体与 disabledAgents 刷新 delegate 工具描述', () => {
-    const ws = fs.mkdtempSync(path.join(tmp, 'mcp-refresh-'));
-    const agentsDir = path.join(ws, '.claude', 'agents');
-    let disabled: string[] = [];
-    const req: ResourceRequest = testResourceRequest({
-      type: 'claude',
-      accountId: 'a',
-      sessionId: 's',
-      cwd: ws,
-      kind: 'chat',
-      ephemeral: false,
-      unattended: false,
-    });
-    const delegateAgentDesc = () => {
-      const list = definitions(
-        {
-          engine: 'claude',
-          accountId: 'a',
-          onNativeId() {},
-          init: {
-            sessionId: 's',
-            cwd: ws,
-            isNew: true,
-            config: { model: 'sonnet', effort: 'medium' },
-            hooks: {},
-            delegateJobs: {},
-            account: { id: 'a', dir: '' },
-            disabledAgents: () => disabled,
-          } as unknown as RunnerInit,
-        },
-        req,
-      );
-      const tool = list.find((t) => t.name === 'delegate')!;
-      return (tool.inputSchema as { properties: { agent: { description: string } } }).properties.agent.description;
-    };
-
-    // 1. 初始列出四个核心类型
-    const d0 = delegateAgentDesc();
-    expect(d0).toContain('- research:');
-    expect(d0).toContain('- verify:');
-    expect(d0).toContain('- implement:');
-    expect(d0).toContain('- ui-review:');
-    expect(d0).toContain('Other agents: see delegate_agents.');
-
-    // 2. 磁盘同名覆盖 research -> 描述立即更新
-    fs.mkdirSync(agentsDir, { recursive: true });
-    const mdPath = path.join(agentsDir, 'research.md');
-    fs.writeFileSync(mdPath, ['---', 'name: research', 'description: Custom research override', '---', 'Body'].join('\n'));
-    expect(delegateAgentDesc()).toContain('- research: Custom research override');
-
-    // 3. 禁用 research -> 从 agent 参数说明消失
-    disabled = ['research'];
-    const dOff = delegateAgentDesc();
-    expect(dOff).not.toContain('- research:');
-    expect(dOff).toContain('- verify:');
-    expect(dOff).toContain('- implement:');
-    expect(dOff).toContain('- ui-review:');
-
-    // 4. 全部禁用四个核心类型 -> 降级为简短说明
-    disabled = ['research', 'verify', 'implement', 'ui-review'];
-    expect(delegateAgentDesc()).toBe(
-      'Which agent runs it, by name. Required for a new task (no default); omit when continuing with conversation_id to keep its agent. See delegate_agents for the available agents.',
-    );
-
-    // 5. 恢复并删除覆盖 -> 回到内置描述
-    disabled = [];
-    fs.unlinkSync(mdPath);
-    expect(delegateAgentDesc()).toContain('- research: Read-only deep research:');
+    scope.disabled.length = 0;
+    fs.unlinkSync(path.join(agentsDir, 'narrow-reviewer.md'));
+    expect((await list()).map(role => role.type)).not.toContain('narrow-reviewer');
   });
 });

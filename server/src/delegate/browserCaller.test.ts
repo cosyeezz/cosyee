@@ -12,10 +12,10 @@ afterEach(() => {
 });
 
 function setup() {
-  const job = { conversationId: 'dlg_test', description: '任务', gen: newGen() } as Job;
+  const job = { conversationId: 'dlg_test', taskId: `task_${'a'.repeat(32)}`, description: '任务', gen: newGen() } as Job;
   const caller = new AttemptBrowserCaller(job, job.gen, 'parent');
   caller.begin();
-  return { caller, job, task: browserCallerOf(job.conversationId) };
+  return { caller, job, task: browserCallerOf(job.taskId!) };
 }
 
 it('任务与独占进程都归还完才注销，期间保留父会话和任务反查', async () => {
@@ -41,12 +41,12 @@ it('任务与独占进程都归还完才注销，期间保留父会话和任务�
   expect(browserCallerInfo(proc)).toBeNull();
 });
 
-it('换代后不释放任务页签，无异步清理时同步注销', () => {
+it('换代后只释放仍属旧任务的页签，无异步清理时同步注销', () => {
   const { caller, job, task } = setup();
   const release = vi.fn();
   setBrowserCallerReleaser(release);
   job.gen = newGen();
   expect(caller.release()).toBeUndefined();
-  expect(release).not.toHaveBeenCalled();
+  expect(release.mock.calls).toEqual([[task]]);
   expect(browserCallerInfo(task)).toBeNull();
 });

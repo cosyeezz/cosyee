@@ -1,7 +1,7 @@
 // get_context_usage 响应 -> 前端的 ContextUsage（换算规则见 shared/src/protocol.ts 与 spike/FINDINGS2.md B1 §4）。
 // skills / mcpServers 另外合并 system/init 的 skills、get_settings 的 effective.skillOverrides 与 mcp_status。
-import { SESSION_SEND_TOOL } from './collab/sessionMsg.js';
-import { CONFIRM_INTENT_TOOL, DELEGATE_AUX_TOOL_NAMES, DELEGATE_TOOL_NAME, DELEGATE_TOOLS, MCP_SERVER, RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
+import { BUILTIN_AGENTS } from './delegate/agents.js';
+import { agentTools, MCP_SERVER, RECORD_DECISION_TOOL, REQUEST_COMPACTION_TOOL } from './delegate/mcp.js';
 import type { DiskSkill } from './skillsDisk.js';
 import { engineToolLoad, type EngineExposure } from './engine/kit/catalog.js';
 import { PREVIEW_MAIN_HOST_TOOLS, selectByRegistry } from './engine/tools/registry.js';
@@ -208,7 +208,7 @@ function buildMcpServers(mcpTools: { name: string; server: string; tokens: numbe
 }
 
 const COSYEE_TOOL_DEF_MAP = new Map<string, { name: string; description: string; inputSchema: unknown }>(
-  [...DELEGATE_TOOLS, REQUEST_COMPACTION_TOOL, SESSION_SEND_TOOL, CONFIRM_INTENT_TOOL, RECORD_DECISION_TOOL].map((t) => [t.name, t]),
+  [...agentTools(BUILTIN_AGENTS), REQUEST_COMPACTION_TOOL, RECORD_DECISION_TOOL].map((t) => [t.name, t]),
 );
 
 /** Cosyee 自带 MCP 工具的定义原文（描述 + 参数 schema）：名单与顺序从宿主工具登记表派生，mcp_status 不带描述时用它 */
@@ -229,7 +229,10 @@ function withCosyeeDefs(servers: ContextMcpServer[]): ContextMcpServer[] {
   return servers.map((s) =>
     s.name !== MCP_SERVER
       ? s
-      : { ...s, tools: s.tools.map((t) => (t.description || !COSYEE_DEFS.has(t.name) ? t : { ...t, description: COSYEE_DEFS.get(t.name)! })) },
+      : { ...s, tools: s.tools.map(t => {
+        const description = COSYEE_DEFS.get(t.name);
+        return t.description || !description ? t : { ...t, description };
+      }) },
   );
 }
 
@@ -255,9 +258,6 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
     }
   }
   const liveDisabledSet = new Set<string>(liveDisabledList);
-  if (liveDisabledSet.has(DELEGATE_TOOL_NAME)) {
-    for (const aux of DELEGATE_AUX_TOOL_NAMES) liveDisabledSet.add(aux);
-  }
 
   const categories: ContextUsage['categories'] = cats
     .filter((c) => c.kind === 'used' || c.kind === 'buffer' || c.kind === 'free')
@@ -424,10 +424,6 @@ export function toContextUsage(raw: Raw, at: number = Date.now(), extra: Context
   let toolLoad: Record<string, ToolLoadEntry> | undefined;
   let toolLoadSource: ToolLoadSource | undefined;
   const disabledSet = new Set(extra.disabledTools ?? []);
-  const delegateDisabled = disabledSet.has(DELEGATE_TOOL_NAME);
-  if (delegateDisabled) {
-    for (const aux of DELEGATE_AUX_TOOL_NAMES) disabledSet.add(aux);
-  }
   // 合并仍在 wire 上的工具：启用的内置工具、运行中被停用但未重建进程的内置工具、以及 raw.mcpTools / 补回的 cosyee 工具
   const onWireSet = new Set<string>();
   for (const n of extra.tools ?? []) if (!disabledSet.has(n) || liveDisabledSet.has(n)) onWireSet.add(n);

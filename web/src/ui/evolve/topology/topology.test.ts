@@ -696,6 +696,17 @@ describe('按账号选节点', () => {
     expect(on({ directOnly: '只能直连' }, stopped)).toBe(true);
   });
 
+  it('实例图每个已选直连的账号都有独立接点，只读时也不把未选出口画成直连', () => {
+    const view = makeView({ readOnly: true });
+    view.namespaces.push({ id: DIRECT_NAMESPACE_ID, name: '直连', kind: 'direct', nodeId: null, state: 'ok' });
+    view.members = [DIRECT_NAMESPACE_ID, null, DIRECT_NAMESPACE_ID].map((namespaceId, i) => ({
+      ...view.members[0], member: { kind: 'account', type: 'codex', accountId: `a${i}` }, namespaceId,
+    }));
+    const layout = buildLayout(view, 800, 400, {}, true);
+    const ports = layout.pins.filter(pin => pin.color === 'native' && pin.x === layout.ar);
+    expect(ports.map(p => p.y).sort()).toEqual(layout.direct.filter(row => row.info.namespaceId).map(row => row.y + row.h / 2).sort());
+  });
+
   it('本机框的线从真正直连的账号引出；都没选网络时不写“直接连接”', () => {
     const at = (ids: (string | null)[], active: number[], readOnly = false) => {
       const view = makeView({ readOnly });

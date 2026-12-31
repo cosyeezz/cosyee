@@ -189,9 +189,9 @@ type Metadata=Pick<SearchEntry,'id'|'name'|'description'|'version'>;
 const attempts=(grants:WordGrants)=>digest([grants.auxiliary,grants.recent]);
 const fingerprint=(row:Metadata)=>digest([row.name,row.description]);
 const hostHints=new Map<string,string[]>([
-  ['delegate',['委派','子代理']],['delegate_agents',['角色','子代理']],['delegate_result',['委派','结果']],
-  ['delegate_send',['委派','续接']],['delegate_stop',['委派','停止']],['session_send',['跨会话','消息']],
-  ['record_decision',['纪要','选择']],['organize_decision',['整理纪要','读取纪要','合并纪要']],['request_compaction',['上下文压缩','整理']],['confirm_intent',['意图确认']],
+  ['AgentStart',['委派','子代理','独立会话']],['AgentList',['角色','子代理','资源']],['AgentResult',['委派','结果']],
+  ['AgentAppend',['追加','续接','纠偏','跨会话','消息']],['AgentCancel',['委派','停止','取消']],
+  ['record_decision',['纪要','选择']],['organize_decision',['整理纪要','读取纪要','合并纪要']],['request_compaction',['上下文压缩','整理']],
   ['vault_get',['隐私条目']],['vault_save',['保存','隐私条目']],['vault_search',['检索','隐私条目']],
   ['vault_request_secret',['敏感值','授权']],
 ]);

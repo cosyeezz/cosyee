@@ -5,6 +5,7 @@ paths:
   - server/src/accounts/database.ts
   - server/src/accounts/account-migration.ts
   - server/src/accounts/route.ts
+  - server/src/accounts/place-backfill.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/account-snapshot.ts
   - server/src/accounts/account-service.ts
@@ -29,16 +30,18 @@ paths:
 - 账号列表和快照不含登录进度。进行中的登录看 `GET /api/manage/logins`，变化由 `accounts.login` 推送。CodeBuddy 本机导入状态在初始化、账号变更及显式查询时由 `localImportStatus()` 采样，快照读取最近结果；Kiro 导入可用性由管理入口调用 `importAvailability()`。
 - 展示只取白名单字段，不下发目录、凭据、完整地址、授权链接或原始异常。账号行的 `login` 区分未知、未登录、失效、已登录，检查时间不等于成功登录时间。`active` 和委派默认看服务端生效标记，不从偏好或首行推算。展示不授权，实际启动、续接、发送还须复核目标及身份。重登、换身份、隐藏、停用或移除前发出的旧代结果不能写回。单纯停用再启用会换代，但不等于换人，不借此清掉有效历史或路由限额。
 
+- 首次迁移仅向状态文件发布清洗后的 `accounts.sessions`，不把原始非法绑定合回；原始备份保留供离线核查。删除提交或跳版重建后，`accountHandoffPrefs` 按来源、目标引擎对应的账号族清理交接偏好，跨族同 ID 不误删；内存立即更新，状态文件沿用排队保存，历史会话绑定不随偏好删除。
+
 ### 增量和补读
 
 - 快照、单项刷新和 `/api/manage/` 管理接口只允许界面会话访问。WS `accounts.delta` 与 HTTP 变更回执共用提交帧。以操作开始时的版本为基线，一帧给 `delta`，多帧给 `delta: null` 和 `deltas`，最多取最近 128 个连续帧，可能夹有其它账号的提交。历史不够、断链或只能确认提交版本时给 `revision` 和 `delta: null`，不因缺增量重做写操作。投影更新或广播失败就清历史、从库重建。重建失败期间快照读报 503，服务仍开着时 5 秒后再试。
 - Web 先校验整链，再从本地版本接上。已收版本跳过，同一提交先到 WS 或先到 HTTP 都只应用一次。按集合校验增删键，软移除可同帧从 `rows` 删除、加入 `removed`。未变行复用。缺口、坏帧、旧接口无版本回执或 `proxy.state.accountRevision` 领先时合并补读。在途增量按新基线重放，仍落后最多再追读一次。服务端重建成功发的零基线空帧只提示补读，不能凭空推进数据。
 - `useAppAccountSnapshot` 在 bootstrap 成功后按主目录与授权周期订阅。断线重连补读，切目录、失权或重新授权先屏蔽旧视图，再清订阅、缓存和在途回执。旧请求的成功、错误或迟到的失权响应不能覆盖新身份。打开[管理面板](account-menu.md)、热切会话不逐族查登录、刷额度或预拉模型。
 
-首次回填和新增账号根据 `kindOfRecord`、`ACCOUNT_KIND_ENGINE`、`ownsVmDirectory` 判断隔离归属。API 随 Claude，Kiro 共用 Claude 表但目录归 `kirocli`，检查旧节点绑定时两种引用都要看。`familyHasVmDirectory` 只用于防止同族隔离凭据被误当成本机凭据。拓扑由 `AccountSnapshotIndex.topologyAccounts()` 单独投影，目录只在进程内弱关联，不进入账号快照或拓扑响应。
+账号目录核验根据 `kindOfRecord`、`ACCOUNT_KIND_ENGINE`、`ownsVmDirectory` 判断隔离归属，不代替位置选择。API 随 Claude，Kiro 共用 Claude 表但目录归 `kirocli`，检查旧节点绑定时两种引用都要看。`familyHasVmDirectory` 只用于防止同族隔离凭据被误当成本机凭据。拓扑由 `AccountSnapshotIndex.topologyAccounts()` 单独投影，目录只在进程内弱关联，不进入账号快照或拓扑响应。
 
 ### 展示和委派
-- `sources/index.ts` 按存储族选择来源。各来源负责观测解析、公开行白名单、委派候选和清除依赖；索引仍负责去重、排序和增量更新。旧库给 Claude、Agy、Codex 保留 `default`，只有 Claude、Codex 展示并允许隐藏本机默认，隐式本机配置仅适用于 Claude 引擎。
+- `sources/index.ts` 按存储族选择来源。各来源负责观测解析、公开行白名单、委派候选和清除依赖；索引仍负责去重、排序和增量更新。账号库给 Claude、Agy、Codex 预留 `default`。快照和管理列表共用 `present`：预留槽位不是账号，只有支持本机身份的 Claude、Codex 在确认登录后才展示；手动登记的账号不会因登录失效被过滤。隐式本机配置仅适用于 Claude 引擎。
 - 来源的 `perPlace` 让 Codex、Pi、CodeBuddy、DeepSeek 按位置去重；有虚拟机账号且本机未安装时，本机行不参与默认选择。虚拟机未观测登录状态不等于登出，仍可候选，停用行除外。
 
 目录受阻或隔离时，Claude 列表按登记元数据保留 API、Kiro 和 CodeBuddy 来源标记，不读私有配置，也不把这些行当订阅去重。
@@ -55,12 +58,15 @@ paths:
 
 ## 踩坑
 
-- [普通移除](quota-panel.md)不是注销。保留目录、凭据、历史和会话绑定，非本机账号留墓碑，本机默认只按身份隐藏。`operation` 占用会阻止移除，后台 `collection` 不算运行任务。发出取消、换代或收到进程回复不等于释放目录，彻底清理要等两类占用都实际结束。没有强制移除通道。
+- [普通移除](quota-panel.md)不是注销。保留目录、凭据、历史和会话绑定，非本机账号留墓碑，本机默认只按身份隐藏。`operation` 占用会阻止移除，后台 `collection` 不算运行任务。发出取消、换代或收到进程回复不等于释放目录，彻底清理要等两类占用都实际结束。[显式强制删除](facade-login.md)走独立流程。
+- CodeBuddy 来源的普通移除只被未移除的主账号关联阻止（`byCodeBuddyReference`），只剩历史关联时可以移除最后一个来源。恢复主账号不会自动恢复来源。自动去重、换身份、强制删除和彻底清理仍须保护历史关联。
 - 「已移除」中另行确认才发 `POST /api/manage/accounts/:kind/:id/purge`，请求体只收 `confirm: 'purge'`。不可逆。只处理自有的非默认墓碑，逐步复核代次、占用、目录身份、受保护路径和外部归属。进程内互斥不能挡外部写方，须另行确保目录树和外部资源独占。共享、归属不明或无法排除引用就拒绝。CodeBuddy 主代理的墓碑也挡源清理，自有代理或导入副本只清本地，不注销源。外部确认、目录删除后才按墓碑代次提交，目录释放，同族 ID 永久保留。
 - Kiro 要核对私有配置与代理组、凭据、Key 的归属，根配置超过 4 MiB 在产生副作用前拒绝。配置留到最后删。删根目录失败等有限情形，仅在仍独占原墓碑和原空目录时尝试按内存原字节独占重建配置，不覆盖新文件。失败可能已删部分内容，先核对再手动确认重试。不能证明归属或无残留就停，不保证重试成功、跨文件崩溃原子性或恢复远端资源。
 
 ## 关键变更
 
+- CodeBuddy 额度回传由 `CodeBuddyHostOptions.accountsOpen` 核验服务与数据库生命周期；关停或换库后不再写历史及当前额度。
+
 - 账号变更按项发布，登录进度、额度、模型和委派候选各按自己的时机更新。排查旧值先对照账号键、代次、采样时间和对应版本线，不用一次全列表刷新掩盖缺口。
 - 目录归属（`directory_place`）：新增账号和旧库缺值行异步解析真实路径，包括 junction；与用户选定的 `place` 分存。实测冲突时不改选择，运行路由按位置不可用处理；登记和路由通知同一事务提交，不清除历史观测。实测一致时不重推等价行。
-- 账号位置（`place` 列与 `route.ts`）：`accounts` 表新增可空列 `place`（`'host' | 'vm'`，保持 `user_version=1` 兼容旧版只读校验；旧 v1 库在带 `expectedMigrationId` 重开时按需补列），`AccountDatabase` 与 `AccountService` 提供 `placeOf`（账号不存在或已移除返回 `undefined`，存在但未填位置返回 `null`） / `setPlace` / `seedPlaces` / `onPlaceChange`，`rollbackOf` / `importLegacy` 仅在非空时携带 `places` 以兼容旧备份（`mergeAccountRollback` 返回的 `state` 不带 `places`，位置数据保留在 `rollback.places`）。`server/src/accounts/route.ts` 的 `createRouteResolver` 实现按账号解析运行位置（`RouteResolver`）。
+- 账号位置：`accounts.place` 和稳定的 `vm_id` 同事务写入，旧 v1 库带 `expectedMigrationId` 重开按需补列；回退快照按需携带 `places`、`vmIds`，不写进旧 `state`。`setPlace`、`seedPlaces` 及登记、恢复、更新显式选 VM 时须传 `vmId`，切回本机清空；同为 VM 换机也通知。`accountPlacesSource` 按 `AccountRef` 提供 `placeOf`（不存在或已移除返回 `undefined`，未选、VM 缺编号或目录不可用返回 `null`）和 `vmIdOf`。`route.ts` 不给缺行的 default 推定本机；单机解析器可由外层补实例编号。`backfillAccountPlaces` 只给已选 VM 且旧出口绑定明确无冲突的账号补原实例 `legacyVmId`，无绑定、读失败、未选或已选实例均不改，不从目录或旧全局模式推断位置。

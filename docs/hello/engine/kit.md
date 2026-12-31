@@ -28,7 +28,7 @@ paths:
 - 工具锁定与适用性收敛在 `shared/src/lockedTools.ts`：`LOCKED_TOOLS_BY_ENGINE` 定义核心必需原生工具，`FIXED_BUILTIN_TOOLS_BY_ENGINE` 定义 CLI 固定内置工具（agy 7 项），`HOST_BLOCKED_TOOLS_BY_ENGINE` 定义宿主永久封禁原生工具（agy 9 项），`UNIVERSAL_OPTIONAL_BRIDGE_TOOLS` 定义全引擎可选桥工具；通过 `canonicalCosyeeToolName`、`isLockedTool`、`isFixedBuiltinTool`、`isHostBlockedTool`、`isToolApplicableToEngine`、`filterDisabledToolsForEngine` 统一归一化与过滤。
 - 静态目录与冷启动见 `engine/kit/catalog.ts`、`claude/manager.ts`。非 Claude 引擎冷启动时，`probeContext` 从缓存或静态目录构造工具清单，无需启动 CLI。会话存活时，`fetchContext` 使用当前权限和驱动回执补充状态。Pi 及无用量回执的 Claude 会话显示占用未知。详见 [tooling.md](tooling.md)。
 - 工具展示名与入参映射由各家驱动自带（Pi 在 `engine/adapters/pi/tools.ts`，Codex 在 `engine/adapters/codex/items.ts`）；`engine/kit/transcript.ts` 提供 `TranscriptStore` 续读并串行追加到 `engine-projects/<编码 cwd>/<会话 id>.jsonl`；`engine/kit/routeReason.ts` 生成无可用委派路线时的原因说明。
-- 前端 `ensureTool`（`web/src/core/reducer/core.ts`）原地同步工具展示名变化（如 `WebSearch`→`WebFetch`）；`toolSummary`（`web/src/core/reducer/util.ts`）对独立 `@'`/`@"` 开头的命令跳过定界符取首个正文非空行，对带正整数 `offset` 的 `delegate_result` 按 0 基字符位置追加 `· 从第 N 个字符续读`；`toolCallCounts`（`web/src/ui/context/tools.ts`）优先按 `rawTool` 计数，Codex `imageView` 独立映射为 `view_image` 不再混入 Read。
+- 前端 `ensureTool`（`web/src/core/reducer/core.ts`）原地同步工具展示名变化（如 `WebSearch`→`WebFetch`）；`toolSummary`（`web/src/core/reducer/util.ts`）对独立 `@'`/`@"` 开头的命令跳过定界符取首个正文非空行，对带正整数 `offset` 的 `AgentResult` 按 0 基字符位置追加 `· 从第 N 个字符续读`；`toolCallCounts`（`web/src/ui/context/tools.ts`）优先按 `rawTool` 计数，Codex `imageView` 独立映射为 `view_image` 不再混入 Read。
 - `shared/src/agyFile.ts` 归一化 Agy 文件路径参数；`foreignTool` 将 `update_steps` 转为 `TodoWrite`。
 
 ## 踩坑

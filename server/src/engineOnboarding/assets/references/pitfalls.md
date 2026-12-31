@@ -19,7 +19,7 @@
 
 `agy` 会话 `499bb9fe` 以下项目全部通过。
 
-- record_decision、原生工具、confirm_intent 意图卡、delegate、压缩后纪要注入、工具名按 cc 名渲染。
+- record_decision、原生工具、delegate、压缩后纪要注入、工具名按 cc 名渲染。
 - 模型菜单按账号显示，切换到不可用模型被 validate 拒绝，进程未崩溃。重启恢复、换号、额度均通过。
 
 ## `agy` 的 hook 不生效或所有调用都被拒

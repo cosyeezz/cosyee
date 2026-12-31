@@ -75,7 +75,7 @@ paths:
   - `error` 状态 → `job_error`「任务出错: …」，额度 / 限流 / 鉴权 / 取消（`classifyFailure`、`isErrorReply`）不记；
   - `done` 状态但整个任务 0 次工具调用（`DelegateJobResultInfo.toolCalls`，结果有正常文本也算）→ `sys.empty_job`，对象 `agent:<类型>`；
   - job 结果不再解析回答里的「## 问题反馈」「## 知识库不符」段，写了也不产生问题（`jobFeedback.ts` 已删；`helloWsKeyOf` 搬到 `helloWsKey.ts`，供 `wsKeyOf` 把 cwd 归到 `hello:<wsKey>`）。
-- 只对内置子代理记 sys.out_of_scope / sys.job_error / sys.empty_job。`delegate_result` 末尾的 `helloMismatchNote` 提醒仍在 `delegate/jobs.ts`，与问题清单无关。
+- 只对内置子代理记 sys.out_of_scope / sys.job_error / sys.empty_job。`AgentResult` 末页 note的 `helloMismatchNote` 提醒在 `delegate/tools.ts`，与问题清单无关。
 - 系统信号一律显式传 `point: 'sys.<kind>'`，`IssueReport.point` 必填，不再按 kind 推；kind 由 `kindOfPoint` 派生用于显示。
 - 定位点（anchor）：有 monitor 调用的信号（slow / stuck / timeout / repeat_cmd / retry_loop）用 `anchorFromMonitorCall(call)`，带 `toolUseId`；委派类信号（orphan / long_context / long_job / redelegated / out_of_scope / job_error / empty_job）用 `delegateAnchor`：`{sessionId, taskId: conversationId, source:'delegate'}`，`taskId` 必须是任务自有 id（`dlg_…`，与注入的 `COSYEE_TASK_ID` 一致，不是 `jobId`——jobId 优先取 toolUseId），取不到就只留 sessionId。`conversationId` 由 `jobs.ts` 经 `DelegateJobResultInfo` / `DelegateLongRunInfo` / `OrphanProcess` / `noteDelegateStart` 透传。
 - `sys.tab_conflict`：`BrowserSession.refreshChildren`（`browser/manager.ts`）发现主会话活动页属于某子会话、且没有可切回的非子代理页（切不回去）时，按 `targetId|owner` 边沿触发 `onTabConflict`（`BrowserManagerOptions`，server.ts 接到 `EvolveService.reportTabConflict`），记到 `skill:cosyee:browser`；能自动切回属于正常流程不上报。浏览器层拿不到 Cosyee 会话 id，caller / owner / 标签页写在证据 note 里，无 anchor。

@@ -1,4 +1,3 @@
-import { statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
@@ -6,24 +5,6 @@ import type { DelegateJobInfo, DelegateJobState, DelegateNotification } from '@c
 import type { DelegateJobs } from '../delegate/jobs.js';
 import { HubError, type HubTask, type TaskStore } from './contract.js';
 import { canImplement } from './rules.js';
-
-/** 兼容尚未写 controlled_owners 的旧委派。只在正式任务库装配前使用，不创建或迁移库。 */
-export function earlyOwnerIndex(path: string) {
-  let db: DatabaseSync | undefined;
-  let lookup: ReturnType<DatabaseSync['prepare']> | undefined;
-  return {
-    has(session: string) {
-      if (!lookup) {
-        if (!statSync(path, { throwIfNoEntry: false })) return false;
-        const sqlite = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
-        db ??= new sqlite.DatabaseSync(path, { readOnly: true });
-        lookup = db.prepare('SELECT 1 FROM hub_owners WHERE session=?');
-      }
-      return !!lookup.get(session);
-    },
-    close() { lookup = undefined; db?.close(); db = undefined; },
-  };
-}
 
 /** 由宿主登记的精确资源编号，不是路径、角色提示或模型提交的 scope。 */
 export interface Assignment {

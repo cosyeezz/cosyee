@@ -90,6 +90,12 @@ async function receive(m) {
       log('cancel', { tag: s.tag });
       s.abort.abort(); reply();
       return pi ? write({ type: 'agent_settled', aborted: true }) : notify('turn/completed', { turn: { id: s.turn, status: 'interrupted' } });
+    case 'steer': case 'turn/steer': {
+      // 忙碌回合可直接接收终态通知，不能把纠偏当成空响应或另开一个回合。
+      const text = pi ? m.message : p.input.map(b => b.text).join('\n');
+      log('request', { tag: 'steer', text, threadId, id: pi ? m.id : p.clientUserMessageId });
+      return reply(pi ? {} : { turnId: p.expectedTurnId });
+    }
     case 'turn/start': case 'prompt': break;
     default: return reply();
   }
@@ -118,10 +124,10 @@ async function receive(m) {
   if (/^ACCEPT:(dispatch|busy|inspect|read|background)-/.test(tag)) {
     const target = text.match(/target=([\w-]+)/)?.[1];
     const background = tag.includes('background-');
-    const name = tag.includes('inspect-') ? 'delegate_stop' : tag.includes('read-') ? 'delegate_result' : 'delegate';
-    const args = name === 'delegate_stop' ? { conversation_id: target } : name === 'delegate_result' ? { result_id: target } :
-      { agent: 'general-purpose', description: token, account_id: text.match(/owner=([\w-]+)/)?.[1],
-        prompt: 'ACCEPT:' + (background || tag.includes('busy-') ? 'hold-' : 'child-') + token, run_in_background: background };
+    const name = tag.includes('inspect-') ? 'AgentCancel' : tag.includes('read-') ? 'AgentResult' : 'AgentStart';
+    const args = name === 'AgentCancel' ? { session_id: target, task_id: text.match(/task=(task_[\da-f]+)/)?.[1] } : name === 'AgentResult' ? { result_id: target } :
+      { type: 'implement', description: token, account_id: text.match(/owner=([\w-]+)/)?.[1],
+        prompt: 'ACCEPT:' + (background || tag.includes('busy-') ? 'hold-' : 'child-') + token };
     const result = await invoke(s, name, args, 'call_' + token);
     const body = result.content.map(c => c.text).join('\n');
     log('tool', { tag, body, name, error: !!result.isError, threadId });

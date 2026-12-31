@@ -1,6 +1,10 @@
 import { useMemo, useState } from 'react';
 import type { ComponentProps } from 'react';
 import type { RemoteOutgoingSession, RemoteSessionStats, TailnetDevice } from '@cosyee/shared';
+import type { DirectJob, DirectExperience } from '@cosyee/shared';
+import type { DirectRequest, ExperienceRequest } from '../core/direct';
+import { DirectExperiences } from '../ui/evolve/DirectExperiences';
+import '../ui/evolve/EvolvePanel.css';
 import ServerMenu from '../ui/servers/ServerMenu';
 import { Icon } from '../ui/icons/Icon';
 import './server-menu.css';
@@ -72,6 +76,14 @@ type Props = ComponentProps<typeof ServerMenu>;
 function SceneView({ sc }: { sc: Scene }) {
   const [selected, select] = useState(sc.sel),
     [visible, show] = useState(true);
+  const direct = useMemo<DirectRequest>(() => {
+    let job: DirectJob | null = null;
+    return async (peer, action) => {
+      if (action === 'start') job = { peer, id: 'preview', phase: 'ai', message: '常规探测未恢复，正在尝试其他路径', steps: ['检查链路', '双端探测'], updatedAt: Date.now() };
+      if (action === 'cancel' && job) job = { ...job, phase: 'cancelled', message: '已保留中继连接' };
+      return { job };
+    };
+  }, []);
   const devices = useMemo(
     () =>
       ['desktop-3q5541l', 'mac-mini', 'office-pc', 'nas', 'iphone-15', 'build-box'].map(
@@ -148,6 +160,7 @@ function SceneView({ sc }: { sc: Scene }) {
       {visible && (
         <ServerMenu
           {...props}
+          direct={direct}
           origin={selected === 'manual' ? 'https://office.example.com' : 'http://' + current.addresses[0] + ':7878'}
           bridge={sc.bridge}
           initial={{ ...sc, open: sc.bridge ? sc.open : undefined }}
@@ -158,8 +171,25 @@ function SceneView({ sc }: { sc: Scene }) {
     </section>
   );
 }
+function HistoryPreview() {
+  const request = useMemo<ExperienceRequest>(() => {
+    let items: DirectExperience[] = ['刷新双端地址后重新探测', '调整探测顺序'].map((title, i) => ({
+      title, id: String(i), peer: i ? '100.101.12.34' : '100.70.221.9', enabled: !i, manual: !!i,
+      successes: i ? 1 : 4, failures: i, updatedAt: Date.now(),
+    }));
+    return async (action, id) => {
+      if (action === 'clear') items = [];
+      if (action === 'delete') items = items.filter(item => item.id !== id);
+      if (action === 'enable' || action === 'disable') items = items.map(item => item.id === id ? { ...item, enabled: action === 'enable' } : item);
+      return { items };
+    };
+  }, []);
+  return <div className="cz-evolve-net"><DirectExperiences request={request} kick={0} /></div>;
+}
+
 export default function Preview() {
   const only = new URLSearchParams(location.search).get('scene');
+  if (only === 'experience') return <HistoryPreview />;
   return (
     <div className="smd-dev" style={{ paddingInline: 'min(2vw, 24px)' }}>
       <h1 className="smd-dev__title">服务器下拉</h1>

@@ -1,10 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { sha256Js } from './twofa/totp';
 import { uuid } from './browser';
-import { BLOCK_LABEL, MEMBER_LABEL, ROLE_LABEL, STAGES,
+import { BLOCK_LABEL, MEMBER_LABEL, ROLE_LABEL, STAGES, routeChoices, type RouteTarget,
   type FlowEntry, type HubAction, type HubItem, type SendTarget, type Workspace } from '../ui/hub/types';
 
 export interface HubSnapshot {
+  scope?: string;
   revision: number;
   items: HubItem[];
   flow: FlowEntry[];
@@ -65,12 +66,27 @@ function validTask(t: unknown) {
     && rows(t.log, l => text(l.at) && text(l.text));
 }
 
+function sameTarget(a: RouteTarget | undefined, b: RouteTarget | undefined) {
+  if (!a || !b) return a === b;
+  return a.kind === 'new' ? b.kind === 'new' && a.workspaceId === b.workspaceId
+    : b.kind === 'task' && a.itemId === b.itemId;
+}
+
 function validFlow(row: Row) {
   if (!key(row.key) || (row.settled !== undefined && !text(row.settled))
     || (row.itemId !== undefined && !itemId(row.itemId))) return false;
   switch (row.kind) {
     case 'user': return text(row.text);
-    case 'front': return (row.text === undefined || text(row.text)) && (row.receipts === undefined
+    case 'route': {
+      const s = row.selected;
+      return row.settled === undefined && text(row.text) && (row.signal === 'new' || row.signal === 'supplement')
+        && Array.isArray(row.workspaceIds) && row.workspaceIds.every(key)
+        && Array.isArray(row.taskIds) && row.taskIds.every(itemId)
+        && (row.frozen === undefined || typeof row.frozen === 'boolean')
+        && (s === undefined || (record(s) && ((s.kind === 'new' && key(s.workspaceId))
+          || (s.kind === 'task' && itemId(s.itemId)))));
+    }
+    case 'front': return (row.waiting === undefined || typeof row.waiting === 'boolean') && (row.text === undefined || text(row.text)) && (row.receipts === undefined
       || rows(row.receipts, r => text(r.title) && text(r.how) && (r.id === undefined || itemId(r.id))
         && (r.machine === undefined || text(r.machine))));
     case 'notice': return text(row.text) && (row.tone === 'info' || row.tone === 'ok' || row.tone === 'warn');
@@ -82,13 +98,15 @@ function validFlow(row: Row) {
       && rows(row.options, o => key(o.id) && text(o.label) && text(o.effect)
         && (o.danger === undefined || typeof o.danger === 'boolean'));
     case 'deliver': return itemId(row.itemId) && text(row.summary) && strings(row.alsoPushed)
-      && strings(row.unverified) && strings(row.choices);
+      && strings(row.unverified) && strings(row.choices)
+      && (row.mergeAvailable === undefined || row.mergeAvailable === false);
     default: return false;
   }
 }
 
 function validSnapshot(data: unknown): data is HubSnapshot {
-  return record(data) && typeof data.revision === 'number' && Number.isSafeInteger(data.revision) && data.revision >= 0
+  return record(data) && (data.scope === undefined || (typeof data.scope === 'string'
+    && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(data.scope))) && typeof data.revision === 'number' && Number.isSafeInteger(data.revision) && data.revision >= 0
     && rows(data.items, i => itemId(i.id) && text(i.title) && (i.task === undefined || validTask(i.task))
       && text(i.machine) && text(i.meta) && (i.canReply === undefined || typeof i.canReply === 'boolean')
       && (i.state === 'attention' || i.state === 'running' || i.state === 'done' || i.state === 'failed'), 'id')
@@ -98,18 +116,21 @@ function validSnapshot(data: unknown): data is HubSnapshot {
 }
 
 class HttpFailure extends Error {
-  constructor(readonly status: number) { super(); }
+  constructor(readonly status: number, readonly disabled = false) { super(); }
 }
 
-async function request(controller: AbortController, body?: Write & { clientId: string }): Promise<HubSnapshot> {
+async function request(controller: AbortController, body?: Write & { clientId: string }, scope?: string): Promise<HubSnapshot> {
   const timer = setTimeout(() => controller.abort(), 20_000);
   try {
     const path = !body ? '' : 'action' in body ? '/action' : '/send';
     const response = await fetch(`/api/hub${path}`, {
       method: body ? 'POST' : 'GET', cache: 'no-store', redirect: 'error', signal: controller.signal,
-      headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', ...(scope && { 'x-cosyee-hub-scope': scope }) }, body: JSON.stringify(body),
     });
-    if (!response.ok) throw new HttpFailure(response.status);
+    if (!response.ok) {
+      const detail: unknown = !body && response.status === 503 ? await response.json().catch(() => null) : null;
+      throw new HttpFailure(response.status, record(detail) && detail.code === 'HUB_DISABLED');
+    }
     const data: unknown = await response.json();
     if (!validSnapshot(data)) throw new Error('无效管家快照');
     return data;
@@ -142,7 +163,10 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
   // 被拒操作单独记摘要与原号，不按条数淘汰，成功或切换身份时清除。
   const conflicts = useRef(new Map<string, string>());
   const refresh = useRef<(() => void) | null>(null);
+  const fastUntil = useRef(0);
+  const reschedule = useRef<(() => void) | null>(null);
   const version = useRef(-1);
+  const latest = useRef<HubSnapshot | undefined>(undefined);
   // 每次切换都换代，A → B → A 或关后重开也不复活旧回调。仅提交后的渲染可激活。
   const generation = useMemo(() => enabled && identity ? Symbol() : null, [enabled, identity]);
   const active = useRef<symbol | null>(null);
@@ -150,12 +174,16 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
     active.current = generation;
     return () => { active.current = null; };
   }, [generation]);
-  const canSubmit = () => generation !== null && active.current === generation && !blocked.current;
+  const projectEpoch = useRef(0);
+  const renderedEpoch = projectEpoch.current;
+  const canSubmit = () => generation !== null && active.current === generation && !blocked.current
+    && renderedEpoch === projectEpoch.current && snapshot?.scope === latest.current?.scope;
 
   useLayoutEffect(() => {
     blocked.current = false;
     setBlockReason('');
     version.current = -1;
+    latest.current = undefined;
     setSnapshot(undefined);
     setReadError('');
     setError('');
@@ -165,13 +193,33 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
       refresh.current = null;
       writing.current?.abort();
       writing.current = null;
+      fastUntil.current = 0;
       pending.current.clear();
       conflicts.current.clear();
     };
   }, [identity]);
 
   function apply(next: HubSnapshot, refreshed = false) {
+    if (next.scope !== latest.current?.scope) {
+      if (!refreshed) throw new Error('提交返回了不同项目');
+      // 项目库之间的 revision 没有可比性，旧请求和旧确认回调也不能跨库复用。
+      projectEpoch.current++;
+      writing.current?.abort();
+      writing.current = null;
+      pending.current.clear();
+      conflicts.current.clear();
+      setBusy(false);
+      setFailedText(undefined);
+      setError('');
+      latest.current = undefined;
+      version.current = -1;
+    }
     if (next.revision < version.current) return;
+    // 同一个版本令牌不能改选目标，否则旧的确认回调可能投到另一个目标。
+    const previous = new Map(latest.current?.flow.filter(e => e.kind === 'route').map(e => [e.key, e.selected]));
+    if (next.flow.some(e => e.kind === 'route' && previous.has(e.key) && !sameTarget(previous.get(e.key), e.selected))) {
+      throw new Error('路由选择未换版');
+    }
     if (refreshed && blocked.current) {
       blocked.current = false;
       setBlockReason('');
@@ -179,6 +227,9 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
     if (!blocked.current) setReadError('');
     if (next.revision === version.current) return;
     version.current = next.revision;
+    latest.current = next;
+    fastUntil.current = next.flow.some(row => row.kind === 'front' && row.waiting) ? Date.now() + 30_000 : 0;
+    if (!refreshed && fastUntil.current) reschedule.current?.();
     setSnapshot(next);
   }
 
@@ -199,25 +250,41 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
       const before = version.current;
       void request(controller).then(data => {
         if (active === controller) apply(data, true);
-      }, e => {
+      }).catch(e => {
         if (active !== controller) return;
         if (e instanceof HttpFailure && [401, 403, 503].includes(e.status)) {
           blocked.current = true;
           setReadError('');
+          if (e.disabled) {
+            // 本次启动没有宿主，停止定时轮询；重连或重新进入时仍会读取。
+            active = undefined;
+            setBlockReason('当前服务未启用管家。如需使用普通会话，请在设置中选择“打开调试模式”。');
+            return;
+          }
           setBlockReason(e.status === 503 ? '管家服务暂不可用，已暂停提交，稍后自动重试。'
-            : '无法访问管家，已暂停提交，请使用本机已登录的界面。');
+            : '无法访问管家，已暂停提交。请检查登录状态和访问权限。');
         } else if (!blocked.current && before === version.current) {
           setReadError('未能刷新管家，内容可能已过期，稍后自动重试。');
         }
       }).finally(() => {
-        if (active === controller) timer = setTimeout(load, 10_000);
+        if (active === controller) {
+          active = undefined;
+          schedule();
+        }
       });
     };
+    const schedule = () => {
+      if (active || document.hidden) return;
+      clearTimeout(timer);
+      timer = setTimeout(load, !blocked.current && Date.now() < fastUntil.current ? 1000 : 10_000);
+    };
+    reschedule.current = schedule;
     refresh.current = load;
     document.addEventListener('visibilitychange', load);
     load();
     return () => {
       stop();
+      reschedule.current = null;
       refresh.current = null;
       document.removeEventListener('visibilitychange', load);
     };
@@ -242,12 +309,12 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
     setBusy(true);
     setError('');
     try {
-      const data = await request(controller, { clientId, ...body });
+      const data = await request(controller, { clientId, ...body }, snapshot?.scope);
       if (writing.current !== controller) return false;
+      apply(data);
       ids.delete(sig);
       rejected.delete(key);
       setFailedText(undefined);
-      apply(data);
       return true;
     } catch (e) {
       if (writing.current !== controller) return false;
@@ -271,6 +338,19 @@ export function useHub(enabled: boolean, reconnectEpoch: number, identity: strin
   function send(text: string, target: SendTarget) { return submit({ text, target }); }
   function action(a: HubAction) {
     if (!canSubmit()) return Promise.resolve(false);
+    if (a.type === 'route') {
+      const current = latest.current;
+      const entry = current?.flow.find(e => e.key === a.key);
+      if (!current || entry?.kind !== 'route') return Promise.resolve(false);
+      const choices = routeChoices(entry, current.items, current.workspaces);
+      const allowed = a.op === 'confirm' ? choices.some(c => c.selected)
+        : !entry.frozen && choices.some(c => !c.selected && sameTarget(c.target, a.target));
+      if (!allowed) return Promise.resolve(false);
+    }
+    if (a.type === 'deliver' && a.op === 'merge') {
+      const entry = latest.current?.flow.find(e => e.key === a.key);
+      if (entry?.kind === 'deliver' && entry.mergeAvailable === false) return Promise.resolve(false);
+    }
     if (a.type === 'workspace' || a.type === 'match' || (a.type === 'deliver' && a.op === 'merge-push')) {
       setError('当前管家不支持此操作。');
       return Promise.resolve(false);

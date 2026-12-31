@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { policy } from '../adapters/claude/resources.js';
-import type { CosyeeToolSpec, ResourceRequest } from '../contract.js';
+import type { CapabilityToolSpec, ResourceRequest } from '../contract.js';
 import { createResourceResolver } from '../resources/application.js';
 import { testDriverStart, testResourceRequest } from '../testing/specFixture.js';
 import { appResources, type AppResourceContext } from './appResources.js';
@@ -9,7 +9,7 @@ const sessionId = 'synthetic';
 const cwd = '/synthetic';
 const review = 'mcp__cosyee__hub_review';
 const ask = 'mcp__cosyee__hub_ask';
-const role: CosyeeToolSpec[] = ['hub_review', 'hub_ask', 'delegate', 'Bash'].map(name => ({
+const role: CapabilityToolSpec[] = ['hub_review', 'hub_ask', 'unregistered_tool', 'Bash'].map(name => ({
   name, description: name, inputSchema: { type: 'object' }, category: 'task',
 }));
 const overrides = { overrides: {}, source: { file: 'tools.json', stamp: 'missing' } };
@@ -39,7 +39,7 @@ it('管家角色与原白名单取交集，真实资源解析和 Claude policy �
     account: { accountId: 'a', home: cwd, env: {} } }));
   expect(current.defs.map(t => t.name)).toEqual(['hub_review']);
   expect(current.allows(review)).toBe(true);
-  for (const id of [ask, 'Bash', 'Read', 'Skill', 'AskUserQuestion', 'mcp__cosyee__delegate', 'mcp__remote__run']) {
+  for (const id of [ask, 'Bash', 'Read', 'Skill', 'AskUserQuestion', 'mcp__cosyee__AgentStart', 'mcp__cosyee__unregistered_tool', 'mcp__remote__run']) {
     expect(current.allows(id)).toBe(false);
   }
   expect(current.args.slice(0, 3)).toEqual(['--strict-mcp-config', '--tools', '']);
@@ -72,7 +72,7 @@ it('身份未知、错绑或未关发现时拒绝，普通会话维持原工具'
   expect(() => bind(r)).toThrow('unknown');
   c.hubRoleTools = () => null;
   const ordinary = bind(r);
-  expect(ordinary.definitions.map(t => t.name)).toContain('session_send');
+  expect(ordinary.definitions.map(t => t.name)).toEqual(expect.arrayContaining(['AgentStart', 'AgentAppend']));
   delete c.hubRoleTools;
   expect(bind(r).definitions).toEqual(ordinary.definitions);
   expect(bind(r).policy).toEqual(ordinary.policy);

@@ -114,7 +114,7 @@ export interface PiAccountsDeps {
   hostBlocked?: (accountId: string) => string | undefined;
   /** 该账号运行在虚拟机里（走新引擎，不受 hostBlocked 与本机 CLI 缺失阻断） */
   isVmAccount?: (accountId: string) => boolean;
-  vmRunning?: () => boolean;
+  vmRunning?: (id: string) => boolean;
   vmFetch?(id: string, url: string, init: RequestInit): Promise<Response>;
   /** 不能在本机重新登录的原因；添加新账号不检查 */
   loginBlocked?: (accountId: string) => string | undefined;
@@ -378,7 +378,7 @@ export class PiAccounts implements PiAccountSource {
       const row = this.db.readable(key);
       if (!row?.dir || !row.provider || row.family !== key.family || row.id !== id || row.generation !== generation ||
           row.disabled || row.hiddenIdentity || row.removedAt !== null || (row.observation?.login.checkedAt ?? -1) >= at) return;
-      if (row.place === 'vm' && (this.deps.vmRunning?.() === false || !safeGuestDir(row.dir))) return;
+      if (row.place === 'vm' && (!this.deps.vmRunning?.(id) || !safeGuestDir(row.dir))) return;
       return { dir: row.dir, provider: row.provider, identityHash: row.identityHash, observation: row.observation };
     };
     const target = current();
@@ -735,14 +735,14 @@ export class PiAccounts implements PiAccountSource {
 
   private modelRequest(id: string): PiFetch {
     const { vmFetch, vmRunning } = this.deps;
-    if (!vmFetch || !vmRunning?.()) throw new PiModelManagementError('虚拟机模型读取不可用');
+    if (!vmFetch || !vmRunning?.(id)) throw new PiModelManagementError('虚拟机模型读取不可用');
     return (url, init) => vmFetch(id, url, init);
   }
 
   async prepareGuestModels(id: string, dir: string, refresh: boolean) {
     const account = this.accountFor(id);
     if (account?.dir !== dir || this.db.placeOf({ family: 'pi', id }) !== 'vm') throw new PiModelManagementError('虚拟机账号不可用');
-    if (account.provider !== PI_CUSTOM_PROVIDER || this.deps.vmRunning?.() === false) return;
+    if (account.provider !== PI_CUSTOM_PROVIDER || !this.deps.vmRunning?.(id)) return;
     await ensurePiCustomCapabilities(dir, refresh, vmAccountRoot('pi'), this.modelRequest(id));
   }
 
@@ -757,7 +757,7 @@ export class PiAccounts implements PiAccountSource {
     const release = this.track(id, account.generation, 'models');
     try {
       const root = vm ? vmAccountRoot('pi') : this.rootFn();
-      if (vm && network && this.deps.vmRunning?.() === false) {
+      if (vm && network && !this.deps.vmRunning?.(id)) {
         if (request.action === 'save') throw new PiModelManagementError('虚拟机未运行，无法同步模型');
         return await managePiCustomModels(account.dir, { action: 'read' }, root);
       }

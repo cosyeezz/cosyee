@@ -303,7 +303,7 @@ describe('ContextPanel MCP', () => {
   it('仅有 cosyee 一台 MCP 服务器时，MCP 小节等同没有 MCP', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
-      mcpServers: [{ name: 'cosyee', status: 'connected', tokens: 900, tools: [{ name: 'delegate', tokens: 900 }] }],
+      mcpServers: [{ name: 'cosyee', status: 'connected', tokens: 900, tools: [{ name: 'AgentStart', tokens: 900 }] }],
     };
     const el = render(<ContextPanel usage={usage} loading={false} onRefresh={() => undefined} onCompact={() => undefined} />);
     const fold = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === 'MCP')!;
@@ -802,8 +802,8 @@ describe('ContextPanel 工具', () => {
   });
   it('分别呈现当前会话许可、驱动可见性和配置开关，缺回执不误报已加载', () => {
     const prefix = 'mcp__cosyee__';
-    const a = prefix + 'session_send', b = prefix + 'vault_get', c = prefix + 'vault_search';
-    const d = prefix + 'record_decision', e = prefix + 'confirm_intent';
+    const a = prefix + 'AgentAppend', b = prefix + 'vault_get', c = prefix + 'vault_search';
+    const d = prefix + 'record_decision', e = prefix + 'vault_save';
     const usage: ContextUsage = {
       ...mockContextUsage, tools: [a, b, c, d, e], disabledTools: [d], bootTools: [a, b, d], liveDisabled: [d],
       toolTokensKnown: false, toolTokens: [], deferred: [], mcpTools: [], mcpServers: [],
@@ -895,7 +895,7 @@ describe('ContextPanel 工具', () => {
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [
       { ...base, steps: [step('Bash'), step('Bash'), step('Read')], subagents: [] },
-      { ...base, steps: [], subagents: [{ toolUseId: 'a', title: 'd', status: 'done', turn: { ...base, steps: [step('Read')], subagents: [] } }] },
+      { ...base, steps: [], subagents: [{ toolUseId: 'a', title: 'd', delegate: true, status: 'done', turn: { ...base, steps: [step('Read')], subagents: [] } }] },
     ];
     const el = mountTools({ turns });
     const fold = [...el.querySelectorAll('.cz-ctx__fold')].find((b) => b.querySelector('.cz-ctx__fold-title')?.textContent === '工具')!;
@@ -911,7 +911,7 @@ describe('ContextPanel 工具', () => {
     expect(el.querySelector('.cz-ctx__tmeter-seg.is-lazy')).not.toBeNull();
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
     // 两组：定义占用 / 调用次数；组间不放分隔点，换行时不会挂着孤立的「·」
-    expect(statGroups(el)).toEqual(['常驻 9.8k·懒加载 5.7k', '本会话 4 次']);
+    expect(statGroups(el)).toEqual(['常驻 9.8k·懒加载 5.7k', '本会话 3 次']);
     expect(stats).not.toContain('分摊估算');
     // 芯片里不显示次数 / 累计 / token
     expect(el.querySelector('.cz-ctx__cols')).toBeNull();
@@ -919,25 +919,25 @@ describe('ContextPanel 工具', () => {
     expect(el.querySelector('.cz-ctx__tchip .cz-ctx__item-tokens')).toBeNull();
   });
 
-  it('拿到所有会话的统计时，顶部汇总显示本会话与累计调用；Agent / Task 的累计合在一起', () => {
+  it('拿到所有会话的统计时，顶部汇总显示本会话与累计调用；只统计列表内工具', () => {
     const step = (name: string) => ({ kind: 'tool' as const, id: `${name}-${Math.random()}`, name, input: {}, summary: name });
     const base = { id: 't', userText: '', attachments: [], status: 'done' as const, statusText: '', answer: '', startedAt: 0 };
     const turns: Turn[] = [{ ...base, steps: [step('Bash')], subagents: [] }];
-    const toolStats = { counts: { Bash: 12_345, Read: 7, Task: 3, Agent: 2, mcp__x__y: 9 }, sessions: 40, at: 0 };
+    const toolStats = { counts: { Bash: 12_345, Read: 7, mcp__cosyee__AgentStart: 5, mcp__x__y: 9 }, sessions: 40, at: 0 };
     const el = render(
       <ContextPanel
         usage={mockContextUsage}
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
-        tools={['Bash', 'Read', 'Glob', 'Agent']}
+        tools={['Bash', 'Read', 'Glob', 'mcp__cosyee__AgentStart']}
         turns={turns}
         toolStats={toolStats}
       />,
     );
     openFold(el, '工具');
     const stats = el.querySelector('.cz-ctx__tool-stats')!.textContent!;
-    // 只合计列表里的内置工具：12345 + 7 + 0 + (3 + 2)
+    // 只合计列表里的内置工具：12345 + 7 + 0 + 5
     expect(stats).toContain('累计 12.4k 次');
     expect(statGroups(el)).toEqual(['常驻 9.8k·懒加载 5.7k', '本会话 1 次·累计 12.4k 次']);
     // 没有停用的工具时，摘要不写停用数
@@ -955,8 +955,8 @@ describe('ContextPanel 工具', () => {
         onOpenTool={onOpenTool}
         tools={[
           'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
-          'mcp__cosyee__delegate', 'mcp__cosyee__delegate_send', 'mcp__cosyee__delegate_stop', 'mcp__cosyee__delegate_result', 'mcp__cosyee__delegate_agents',
-          'WebFetch', 'Monitor', 'SendMessage', 'CustomProbe',
+          'mcp__cosyee__AgentStart', 'mcp__cosyee__AgentAppend', 'mcp__cosyee__AgentCancel', 'mcp__cosyee__AgentResult', 'mcp__cosyee__AgentList',
+          'WebFetch', 'Monitor', 'ToolSearch', 'CustomProbe',
         ]}
       />,
     );
@@ -966,13 +966,13 @@ describe('ContextPanel 工具', () => {
     const heads = [...el.querySelectorAll<HTMLButtonElement>('.cz-ctx__tgrp-head')];
     expect(heads.map((h) => h.querySelector('.cz-ctx__tgrp-title')?.textContent)).toEqual(['常驻', '懒加载']);
     expect(heads.map((h) => h.getAttribute('aria-expanded'))).toEqual(['true', 'true']);
-    expect(heads.map((h) => h.textContent)).toEqual(['常驻·~9.8k', '懒加载·~5.7k·已加载 2']);
+    expect(heads.map((h) => h.textContent)).toEqual(['常驻·~9.8k', '懒加载·~5.7k·已加载 3']);
     expect(heads[0]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~9.8k');
-    expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe('已加载 2');
+    expect(heads[1]!.querySelector('.cz-ctx__tgrp-loaded')?.textContent).toBe('已加载 3');
     expect(heads[1]!.querySelector('.cz-ctx__tgrp-tok')?.textContent).toBe('~5.7k');
     expect(el.textContent).not.toContain('未确定');
-    // 每组 7 / 4 / 1 个芯片（delegate 整套算一个）
-    expect([...el.querySelectorAll('.cz-ctx__tgrp')].map((g) => g.querySelectorAll('.cz-ctx__tchip').length)).toEqual([7, 4, 1]);
+    // 代理工具各自计入对应分组。
+    expect([...el.querySelectorAll('.cz-ctx__tgrp')].map((g) => g.querySelectorAll('.cz-ctx__tchip').length)).toEqual([10, 5, 1]);
 
     // 芯片精简：不显示 token 与已加载标签；懒加载里已加载的芯片带呼吸点
     const rowOf = (label: string) =>
@@ -996,14 +996,14 @@ describe('ContextPanel 工具', () => {
       };
       const resTip = hoverEl(heads[0]!);
       expect(resTip).toContain('每次请求都随提示词发送完整定义');
-      expect(resTip).toContain('含委派辅助工具 3 个（在 delegate 详情页里）');
+      expect(resTip).not.toContain('含委派辅助工具');
       const defTip = hoverEl(heads[1]!);
       expect(defTip).toContain('ToolSearch');
-      expect(defTip).toContain('含委派辅助工具 1 个（在 delegate 详情页里）');
+      expect(rowOf('AgentList').classList.contains('is-loaded')).toBe(true);
       expect(hoverEl(rowOf('Bash'))).toContain('约 2,600 token（按定义长度从 CLI 合计中分摊的估算）');
       expect(hoverEl(rowOf('WebFetch'))).toContain('懒加载，定义约 590 token（未加载时只占名字）');
-      const delTip = hoverEl(rowOf('delegate'));
-      expect(delTip).toContain('代表整套 5 个委派工具');
+      const delTip = hoverEl(rowOf('AgentStart'));
+      expect(delTip).not.toContain('代表整套');
       for (const row of el.querySelectorAll('.cz-ctx__tchip')) {
         expect(hoverEl(row).length).toBeGreaterThan(0);
       }
@@ -1011,26 +1011,26 @@ describe('ContextPanel 工具', () => {
       vi.useRealTimers();
     }
 
-    // 右键芯片回调 onOpenTool(完整名, 芯片)，不在行内展开 PromptDetail / DelegateAuxList
-    const delBtn = rowOf('delegate');
+    // 右键芯片回调 onOpenTool(完整名, 芯片)，不在行内展开 PromptDetail
+    const delBtn = rowOf('AgentStart');
     act(() => { delBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); });
     expect(onOpenTool).toHaveBeenCalledTimes(1);
-    expect(onOpenTool).toHaveBeenLastCalledWith('mcp__cosyee__delegate', delBtn);
+    expect(onOpenTool).toHaveBeenLastCalledWith('mcp__cosyee__AgentStart', delBtn);
     expect(el.querySelector('.cz-ctx__aux')).toBeNull();
     expect(el.querySelector('.cz-ctx__prompt')).toBeNull();
 
-    // delegate 停用时：分组 token 合计不再计入委派整套 token
+    // 当前可用列表没有代理工具时，分组不计入它们的 token
     act(() =>
       root!.render(
         <ContextPanel
-          usage={{ ...mockContextUsage, disabledTools: ['WebSearch', 'mcp__cosyee__delegate'] }}
+          usage={{ ...mockContextUsage, disabledTools: ['WebSearch', 'mcp__cosyee__AgentStart'] }}
           loading={false}
           onRefresh={() => undefined}
           onCompact={() => undefined}
           onOpenTool={onOpenTool}
           tools={[
             'Bash', 'Read', 'Edit', 'Write', 'Glob', 'Grep',
-            'WebFetch', 'Monitor', 'SendMessage', 'CustomProbe',
+            'WebFetch', 'Monitor', 'ToolSearch', 'CustomProbe',
           ]}
         />,
       ),
@@ -1217,7 +1217,7 @@ describe('ContextPanel 工具', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       mcpServers: [
-        { name: 'cosyee', status: 'connected', tokens: 900, tools: [{ name: 'delegate', tokens: 900 }, { name: 'custom_tool', tokens: 100 }] },
+        { name: 'cosyee', status: 'connected', tokens: 900, tools: [{ name: 'AgentStart', tokens: 900 }, { name: 'custom_tool', tokens: 100 }] },
       ],
     };
     const el = render(
@@ -1226,7 +1226,7 @@ describe('ContextPanel 工具', () => {
         loading={false}
         onRefresh={() => undefined}
         onCompact={() => undefined}
-        tools={['mcp__cosyee__delegate', 'mcp__cosyee__custom_tool']}
+        tools={['mcp__cosyee__AgentStart', 'mcp__cosyee__custom_tool']}
       />,
     );
     openFold(el, '工具');
@@ -1242,7 +1242,7 @@ describe('ContextPanel 工具', () => {
         act(() => { row.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body })); });
         return { text, hasFull };
       };
-      const d = hover('delegate');
+      const d = hover('AgentStart');
       expect(d.hasFull).toBe(false);
       expect(d.text).not.toContain('mcp__cosyee__');
       const c = hover('custom_tool');
@@ -1516,7 +1516,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     const usage: ContextUsage = {
       ...mockContextUsage,
       toolTokensKnown: false,
-      tools: ['read_file', 'record_decision', 'mcp__cosyee__confirm_intent'],
+      tools: ['read_file', 'record_decision', 'mcp__cosyee__AgentAppend'],
       disabledTools: ['record_decision'],
       liveDisabled: ['record_decision'],
       bootTools: ['read_file', 'record_decision'],
@@ -1524,7 +1524,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
       toolCatalog: {
         read_file: { source: 'builtin', lockedReason: 'essential', active: true },
         record_decision: { source: 'cosyee', active: false },
-        mcp__cosyee__confirm_intent: { source: 'cosyee', active: true },
+        mcp__cosyee__AgentAppend: { source: 'cosyee', active: true },
       },
     };
     const el = render(
@@ -1540,7 +1540,7 @@ describe('ContextPanel 工具/子代理生效方式（Part A）', () => {
     openFold(el, '工具');
     const chip = (name: string) => el.querySelector<HTMLButtonElement>(`[data-tool="${name}"]`)!;
     expect(chip('record_decision').getAttribute('aria-label')).toContain('已停用，压缩后释放');
-    expect(chip('mcp__cosyee__confirm_intent').getAttribute('aria-label')).toContain('待启用，压缩重建后加载');
+    expect(chip('mcp__cosyee__AgentAppend').getAttribute('aria-label')).toContain('待启用，压缩重建后加载');
     expect(chip('read_file').getAttribute('aria-label')).toContain('调用执行中');
   });
 
@@ -1571,23 +1571,21 @@ describe('ContextPanel 引擎与运行设置', () => {
   const props = { loading: false, onRefresh: () => undefined, onCompact: () => undefined };
   const titles = (el: HTMLElement) => [...el.querySelectorAll('.cz-ctx__fold-title')].map((t) => t.textContent);
 
-  it('没有上下文数据时也能看到运行设置与虚拟机与网络', () => {
-    const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} networkSection={<i>网络</i>} />);
+  it('没有上下文数据时仅在有运行设置时显示全局设置', () => {
+    const el = render(<ContextPanel {...props} usage={null} featureSection={<i>开关</i>} />);
     const global = el.querySelector('[aria-label="全局设置"]')!;
     expect(global.textContent).toContain('开关');
-    expect(el.querySelector('.cz-ctx__prefs')?.lastElementChild?.textContent).toBe('网络');
     act(() => root!.unmount());
     el.remove();
-    const alone = render(<ContextPanel {...props} usage={null} networkSection={<i>仅网络</i>} />);
-    expect(alone.querySelector('[aria-label="全局设置"]')?.textContent).toContain('仅网络');
+    const empty = render(<ContextPanel {...props} usage={null} />);
+    expect(empty.querySelector('[aria-label="全局设置"]')).toBeNull();
   });
 
-  it('引擎内容放在本会话，开关与虚拟机与网络放在全局设置末尾', () => {
-    const el = render(<ContextPanel {...props} usage={mockContextUsage} featureSection={<i>开关</i>} networkSection={<i>网络</i>} enginePanel={<i>出口</i>} />);
+  it('引擎内容放在本会话，运行设置放在全局设置末尾', () => {
+    const el = render(<ContextPanel {...props} usage={mockContextUsage} featureSection={<i>开关</i>} enginePanel={<i>出口</i>} />);
     expect(el.querySelector('[aria-label="本会话"]')?.textContent).toContain('出口');
     const prefs = el.querySelector('.cz-ctx__prefs')!;
-    const children = [...prefs.children].map((c) => c.textContent);
-    expect(children.slice(-2)).toEqual(['开关', '网络']);
+    expect(prefs.lastElementChild?.textContent).toBe('开关');
   });
 
   it('仅在引擎不支持旧工具管理时替换只读列表，没有工具也能展开', () => {

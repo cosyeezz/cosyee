@@ -1,5 +1,6 @@
 import type { AssignmentInput } from '../engine/host/appTools.js';
 import type { DelegateNotification } from '@cosyee/shared';
+import { managedAgentFields } from '../delegate/agentSchemas.js';
 import type { DelegateJobs } from '../delegate/jobs.js';
 import type { DelegateCtx } from '../delegate/jobTypes.js';
 import type { CosyeeToolCall, CosyeeToolResult } from '../engine/contract.js';
@@ -8,10 +9,11 @@ import { HubAssignments, type Assignment } from './assignments.js';
 import { HubError, type TaskStore } from './contract.js';
 import { HubExecutionGate, type ExecutionHost } from './executionGate.js';
 import type { HubResource } from './policy.js';
+import { canImplement } from './rules.js';
 import type { HubWorkspaces } from './workspace.js';
 
 export function assignmentTool(name: string) {
-  return name === 'delegate' || name === 'delegate_send' || name === 'delegate_stop' || name === 'delegate_result';
+  return name === 'AgentList' || name === 'AgentStart' || name === 'AgentAppend' || name === 'AgentCancel' || name === 'AgentResult';
 }
 
 export interface AssignmentRun {
@@ -154,22 +156,41 @@ export function createAssignmentRuntime(path: string, store: Pick<TaskStore, 'ge
     run.onCommit?.(() => { if (live()) jobs.resumeAssignments(authority); });
     return async (requestId: string, name: string, input: AssignmentInput, args: CosyeeToolCall['args'],
       toolUseId: string, signal: AbortSignal, valid: () => boolean): Promise<CosyeeToolResult> => {
+      const allowed = managedAgentFields.get(name);
       if (!assignmentTool(name) || !live() || jobs !== input.jobs || !valid() || signal.aborted
-        || args.cwd !== undefined || args.account_id !== undefined || (name === 'delegate' && args.conversation_id !== undefined)) denied();
+        || !allowed || Object.keys(args).some(k => !allowed.includes(k))
+        || args.cwd !== undefined || args.account_id !== undefined) denied();
       const ctx = { ...input.ctx };
-      const id = name === 'delegate_result' && typeof args.result_id === 'string'
-        ? ledger.conversationFor(args.result_id) : args.conversation_id;
       const check = () => !signal.aborted && live() && valid();
-      if (name !== 'delegate') {
+      let recheck = check;
+      if (name === 'AgentList' || name === 'AgentStart') {
+        if (name === 'AgentList' && Object.keys(args).length) denied();
+        if ((args.mode !== undefined && args.mode !== 'delegate') || args.session_id !== undefined || args.task_id !== undefined) denied();
+        recheck = () => {
+          const task = store.get(taskId);
+          return !!task && task.revision === revision && canImplement(task, { role: 'architect', sessionId: ownerId }) && check();
+        };
+        if (!recheck()) denied();
+      } else {
+        // session_id 只用于查本任务登记；子任务编号交原实例按当前工作核验。
+        let id = args.session_id;
+        if (name === 'AgentResult') {
+          if (typeof args.result_id !== 'string' || id !== undefined) denied();
+          id = ledger.conversationFor(args.result_id);
+        } else {
+          if (name === 'AgentAppend' && args.mode !== undefined && args.mode !== 'steer' && args.mode !== 'queue') denied();
+          if ((name === 'AgentCancel' || args.task_id !== undefined) && (typeof args.task_id !== 'string' || !args.task_id.trim())) denied();
+        }
         if (typeof id !== 'string') denied();
         const a = existing(id);
         if (ctx.readOnly && !a.readOnly) denied();
         ctx.readOnly = a.readOnly;
-        const step = name === 'delegate_result' ? 'result' : name === 'delegate_stop' ? 'stop' : 'append';
-        if (!authority.check({ step, conversationId: id, cwd: ctx.cwd }) || !check()) denied();
+        const step = name === 'AgentResult' ? 'result' : name === 'AgentCancel' ? 'stop' : 'append';
+        const permitted = () => authority.check({ step, conversationId: id, cwd: ctx.cwd }) && check();
+        if (!permitted()) denied();
+        if (step === 'result') recheck = permitted;
       }
-      ctx.assignment = { authority, requestId, valid: () => check() && (typeof id !== 'string'
-        || name !== 'delegate_result' || authority.check({ step: 'result', conversationId: id, cwd: ctx.cwd })) };
+      ctx.assignment = { authority, requestId, valid: recheck };
       try {
         const result = await jobs.callTool(name, args, ctx, toolUseId, signal);
         if (!ctx.assignment.valid()) denied();

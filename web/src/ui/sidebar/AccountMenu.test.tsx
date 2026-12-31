@@ -8,6 +8,7 @@ import type { AccountEntry, AccountList, AgyAccountEntry, AgyAccountList, Sessio
 import type { AccountsFocus } from '../setup/open';
 import { accountPage, agySubtitle, agyTitle, apiMapNote, entrySubtitle, entryTitle, planChip } from './AccountMenu';
 import { SessionRow } from './SessionRow';
+import * as vmApi from '../manage/vmApi';
 import * as motion from '../motion/reduced';
 
 import { withMockQuota } from '../../dev/accountSnapshotMock';
@@ -52,6 +53,7 @@ beforeEach(() => {
   reload = vi.fn();
   vi.spyOn(accountPage, 'reload').mockImplementation(reload);
   routes = {};
+  vi.spyOn(vmApi, 'listVms').mockResolvedValue([]);
   vi.stubGlobal('fetch', vi.fn(menuFetch(() => routes, calls)));
 });
 afterEach(() => {
@@ -424,7 +426,8 @@ describe('统一管理入口', () => {
     };
     const el = () => <MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />;
     const shown = () => manager()?.querySelector('section.cz-am-main')?.getAttribute('aria-label');
-    const located = () => [...document.querySelectorAll<HTMLElement>('[data-row]:has(.cz-mg-route)')].map((r) => r.dataset.row);
+    // 定位聚焦并展开目标行，不再依赖线路图（旧 VM 账号可能没有可展示的线路）。
+    const located = () => [...document.querySelectorAll<HTMLElement>('[data-row]:has(.cz-am-row__head[aria-expanded="true"])')].map(r => r.dataset.row);
     mount(el());
     expect(manager()).toBeNull();
     for (const [i, [type, accountId, title]] of ([['claude', 'acc-api-1', 'API'], ['kirocli', 'acc-kiro-1', 'Kiro'], ['claude', 'default', 'Claude 订阅']] as const).entries()) {
@@ -433,6 +436,7 @@ describe('统一管理入口', () => {
       await flush();
       expect(shown()).toBe(title);
       expect(located()).toEqual([accountId]);
+      expect(document.querySelectorAll('.cz-mg-route')).toHaveLength(0);
       expect(document.activeElement?.closest('[data-row]')?.getAttribute('data-row')).toBe(accountId);
       expect(menu()).toBeNull();
     }
@@ -625,6 +629,17 @@ describe('深链 ?add=kiro', () => {
   const kiroRequests = () => calls.filter(c => /^\/api\/(kiro|components)/.test(c.url));
   const loginDialog = '[role="dialog"].cz-mg-login';
 
+  const addMenu = '[role="menu"][aria-label="新增账号"]';
+  const chooseHost = async () => {
+    expect(document.querySelector(loginDialog)).toBeNull();
+    const items = [...document.querySelectorAll(`${addMenu} [role="menuitem"]`)];
+    const direct = items.filter(item => item.textContent === '本机直连');
+    expect(direct).toHaveLength(1);
+    click(direct[0]);
+    await flush();
+    expect(document.querySelector(addMenu)).toBeNull();
+  };
+
   const savedUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   const savedState: unknown = window.history.state;
 
@@ -639,6 +654,7 @@ describe('深链 ?add=kiro', () => {
     window.history.replaceState({ keep: 1 }, '', '/?foo=1&add=kiro&bar=2#sec');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     await flush();
+    await chooseHost();
 
     const dlgs = document.querySelectorAll(loginDialog);
     expect(dlgs.length).toBe(1);
@@ -662,6 +678,7 @@ describe('深链 ?add=kiro', () => {
       </StrictMode>,
     );
     await flush();
+    await chooseHost();
 
     const dlgs = document.querySelectorAll(loginDialog);
     expect(dlgs.length).toBe(1);
@@ -680,12 +697,14 @@ describe('深链 ?add=kiro', () => {
     await flush();
     expect(document.querySelector(loginDialog)).toBeNull();
     expect(window.location.search).toBe('');
+    expect(document.querySelector(addMenu)).toBeNull();
 
     act(() => root?.unmount());
     window.history.replaceState({ stay: true }, '', '/?add=claude&foo=1#h');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} />);
     await flush();
     expect(document.querySelector(loginDialog)).toBeNull();
+    expect(document.querySelector(addMenu)).toBeNull();
     expect(window.location.search).toBe('?add=claude&foo=1');
     expect(window.location.hash).toBe('#h');
     expect(window.history.state).toEqual({ stay: true });
@@ -699,6 +718,7 @@ describe('深链 ?add=kiro', () => {
     window.history.replaceState(null, '', '/?add=kiro');
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={0} />);
     await flush();
+    await chooseHost();
     expect(document.querySelector(loginDialog)).not.toBeNull();
 
     click([...document.querySelectorAll('[role="dialog"] button')].find((b) => b.textContent === '取消')!);
@@ -710,11 +730,14 @@ describe('深链 ?add=kiro', () => {
     await flush();
     expect(document.querySelector(loginDialog)).toBeNull();
 
+    expect(document.querySelector(addMenu)).toBeNull();
+
     // 卸载后再挂载也不再弹
     act(() => root?.unmount());
     mount(<MenuWithHost account={{ name: 'cosyeey', plan: 'Pro' }} version={2} />);
     await flush();
     expect(document.querySelector(loginDialog)).toBeNull();
+    expect(document.querySelector(addMenu)).toBeNull();
     expect(kiroRequests()).toEqual([]);
     expect(deepClient!.listLogins).toHaveBeenCalledTimes(2);
   });

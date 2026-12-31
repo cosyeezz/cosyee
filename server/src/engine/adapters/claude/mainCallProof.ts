@@ -1,3 +1,5 @@
+import { DELEGATE_HOST_TOOL_CANONICAL_NAMES } from '../../tools/registry.js';
+
 export interface MainCallTurn {
   readonly sessionId: string;
   readonly accountId: string;
@@ -65,7 +67,8 @@ export function createMainCallProof(current: () => MainCallTurn | undefined) {
         close();
         return;
       }
-      const name = main && block.type === 'tool_use' && valid(block.name) && /^mcp__cosyee__(?:hub_[a-zA-Z0-9_]+|delegate(?:_send|_result|_stop)?)$/.test(block.name)
+      const name = main && block.type === 'tool_use' && valid(block.name) &&
+        (/^mcp__cosyee__hub_[a-zA-Z0-9_]+$/.test(block.name) || DELEGATE_HOST_TOOL_CANONICAL_NAMES.includes(block.name))
         ? block.name.slice('mcp__cosyee__'.length) : null;
       names.set(id, previous === undefined || previous === name ? name : null);
     }

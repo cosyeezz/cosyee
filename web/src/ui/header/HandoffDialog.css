@@ -1,30 +1,10 @@
-/* 「交给新会话」确认框 */
-.cz-handoff__head { display: flex; flex-direction: column; gap: var(--sp-1); }
+/* 这些基础排版也用于「更换引擎」；单目标表单的布局仅在交接框内生效。 */
 .cz-handoff__desc { margin: 0; font-size: var(--fs-xs); line-height: 1.55; color: var(--text-2); }
-.cz-handoff__from { display: flex; align-items: baseline; gap: var(--sp-2); min-width: 0; margin: 0; font-size: var(--fs-sm); }
-.cz-handoff__from-cap { flex: none; font-size: var(--fs-2xs); color: var(--text-3); }
-.cz-handoff__from-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
-
-.cz-handoff__group {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-2);
-  min-width: 0;
-  margin: 0;
-  padding: var(--sp-2) var(--sp-3) var(--sp-3);
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-}
-.cz-handoff__group:disabled { opacity: .7; }
-.cz-handoff__legend { padding: 0 var(--sp-1); font-size: var(--fs-sm); font-weight: 600; color: var(--text); }
-.cz-handoff__hint { margin: calc(-1 * var(--sp-1)) 0 0; font-size: var(--fs-2xs); color: var(--text-3); }
-
 .cz-handoff__cfg { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--sp-2) var(--sp-3); }
 .cz-handoff__cfg > .cz-handoff__field:only-child { grid-column: 1 / -1; }
 .cz-handoff__field { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; }
 .cz-handoff__label { font-size: var(--fs-2xs); color: var(--text-3); }
 .cz-handoff__field .ui-select { max-width: 100%; }
-.cz-handoff__engine { display: flex; min-width: 0; }
 .cz-handoff__note { margin: 0; font-size: var(--fs-xs); line-height: 1.55; color: var(--text-3); }
 
 .cz-handoff__warn {
@@ -58,5 +38,56 @@
 }
 @keyframes cz-handoff-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 .cz-handoff__err { margin: 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--danger); }
+
+.cz-handoff .ui-dialog__body {
+  container: handoff / inline-size;
+  --handoff-label: 5.5em;
+  font-size: var(--fs-sm);
+  overflow-wrap: anywhere;
+}
+.cz-handoff__head { display: grid; gap: var(--sp-3); }
+.cz-handoff .cz-handoff__desc { font-size: var(--fs-sm); text-wrap: pretty; }
+.cz-handoff__from,
+.cz-handoff .cz-handoff__field {
+  display: grid;
+  grid-template-columns: var(--handoff-label) minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--sp-3);
+  min-width: 0;
+  margin: 0;
+}
+.cz-handoff__from-cap,
+.cz-handoff .cz-handoff__label { font-size: var(--fs-xs); color: var(--text-2); }
+.cz-handoff__from-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.cz-handoff__target {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--sp-3);
+  min-width: 0;
+  margin: 0;
+  padding: var(--sp-4) 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+.cz-handoff .cz-handoff__engine { flex-direction: column; align-items: stretch; gap: var(--sp-1); }
+.cz-handoff .cz-handoff__engine > .ui-select { width: 100%; }
+.cz-handoff .cz-draft-engine__reason { max-width: none; white-space: normal; }
+.cz-handoff .cz-handoff__field > :is(.cz-handoff__note, .cz-handoff__warn) { grid-column: -2 / -1; }
+.cz-handoff .cz-handoff__warn > svg { color: var(--warn); }
+.cz-handoff .cz-handoff__err { color: var(--danger-text, var(--danger)); }
+
+/* 下拉挂在 body 上：窄卡片中触发器保留额度，展开可读完整长账号、长模型名。 */
+.cz-handoff__acct .cz-avail__status { max-width: 60%; overflow: hidden; text-overflow: ellipsis; }
+.cz-handoff__accounts .cz-avail__top { flex-wrap: wrap; }
+.cz-handoff__accounts .cz-avail__name,
+.cz-handoff__accounts .cz-avail__status,
+.cz-handoff__models .ui-select-menu__rich { white-space: normal; overflow-wrap: anywhere; }
+.cz-handoff__accounts .cz-avail__status { min-width: 0; max-width: 100%; }
+
+@container handoff (max-width: 22rem) {
+  .cz-handoff .cz-handoff__field { grid-template-columns: minmax(0, 1fr); }
+  .cz-handoff__from { grid-template-columns: auto minmax(0, 1fr); gap: var(--sp-2); }
+  .cz-handoff .ui-select { min-height: var(--ctl-xl); }
+}
 @media (prefers-reduced-motion: reduce) { .cz-handoff__pulse { animation: none; } }
 :root[data-motion="reduce"] .cz-handoff__pulse { animation: none; }

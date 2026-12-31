@@ -29,7 +29,8 @@ import * as call from '../core/speech/call';
 import { buildSttContext } from '../core/speech/sttStream';
 import { CallBar } from '../ui/call/CallBar';
 import { withoutPermissionMode, resolveSessionConfig } from '../core/sessionConfig';
-import { fitCodexEffort, followsModelEffort, initialEffort, usesAccountCatalog } from '../core/effort';
+import { onAccountModelsChanged } from '../core/accountModels';
+import { initialEffort, usesAccountCatalog } from '../core/effort';
 import { createPromptReplyTracker } from '../core/promptReply';
 import { type InlinePrompt, wantPromptAutoHold } from '../ui/prompt/PromptBar';
 import { addQuote, type QuoteReply } from '../core/quote';
@@ -47,9 +48,9 @@ import { displayTitle, excludeHidden, excludePinned, samePath } from '../ui/side
 import { WorkspaceMenu } from '../ui/sidebar/WorkspaceMenu';
 import { SessionHeader } from '../ui/header/SessionHeader';
 import { useSessionAccount } from './useSessionAccount';
+import { useVmSend } from './useVmSend';
 import { useFeatures } from '../core/features';
 import { FeatureSection } from '../ui/features/FeatureSection';
-import { NetworkSection } from '../ui/network/NetworkSection';
 import { COSYEE_MCP_SERVER } from '../ui/context/tools';
 import { canUse } from '../engine/EngineDisplay';
 import { EngineResources, EngineSessionPanel } from '../engine/EngineSessionPanel';
@@ -68,7 +69,7 @@ import {
   withRememberedDraftEngine,
 } from './useDraftModelMemory';
 import { createRejectedSends } from './rejectedSends';
-import { useSendWhenReady } from './useSendWhenReady';
+import { projectStartingSend, type StartingSend } from './startingSend';
 import { DraftAccountPicker } from '../ui/composer/DraftAccountPicker';
 import type { ClaudeAccountModels, DelegateModelsEntry } from '../ui/context/Subagents';
 import { usePiModelVersions } from '../core/piModelVersions';
@@ -478,6 +479,14 @@ export function useDelegateModels(identity: string | undefined, rows: readonly A
       finish({ list: next, error: null, loading: false });
     }).catch(e => finish({ list, error: errText(e), loading: false }));
   }, [authLostRef, cache, epoch, identity]);
+  useLayoutEffect(() => onAccountModelsChanged((backend, account, data) => {
+    const key = `${backend}:${account}`;
+    const source = sourceRef.current.get(key);
+    if (!identity || authLostRef.current || !source || !data.list) return;
+    const entry = { list: data.list, error: null, loading: false };
+    cache.set(key, { source, refresh: false, entry });
+    setDelegateModels(prev => ({ ...prev, [key]: entry }));
+  }), [identity, authLostRef, cache]);
   return { delegateModels, loadDelegateModels, delegateEpoch, setDelegateModels };
 }
 
@@ -1565,6 +1574,24 @@ export function MainApp() {
   // ───────────── 当前会话派生数据 ─────────────
 
   const turns = view?.conv.turns ?? NO_TURNS;
+  const [startingSends, setStartingSends] = useState(() => new Map<string, StartingSend>());
+  const startingSend = view && startingSends.get(view.id);
+  const flow = useMemo(() => projectStartingSend(turns, view?.queue, startingSend ?? undefined, view?.conv.turnOffset),
+    [turns, view?.queue, startingSend, view?.conv.turnOffset]);
+  const clearStarting = useCallback((sessionId: string, id?: string) => {
+    setStartingSends(prev => {
+      if (!prev.has(sessionId) || (id && prev.get(sessionId)?.id !== id)) return prev;
+      const next = new Map(prev);
+      next.delete(sessionId);
+      return next;
+    });
+  }, []);
+  // 真实开轮和队列移除可能跨帧到达，两者都到齐再丢弃本地映射。
+  useEffect(() => {
+    if (view && startingSend && !flow.starting && !view.queue.some(q => q.id === startingSend.id && !q.held)) {
+      clearStarting(view.id, startingSend.id);
+    }
+  }, [view, startingSend, flow.starting, clearStarting]);
   // 会话开头的系统提示词入口：换会话重新拉；轮数或最后一轮状态变了也重拉（新一轮可能带来新版本）
   const loadSysPrompt = useCallback(
     () => (sel ? api.systemPrompt(sel.id, sel.cwd) : Promise.reject(new Error('no session'))),
@@ -1735,7 +1762,6 @@ export function MainApp() {
     setEvolveOpen((prev) => ({ target, tab, nonce: (prev?.nonce ?? 0) + 1 }));
   }, []);
   const [manage, closeManage] = useManageRequest(accountIdentity);
-  const openNetwork = useCallback(() => openManage({ initialTab: 'vm' }), []);
   // 引擎打不开时的「查看运行位置」：露出右侧栏，再由「运行设置」小节自己展开并滚到位
   const [placementLocate, setPlacementLocate] = useState(false);
   const placementLocated = useCallback(() => setPlacementLocate(false), []);
@@ -1938,7 +1964,7 @@ export function MainApp() {
 
   // startInNewSession 和 onConfigChange 在模型列表之前定义，共用当前模型对应的账号。
   const modelAccountRef = useRef<string | null>(null);
-  const modelListRef = useRef<readonly ModelListItem[] | null | undefined>(null);
+  const rememberedModelRef = useRef<SessionConfig>();
   // 新会话底栏选的执行账号：按草稿会话 id 记，换了草稿就不算数
   const [draftAcct, setDraftAcct, draftAcctRef] = useCommittedState<{ id: string; account: string } | null>(null);
   /** 新建会话次数（沿用同一草稿 id 时也变），让草稿重新选回账号记忆的模型 */
@@ -1992,6 +2018,10 @@ export function MainApp() {
     if (original && !target.hidden) {
       rejectedSends.current.record({ sessionId: target.id, id: msgId, text: original, cwd: target.cwd, config: cfg, ...(account ? { account } : {}) });
     }
+    if ((target.isNew || !mode) && !immediate && !target.hidden) {
+      const start = { id: msgId, text, at: Date.now() };
+      setStartingSends(prev => prev.has(target.id) ? prev : new Map(prev).set(target.id, start));
+    }
     socket.send({
       t: 'send',
       sessionId: target.id,
@@ -2014,8 +2044,11 @@ export function MainApp() {
   }, [patch, beforeExecution, selRef, stageViewRef, draftAcctRef, setDraftAcct]);
 
   // 回调属于渲染它的输入框。选择已切走时只能读该会话的记录，不能借用新页面的配置。
-  const ownerConfig = useCallback(() => selRef.current?.id === sel?.id ? configRef.current
-    : (sel && configs.current.get(sel.id)) ?? config, [sel, config, selRef, configRef]);
+  const ownerConfig = useCallback(() => {
+    if (selRef.current?.id !== sel?.id) return (sel && configs.current.get(sel.id)) ?? config;
+    const remembered = rememberedModelRef.current;
+    return remembered ? { ...configRef.current, engine, model: remembered.model, effort: remembered.effort } : configRef.current;
+  }, [sel, config, engine, selRef, configRef]);
 
   /** mode 只在执行中有意义：next=插话（并入当前这一轮），later=排队（这一轮结束后再发）；空闲时后端一律立即开始新一轮 */
   const sendText = useCallback((text: string, mode?: QueueMode, source?:
@@ -2052,8 +2085,9 @@ export function MainApp() {
       flash('请先选择可用的执行账号');
       return;
     }
-    if (!accountCatalog && (!config.model || (modelListRef.current && !modelListRef.current.some(m => m.value === config.model)))) {
-      flash(!modelListRef.current ? '请先刷新模型列表' : modelListRef.current.length ? '请选择可用模型' : '该账号暂无可用模型');
+    const selected = ownerConfig();
+    if (!accountCatalog && !selected.model) {
+      flash('请选择模型');
       return;
     }
     runStartInNewSession({
@@ -2063,7 +2097,7 @@ export function MainApp() {
       isDraft,
       newId: uuid,
       defaultConfig: accountCatalog ? { ...(boot?.defaults ?? FALLBACK_CONFIG), engine }
-        : { engine, model: config.model, effort: config.effort },
+        : { engine, model: selected.model, effort: selected.effort },
       setAutoPick: (v) => { autoPick.current = v; },
       setSel: next => { cancelStage(); setSel(next); },
       setOpenSub,
@@ -2071,7 +2105,7 @@ export function MainApp() {
       closeDrawer: narrow ? closeDrawer : undefined,
       send: (target, body) => { dispatchSend({ ...target, account: implicitAccount ? undefined : modelAccountRef.current ?? undefined }, rewriteEvolve(body), undefined, undefined, body); },
     }, text, dir);
-  }, [boot, narrow, closeDrawer, dispatchSend, engine, implicitAccount, accountCatalog, config.model, config.effort, flash, cancelStage]);
+  }, [boot, narrow, closeDrawer, dispatchSend, engine, implicitAccount, accountCatalog, ownerConfig, flash, cancelStage]);
 
 
   const promptRepliesRef = useRef<ReturnType<typeof createPromptReplyTracker> | null>(null);
@@ -2156,11 +2190,19 @@ export function MainApp() {
     if (connected) return;
     const queued = socket.queuedRequestIds();
     rejectedSends.current.disconnect(queued);
+    setStartingSends(prev => new Map([...prev].filter(([, send]) => queued.has(send.id))));
     promptRepliesRef.current?.disconnect(queued);
     for (const [id, request] of rewindReq.current) if (!queued.has(request.reqId)) rewindReq.current.delete(id);
   }), []);
   useEffect(() => socket.on((m) => {
     const rejected = rejectedSends.current.handle(m);
+    if (m.t === 'send.rejected' || (m.t === 'queue.cancelled' && m.ok) ||
+        (m.t === 'send.settled' && (m.merged || selRef.current?.id !== m.sessionId))) {
+      clearStarting(m.sessionId, m.id);
+    } else if ((m.t === 'error' && 'sessionId' in m) || (m.t === 'status' && m.error) ||
+        (m.t === 'stop' && (m.info?.setup || m.info?.undelivered))) {
+      clearStarting(m.sessionId);
+    }
     if (rejected) {
       let owner = rejected.sessionId;
       if (m.t === 'send.rejected' && m.retryNew) {
@@ -2220,8 +2262,8 @@ export function MainApp() {
 
   // 委派任务：停止（子代理行与浮层里的按钮）
   const selId0 = sel?.id ?? null;
-  const onDelegateStop = useCallback((toolUseId: string) => {
-    if (selId0) socket.send({ t: 'delegate.stop', sessionId: selId0, toolUseId });
+  const onDelegateStop = useCallback((toolUseId: string, taskId: string) => {
+    if (selId0 && taskId) socket.send({ t: 'delegate.stop', sessionId: selId0, toolUseId, taskId });
   }, [selId0]);
   const delegateActions = useMemo<DelegateActions>(() => ({ stop: onDelegateStop }), [onDelegateStop]);
 
@@ -2463,7 +2505,7 @@ export function MainApp() {
   // 会话活动汇总（子代理 / 技能 / MCP / 调用次数）：历史按轮懒加载后前端只有部分轮次，以服务端汇总为准。
   // 只在首载 / 切换会话、轮结束（running true → false）、委派状态变化、重连时拉取；轮开始不拉；内容不变不触发重渲染
   const delegatesKey = useMemo(
-    () => (view?.delegates ?? []).map((j) => `${j.toolUseId}:${j.state}`).join(','),
+    () => JSON.stringify((view?.delegates ?? []).map(j => [j.toolUseId, j.taskId, j.state, j.error])),
     [view?.delegates],
   );
   useSessionActivitySync({
@@ -2574,13 +2616,17 @@ export function MainApp() {
     const cached = modelAccount ? modelLists.get(modelAccount) : undefined;
     return cached?.key === modelKey ? cached.models : null;
   }, [accountCatalog, engineData.models, modelAccount, modelKey, modelLists, modelListTick]);
-  modelListRef.current = modelList;
+  const preparingDraft = !accountCatalog && (!sel || !!draftId);
+  useEffect(() => {
+    if (preparingDraft && selCwd && !selecting.current) void engineData.refresh(false);
+  }, [preparingDraft, selCwd, engineData.refresh, accountIdentity]);
   // 退回来的草稿按发送时的模型和强度恢复，压过账号记忆
   const returned = draftId && modelAccount && returnedDrafts.current.get(draftId)?.engine === engine
     ? configs.current.get(draftId) : undefined;
-  // 记忆仅展示；仍需按主线规则用已加载的可用列表校验草稿。
-  const rememberedModel = !accountCatalog && modelAccount && !modelList && (!sel || draftId)
+  // 目录尚未返回或为空时，发送与底栏使用同一份模型和强度。
+  const rememberedModel = preparingDraft && modelAccount && !modelList?.length
     ? returned ?? boot?.engineConfigs?.[`${engine}:${modelAccount}`] ?? boot?.engineConfigs?.[`${engine}:`] : undefined;
+  rememberedModelRef.current = rememberedModel;
   // 新会话默认按当前主代理类型恢复上次用的账号（已删除 / 停用 / 未登录则安全回退到默认账号）；
   // 每个「草稿:主代理类型」只初始化一次（draftInitRef 防止重复请求），用户清掉后不再填回。
   // Claude 且与全局当前账号不同时走和底栏手动选一样的 setDraftAccount，让预热进程与上下文面板也用它。
@@ -2650,31 +2696,7 @@ export function MainApp() {
     setConfig,
     superseded: () => selecting.current,
   });
-  const { waiting: sendWaiting, wait: sendWhenReady, cancel: cancelWaitingSend } = useSendWhenReady({
-    target: JSON.stringify([sel?.id, engine, modelAccount, modelKey]),
-    models: modelList,
-    loading: engineData.loading,
-    error: engineData.error,
-    model: config.model,
-    submit: useCallback(() => composerRef.current?.submit(), []),
-    flash,
-  });
-  // 已有会话（强度可跟随模型默认的引擎）：模型能力明确且当前强度不被支持时回默认，并同步会话配置 / 记忆
-  const fittedRef = useRef('');
-  useEffect(() => {
-    if (!followsModelEffort(engine) || draftId || !sel) return;
-    if (config.engine && config.engine !== engine) return;
-    if (!modelList?.length) return;
-    const raw = modelList.find((m) => m.value === config.model)?.efforts;
-    if (raw === undefined) return;
-    const effort = fitCodexEffort(config.effort, raw);
-    if (effort === config.effort) return;
-    // 配置接口失败会退回原值：同一组合只自动修正一次，避免反复提交
-    const key = [sel.id, config.model, config.effort].join('\n');
-    if (fittedRef.current === key) return;
-    fittedRef.current = key;
-    onConfigChange({ ...config, effort });
-  }, [engine, draftId, sel, config, modelList, onConfigChange]);
+  // 目录更新不改写已选模型或强度；失效项保留到用户明确重新选择。
   // 子代理委派：Claude 账号按账号复用 modelLists 缓存；agy / codex 按 backend+account 打开菜单时才拉
   const [claudeLoadingTick, setClaudeLoadingTick] = useState(0);
   const claudeRequests = useMemo(() => new Map<string, {
@@ -2733,6 +2755,12 @@ export function MainApp() {
     claudeRequests.set(accountId, { key, refresh, request, accepts });
     return request;
   }, [claudeRequests, modelLists, modelSourceKey, storeModels]);
+  useLayoutEffect(() => onAccountModelsChanged((backend, id) => {
+    if (backend !== 'claude' || authLostRef.current) return;
+    modelLists.delete(id);
+    claudeRequests.delete(id);
+    void requestClaudeModels(id);
+  }), [modelLists, claudeRequests, requestClaudeModels]);
   const loadClaudeModels = useCallback(async (id: string, refresh = false) => {
     await requestClaudeModels(id, refresh);
   }, [requestClaudeModels]);
@@ -2964,6 +2992,8 @@ export function MainApp() {
   const proxyLock = proxyLockText(proxyReadiness);
   const proxyLockRef = useRef(proxyLock);
   proxyLockRef.current = proxyLock;
+  const vmSend = useVmSend(`${accountIdentity}\0${selId ?? selCwd}`, engine,
+    !intentId && usageRow?.place === 'vm' ? usageRow.id : undefined, flash);
   const beforeSend = useCallback(() => {
     if (!selCwd) return false;
     const model = ownerConfig().model;
@@ -2983,20 +3013,9 @@ export function MainApp() {
       flash('请先选择可用的执行账号');
       return false;
     }
-    if (!accountCatalog && (!sel || draftId)) {
-      if (!Array.isArray(modelList)) {
-        void engineData.refresh(false);
-        if (composerRef.current?.hasContent() || quotes.length) sendWhenReady(rememberedModel?.model || config.model);
-        return false;
-      }
-      if (!modelList.length) {
-        flash('该账号暂无可用模型');
-        return false;
-      }
-      if (!modelList.some((m) => m.value === model)) {
-        flash(model ? '所选模型已不可用，请重新选择' : '请选择模型');
-        return false;
-      }
+    if (!accountCatalog && (!sel || draftId) && !model) {
+      flash('请选择模型');
+      return false;
     }
     // 意图纠正不带模型
     if (sel && !draftId && !model && !intentId) {
@@ -3008,8 +3027,7 @@ export function MainApp() {
       return false;
     }
     return activeSessionId ? beforeExecution(activeSessionId) ?? true : true;
-  }, [beforeExecution, activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, modelList, config.model, engineData.refresh, flash,
-    quotes.length, rememberedModel, sendWhenReady, intentId, selCwd, ownerConfig]);
+  }, [beforeExecution, activeSessionId, current, acctUi.openDialog, implicitAccount, accountCatalog, sel, draftId, draftPick, sessionAccounts, modelAccount, flash, intentId, selCwd, ownerConfig]);
   const toolDraft = useToolDraft(
     {
       subagents,
@@ -3052,10 +3070,6 @@ export function MainApp() {
         locate={placementLocate} onLocated={placementLocated} />
     ) || undefined,
     [featureSettings, featureError, featureBusy, saveFeature, reloadFeatures, placementLocate, placementLocated],
-  );
-  const networkSection = useMemo(
-    () => <NetworkSection onOpen={openNetwork} />,
-    [openNetwork],
   );
   const { error: engineError, missing: engineMissing, loading: engineLoading } = engineSession;
   // 旧快照已列出 MCP 时不重复列
@@ -3177,6 +3191,7 @@ export function MainApp() {
   const forgetPurged = useCallback(({ purgedIds }: { purgedIds: readonly string[] }) => {
     const ids = new Set(purgedIds);
     rejectedSends.current.forget(ids);
+    for (const id of ids) clearStarting(id);
     promptRepliesRef.current?.forget(ids);
     for (const id of ids) {
       draftWrites.purge(id);
@@ -3763,12 +3778,12 @@ export function MainApp() {
           />
         ) : view?.loading ? null : view?.loadError ? (
           <div className="cz-app__hint">加载会话失败：{view.loadError}</div>
-        ) : shownTurns.length === 0 && !hasSessionDecisions && !view?.compression && !view?.stop?.undelivered && !view?.stop?.setup ? (
+        ) : !flow.starting && shownTurns.length === 0 && !hasSessionDecisions && !view?.compression && !view?.stop?.undelivered && !view?.stop?.setup ? (
           <div className="cz-app__hint">{!sel || isDraft(sel) ? '新会话：输入消息开始' : ''}</div>
         ) : (
           <ConversationView
             key={view?.id ?? 'none'}
-            turns={turns}
+            turns={flow.turns}
             compression={view?.compression}
             waitingMessages={view?.queue.filter(q => q.held === 'compact').length}
             meta={meta}
@@ -3858,10 +3873,7 @@ export function MainApp() {
       {!wsConnected && !authLost && <div className="cz-app__notice cz-app__notice--warn" role="status">连接已断开，正在重连…</div>}
       <ProxyBanner readiness={proxyReadiness} onOpen={() => openEvolve(null, 'network')} hidden={!wsConnected || !!notice || (drainState.active && drainState.phase !== 'idle')} />
       {!notice?.tone && noticeView}
-      {!notice && sendWaiting && <div className="cz-app__notice" role="status">正在加载模型，加载完自动发送</div>}
-      <div className="cz-app__composer" ref={composerWrapRef} onInputCapture={sendWaiting ? () => {
-        cancelWaitingSend('内容有改动，请重新按回车发送');
-      } : undefined} onClickCapture={(event) => {
+      <div className="cz-app__composer" ref={composerWrapRef} onClickCapture={(event) => {
         // 主线 ModelMenu 用 click 切换展开状态；只在展开前读取，不改菜单或强制刷新。
         if (event.target instanceof Element && event.target.closest('.cz-composer__foot button.cz-model__trigger[aria-expanded="false"]:enabled')) {
           openModels();
@@ -3902,13 +3914,14 @@ export function MainApp() {
           onClearQuotes={onClearQuotes}
           onRestoreQuotes={onRestoreQuotes}
           beforeSend={beforeSend}
+          prepareTask={vmSend.prepareTask}
           draftWrites={draftWrites}
           onSend={onSend}
           intentReview={!!intentId}
           reviewTarget={intentId ? `intent:${intentId}` : undefined}
           onEmptyChange={setComposerEmpty}
           placeholder={intentId ? '纠正理解：直接说哪里不对（Enter 发送）' : undefined}
-          queue={view?.queue}
+          queue={flow.queue}
           onQueueSendNow={onQueueSendNow}
           onQueueCancel={onQueueCancel}
           rewindTargets={rewindTargets}
@@ -3916,7 +3929,7 @@ export function MainApp() {
           onRewind={onRewind}
           onOpenRewind={onOpenRewind}
           onInterrupt={onInterrupt}
-          running={running}
+          running={running || flow.starting}
           onCall={onCall}
           callActive={callState.phase !== 'off'}
           getSttContext={getSttContext}
@@ -4033,7 +4046,7 @@ export function MainApp() {
     <FlowMetaContext.Provider value={flowMeta}>
     <DelegateContext.Provider value={delegateActions}>
       <HubShell
-          key={accountIdentity}
+          key={JSON.stringify([accountIdentity, fleetHub.snapshot?.scope])}
           suspended={mode === 'work'}
           onOpenSettings={() => openManage()}
           items={fleetHub.snapshot?.items}
@@ -4415,7 +4428,6 @@ export function MainApp() {
               toolDraft={ctxToolDraft}
               evolve={ctxEvolve}
               featureSection={featureSection}
-              networkSection={networkSection}
               enginePanel={enginePanel}
               resourcePanel={resourcePanel}
             />
@@ -4436,6 +4448,7 @@ export function MainApp() {
         </Suspense>
       )}
       {acctUi.handoffDialog}
+      {vmSend.dialog}
       {webPick && (
         <Suspense fallback={null}>
           <PickerDialog mode={webPick.mode} title={webPick.title} onDone={finishWebPick} />

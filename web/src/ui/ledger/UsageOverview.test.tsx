@@ -102,6 +102,75 @@ describe('UsageOverview', () => {
     expect(api.ledgerWindows).toHaveBeenCalledWith({ backend: 'codebuddy', account: 'cb-sky' });
   });
 
+  const range = (label: string) => click([...document.querySelectorAll('.ui-seg__item')].find((b) => b.textContent === label)!);
+  const row = (label: string) => document.querySelector(`[role="treeitem"][title="${label}"]`)!;
+  function expectSelection(title: string, count: string) {
+    const selected = document.querySelectorAll('[role="treeitem"][aria-selected="true"]');
+    expect(selected).toHaveLength(1);
+    expect(selected[0]?.getAttribute('title')).toBe(title);
+    expect(document.querySelector('.cz-uov__title')?.textContent).toBe(title);
+    expect(document.querySelector('.cz-uov__stat-v')?.textContent).toBe(count);
+  }
+
+  it.each(['刷新', '重试'])('%s 的旧响应不能覆盖新账期', async (action) => {
+    const week = mockLedgerSummary('7d', NOW);
+    const today = mockLedgerSummary('1d', NOW);
+    let finish!: () => void;
+    const pending = new Promise<LedgerSummary>((resolve, reject) => {
+      finish = () => action === '刷新' ? resolve(week) : reject(new Error('late error'));
+    });
+    const spy = vi.spyOn(api, 'ledgerSummary');
+    if (action === '刷新') spy.mockResolvedValueOnce(week);
+    else spy.mockRejectedValueOnce(new Error('failed'));
+    spy.mockReturnValueOnce(pending).mockResolvedValue(today);
+    mount(<UsageOverview inline onClose={() => {}} now={NOW} />);
+    await flush();
+    click(document.querySelector(action === '刷新' ? '[aria-label="刷新"]' : '[role="alert"] button')!);
+    range('今天');
+    await flush();
+    expect(spy.mock.calls).toEqual([['7d'], ['7d'], ['1d']]);
+    expectSelection('全部', today.totals.requests.toLocaleString('en-US'));
+    finish();
+    await flush();
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expectSelection('全部', today.totals.requests.toLocaleString('en-US'));
+    expect(document.querySelectorAll('.cz-uov__col')).toHaveLength(0);
+  });
+
+  it.each(['账号', '模型'])('手选%s：同级仍有请求或全空时保留零值，切回恢复', async (level) => {
+    const week = mockLedgerSummary('7d', NOW);
+    const today = mockLedgerSummary('1d', NOW);
+    const accounts = today.tree.find((b) => b.backend === 'codebuddy')!.accounts;
+    const i = accounts.findIndex((a) => a.account === 'cb-sky');
+    if (level === '账号') accounts.splice(i, 1);
+    else accounts[i]!.models.shift();
+    vi.spyOn(api, 'ledgerSummary').mockImplementation(async (r) =>
+      r === '7d' ? week : r === '1d' ? today : mockLedgerSummary(r, NOW, true));
+    const windows = vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: true, windows: [] });
+    mount(<UsageOverview inline onClose={() => {}} now={NOW} />);
+    await flush();
+    click(row('CodeBuddy'));
+    click(row('Sky'));
+    await flush();
+    if (level === '模型') click(document.querySelector('button.cz-uov__part')!);
+    const title = document.querySelector('.cz-uov__title')!.textContent!;
+    const requests = document.querySelector('.cz-uov__stat-v')!.textContent!;
+    expect(requests).not.toBe('0');
+    if (level === '模型') expect(title).not.toBe('Sky');
+    for (const label of ['今天', '30 天']) {
+      windows.mockClear();
+      range(label);
+      await flush();
+      expectSelection(title, '0');
+      expect(text()).toContain('这段时间没有请求');
+      if (level === '账号') expect(windows).toHaveBeenCalledWith({ backend: 'codebuddy', account: 'cb-sky' });
+      else expect(windows).not.toHaveBeenCalled();
+    }
+    range('7 天');
+    await flush();
+    expectSelection(title, requests);
+  });
+
   it('预选账号：直接选中并展开', async () => {
     vi.spyOn(api, 'ledgerSummary').mockImplementation((r) => Promise.resolve(mockLedgerSummary(r, NOW)));
     vi.spyOn(api, 'ledgerWindows').mockResolvedValue({ enabled: true, windows: [] });

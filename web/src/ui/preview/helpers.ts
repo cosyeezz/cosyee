@@ -74,14 +74,6 @@ export interface SessionCallItem {
   via?: 'model' | 'user' | 'sub';
 }
 
-const AGENT_NAMES = new Set(['Agent', 'Task']);
-
-function matchToolName(stepName: string, targetName: string): boolean {
-  if (stepName === targetName) return true;
-  if (AGENT_NAMES.has(targetName) && AGENT_NAMES.has(stepName)) return true;
-  return false;
-}
-
 function summarizeToolStep(step: ToolStep): string {
   if (step.summary && step.summary.trim()) return step.summary.trim();
   if (step.input && typeof step.input === 'object') {
@@ -102,7 +94,7 @@ export function extractSessionToolCalls(turns: readonly Turn[] | undefined, name
   if (!turns?.length) return out;
   for (const t of turns) {
     for (const s of t.steps) {
-      if (s.kind === 'tool' && matchToolName(s.name, name)) {
+      if (s.kind === 'tool' && s.name === name) {
         out.push({
           id: `${t.id}:${s.id}`,
           at: t.startedAt,
@@ -113,9 +105,7 @@ export function extractSessionToolCalls(turns: readonly Turn[] | undefined, name
       }
     }
     for (const run of t.subagents) {
-      const isDelegate = run.delegate === true;
-      const dispatchName = isDelegate ? DELEGATE_TOOL : 'Agent';
-      if (matchToolName(dispatchName, name)) {
+      if (run.delegate && name === DELEGATE_TOOL) {
         out.push({
           id: `${t.id}:sub:${run.toolUseId}`,
           at: t.startedAt,
@@ -123,18 +113,6 @@ export function extractSessionToolCalls(turns: readonly Turn[] | undefined, name
           isError: run.status === 'error' || run.turn.status === 'error',
           subagent: false,
         });
-      }
-      if (isDelegate) continue;
-      for (const s of run.turn.steps) {
-        if (s.kind === 'tool' && matchToolName(s.name, name)) {
-          out.push({
-            id: `${t.id}:sub:${run.toolUseId}:${s.id}`,
-            at: run.turn.startedAt || t.startedAt,
-            summary: summarizeToolStep(s),
-            isError: s.result?.isError === true,
-            subagent: true,
-          });
-        }
       }
     }
   }

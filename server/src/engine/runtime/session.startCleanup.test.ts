@@ -142,7 +142,7 @@ it('已提交的进程由 live.close 接管，关闭完成前仍持有账号', a
   const h = await host();
   const start = h.driver.start.bind(h.driver);
   let signal: AbortSignal | undefined;
-  vi.spyOn(h.driver, 'start').mockImplementationOnce(async (spec, emit) => {
+  h.driver.start = vi.fn(start).mockImplementationOnce(async (spec, emit) => {
     signal = currentStartSignal();
     h.ctx.spawn('fake', []);
     return start(spec, emit);

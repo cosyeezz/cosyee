@@ -55,7 +55,7 @@ export const STATIC_DEFERRED_TOOLS: ReadonlySet<string> = new Set([
   'SendFeedback',
   'Workflow',
   // Cosyee 自带 MCP 懒加载工具
-  'mcp__cosyee__delegate_agents',
+  'mcp__cosyee__AgentList',
   'mcp__cosyee__organize_decision',
 ]);
 
@@ -79,13 +79,12 @@ export const STATIC_RESIDENT_TOOLS: ReadonlySet<string> = new Set([
   'SendUserMessage',
   'SubagentHandback',
   // Cosyee 自带 MCP alwaysLoad 工具
-  'mcp__cosyee__delegate',
-  'mcp__cosyee__delegate_send',
-  'mcp__cosyee__delegate_stop',
-  'mcp__cosyee__delegate_result',
+  'mcp__cosyee__AgentStart',
+  'mcp__cosyee__AgentAppend',
+  'mcp__cosyee__AgentCancel',
+  'mcp__cosyee__AgentResult',
   'mcp__cosyee__request_compaction',
   'mcp__cosyee__record_decision',
-  'mcp__cosyee__session_send',
 ]);
 
 export interface TranscriptToolState {

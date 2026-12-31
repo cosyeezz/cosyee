@@ -36,6 +36,8 @@ export interface TopologyOptions {
   browsers: BrowserProfileLookup;
   gate: AccountGate;
   vm: VmHost;
+  instanceName?(): string;
+  instanceId?: string;
   subscriptionFetch: typeof fetch;
   legacy?: LegacySource;
   gateways?: GatewayDriver;
@@ -132,13 +134,15 @@ export class TopologyService {
   private lastKnownVmStatus?: EngineVmStatus;
 
   static async open(options: TopologyOptions, store = new TopologyStore(options.home)) {
-    return new TopologyService(options, store, await store.read());
+    const allowed = await store.readWakeAllowed().catch(() => false);
+    return new TopologyService(options, store, await store.read(), allowed);
   }
 
-  private constructor(private o: TopologyOptions, private store: TopologyStore, private config: Configuration) {
+  private constructor(private o: TopologyOptions, private store: TopologyStore, private config: Configuration, allowed: boolean) {
     this.index();
     this.lifecycle = createVmLifecycle({
       vm: o.vm,
+      wake: { name: o.instanceName ?? (() => '引擎虚拟机'), allowed, save: value => store.writeVmOn(value) },
       policyStore: {
         read: () => store.readVmPolicy(),
         write: p => store.writeVmPolicy(p),
@@ -198,6 +202,16 @@ export class TopologyService {
 
   get loginTargets() { return this.network.loginTargets; }
 
+  fleet?: import('../engine/host/vmFleet.js').VmFleet;
+  forVm(id: string): TopologyService {
+    if (this.fleet) return this.fleet.forVm(id).topology;
+    if (id !== 'legacy') throw fault('EGRESS_BLOCKED', '指定虚拟机不存在');
+    return this;
+  }
+  forAccount(ref: AccountRef): TopologyService {
+    return this.fleet ? this.fleet.forAccount(ref).topology : this;
+  }
+
   private loginChanged(target: ActiveLogin) {
     if (loginProfileType(target.type)) this.browserEvents.emit([loginProfileId(target.type, target.accountId)]);
   }
@@ -252,6 +266,7 @@ export class TopologyService {
   readonly checkRoute = async (route: Route, signal: AbortSignal): Promise<NetworkRouteCheckResult> => {
     if (signal.aborted) return { ok: false, reason: '已取消核验' };
     if (route.place === 'host') return { ok: true };
+    if (this.o.instanceId && route.vmId !== this.o.instanceId) return { ok: false, code: 'config-broken', reason: '所选虚拟机不匹配' };
     if (route.via === 'unset') return { ok: false, code: 'unset', reason: '请先选择网络出口' };
     if (this.closed || this.o.blocked !== undefined || this.o.readOnly)
       return { ok: false, code: 'config-broken', reason: '网络配置不可用' };
@@ -283,7 +298,8 @@ export class TopologyService {
       if (id !== null) {
         const nodeId = this.nodeIdOf(id);
         if (!nodeId && id !== DIRECT_NAMESPACE_ID) return unreadable;
-        result = { status: 'bound', route: nodeId ? { place: 'vm', via: 'node', nodeId } : { place: 'vm', via: 'direct' } };
+        const vmId = this.o.instanceId ?? 'legacy';
+        result = { status: 'bound', route: nodeId ? { place: 'vm', vmId, via: 'node', nodeId } : { place: 'vm', vmId, via: 'direct' } };
       }
       this.snapshots.set(result, { member: key({ kind: 'account', type: ref.type, accountId: ref.accountId }), before });
       return result;
@@ -291,7 +307,8 @@ export class TopologyService {
   };
 
   readonly setNetworkBinding = async (ref: AccountRef, route: Route, write: BindingWrite) => {
-    if (route.place !== 'vm' || (route.via !== 'direct' && (route.via !== 'node' || !route.nodeId)))
+    if (route.place !== 'vm' || (this.o.instanceId && route.vmId !== this.o.instanceId) ||
+        (route.via !== 'direct' && (route.via !== 'node' || !route.nodeId)))
       throw fault('CONFLICT', '请先选择网络出口');
     await this.writeBinding(ref, route, write);
   };
@@ -446,6 +463,8 @@ export class TopologyService {
       machine: this.o.machine, hostName: hostname(), version: c.version, ...(this.o.readOnly ? { readOnly: true } : {}),
       ...(this.o.blocked !== undefined ? { blocked: this.o.blocked } : {}), vm, members,
       vmSessions: this.lifecycle.activeSessions(),
+      manuallyStopped: this.lifecycle.manuallyStopped(),
+      vmUses: this.lifecycle.occupants(),
       namespaces: c.namespaces.map(n => this.network.view(n.id)),
       nodes: c.nodes.map(n => this.tests.get(n.id) ?? publicNode(n)),
       subscriptions: c.subscriptions.map(publicSubscription),
@@ -651,10 +670,15 @@ export class TopologyService {
       if (path === routes.apply) return { status: 200, body: await this.apply(body as TopologyApply) };
       if (path === routes.test) return { status: 200, body: await this.test((body as { nodeId: string }).nodeId) };
       check(path === routes.vm);
-      const { action } = body as { action: string };
-      check(action === 'stop' || action === 'install' || action === 'start');
-      if (action === 'stop') await this.lifecycle.stop();
-      else {
+      const { action, force } = body as { action: string; force?: boolean };
+      check(action === 'stop' || action === 'sleep' || action === 'install' || action === 'start');
+      if (action === 'stop' || action === 'sleep') {
+        if (this.lifecycle.activeUses() && (action === 'sleep' || force !== true)) {
+          throw new Shown('虚拟机仍有占用，请先结束任务或确认强制停止');
+        }
+        if (action === 'sleep') await this.lifecycle.sleep();
+        else await this.lifecycle.stop();
+      } else {
         try {
           await this.lifecycle.start();
         } catch (cause) {

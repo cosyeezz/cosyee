@@ -502,10 +502,10 @@ it('旧进程退出后，真实 Manager 和原负责人账本接管已确认的�
   const jobs = new DelegateJobs({ sessionId: owner, results: { readResult }, resolveResumeCtx,
     git: async () => { throw new Error('no git'); },
     ids: { saveId: async () => {}, readId: async id => id === pending ? null : ({ cwd, sessionId: 'confirmed', backend: 'claude', accountId,
-      agent: 'general-purpose', createdAt: 1 }) },
-    persist: { load: () => ({ controlled: true, jobs: [{ conversationId, cwd, toolUseId: 'started', agent: 'general-purpose',
-      description: '恢复', background: true, startedAt: 1, state: 'running' }, { conversationId: pending, cwd, toolUseId: 'unconfirmed',
-      agent: 'general-purpose', prompt: '不可重发', description: '不确定', background: true, startedAt: 2, state: 'running' }],
+      agent: 'Explore', createdAt: 1 }) },
+    persist: { load: () => ({ controlled: true, jobs: [{ conversationId, taskId: `task_${'a'.repeat(32)}`, cwd, toolUseId: 'started', agent: 'Explore',
+      description: '恢复', background: true, startedAt: 1, state: 'running' }, { conversationId: pending, taskId: `task_${'b'.repeat(32)}`, cwd, toolUseId: 'unconfirmed',
+      agent: 'Explore', prompt: '不可重发', description: '不确定', background: true, startedAt: 2, state: 'running' }],
       pendingNotifications: [] }), save: async () => {} },
   });
   next.manager['delegateJobs'].set(owner, jobs);
@@ -529,7 +529,7 @@ it('旧进程退出后，真实 Manager 和原负责人账本接管已确认的�
         resource: () => resource, perform: vi.fn() } },
   }, { assignmentJobs: id => next.manager.assignmentJobs(id), owners: (store, gate) => next.manager.hubOwnerPort(store, gate),
     local: { list: () => ({ current: workspace.path, list: [{ name: '测试', path: workspace.path }] }) } });
-  const ref = { sessionId: owner, accountId, turnId: 'turn', toolUseId: 'use', name: 'delegate_result' };
+  const ref = { sessionId: owner, accountId, turnId: 'turn', toolUseId: 'use', name: 'AgentResult' };
   function attempt() {
     const original = { ...next.source.original(owner)!, generation: Symbol(), authorizedMain: true as const };
     const state: NonNullable<ReturnType<import('./runtimeLease.js').RuntimeLeaseDeps['current']>> = {
@@ -549,7 +549,8 @@ it('旧进程退出后，真实 Manager 和原负责人账本接管已确认的�
     expect(entry.assignmentPage(owner)?.[1]).toMatchObject({ start: 'launching', assignment: { instanceId: 'retired' } });
     expect(jobs.assignment!.check({ step: 'resume', cwd, conversationId, session: 'confirmed', readOnly: false })).toBe(false);
     const read = (l: typeof lease) => l.tools.authorize(ref)!.execute({ result_id: result }, new AbortController().signal, { jobs, ctx });
-    expect(await read(lease)).toMatchObject({ content: [{ type: 'text', text: '冷启动正文' }] });
+    const page = (await read(lease)).content[0];
+    expect(page.type === 'text' && JSON.parse(page.text)).toMatchObject({ result_id: result, body: '冷启动正文', eof: true, offset: null });
     expect(entry.assignmentPage(owner)?.[0].assignment).toMatchObject({ instanceId: lease.instanceId, readOnly: true });
     lease.close();
     const replacement = attempt();

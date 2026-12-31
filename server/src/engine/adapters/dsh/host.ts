@@ -14,8 +14,6 @@ export interface DshHostOptions {
   watch?(cb: () => void): () => void;
   /** 沙箱安装信息；没有来源时不传 */
   install?(): Promise<GuestInstall>;
-  /** 旧委派会话的绑定，没有记录返回空 */
-  legacy?(sessionId: string): { accountId: string; cwd: string; nativeId: string } | null | undefined;
   locate(env?: NodeJS.ProcessEnv): Pick<Cli, 'command' | 'args' | 'version'> | undefined;
   env?: NodeJS.ProcessEnv;
 }
@@ -38,10 +36,6 @@ export function createDshHost(o: DshHostOptions): AdapterOptions {
     async install() {
       if (!o.install) throw fault('ENGINE_UNAVAILABLE', '没有 DeepSeek Harness 的沙箱安装信息');
       return o.install();
-    },
-    async legacy(id) {
-      const row = o.legacy?.(id);
-      return row ? { native: { kind: 'acp', id: row.nativeId }, accountId: row.accountId, cwd: row.cwd, kind: 'delegate' } : null;
     },
   };
 }

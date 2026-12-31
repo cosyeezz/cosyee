@@ -1,4 +1,4 @@
-// 会话往来面板预览：打开 /?dev=session-talk。演示本会话与两个会话（一个本机、一个其他机器）的 session_send 收发。
+// 会话往来面板预览：打开 /?dev=session-talk。演示本会话与两个会话（一个本机、一个其他机器）的 AgentAppend 收发。
 import { useMemo } from 'react';
 import type { SessionSummary, Turn } from '@cosyee/shared';
 import { buildSessionMsgFooter } from '@cosyee/shared';
@@ -19,9 +19,9 @@ function send(to: string, message: string, opts: { machine?: string; mode?: 'ste
   return {
     kind: 'tool' as const,
     id,
-    name: 'mcp__cosyee__session_send',
+    name: 'mcp__cosyee__AgentAppend',
     input: { session_id: to, message, ...(opts.machine ? { machine: opts.machine } : {}), ...(opts.mode ? { mode: opts.mode } : {}) },
-    summary: 'session_send',
+    summary: 'AgentAppend',
     ...(res === 'none'
       ? {}
       : { result: res === 'ok' ? { content: `消息 id：9f${seq}a1c2-0000-4000-8000-00000000000${seq}`, isError: false } : { content: opts.error ?? '目标会话不存在', isError: true } }),

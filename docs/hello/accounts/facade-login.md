@@ -6,8 +6,11 @@ paths:
   - server/src/accountUsage.ts
   - server/src/egress/accountNetwork.ts
   - server/src/accounts/manageRoutes.ts
+  - server/src/accounts/forceDelete.ts
+  - web/src/ui/manage/RouteMenu.tsx
   - server/src/accounts/types.ts
   - server/src/accounts/codex.ts
+  - server/src/accounts/codebuddy.ts
   - server/src/accounts/pi.ts
   - server/src/delegate/piLoginHelper.ts
   - server/src/accounts/facade.ts
@@ -31,12 +34,19 @@ paths:
 
 ## 概要
 
+- `manageRoutes.modelMap` 对管理请求严格校验：若规范化会丢失兜底、别名或自定义项（非法 ID、重复或超过 30 项），整次返回 400，账号和共享映射均不部分写入；历史数据读取仍由 `normalizeModelMap` 容错。
+
+- 旧账号未选位置或缺实例 ID 时保持不可运行；明确选择本机并核验本机目录后才可沿用，否则走独立重登。取消、登录失败或写入失败不提前启用旧号，也不复制旧凭据。
+- 新增账号先明确选本机直连，或展开具体虚拟机选直连、该机线路。`RouteMenu` 只加载选中机器的线路；`manageRoutes` 拒绝缺失 `vmId`、未指定出口的虚拟机请求。旧账号未选位置时不能执行，也不根据隔离目录猜测位置。
+- `accountNetwork.forVm` 选取该机生命周期、临时登录目标和出口读写；`commitStagedAccount` 将 `vmId` 与新账号一起写入。不能把旧机登录态当作新机登录结果。
+- 显式 `force:true` 走 `forceDeleteAccount`，排空后可清除最后一个账号及委派引用；本机共享配置只隐藏，不删除外部凭据。整机清理先用 `preflightForceDeleteAccount` 检查整批账号的引用、占用和归属，实际删除时逐项复核 `vmId`，防止误删已移到别处的账号。预检不能保证后续磁盘操作一定成功。
+
 - Pi 只由门面经适配器调用 `beginAccountLogin`。助手问题由句柄回答，取消时终止助手并等进程退出；自定义接口通过 `extra.models` 传模型，重登失败恢复凭据、模型和能力目录。虚拟机路径三种方式都由登录沙箱启动客体 Node，OAuth 从 `/cli` 加载提供方并用虚拟机登录页，不回传端口；密钥仅经标准输入交给助手。自定义接口验证和拉取模型复用该沙箱的 `fetch`。`stageRelogin` 只挂隔离暂存目录，提交前检查普通文件，等 `DriverProcess.exited` 和登录页收尾后交回门面。
 - CodeBuddy 本机导入与网页登录都经门面调用 `beginAccountLogin`。虚拟机账号已开放，侧边栏不要求本机安装 CLI；只允许网页登录，管理器独立拒绝本机导入。`stageRelogin` 让新增和重登都在隔离暂存目录运行 `codebuddy --acp`，分别挂载整个 auth 和 `.codebuddy`，避免 `authenticate` 先登出原身份。授权地址只交虚拟机登录页，无回传端口。网页进程退出后才交付；重登换入期间保护目标并复核主账号引用，失败恢复凭据与登出标记。重复身份由门面判定，桥接主账号仍归 `api`，需到来源账号重新登录。`addCodeBuddyMain` 和 `commitNewKiro` 都拒绝把虚拟机来源绑定到本机桥接主账号。
-- DeepSeek 网页和接口密钥均可选本机或虚拟机。`dsh-vm-login.ts` 经登录沙箱在客体执行 PKCE 回调、换取凭据、身份读取和官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
+- DeepSeek 网页回调仅本机可选；虚拟机使用接口密钥。`dsh-vm-login.ts` 经登录沙箱在客体执行官方密钥验证，敏感参数只走私有管道。自定义接口只校验沙箱可用性，不向官方发送密钥。管理器等待 `exited` 后使用登记的隔离暂存目录，重登由 `stageRelogin` 分配独立目录，门面负责提交和清理。
 - DeepSeek 只由门面经适配器调用 `beginAccountLogin`。管理器负责回调端口、授权作废和凭据换入；浏览器授权完成不代表已写库。总超时、查重与最终状态归登录流程，余额刷新仍独立核验身份。
 
-- Codex 三种登录方式均可选本机或虚拟机，虚拟机登录与运行不要求本机安装 CLI。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。
+- Codex 的 ChatGPT 本机浏览器回调仅本机可选；虚拟机支持设备码或 API Key，不要求本机安装 CLI。`loginFlow.ts` 对 VM 声明为宿主浏览器或非空回调端口的执行计划一律拒绝，不启动宿主监听。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。
 - Codex 只由门面经适配器调用 `beginAccountLogin`，登录占位保留到进程关闭，重登还要等换入或回滚。默认目录取自管理器的 `accountFor('default')`，不回退到宿主用户目录。门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
 
 - 新增、换位置和重登由门面筛选可见同类账号，调用登录结果 `sameIdentity(id)` 核对单个候选，不调管理器列表。Claude 按当前凭据比较，双方都有编号时比编号，否则比邮箱哈希；Kiro 比当前配置邮箱。确认替换前复核匹配时登记值及当前身份，查重命中的本机默认账号用本次身份隐藏，换位置的原账号优先用登记值。
@@ -58,12 +68,13 @@ paths:
 - **账号归属**：`accounts/record-kind.ts` 的 `kindOfRecord` 供适配器、门面和墓碑共用。CodeBuddy 来源账号仍属 `codebuddy`，生成的 Claude 主账号按 `api` 管理，可改映射、标签和备注，但不能编辑接口或重登，需到来源账号登录。委派默认按组和编号共同匹配。
 - **查询安全**：普通 API、Pi 列表和能力目录丢弃含地址或当前密钥的模型 ID；不足 8 位的占位密钥只比对整串，免得误删正常模型。诊断按账号共享在途任务，单个请求断开只结束自己的等待，最后一个等待者离开才取消底层查询；取消会终止整棵进程树并等它退出才归还账号占用，此时新来的请求等旧诊断收尾后重新发起。Claude 模型表是共用缓存，断开只结束等待。账号类型不支持的操作抛 `accounts/refusal.ts` 的 `AccountRefusal`，管理路由原样返回原因，其他错误只给通用说明。其他界面取消登录只收到状态。
 - **统一门面**：`server/src/accounts/facade.ts` 提供 `createAccountFacade`（`db`、`routeResolver`、`vmLifecycle`、`checkUsage`、`onDelegateDefaultChanged`、`purgeAccount`、`checkRoute`、`readNetworkBinding`、`setNetworkBinding`、`clearNetworkBinding` 及全量适配器全部必填）：
-  - `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
+  - 普通 `remove` / `setActive` / `setLabel` 委托适配器调用原管理器方法，不绕过直接写库；
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；
-  - `checkRemoval` 在 `usage.running > 0`、同账号存在进行中的登录/换位置流程或共享账号锁 `AccountLockPool` 被其他操作占用时阻止移除/换位置，`boundSessions` 保留返回给界面确认而不阻止；
+  - `checkOccupancy` 核对执行中的任务、登录/换位置流程及共享账号锁。移除、停用和账号流转复用它，`boundSessions` 只供界面确认；
+  - 普通移除预检和提交用 `checkRemoval`，在占用检查之外用 `byCodeBuddyReference` 拦截仍被未移除主账号引用的 CodeBuddy 来源。`CodeBuddyAccounts.removeOne` 停进程前和写库前都复查；手动移除保留凭据和历史关联，自动去重仍用 `hasCodeBuddyReference` 保护全部关联。不要把移除专属限制套到停用或换位置。
   - **统一被替换账号核对**：`verifyAccountForTransition` 收口所有原账号、恢复候选与目标处重复账号的核对（活跃/可恢复状态、位置、身份匹配、运行占用、进行中流程互斥），返回 `ok` / `busy` / `changed`；`setRoute` 恢复旧登录、改用已有账号及 `finalizeCommit` 写绑定后/写库前全部走这一处核对；`expectedIdentity` 传 `undefined` 不核对、传 `null` 表示当初没有身份（中途有了算 `changed`）；
   - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`，由 `facade.ts` 复用）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
-  - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对所有改绑定/迁移操作（`setRoute`、使用目标处已有账号、恢复旧登录、`resolveDuplicate`、`finalizeCommit`）按**全部涉及账号**（发起账号、目标账号、被替换账号、恢复候选账号）原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkRemoval`、`remove` 与重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
+  - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对所有改绑定/迁移操作（`setRoute`、使用目标处已有账号、恢复旧登录、`resolveDuplicate`、`finalizeCommit`）按**全部涉及账号**（发起账号、目标账号、被替换账号、恢复候选账号）原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkOccupancy` 及重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
   - `setRoute` 先查目标处同类型同身份的可见活跃账号：未传 `onDuplicate: 'use-existing'` 时直接返回 `{ status: 'duplicate', existingAccountId, existingPlace }`（不启 VM、不建目录）；传入后拒绝把默认账号切到已停用目标，否则原子占齐原账号与目标账号再走单事务 `replaceMoved`；恢复旧登录路上通过统一闭包 `recheckOriginAndCandidates` 在每次 `await` 后同时核对原账号与候选账号，任一变化立即拒绝，不再检查目录也不转新登录；`resolveAccountDir` 对默认账号取 `defaultAccountDir()`、非默认账号缺 `dir` 直接报错，绝不回落到 `rootDir`；
   - **关闭保护**：`dispose()` 幂等（重复调用返回同一 Promise），一旦开始即拒绝新的 `setRoute`、登录启动与交互操作，并通过 `disposeAbort` 中止进行中的 VM 申请；等待进行中的 `setRoute` 与 `commitPromise` 均受 `cleanupTimeoutMs` 上限保护；等提交超时那一刻立即把流程置为唯一 `failed` 终态、发一次终态事件、退出进行中列表、释放 VM 占用并保留带标记暂存目录；超限后醒来的提交/恢复绝不写账号库、不再发事件，已经写出去的绑定只允许撤回成原值（这是唯一允许发生在关闭之后的写入）；
   - `listLogins()` 仅返回脱敏摘要 `LoginFlowSummary[]`（不含 `url`、`userCode`、`prompt`、`emailHint`），完整视图仅由 `getLogin(flowId)` 返回。

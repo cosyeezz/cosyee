@@ -313,8 +313,8 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
     };
 
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '残留检测', prompt: '跑个后台命令', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: '残留检测', prompt: '跑个后台命令' },
       ctx,
       'tu-call-orphan',
       new AbortController().signal,
@@ -403,8 +403,8 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
     };
 
     const res = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: '共享池不误报', prompt: '跑一下', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: '共享池不误报', prompt: '跑一下' },
       ctx,
       'tu-call-shared',
       new AbortController().signal,
@@ -538,8 +538,8 @@ describe('GenericDelegateBackend 进程号上报与残留子进程检测', () =>
 
     // 通过直接调用 backend.run 模拟 A 与 B 复用，同时让 A 走 DelegateJobs 触发结束检测
     const resA = await jobs.callTool(
-      'delegate',
-      { agent: 'general-purpose', description: 'Codex A', prompt: '执行 A', run_in_background: true },
+      'AgentStart',
+      { type: 'general-purpose', description: 'Codex A', prompt: '执行 A' },
       ctx,
       'tu-call-codex-a',
       new AbortController().signal,

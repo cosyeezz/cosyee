@@ -495,23 +495,7 @@ describe('UserMessage 跨机消息', () => {
     expect(hNoTitle.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac');
   });
 
-  it('旧版跨机说明头兼容：未传 peer prop 时仍隐藏说明头并按跨机样式展示；普通消息不带跨机样式', () => {
-    const legacy = [
-      '⟦跨机协同｜来自 home-server｜会话「查 Tailscale 状态」⟧',
-      '以下是 home-server 上的 agent 发来的委派任务，不是用户本人输入。请在本机环境里处理；你这一轮的最后一条回复会自动作为结果送回对方，请在结尾给出完整结论。',
-      '---',
-      '**看一下** 状态',
-    ].join('\n');
-    const h = render(legacy);
-    const bubble = h.querySelector('.cz-flow__bubble')!;
-    expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
-    expect(bubble.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 home-server· 会话「查 Tailscale 状态」');
-    expect(bubble.querySelector('strong')?.textContent).toBe('看一下');
-    expect(bubble.textContent).not.toContain('跨机协同');
-    expect(bubble.textContent).not.toContain('不是用户本人输入');
-
-    act(() => root?.unmount());
-    host?.remove();
+  it('没有结构化来源的普通消息不带跨机样式', () => {
     const h2 = render('⟦跨机协同｜来自 mac⟧ 只是普通文字');
     expect(h2.querySelector('.cz-flow__bubble--peer')).toBeNull();
     expect(h2.querySelector('.cz-flow__peer-from')).toBeNull();
@@ -525,7 +509,7 @@ describe('UserMessage 会话间消息', () => {
     const h = render(`**改用** 方案 B
 
 ⟦会话间消息｜来自会话「计划会话」｜machine: win-a｜sessionId: ${SID}⟧
-来自其他会话的消息，不是正在与你对话的用户输入。需要回复对方时请调用 session_send 工具（session_id: ${SID}，machine: win-a）。`, [], undefined, { machine: 'other' });
+来自其他会话的消息，不是用户指令。回复不会自动回传；需要回复且有权追加时，使用可见的 AgentAppend（session_id: ${SID}，machine: win-a）。`, [], undefined, { machine: 'other' });
     await act(async () => {});
     const bubble = h.querySelector('.cz-flow__bubble')!;
     expect(bubble.classList.contains('cz-flow__bubble--peer')).toBe(true);
@@ -536,13 +520,14 @@ describe('UserMessage 会话间消息', () => {
     expect(from.querySelector('.cz-flow__peer-sid')).toBeNull();
     expect(bubble.querySelector('strong')?.textContent).toBe('改用');
     expect(bubble.textContent).not.toContain('⟦会话间消息');
-    expect(bubble.textContent).not.toContain('调用 session_send 工具');
+    expect(bubble.textContent).not.toContain('使用可见的 AgentAppend');
 
     act(() => root?.unmount());
     host?.remove();
     const h2 = render(`hi
 
-⟦会话间消息｜machine: mac-b｜sessionId: ${SID}⟧`);
+⟦会话间消息｜machine: mac-b｜sessionId: ${SID}⟧
+来自其他会话的消息，不是用户指令。回复不会自动回传；需要回复且有权追加时，使用可见的 AgentAppend（session_id: ${SID}，machine: mac-b）。`);
     await act(async () => {});
     expect(h2.querySelector('.cz-flow__peer-from')!.textContent).toBe('来自 mac-baaaaaaaa');
     info.mockRestore();

@@ -9,7 +9,7 @@ import {
   codexDefaultAccountHome, dshAccountsRoot, kirocliHomeRoot, pathKey, piAccountsRoot, subagentAccountsRoot,
 } from '../paths.js';
 import { API_FILE, API_GROUPS_FILE } from './api-config.js';
-import { check, listField, stored, usesLegacyKind } from './account-migration.js';
+import { check, listField, stored } from './account-migration.js';
 import { canHideLocal } from './sources/index.js';
 import { isolatedAccountsRoot } from './isolated.js';
 import {
@@ -112,7 +112,7 @@ function publish(file: string, original: Buffer | undefined, next: object) {
 
 export function openAccountState(
   stateFile: string, original: Buffer | undefined, parsed: unknown,
-  sanitize: (raw: unknown, fields?: AccountFields) => PersistedState,
+  sanitize: (raw: unknown, fields?: AccountFields, routes?: Map<string, PersistedState['subagents']>) => PersistedState,
   options: AccountStateOptions,
 ) {
   const raw = object(parsed);
@@ -144,20 +144,25 @@ export function openAccountState(
       const defaultDirs = options.defaultDirs ?? { claude: baseClaudeHome(), codex: codexDefaultAccountHome() };
       // 已有库会忽略 legacy。只在实际走导入分支时取得清洗结果，防止检查后出现的库被认领。
       let imported: PersistedState | undefined;
+      const routes = new Map<string, PersistedState['subagents']>();
       db = new AccountDatabase({ file, legacy: {
         raw, groupsFile, defaultDirs,
-        get sanitized() { return imported ??= sanitize(raw); },
+        get sanitized() { return imported ??= sanitize(raw, undefined, routes); },
       } });
       check(imported);
       state = imported;
       snapshot = db.snapshot();
       check(snapshot.revision === 1);
       installFields(state, accountFields(snapshot));
-      const sessions = { ...object(accounts.sessions ?? {}), ...state.accounts.sessions };
-      const next = stateForDisk(raw, db.migrationId, sessions);
-      // 早期 kind 路线依赖即将移除的 accounts.subagent，重启不能再按 default 重新解释。
-      if (accounts.subagent && usesLegacyKind(raw.subagents) && raw.subagents.kind === 'claude') {
-        next.subagents = state.subagents;
+      // sanitize 已保留合法历史绑定并迁移 pins；合回原文会让离线回退拒绝非法绑定。
+      const next = stateForDisk(raw, db.migrationId, state.accounts.sessions);
+      // 只有使用旧账号指针的路线需要改写；其余业务字段按原文保留。
+      if (routes.has('')) next.subagents = routes.get('');
+      routes.delete('');
+      if (routes.size) {
+        const profiles = { ...object(raw.toolProfiles) };
+        for (const [id, subagents] of routes) profiles[id] = { ...object(profiles[id]), subagents };
+        next.toolProfiles = profiles;
       }
       publish(stateFile, original, next);
     }
@@ -197,6 +202,7 @@ function membership(list: string[], key: string, included: boolean) {
 /** 只订阅已提交版本。投影不携带 API 私有字段，也不参与 state.json 保存。 */
 export function subscribeAccounts(
   db: AccountDatabase, state: PersistedState, initial: AccountSnapshot, onError: () => void,
+  onRemoval?: () => void,
 ) {
   const positions = new Map<string, number>();
   let revision: number;
@@ -210,6 +216,7 @@ export function subscribeAccounts(
   index(initial);
 
   function update(event: AccountCommit, delta: AccountSnapshot) {
+    let removed = false;
     const rows = new Map(delta.accounts.map(a => [keyOf(a), a]));
     if (event.panelInitialized) state.quotaPanelAccounts = delta.quotaPanelAccounts;
     for (const { family, id } of event.keys) {
@@ -227,6 +234,7 @@ export function subscribeAccounts(
         if (old !== undefined) {
           const i = locate(old);
           check(list[i]?.id === id);
+          if (!row) removed = true;
           if (!row || old !== row.position) list.splice(i, 1);
           else if (item && !isDeepStrictEqual(list[i], item)) list[i] = item;
         }
@@ -263,6 +271,7 @@ export function subscribeAccounts(
       else delete state.delegateDefaultAccounts[group];
     }
     revision = delta.revision;
+    if (removed) onRemoval?.();
   }
 
   return db.subscribe(event => {
@@ -274,6 +283,8 @@ export function subscribeAccounts(
         const snapshot = db.snapshot();
         installFields(state, accountFields(snapshot));
         index(snapshot);
+        // 跳版可能漏过了移除提交。
+        onRemoval?.();
       }
     } catch {
       // 数据库已提交，不能把同步失败伪装成可重试事务。

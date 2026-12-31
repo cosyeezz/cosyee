@@ -43,6 +43,17 @@ describe('AccountSwitchNotice', () => {
     expect(buttons()).toHaveLength(0);
   });
 
+  it.each([0, 1])('操作 %i 失败恢复按钮，可重试', async index => {
+    const action = vi.fn().mockRejectedValueOnce(new Error('连接断开')).mockResolvedValueOnce(undefined);
+    mount({ state: 'waiting', to: 'B', onCancel: action, onForce: action });
+    await act(async () => buttons()[index]!.click());
+    expect(host!.querySelector('[role=alert]')?.textContent).toContain('连接断开');
+    expect(buttons()).toHaveLength(2);
+    await act(async () => buttons()[index]!.click());
+    expect(action).toHaveBeenCalledTimes(2);
+    expect(host!.querySelector('[role=alert]')).toBeNull();
+  });
+
   it('失败：显示原因，可关闭', () => {
     const onDismiss = vi.fn();
     mount({ state: 'failed', to: '团队 Pro', error: '登录已过期\n请重新登录', onDismiss });

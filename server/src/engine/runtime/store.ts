@@ -1005,6 +1005,7 @@ export class Store {
           WHERE s=? AND t IN (SELECT id FROM turns WHERE s=? AND rowid<?)`)
           .run(target, s, s, row);
       } else {
+        this.receipts.lifecycle.isolate(s);
         this.sql('DELETE FROM turns WHERE s=? AND rowid>=?').run(s, row);
         this.sql('DELETE FROM inflight WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);
         this.sql('DELETE FROM frames WHERE s=? AND t NOT IN (SELECT id FROM turns WHERE s=?)').run(s, s);

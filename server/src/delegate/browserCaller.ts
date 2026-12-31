@@ -1,5 +1,5 @@
 import {
-  browserCallerOf, registerBrowserCaller, isBrowserCallerRegistration, releaseBrowserCaller,
+  browserCallerOf, registerBrowserCaller, isBrowserCallerRegistration,
   releaseBrowserCallerId, sessionCallerOf, unregisterBrowserCaller,
 } from '../browser/caller.js';
 import type { Gen, Job } from './jobTypes.js';
@@ -27,8 +27,8 @@ export class AttemptBrowserCaller {
   }
 
   begin(): void {
-    if (!this.job.conversationId) return;
-    this.task = browserCallerOf(this.job.conversationId);
+    if (!this.job.taskId) return;
+    this.task = browserCallerOf(this.job.taskId);
     this.taskToken = this.register(this.task);
   }
 
@@ -62,11 +62,12 @@ export class AttemptBrowserCaller {
       if (this.task) unregisterBrowserCaller(this.task, this.taskToken);
     };
     const pending: Promise<void>[] = [];
+    // 新工作会复用会话对象，但旧工作仍需归还自己的页签。
+    if (this.task && isBrowserCallerRegistration(this.task, this.taskToken)) {
+      const task = releaseBrowserCallerId(this.task);
+      if (task) pending.push(task);
+    }
     if (this.job.gen === this.gen) {
-      if (this.task && isBrowserCallerRegistration(this.task, this.taskToken)) {
-        const task = releaseBrowserCaller(this.job.conversationId);
-        if (task) pending.push(task);
-      }
       const proc = this.releaseProcess();
       if (proc) pending.push(proc);
     }

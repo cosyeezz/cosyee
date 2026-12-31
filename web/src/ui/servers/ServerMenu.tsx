@@ -6,8 +6,10 @@ import { Icon } from '../icons/Icon';
 import { ServerActionIcon as G } from '../icons/ServerActionIcon';
 import { SessionStatsBadge } from '../remote/SessionStatsBadge';
 import { fmtMs } from '../remote/sessionStats';
-import type { RemoteOutgoingSession } from '@cosyee/shared';
+import type { DirectJob, RemoteOutgoingSession } from '@cosyee/shared';
 import { buildRows, groups, visibleRows, type Latency, type Machine, type Server } from './serverMenuUtil';
+import { canUseLocalDirect, directRequest, type DirectRequest } from '../../core/direct';
+import { DirectAction, DirectResult } from './DirectAction';
 import './ServerMenu.css';
 type Client = Pick<typeof api, 'tailnetDevices' | 'collabPeers' | 'tailnetCred' | 'localNetwork'> &
   Partial<Pick<typeof api, 'remoteCheck' | 'remoteConnect' | 'remoteOutgoing' | 'localNetworkProbe'>>;
@@ -102,13 +104,17 @@ function CopyLine({ k, v }: { k: string; v: string }) {
     </div>
   );
 }
-function InfoPanel({ m }: { m: Machine }) {
+function InfoPanel({ m, direct, restored, onDone }: { m: Machine; direct?: DirectRequest; restored: DirectJob | null; onDone: (job: DirectJob) => void }) {
   if (!m.ip && !m.dns && !m.url) return <p className="smd-sub smd-info smd-info__meta">没有可复制的地址</p>;
   return (
     <div className="smd-sub smd-info">
       {m.ip && <CopyLine k="IP" v={m.ip} />}
       {m.dns && <CopyLine k="域名" v={m.dns} />}
       {m.url && <CopyLine k="地址" v={m.url} />}
+      {m.device && m.online && m.kind !== 'local' && m.lead === '中继' && m.ip?.startsWith('100.') && (
+        restored ? <div className="smd-direct"><DirectResult job={restored} /></div> : direct ? <DirectAction key={m.ip} peer={m.ip} request={direct} onDone={onDone} />
+          : <span className="smd-direct">请在本机客户端打开以优化直连</span>
+      )}
     </div>
   );
 }
@@ -118,6 +124,7 @@ interface Props {
   /** 没有时行尾不显示远程连接图标 */
   onRemoteSetup?: (t: RemoteSetup) => void;
   client?: Client;
+  direct?: DirectRequest;
   shell?: Shell;
   origin?: string;
   bridge?: boolean;
@@ -131,6 +138,7 @@ export default function ServerMenu({
   onClose,
   onRemoteSetup,
   client = api,
+  direct = client === api && canUseLocalDirect() ? directRequest : undefined,
   shell = window as Shell,
   origin = location.origin,
   bridge = shouldUseLocalRemoteBridge(),
@@ -155,6 +163,7 @@ export default function ServerMenu({
     };
   }, []);
   const [revision, refresh] = useState(0);
+  const [recovered, setRecovered] = useState<DirectJob | null>(null);
   const [remoting, setRemoting] = useState<string | null>(null);
   const [sessions, setSessions] = useState<RemoteOutgoingSession[]>([]);
   // 打开下拉后补测回来的延迟，按 nodeId 覆盖行里的旧值
@@ -196,6 +205,7 @@ export default function ServerMenu({
       );
       if (!live) return;
       const next = visibleRows(all, shell.__cosyeeServers !== undefined);
+      setRecovered(null);
       setRows(next);
       writeCache(cacheKey, next);
     }
@@ -349,7 +359,8 @@ export default function ServerMenu({
   const row = (m: Machine) => {
     const cur = m.selected;
     const isOpen = open === m.id;
-    const lead = m.lead;
+    const restored = recovered && recovered.peer === m.ip ? recovered : null;
+    const lead = restored ? '直连' : m.lead;
     const switchable = m.online && !!m.url;
     const busy = checking === m.id;
     const label = `${m.name} 的地址`;
@@ -358,7 +369,7 @@ export default function ServerMenu({
       m.kind !== 'local' && m.online && !!nodeId && !!onRemoteSetup && !!client.remoteCheck && !!client.remoteConnect;
     const session =
       m.kind !== 'local' ? sessions.find((x) => (x.nodeId && x.nodeId === nodeId) || (!!m.ip && x.host === m.ip)) : undefined;
-    const latency = m.online && m.kind !== 'local' ? ((nodeId ? probed[nodeId] : undefined) ?? m.latencyMs) : undefined;
+    const latency = restored ? restored.afterMs : m.online && m.kind !== 'local' ? ((nodeId ? probed[nodeId] : undefined) ?? m.latencyMs) : undefined;
     return (
       <div key={m.id} className={`smd-item${isOpen ? ' is-open' : ''}`}>
         <div
@@ -420,7 +431,7 @@ export default function ServerMenu({
           </span>
         </div>
         <div className={`smd-fold${isOpen ? ' is-open' : ''}`}>
-          <div className="smd-fold__in">{isOpen && <InfoPanel m={m} />}</div>
+          <div className="smd-fold__in">{isOpen && <InfoPanel m={m} direct={direct} restored={restored} onDone={setRecovered} />}</div>
         </div>
       </div>
     );

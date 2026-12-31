@@ -13,10 +13,10 @@ it.each([
   expect(nativeToolName('codex', name)).toBe(raw);
 });
 
-it.each(['mcp__cosyee__delegate', 'mcp_cosyee_delegate', 'mcp_cosyee_mcp__cosyee__delegate', 'cosyee.delegate'])(
+it.each(['mcp__cosyee__AgentStart', 'mcp_cosyee_AgentStart', 'mcp_cosyee_mcp__cosyee__AgentStart', 'cosyee.AgentStart'])(
   'Cosyee 桥工具 %s 去掉重复前缀，不当成外部工具', name => {
-    expect(ccTool('agy', name, { task: 1 })).toEqual({ name: 'mcp__cosyee__delegate', input: { task: 1 } });
-    expect(nativeToolName('agy', name)).toBe('mcp__cosyee__delegate');
+    expect(ccTool('agy', name, { task: 1 })).toEqual({ name: 'mcp__cosyee__AgentStart', input: { task: 1 } });
+    expect(nativeToolName('agy', name)).toBe('mcp__cosyee__AgentStart');
   },
 );
 

@@ -31,7 +31,7 @@ it.each([[false, false], [true, false], [true, true]])('CodeBuddy 主会话在�
     const file = credFileIn(home);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify({ account: { uid: 'test' }, auth: { accessToken: 'fake' } }));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: vm ? 'vm' : 'host',
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: vm ? 'vm' : 'host', vmId: vm ? 'legacy' : undefined, directoryPlace: vm ? 'vm' : 'host',
       account: { id: ref(vm).accountId, dir: home, label: '', createdAt: 1 } }]);
   }
   vi.spyOn(localCli, 'resolveCodeBuddyInfo').mockReturnValue({ execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' });

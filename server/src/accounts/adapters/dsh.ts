@@ -12,7 +12,7 @@ import { dshSite } from '../../engine/adapters/dsh/index.js';
 import { kindOfRecord } from '../record-kind.js';
 import { fault } from '../../engine/contract.js';
 import { dshAccountsRoot } from '../../paths.js';
-import { DSH_CALLBACK_PORT, DSH_LOGIN_SCRIPT } from '../dsh-vm-login.js';
+import { DSH_LOGIN_SCRIPT } from '../dsh-vm-login.js';
 import { vmAccountRoot } from '../isolated.js';
 import {
   resolveSupportedPlaces,
@@ -41,11 +41,14 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
 
   return {
     kind,
-    vmLogin: method => ({
-      command: 'node', browser: method === 'apiKey' ? 'none' : 'host', port: method === 'apiKey' ? null : DSH_CALLBACK_PORT, stageRelogin: true,
-      site: t => dshSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
-      args: () => ['-e', DSH_LOGIN_SCRIPT],
-    }),
+    vmLogin(method) {
+      if (method !== 'apiKey') throw fault('UNSUPPORTED', '虚拟机不支持 DeepSeek 本机浏览器回调，请选择 API Key');
+      return {
+        command: 'node', browser: 'none', port: null, stageRelogin: true,
+        site: t => dshSite({ id: t.accountId, label: '', home: t.dir, state: 'ready' }, true),
+        args: () => ['-e', DSH_LOGIN_SCRIPT],
+      };
+    },
     family,
     capabilities(): AccountCapabilities {
       const { places, vmUnavailableReason } = resolveSupportedPlaces(kind);
@@ -60,7 +63,7 @@ export function createDshAdapter(deps: DshAdapterDeps): AccountAdapter {
             id: 'account',
             authCode: 'none',
             label: '浏览器登录',
-            places,
+            places: ['host'],
             fields: [
               { name: 'label', label: '备注名', type: 'text', required: false },
             ],

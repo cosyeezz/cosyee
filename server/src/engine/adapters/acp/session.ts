@@ -167,10 +167,11 @@ export abstract class Session implements DriverSession {
     this.stream({ type: 'message_stop' });
     this.chunk = undefined;
   }
+  protected outputId(id: string) { return `${this.finishedTools.size + this.tools.size}:${id}`; }
   protected delta(value: string, thinking = false, assistantId?: string) {
     if (!value || typeof value !== 'string') return;
     // 原生编号可能跨工具复用，流式消费者没有 assistant/tool_result 行。
-    if (assistantId) assistantId = `${this.finishedTools.size + this.tools.size}:${assistantId}`;
+    if (assistantId) assistantId = this.outputId(assistantId);
     const type = thinking ? 'thinking' : 'text';
     if (type !== this.chunk?.type) {
       this.flush();
@@ -188,13 +189,13 @@ export abstract class Session implements DriverSession {
     if (!thinking) this.text += value;
     this.stream({ type: 'content_block_delta', index: 0, delta: { type: type + '_delta', [type]: value } });
   }
-  protected tool(id: string, name: string, input: Json = {}, raw = name) {
+  protected tool(id: string, name: string, input: Json = {}, raw = name, assistantId?: string) {
     if (!id || this.tools.has(id) || this.finishedTools.has(id)) return;
     this.flush();
     this.tools.add(id);
     this.activity();
     this.emit({ kind: 'phase', data: { phase: name, toolUseId: id } });
-    this.frame({ type: 'assistant', message: { id: 'msg_' + randomUUID(), role: 'assistant', model: this.model,
+    this.frame({ type: 'assistant', ...(assistantId && { assistant_id: assistantId }), message: { id: 'msg_' + randomUUID(), role: 'assistant', model: this.model,
       content: [{ type: 'tool_use', id, name, input, rawTool: raw }] } });
   }
   protected result(id: string, content: unknown, isError = false) {
