@@ -114,6 +114,26 @@ it('reopens after a failed host write; never serializes the put body or extra fi
     if (entry.isFile()) expect(readFileSync(join(entry.parentPath, entry.name)).includes(apiKey)).toBe(false);
   }
 });
+it('recovers Codex independently of a Claude transaction with the same id', async () => {
+  const f = fixture();
+  const other = { family: 'codex', id: key.id } as const;
+  const claude = await f.store.begin(key.id, key.family);
+  const codex = await f.store.begin(other.id, other.family);
+  expect(db.guestIntents(vm).map(i => i.engine).sort()).toEqual(['claude', 'codex']);
+  await claude.rollback();
+  f.options.lostReceipt = true;
+  await codex.commit(data);
+  expect(db.get(key)).toBeUndefined();
+  expect(db.get(other)?.guest?.engine).toBe('codex');
+  db.write([{ op: 'remove', key: other, at: 100 }]);
+  f.options.offline = true;
+  await expect(f.open().recover()).rejects.toThrow('虚拟机未运行');
+  expect(db.guestIntents(vm)).toMatchObject([{ engine: 'codex', operation: 'purge' }]);
+  f.options.offline = false;
+  await f.open().recover();
+  expect(db.guestIntents(vm)).toEqual([]);
+});
+
 it('queues purge atomically and does not start a stopped VM', async () => {
   const f = fixture();
   await (await f.store.begin(key.id, key.family)).commit(data);

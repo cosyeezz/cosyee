@@ -1003,6 +1003,7 @@ export class AccountDatabase {
     if (data.api) {
       check(data.api.kind === 'api');
       metadata.api = apiProjection(data.api);
+      if (data.identityHash) metadata.identityHash = hash(data.identityHash);
     } else metadata.identityHash = hash(data.identityHash);
     check(this.run("UPDATE guest_intents SET metadata=? WHERE tx_id=? AND operation='login' AND metadata IS NULL", JSON.stringify(metadata), txId));
   }

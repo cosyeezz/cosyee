@@ -21,7 +21,7 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
   if (old?.guest && !!old.api !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
   function outcome(identityHash: string | null, api?: AccountApi): GuestOutcome {
     return {
-      label: old?.label, identityHash, canCompareIdentity: !!identityHash,
+      label: old?.label, identityHash: api ? null : identityHash, canCompareIdentity: !api && !!identityHash,
       sameIdentity: candidate => {
         const row = db.get({ family, id: candidate });
         if (!row || !identityHash || row.api) return false;
@@ -31,7 +31,7 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
     };
   }
   if (method.login === 'put') {
-    return { done: method.write(tx, input, old ?? undefined).then(api => outcome(null, api)), cancel() {} };
+    return { done: method.write(tx, input, old ?? undefined).then(api => outcome(api.endpointHash ?? null, api)), cancel() {} };
   }
   const proc = await login.start(id, signal);
   const cancel = async () => { await proc.stop().catch(() => {}); };

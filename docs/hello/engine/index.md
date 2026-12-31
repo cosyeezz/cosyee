@@ -3,7 +3,7 @@
 - 绑定→binding.md
 - ACP→agy.md
 - RPC→pi.md
-- 审批→codex.md
+- 审批、Codex 客体登录、宿主 sessions 挂载→codex.md
 - 模型→frontend.md
 - 沙箱→engine-v2.md
 - 管道→private-pipe.md

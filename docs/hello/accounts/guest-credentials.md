@@ -2,6 +2,8 @@
 paths:
   - server/src/accounts/guestEngines.ts
   - server/src/accounts/guestClaude.ts
+  - server/src/accounts/guestCodex.ts
+  - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
   - server/src/accounts/guestSessions.ts
@@ -16,7 +18,7 @@ paths:
 
 ## 概要
 
-仅 `place=vm` 且 `kind=claude/api` 使用本接口，二者的仓库 `engine` 都是 `claude`。本机仍走原目录接口。约束见[管理中心](../../architecture/manage-center.md) §3、4、7。
+仅 `place=vm` 且有声明的账号使用本接口。`kind=claude/api` 共用 `engine=claude`，Codex 设备码和 API 共用 `engine=codex`。`account-state.ts` 的增量投影与启动快照一样，不向旧目录列表插入 guest 行。本机仍走原目录接口。约束见[管理中心](../../architecture/manage-center.md) §3、4、7。
 
 - `AccountRecord.guest = {vmId, engine, accountId, generation}`；`generation` 是仓库回执代次，不是账号库的采集代次。`dir=null` 不能解释为本机默认账号；先分支 `guest`，不得传给本机读文件函数。旧 VM 行没有 `guest`，需重新授权，不导入。首次客体提交成功并发布 SQL 后，仅对确认归属的旧目录逐个删除清单中的认证文件，保留会话和其他文件。旧路径随发布事务登记到 guest_cleanup，失败留待启动或 recover 重试。
 - `guestStores(db, resolve).store(vmId).begin(accountId, engine)` 返回 `source={txId}`、`put(name, bytes)`、`commit(metadata)`、`rollback()`。宿主先登记事务；登录目标持有 txId，独占沙箱退出并关闭挂载后才能提交。正式 `AccountSite.guestAccount` 只传 `{engine,accountId}`，`home` 是客体挂载点。不得把宿主目录、认证值或登录 URL 放进 site、命令行、日志和异常。
@@ -32,7 +34,7 @@ paths:
 
 - Kiro：SQLite 主库及 WAL/SHM 一致性、令牌刷新和代理链。
 - Agy：OAuth 与 ACP 状态配套、语言服务器和额度鉴权。
-- Codex：订阅与 API 两种认证、回调及会话目录分离。
+- Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
 - Pi：多提供方凭据、模型映射与能力快照联动。
 - CodeBuddy：深层认证文件、登出标记与关联主账号。
 - DSH：YAML 与账号描述文件配套、钱包绑定和来源复核。

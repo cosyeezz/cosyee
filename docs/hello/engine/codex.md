@@ -25,6 +25,12 @@ paths:
 
 - historyPoint 用 thread/turns/list 正序分页，按用户消息顺序定位，已有 clientId 时再校对 UUID。分支保留目标前一轮，回退排除目标轮并重建转录写入链。原生回退失败恢复文件备份。
 
+## 虚拟机账号
+
+`guestCodex.ts` 注册设备码和 API 两种登录。本机 ChatGPT 回调不开放给 VM。设备码执行原 `codexLogin` 的文件存储模式，客体摘要按邮箱和工作区计算。API 经二进制 put 写入 `auth.json` 和 `cosyee-api.json`；宿主只留来源和地址摘要用于校验留空编辑，不按密钥查重。客体驱动从配置读取接口地址，令牌续期写回同一个客体 home。
+
+`guestSessions.ts` 将原隔离根下 `sessions`、`archived_sessions` 分别读写挂入 `/home/self/.codex`，不得挂载整个账号目录。历史与迁移仍用宿主根。无引用的旧账号需重新登录；停机不自动开机。验证见 `managerLogin.codex.test.ts`、`vmCodexPi.test.ts`、`guestStore.test.ts`，仓库接入见[客体凭据](../accounts/guest-credentials.md)。
+
 ## 踩坑
 
 - Codex 0.179.0 离线 `debug prompt-input` 实测：模型目录的 `multi_agent_version` 会把部分模型切到 v1/v2 并通过 `spawn_agent` 等暴露原生子代理；只传 `features.multi_agent=false` 或 `multi_agent_v2.max_concurrent_threads_per_session=1` 都仍能看到原生工具。主会话和委派 Codex 都补 `features.multi_agent_v2=false`、`agents.enabled=false`（官方禁用多代理工具）与 `features.multi_agent_v2.disable_native_tools=true`，并保留线程上限 1 兜底；`agents.enabled=false` 只关多代理工具，`apply_patch`、shell 等保持可用，主会话仍按原策略关闭原生 `request_user_input`。用户 config.toml 显式打开 `multi_agent_v2`/`agents.enabled` 时 CLI `-c`（禁用参数放在参数末尾）仍能压住。

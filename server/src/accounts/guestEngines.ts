@@ -4,6 +4,7 @@ import type { AccountEngine } from '../vm/accountProtocol.js';
 import type { AccountApi, AccountRecord } from './database.js';
 import type { GuestAttempt } from './guestLogin.js';
 import type { AdapterLoginContext } from './types.js';
+import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
 
 export type GuestAuthorization = {
@@ -13,7 +14,7 @@ export type GuestAuthorization = {
 export type GuestMethod =
   | { login: 'browser'; url(output: string): string | null | undefined }
   | { login: 'interactive'; authorize(ctx: GuestAuthorization): Promise<void> }
-  | { login: 'put'; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi> };
+  | { login: 'put'; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
 export interface GuestEngine {
   engine: AccountEngine;
   home: string;
@@ -23,7 +24,7 @@ export interface GuestEngine {
   hostIdentity(row: AccountRecord): string | null | undefined;
   method(input: StartLoginInput): GuestMethod;
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest };
 
 export async function guestProbe(kind: AccountKind, operation: 'identity' | 'quota' | 'models' | 'test',
   spawn: (command: string, args: string[]) => Promise<DriverProcess>): Promise<Record<string, unknown>> {

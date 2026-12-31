@@ -1981,6 +1981,8 @@ async function assembleServer(
     hostBlocked: hostBlocked('codex'),
     isVmAccount: isVmAccount('codex'),
     vmRunning: vmIO.codex.vmRunning,
+    guestStatus: (id, signal) => guestProbe('codex', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'codex', accountId: id }, command, args, signal)),
     loginBlocked: loginBlocked('codex'),
     vmLogin: {
       start: (id, signal) => dual.local.vmLogin.start('codex', id, signal),

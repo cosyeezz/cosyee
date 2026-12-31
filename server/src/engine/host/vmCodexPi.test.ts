@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { GuestStore, type GuestRequest } from '../../accounts/guestStore.js';
 import { CodexAccounts } from '../../accounts/codex.js';
 import { connectSandbox, type SandboxOptions } from '../runtime/sandbox.js';
 import { piIdentity, readPiCredential } from '../../accounts/pi-status.js';
@@ -42,9 +43,14 @@ function writeCodexChatgptAuth(dir: string, email: string, accountId: string) {
   }));
 }
 
-function writeCodexApiKeyAuth(dir: string) {
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ OPENAI_API_KEY: 'sk-test-vm' }));
+const guestStatus = async () => ({ loggedIn: true, identityHash: 'b'.repeat(64) });
+async function publish(store: ReturnType<typeof makeTempStore>['store'], id: string, api = false) {
+  const repo = new GuestStore(store.accountDb, guestPlace.vmId, (async req => ({ ok: true, result: {
+    generation: 1, state: req.op === 'begin' ? 'ready' : 'committed', txId: 'txId' in req ? req.txId : '',
+  } })) as GuestRequest);
+  const tx = await repo.begin(id, 'codex');
+  await tx.commit(api ? { label: 'VM Api', api: { kind: 'api' } } : { label: 'vm', identityHash: (await guestStatus()).identityHash });
+  fs.mkdirSync(path.join(vmAccountRoot('codex'), id, 'sessions'), { recursive: true });
 }
 
 function writePiAuth(dir: string, provider = 'openai') {
@@ -86,11 +92,10 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const key = { family: 'codex', id: 'guest001' } as const;
     const dir = path.join(vmAccountRoot('codex'), key.id);
     const local = path.join(tmp, 'host0001');
-    writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
+    await publish(store, key.id);
     writeCodexChatgptAuth(local, 'same@invalid.test', 'one');
     store.accountDb.write([
       { op: 'add', family: key.family, ...hostPlace, account: { id: 'host0001', dir: local, label: 'host', createdAt: 1 } },
-      { op: 'add', family: key.family, ...guestPlace, account: { id: key.id, dir, label: 'vm', createdAt: 2 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
     await store.accountDb.directoriesReady();
@@ -99,7 +104,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const readRateLimits = vi.fn(async (_o: { account: { id: string } }) => ({ rateLimits: { primary: { usedPercent: 35 } } }));
     const guestReads = () => readRateLimits.mock.calls.filter(([o]) => o.account.id === key.id).length;
     const runTest = vi.fn(async (_o: { startVm?: boolean; account: { id: string } }) => ({ ok: true, model: 'base', ms: 1 }));
-    const acc = new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
+    const acc = new CodexAccounts({ store, guestStatus, baseHome: () => path.join(tmp, 'default'), resolveCodex,
       isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readRateLimits, runTest });
     onTestFinished(async () => { acc.dispose(); await cleanup(); });
     acc.init();
@@ -132,12 +137,10 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     expect(runTest).not.toHaveBeenCalled();
     expect(guestReads()).toBe(1);
     acc.setResetProbe(key.id, false);
-    expect((await acc.testAccount(key.id)).ok).toBe(true);
-    expect(guestReads()).toBe(1); // 测试允许申请开机，但客体仍停机时补采不发 RPC。
-    // 界面“测试连接”对订阅账号走手动探测，停机时也由用户这一下申请启动。
-    expect(acc.runResetProbe(key.id).state).toBe('sending');
-    await waitFor(() => runTest.mock.calls.length === 2);
-    for (const [o] of runTest.mock.calls) expect(o).toMatchObject({ startVm: true });
+    await expect(acc.testAccount(key.id)).rejects.toThrow('虚拟机未运行');
+    expect(guestReads()).toBe(1);
+    expect(runTest).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(dir, 'auth.json'))).toBe(false);
     acc.setResetProbe(key.id, false);
     await new Promise(resolve => setImmediate(resolve));
     expect(guestReads()).toBe(1);
@@ -157,9 +160,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const { store, tmp, cleanup } = makeTempStore('cosyee-codex-restart-');
     const key = { family: 'codex', id: 'guest001' } as const;
     const dir = path.join(vmAccountRoot('codex'), key.id);
-    writeCodexChatgptAuth(dir, 'same@invalid.test', 'one');
+    await publish(store, key.id);
     store.accountDb.write([
-      { op: 'add', family: key.family, ...guestPlace, account: { id: key.id, dir, label: 'vm', createdAt: 1 } },
       { op: 'active', family: key.family, id: key.id },
     ]);
     await store.accountDb.directoriesReady();
@@ -169,7 +171,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const readAccount = vi.fn(async (_o: { signal?: AbortSignal }) => ({ account: { type: 'chatgpt' }, requiresOpenaiAuth: true }));
     const readRateLimits = vi.fn(async (_o: { signal?: AbortSignal }): Promise<unknown> => ({ rateLimits: { primary: { usedPercent: 35 } } }));
     const runTest = vi.fn(async (_o: { startVm?: boolean }) => ({ ok: true, model: 'base', ms: 1 }));
-    const create = () => new CodexAccounts({ store, baseHome: () => path.join(tmp, 'default'), resolveCodex,
+    const create = () => new CodexAccounts({ store, guestStatus, baseHome: () => path.join(tmp, 'default'), resolveCodex,
       isVmAccount: id => id === key.id, vmRunning: () => running, now: () => Date.now() + skew, readAccount, readRateLimits, runTest,
       setTimer: fn => timers.push(fn), clearTimer: () => {} });
     let acc = create();
@@ -230,7 +232,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     bindQuotaRunner(acc);
     await waitFor(() => timers.length === 1);
     expect(runTest).toHaveBeenCalledOnce();
-    expect(runTest.mock.calls[0][0]).not.toHaveProperty('startVm');
+    expect(runTest.mock.calls[0][0]).toMatchObject({ startVm: false });
     const reads = readRateLimits.mock.calls.length;
     timers[0](); // 一分钟后的复核
     await waitFor(() => timers.length === 2);
@@ -244,13 +246,12 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const guest = await scriptedCli('codex', path.join(tmp, 'guest'));
     const host = await scriptedCli('codex', path.join(tmp, 'host'));
     const dir = path.join(vmAccountRoot('codex'), 'guest001');
-    writeCodexChatgptAuth(dir, 'guest@invalid.test', 'one');
+    await publish(store, 'guest001');
     writeCodexChatgptAuth(host.home, 'local@invalid.test', 'two');
     const vm = (id: string) => id === 'guest001';
     const key = (guest: boolean) => ({ machine: 'local', type: 'codex', accountId: guest ? 'guest001' : 'local001' });
     store.accountDb.write([
       { op: 'add', family: 'codex', ...hostPlace, account: { id: 'local001', dir: host.home, label: 'local', createdAt: 1 } },
-      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'guest001', dir, label: 'guest', createdAt: 2 } },
     ]);
     await store.accountDb.directoriesReady();
     const info = { execPath: 'fake-host', rawPath: 'fake-host', installKind: 'npm' } as const;
@@ -262,7 +263,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     const unexpected = (): never => { throw Error('禁止真实请求'); };
     const bindings = { namespaceOf: (r: { accountId: string }) => vm(r.accountId) ? 'direct' : null,
       info: () => ({ mode: 'direct', placement: 'vm', state: blocked ? 'fault' : 'ok' } as const), onChange: () => () => {} };
-    const acc = new CodexAccounts({ store, resolveCodex: () => info, baseHome: () => path.join(tmp, 'default'), isVmAccount: vm,
+    const acc = new CodexAccounts({ store, guestStatus, resolveCodex: () => info, baseHome: () => path.join(tmp, 'default'), isVmAccount: vm,
       vmRunning: () => running, readRateLimits: o => runtime.codexRateLimits(o.account.id, o.signal) });
     let hold = false;
     const waiting: AbortSignal[] = [];
@@ -282,7 +283,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
             return { release() {} };
           } }, network: { async ensure() { if (blocked) throw fault('ENGINE_UNAVAILABLE', '出口断开'); return { netns: 'test' }; } },
           host: { async open(o) {
-            expect(o.site.mounts).toEqual([{ host: dir, guest: '/home/engine/.codex-accounts/guest001', mode: 'rw' }]);
+            expect(o.site.guestAccount).toEqual({ engine: 'codex', accountId: 'guest001' });
+            expect(o.site.mounts).toEqual(['sessions', 'archived_sessions'].map(name => ({ host: path.join(dir, name), guest: `/home/self/.codex/${name}`, mode: 'rw', create: true })));
             const { a, b } = memoryLink();
             const driver = await guest.adapter.createDriver({ machine: 'local', platform: 'linux', workDir: '/work',
               host: { api: unexpected, call: async () => null as never, callTool: unexpected }, log() {}, spawn,
@@ -349,7 +351,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     await waitFor(() => guest.requests.length === 1 && host.requests.length === 1);
     const session = parentVm ? parent : child;
     expect(starts[0].cwd).toBe('/project');
-    expect(starts[0].account.home).toBe('/home/engine/.codex-accounts/guest001');
+    expect(starts[0].account.home).toBe('/home/self/.codex');
     for (const [command, , opts] of spawn.mock.calls) {
       expect(command).toBe('guest-cli');
       expect(opts?.env?.CODEX_HOME).toBe(starts[0].account.home);
@@ -381,7 +383,7 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
     }));
     const runTest = vi.fn(async () => ({ ok: true, model: 'gpt-5.4-mini', ms: 10, reply: 'OK' }));
     const acc = new CodexAccounts({
-      store,
+      store, guestStatus,
       resolveCodex: () => null,
       baseHome: () => baseHome,
       accountsRoot: () => root,
@@ -396,14 +398,8 @@ describe('在虚拟机里恢复 Codex / Pi', () => {
       await cleanup();
     });
 
-    const subDir = path.join(vmAccountRoot('codex'), 'abcd2001');
-    const apiDir = path.join(vmAccountRoot('codex'), 'abcd2002');
-    writeCodexChatgptAuth(subDir, 'vm@example.com', 'acct-vm');
-    writeCodexApiKeyAuth(apiDir);
-    store.accountDb.write([
-      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'abcd2001', dir: subDir, label: 'VM Sub', createdAt: 1 } },
-      { op: 'add', family: 'codex', ...guestPlace, account: { id: 'abcd2002', dir: apiDir, label: 'VM Api', createdAt: 2 } },
-    ]);
+    await publish(store, 'abcd2001');
+    await publish(store, 'abcd2002', true);
 
     await store.accountDb.directoriesReady();
     const signal = new AbortController().signal;

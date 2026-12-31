@@ -1,3 +1,7 @@
+import { emptyFields } from './account-migration.js';
+import { GuestStore, type GuestRequest } from './guestStore.js';
+import { computeCodexIdentityHash } from './codex-status.js';
+import type { AccountRequest } from '../vm/accountProtocol.js';
 import { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -23,7 +27,7 @@ import { allocateStagingDir, cleanupStagingDirs, hasStagingMarker, writeStagingM
 import { createRouteResolver } from './route.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
 
-function fakeProcess(dir: string, args: string[]) {
+function fakeProcess(dir: string, args: string[], guestDone?: (id: string) => void) {
   const proc = new ChildProcess();
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -51,7 +55,8 @@ function fakeProcess(dir: string, args: string[]) {
     complete(identity = 'one', revision = 1) {
       const body = args.includes('--with-api-key') ? { OPENAI_API_KEY: received.trim() }
         : { tokens: { account_id: identity, access_token: `synthetic-${revision}` } };
-      fs.writeFileSync(auth, JSON.stringify(body));
+      if (guestDone) guestDone(identity);
+      else fs.writeFileSync(auth, JSON.stringify(body));
       if (browser) stdout.write(JSON.stringify({ method: 'account/login/completed', params: { success: true } }) + '\n');
       else close();
     },
@@ -318,14 +323,38 @@ async function vmSetup(timeout: number, missingCli = false) {
   });
   const vm = await syntheticVm(family);
   cleanup.push(vm.dispose);
-  const db = new AccountDatabase({ file: ':memory:' });
+  const db = new AccountDatabase({ file: path.join(tmp, 'accounts.sqlite'), legacy: { raw: {}, sanitized: emptyFields(), groupsFile: null } });
   const store = Object.create(StateStore.prototype, {
     accountDb: { value: db }, state: { get: () => accountFields(db.snapshot()) },
+    data: { get: () => accountFields(db.snapshot()) },
   }) as StateStore;
   const network = new NamespaceNetworks({} as never, unused);
   const jobs: ReturnType<typeof fakeProcess>[] = [];
   let leases = 0, pages = 0, ports = 0, sandboxes = 0, live = 0;
-  let dir = '', guest = '', activeId = '';
+  let dir = '', guest = '', identity = '', puts = 0;
+  const generations = new Map<string, number>();
+  const request = async (req: AccountRequest, opts: { body?: Uint8Array; start: boolean }) => {
+    expect(opts.start).toBe(false);
+    expect(JSON.stringify(req)).not.toContain('synthetic-input');
+    if (req.op === 'recover') return { ok: true, result: {} };
+    expect(req.engine).toBe('codex');
+    if (req.op === 'begin') { dir = req.txId; identity = ''; }
+    if (req.op === 'put') {
+      puts++;
+      if (req.file.name === 'auth.json') {
+        expect(JSON.parse(Buffer.from(opts.body!).toString()).OPENAI_API_KEY === 'synthetic-input').toBe(true);
+        const gate = fakeProcess(dir, [], () => {});
+        jobs.push(gate);
+        shutdown = () => gate.close(1);
+        const code = await new Promise(resolve => gate.proc.once('close', resolve));
+        if (code !== 0) return { ok: false, error: 'disconnected' };
+      }
+    }
+    if (req.op === 'rollback') jobs.find(job => job.dir === req.txId)?.close(1);
+    if (req.op === 'commit') generations.set(req.accountId, (generations.get(req.accountId) ?? 0) + 1);
+    return { ok: true, result: { generation: generations.get(req.accountId) ?? 0 } };
+  };
+  const repository = new GuestStore(db, 'legacy', request as GuestRequest);
   let shutdown = () => {};
   const vmUse = { acquire: async () => { leases++; return { release() { leases--; } }; } };
   vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server, ...params: unknown[]) {
@@ -342,9 +371,10 @@ async function vmSetup(timeout: number, missingCli = false) {
     host: { open: async ({ site, namespaceId }) => {
       if (missingCli) throw fault('VM_CLI_REQUIRED', VM_CLI_REQUIRED_MESSAGE);
       const target = network.loginTarget(namespaceId)!;
-      dir = target.dir!; activeId = target.accountId; guest = site.home;
-      expect(site.mounts).toEqual([{ host: dir, guest, mode: 'rw' }]);
-      expect(guest).toBe(`/home/engine/.codex-accounts/${activeId}`);
+      expect(target.dir).toBeUndefined(); guest = site.home;
+      expect(site.guestAccount).toEqual({ txId: dir });
+      expect(site.mounts).toEqual([]);
+      expect(guest).toBe('/home/self/.codex');
       const { a, b } = memoryLink();
       shutdown = () => b.close();
       sandboxes++;
@@ -355,7 +385,7 @@ async function vmSetup(timeout: number, missingCli = false) {
       expect(Object.entries(options?.env ?? {}).filter(([, v]) => v !== undefined).every(([k, v]) => k === 'CODEX_HOME' && v === guest)).toBe(true);
       expect(options?.env?.CODEX_HOME === guest).toBe(true);
       expect(args.includes('synthetic-input')).toBe(false);
-      const job = fakeProcess(dir, [...args]);
+      const job = fakeProcess(dir, [...args], value => { identity = value; });
       jobs.push(job); live++;
       link.onState(() => job.close(-1));
       const exited = new Promise<{ code: number | null; signal: null }>(resolve => job.proc.once('close', code => {
@@ -372,7 +402,13 @@ async function vmSetup(timeout: number, missingCli = false) {
       pages++; return { url: 'local-page', end: async () => { pages--; } };
     } },
   });
-  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never,
+    guest: { store: () => repository, login: () => ({
+      start: (id, signal) => sandbox.start(family, id, signal),
+      profile: async () => ({ identityHash: computeCodexIdentityHash({ accountId: identity }) }),
+      page: () => { pages++; return { url: 'local-page', end: async () => { pages--; } }; },
+    }) },
+  });
   cleanup.push(async () => {
     for (const job of jobs) job.close(1);
     await h.facade.dispose(); manager.dispose(); db.close();
@@ -393,17 +429,16 @@ async function vmSetup(timeout: number, missingCli = false) {
     const view = () => h.facade.getLogin(flow)!;
     await vi.waitFor(() => { expect(view().status).not.toBe('failed'); expect(!!jobs[index]).toBe(true); }, { interval: 5 });
     const job = jobs[index];
-    expect(path.dirname(job.dir)).toBe(vmAccountRoot(family));
-    expect(hasStagingMarker(job.dir)).toBe(true);
+    expect(path.isAbsolute(job.dir)).toBe(false);
     expect(ports).toBe(0);
-    expect(pages).toBe(method === 'deviceAuth' ? 1 : 0);
+    expect(pages).toBe(method === 'apiKey' ? 0 : 1);
     if (method === 'deviceAuth') job.display();
     if (method !== 'apiKey') {
       await vi.waitFor(() => expect(!!view().waiting?.url).toBe(true));
       const waiting = view().waiting!;
       expect(!!waiting.userCode).toBe(method === 'deviceAuth');
-      expect(!!waiting.openIn).toBe(method === 'deviceAuth');
-      expect(waiting.url === 'local-page').toBe(method === 'deviceAuth');
+      expect(!!waiting.openIn).toBe(true);
+      expect(waiting.url).toBe('local-page');
     }
     const wait = async (status: string) => {
       await vi.waitFor(() => expect(view().status).toBe(status), { interval: 5 });
@@ -413,7 +448,7 @@ async function vmSetup(timeout: number, missingCli = false) {
     };
     return { ...job, flow, wait, shutdown };
   };
-  return { begin: h.start, facade: h.facade, start, changed, db, manager, tmp };
+  return { begin: h.start, facade: h.facade, start, changed, db, manager, tmp, repository, puts: () => puts };
 }
 
 it('缺命令行时只提示当前位置的安装要求，既不安装也不换位置', async () => {
@@ -442,6 +477,59 @@ it('本机账号拒绝换到虚拟机', async () => {
   expect(r.db.snapshot()).toEqual(before);
 });
 
+it('API 留空复用原件，地址变化要求密钥；宿主没有凭据', async () => {
+  const r = await vmSetup(5000);
+  const first = await r.start('apiKey');
+  first.complete();
+  const id = await first.wait('done');
+  const route = { place: 'vm', vmId: 'legacy', via: 'direct' } as const;
+  for (const baseUrl of ['', 'https://example.invalid/v1']) {
+    const flow = r.begin({ route, accountId: id, method: 'apiKey', apiKey: '', baseUrl });
+    await vi.waitFor(() => expect(r.facade.getLogin(flow)?.status).toBe(baseUrl ? 'failed' : 'done'));
+  }
+  expect(r.puts()).toBe(2);
+  expect(r.db.get({ family, id })?.guest?.generation).toBe(2);
+  expect(r.manager.accountFor(id)?.guest?.engine).toBe('codex');
+  expect(r.manager.list().list.find(a => a.id === id)?.authMode).toBe('apiKey');
+  for (const f of fs.readdirSync(r.tmp, { recursive: true, withFileTypes: true })) {
+    if (f.isFile()) expect(fs.readFileSync(path.join(f.parentPath, f.name)).includes('synthetic-input')).toBe(false);
+  }
+});
+
+it('旧虚拟机不读取宿主认证；清理失败保留登记，恢复仅删除清单普通文件', async () => {
+  const r = await vmSetup(5000);
+  const id = 'oldguest', dir = path.join(vmAccountRoot(family), id);
+  const auth = path.join(dir, 'auth.json'), session = path.join(dir, 'sessions', 'keep.jsonl');
+  fs.mkdirSync(path.dirname(session), { recursive: true });
+  fs.mkdirSync(auth);
+  fs.writeFileSync(session, 'keep');
+  r.db.write([{ op: 'add', family, place: 'vm', vmId: 'legacy', directoryPlace: 'vm', account: { id, dir, label: '旧账号', createdAt: 1 } }]);
+  expect(r.manager.accountFor(id)).toBeNull();
+  await expect(r.manager.testAccount(id)).rejects.toThrow('重新登录');
+  const tx = await r.repository.begin(id, family);
+  await tx.commit({ label: '旧账号', identityHash: 'a'.repeat(64) });
+  expect(r.db.guestCleanup()).toMatchObject([{ engine: 'codex', id, dir }]);
+  fs.renameSync(auth, path.join(dir, 'kept'));
+  fs.writeFileSync(auth, 'obsolete');
+  await r.repository.recover();
+  expect(r.db.guestCleanup()).toEqual([]);
+  expect(fs.existsSync(auth)).toBe(false);
+  expect(fs.existsSync(path.join(dir, 'kept'))).toBe(true);
+  expect(fs.readFileSync(session, 'utf8')).toBe('keep');
+});
+
+it('同一授权不能从本机重复添加到客体', async () => {
+  const r = await vmSetup(5000);
+  const dir = path.join(r.tmp, 'host', 'original');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'auth.json'), JSON.stringify({ tokens: { account_id: 'one', access_token: 'synthetic' } }));
+  r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'original', dir, label: '原名', createdAt: 1 } }]);
+  const job = await r.start('deviceAuth');
+  job.complete();
+  await job.wait('failed');
+  expect(r.facade.getLogin(job.flow)?.error).toContain('已经添加');
+});
+
 describe.each(['deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
   it.each(['失败', '取消', '超时', '虚拟机停止'])('新增%s不留空账号', async reason => {
     const r = await vmSetup(reason === '超时' ? 250 : 5000);
@@ -463,7 +551,7 @@ describe.each(['deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
     const id = await first.wait('done');
     expect(r.db.get({ family, id })?.place).toBe('vm');
     expect(r.manager.reloginProblem(id)).toBeNull();
-    const old = fs.readFileSync(first.auth);
+    expect(r.db.get({ family, id })).toMatchObject({ dir: null, guest: { engine: 'codex', generation: 1 } });
     const before = r.db.snapshot();
     const job = await r.start(method, id);
     expect(job.dir).not.toBe(first.dir);
@@ -475,12 +563,12 @@ describe.each(['deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
     await job.wait(reason === '成功' ? 'done' : 'failed');
     expect(fs.existsSync(job.dir)).toBe(false);
     expect(accountUseCount(r.db, { family, id })).toBe(0);
-    expect(r.changed).toHaveBeenCalledTimes(reason === '成功' ? 2 : 1);
+    expect(r.changed).not.toHaveBeenCalled(); // SQL publication notifies subscribers directly.
     if (reason === '成功') {
       expect(r.db.get({ family, id })?.generation).toBe(2);
-      if (method !== 'apiKey') expect(old.equals(fs.readFileSync(first.auth))).toBe(false);
+      expect(r.db.get({ family, id })?.guest?.generation).toBe(2);
     } else {
-      expect(old.equals(fs.readFileSync(first.auth))).toBe(true);
+      expect(r.db.get({ family, id })?.guest?.generation).toBe(1);
       expect(r.db.snapshot()).toEqual(before);
     }
   });
