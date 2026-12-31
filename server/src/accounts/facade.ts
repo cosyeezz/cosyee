@@ -84,7 +84,7 @@ export interface AccountFacadeBaseDeps extends NetworkBindingOps {
   routeResolver: RouteResolver;
   /** 虚拟机生命周期（必填，用于登录、换位置时检查目标目录） */
   vmLifecycle: VmLifecycle | Pick<VmLifecycle, 'acquire' | 'start' | 'status'>;
-  /** 检查账号当前占用情况（必填，用于停用、移除、重复替换与换位置前检查） */
+  /** 检查账号当前占用情况（必填，用于停用、移除与换位置前检查） */
   checkUsage: (key: AccountKey, record: AccountRecord) => AccountUsage;
   /** 停用/启用引起委派默认变更后的通知回调（必填，对应 http.ts 旧逻辑） */
   onDelegateDefaultChanged: (group: DelegateAccountGroup) => void;

@@ -821,7 +821,7 @@ it('管理 HTTP：文件库、回执、权限、所有路由的参数边界及�
     }
     await check(path + '/answer', { promptId: 'p', value: SYNTH_CODE });
     await check(path + '/install', {}); await check(path + '/retry', {});
-    await check(path + '/route', { route: { place: 'host' } }); await call(path + '/duplicate', { decision: 'discard' }, 400);
+    await check(path + '/route', { route: { place: 'host' } });
     vi.restoreAllMocks();
     await call(path + '/cancel', { unknown: true }, 400); await call(path + '/cancel', {}, 200, other);
     expect(driver.logins[0].cancelled).toBe(true);
@@ -1284,7 +1284,6 @@ describe('AccountFacade 七类+API 五种结局与并发/脱敏（B2/B3）', () 
     expect(summaryJson).not.toContain(SYNTH_URL);
     expect(summaryJson).not.toContain('USER-1234');
     expect('waiting' in summaries[0]!).toBe(false);
-    expect('duplicate' in summaries[0]!).toBe(false);
 
     // getLogin 返回完整视图
     expect(facade.getLogin(f2.flowId)?.waiting?.url).toBe(SYNTH_URL);
@@ -1736,7 +1735,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const { flowId } = facade.startLogin({ kind: 'claude', route: { place: 'host' } });
     const d = await waitFor(() => driver.logins[0]);
     d.resolve({ dir: d.ctx.dir, identityHash: hash, commitAccount: makeCommitAccount(db, 'claude') });
-    await waitFor(() => ['failed', 'duplicate'].includes(facade.getLogin(flowId)?.status ?? ''));
+    await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
     expect(facade.getLogin(flowId)).toMatchObject({ status: 'failed', code: 'ACCOUNT_ALREADY_AUTHORIZED' });
   });
 
@@ -1801,7 +1800,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const d = await waitFor(() => driver.logins[0]);
     const status = 'waiting';
     await waitFor(() => facade.getLogin(flowId)?.status === status);
-    expect(events.at(-1)).toMatchObject({ status, stopping: false, hasWaitingPrompt: true, hasDuplicate: false });
+    expect(events.at(-1)).toMatchObject({ status, stopping: false, hasWaitingPrompt: true });
     expect(facade.getLogin(flowId)?.stopping).toBe(false);
     expect(facade.listLogins()).toMatchObject([{ stopping: false }]);
     const before = events.length;
@@ -1812,10 +1811,9 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
       const view = facade.getLogin(flowId)!;
       expect(view.status).toBe(status);
       expect(view.waiting).toBeUndefined();
-      expect(view.duplicate).toBeUndefined();
       expect(view.error ?? null).toBeNull();
       expect(view.stopping).toBe(true);
-      const cleared = { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, updatedAt: view.updatedAt };
+      const cleared = { status, stopping: true, hasWaitingPrompt: false, updatedAt: view.updatedAt };
       expect(facade.listLogins()).toMatchObject([cleared]);
       expect(events.slice(before)).toMatchObject([{ ...cleared, error: null }]);
       expect(relogin).toThrow();
@@ -1829,8 +1827,8 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await waitFor(() => facade.getLogin(flowId)?.status === 'failed');
     const error = mode === '取消' ? '用户已取消登录' : '登录超时，已自动取消';
     expect(events.slice(before)).toMatchObject([
-      { status, stopping: true, hasWaitingPrompt: false, hasDuplicate: false, error: null },
-      { status: 'failed', stopping: false, hasWaitingPrompt: false, hasDuplicate: false, error },
+      { status, stopping: true, hasWaitingPrompt: false, error: null },
+      { status: 'failed', stopping: false, hasWaitingPrompt: false, error },
     ]);
     expect(facade.getLogin(flowId)).toMatchObject({ stopping: false, error });
     expect(facade.listLogins()).toEqual([]);
@@ -1876,7 +1874,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     await vmLifecycle.shutdown();
   });
 
-  it('A10：进入 need-vm / install-failed / restart / node-down / duplicate 时均立即释放 VM 占用，重试时重新申请', async () => {
+  it('A10：进入 need-vm / install-failed / restart / node-down / 重复授权被拒 时均立即释放 VM 占用，重试时重新申请', async () => {
     const db = createMemoryDb();
     openDbs.push(db);
     const root = createTempDir();
@@ -1926,7 +1924,7 @@ describe('AccountFacade 返工重点场景（A4/A5/A6/A7/A8/A9/A10）', () => {
     const d = await waitFor(() => driver.logins[0]);
     expect(vmLifecycle.activeLeases()).toBe(1);
 
-    // 5. duplicate 时释放占用（0 占用）
+    // 5. 重复授权被拒时释放占用（0 占用）
     const hostDir = path.join(root, 'claude', 'host', 'host01');
     fs.mkdirSync(hostDir, { recursive: true });
     const dupHash = sha('a10-dup');

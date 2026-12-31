@@ -140,7 +140,6 @@ export function createManageClient(): ManageClient {
     retryLogin: id => request(`${login(id)}/retry`, {}),
     cancelLogin: id => request(`${login(id)}/cancel`, {}),
     updateLoginRoute: (id, route) => request(`${login(id)}/route`, { route }),
-    resolveDuplicate: (id, decision) => request(`${login(id)}/duplicate`, { decision }),
     subscribeLoginEvents: listener => socket.on(message => {
       if (message.t === 'accounts.login') listener(message.event);
     }),

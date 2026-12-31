@@ -305,7 +305,7 @@ describe('统一管理授权身份上下文接线', () => {
     const done = client.simulateAuthorize(flow.flowId)!;
     expect(getAccountAuthProfile('codex', done.accountId!)).toBeNull();
     if (source === '广播') {
-      vi.mocked(socket.on).mock.calls[0][0]({ t: 'accounts.login', event: { ...done, hasWaitingPrompt: false, hasDuplicate: false } });
+      vi.mocked(socket.on).mock.calls[0][0]({ t: 'accounts.login', event: { ...done, hasWaitingPrompt: false } });
     } else {
       const read = vi.spyOn(client, 'getLogin');
       vi.mocked(socket.onReconnect).mock.calls[0][0]();

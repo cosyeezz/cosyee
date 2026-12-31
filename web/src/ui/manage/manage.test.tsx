@@ -259,7 +259,7 @@ describe('统一管理入口', () => {
   });
 });
 
-describe('全部 10 种登录流程状态', () => {
+describe('登录流程状态与授权冲突', () => {
   it('need-vm：展示管理员确认说明，点安装后进入 installing', async () => {
     const view = await vmApi.vmTopology('a');
     vi.mocked(vmApi.vmTopology).mockResolvedValue({ ...view, vm: { kind: 'wsl2', state: 'missing', needs: 'wsl' } });
@@ -326,11 +326,18 @@ describe('全部 10 种登录流程状态', () => {
     expect(clientPrompt.getSnapshot().flows[0]?.status).toBe('done');
   });
 
-  it('duplicate：展示两个位置并支持选择「改用这一处」', async () => {
-    const client = await mountDialog('duplicate');
-    expect(bodyText()).toContain('这个账号已经在本机登录过');
-    await clickButton('改用这一处');
-    expect(client.getSnapshot().flows[0]?.status).toBe('done');
+  it('重复授权被拒后提示已登录的位置并提供查看账号入口', async () => {
+    const client = await mountDialog('waiting');
+    await act(async () => {
+      client.pushFlowUpdate(client.initialFlowId!, {
+        status: 'failed', waiting: undefined, code: 'ACCOUNT_ALREADY_AUTHORIZED',
+        details: { family: 'claude', accountId: 'default', label: '默认', route: { place: 'host' } },
+      });
+    });
+    await flush(6);
+    expect(bodyText()).toContain('无法登录');
+    expect(bodyText()).toContain('该账号已在 本机 登录');
+    expect(findButton('查看该账号').disabled).toBe(false);
   });
 
   it('done 与带 warning 的 done：分别展示完成与提醒文案', async () => {
@@ -1072,14 +1079,14 @@ describe('统一管理的旧行为', () => {
     expect((await client.listLogins())[0]?.stopping).toBe(true);
   });
 
-  it.each(['waiting-code', 'duplicate', 'installing'] as const)('停止登录事件立即遮掉 %s 的旧内容，不等待回读', async scene => {
+  it.each(['waiting-code', 'installing'] as const)('停止登录事件立即遮掉 %s 的旧内容，不等待回读', async scene => {
     const client = await mountDialog(scene);
     vi.spyOn(client, 'getLogin').mockImplementation(() => new Promise(() => {}));
     vi.spyOn(client, 'listLogins').mockImplementation(() => new Promise(() => {}));
     await act(async () => { client.pushFlowUpdate(client.initialFlowId!, { stopping: true }); });
     const dialog = document.querySelector('.cz-mg-login')!;
     expect(dialog.textContent).toContain('正在停止登录…');
-    expect(dialog.textContent).not.toMatch(/请按下方|随时|取消登录|放弃|改用|设备码|安装虚拟机/);
+    expect(dialog.textContent).not.toMatch(/请按下方|随时|取消登录|放弃|设备码|安装虚拟机/);
     expect(dialog.querySelector('input, textarea, a, code')).toBeNull();
   });
 
@@ -2467,7 +2474,7 @@ describe('慢请求与刷新穿插', () => {
         for (const fn of listeners) {
           fn({
             flowId: cur.flowId, kind: cur.kind, family: cur.family, route: cur.route, mode: cur.mode,
-            accountId: cur.accountId, status: cur.status, stopping: cur.stopping, hasWaitingPrompt: false, hasDuplicate: false,
+            accountId: cur.accountId, status: cur.status, stopping: cur.stopping, hasWaitingPrompt: false,
             error: null, warning: null, updatedAt: cur.updatedAt,
           });
         }
@@ -2548,23 +2555,6 @@ describe('慢请求与刷新穿插', () => {
     await flush(6);
     expect(answers.at(-1)).toContain(secret);
     expect(document.querySelector('input[placeholder="例如 ［已隐藏］"]')).toBeTruthy();
-  });
-
-  it('重复账号的邮箱提示带出提交过的授权码也要隐藏，正常邮箱照常显示', async () => {
-    const secret = 'AUTH-SLOW-2';
-    const { base, client, submit, state } = slowSubmitClient();
-    await mountWithClient(client, { initialFlowId: base.initialFlowId });
-    await submitCode();
-    const cur = (await base.getLogin(base.initialFlowId!))!;
-    const view: LoginFlowView = {
-      ...cur, status: 'duplicate', waiting: undefined, error: null, warning: null,
-      duplicate: { existingAccountId: 'acc-x', existingPlace: 'host', message: '已有同一账号', emailHint: `u***@example.test ${secret}` },
-    };
-    state.view = view;
-    await act(async () => { submit.resolve(view); });
-    await flush(6);
-    expect(bodyText()).toContain('u***@example.test ［已隐藏］');
-    expect(document.body.innerHTML).not.toContain(secret);
   });
 
   it('敏感值的各种编码写法都会隐藏', () => {
@@ -2665,7 +2655,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
         accountId: f.accountId,
         status: f.status,
         stopping: f.stopping, hasWaitingPrompt: false,
-        hasDuplicate: false, mine: true,
+        mine: true,
         createdAt: f.createdAt,
         updatedAt: f.updatedAt,
       })),

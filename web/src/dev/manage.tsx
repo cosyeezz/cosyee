@@ -15,7 +15,6 @@ const SCENES: { id: MockScene; label: string }[] = [
   { id: 'stress', label: '26账号长错误压力' },
   { id: 'list-error', label: '登录列表读取失败' },
   { id: 'relocate-waiting', label: '换位置登录中' },
-  { id: 'relocate-duplicate', label: '换位置重复确认' },
   { id: 'quota-75', label: '额度已用 75%（黄）' },
   { id: 'quota-90', label: '额度已用 90%（红）' },
   { id: 'quota-rejected', label: '额度上游拒绝（红）' },
@@ -29,7 +28,6 @@ const SCENES: { id: MockScene; label: string }[] = [
   { id: 'login-stopping', label: '正在停止登录' },
   { id: 'waiting-code', label: '设备码与授权码' },
   { id: 'waiting-prompt', label: '交互式选择' },
-  { id: 'duplicate', label: '登录遇重复账号' },
   { id: 'done', label: '登录完成' },
   { id: 'done-warning', label: '完成带提醒' },
   { id: 'failed', label: '登录失败' },
@@ -63,13 +61,6 @@ function FakeLoginSurface({ flow, client }: { flow: LoginFlowView; client: MockM
           onClick={() => client.simulateAuthorize(flow.flowId)}
         >
           模拟授权成功
-        </button>
-        <button
-          type="button"
-          className="cz-btn cz-btn-secondary cz-btn-sm"
-          onClick={() => client.simulateAuthorize(flow.flowId, { duplicate: true })}
-        >
-          模拟重复账号
         </button>
         <button
           type="button"

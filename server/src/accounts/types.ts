@@ -70,7 +70,7 @@ export interface AdapterLoginOutcome {
   canCompareIdentity: boolean;
   /** 老账号未登记身份时，从换入前的凭据读取。 */
   previousIdentityHash?: string | null;
-  /** 仅用于 duplicate 提示的邮箱（可选，绝不写日志） */
+  /** 可选邮箱提示，绝不写日志 */
   emailHint?: string | null;
   /**
    * 重登要换入新凭据时提供：异步备好新旧文件并换入，再同步调用一次 commit 写库；
@@ -93,7 +93,7 @@ export interface AdapterLoginOutcome {
     directoryPlace?: import('./isolated.js').DirectoryPlace;
     label: string;
     identityHash: string | null;
-    /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组；换位置遇重复账号时原账号排第一） */
+    /** 需在同一事务中软移除/隐藏并迁到新账号的旧账号列表（无则空数组） */
     replaces: Array<{ key: AccountKey; hideIdentity?: string }>;
   }) => string | void;
 }

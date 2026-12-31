@@ -28,7 +28,6 @@ import {
   nextChoiceIndex,
   methodsForPlace,
   parseProgressRatio,
-  placeLabel,
   KINDS,
 } from './logic';
 import type { ManageEnvironment, RenderLoginView } from './types';
@@ -605,8 +604,6 @@ export interface LoginDialogProps {
   onSubmitAnswer: (flowId: string, promptId: string, value: string, sensitive?: boolean) => Promise<void>;
   onOpenVm?: () => void;
   onRetry: (flowId: string) => Promise<void>;
-
-  onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
   onHide: () => void;
   /** 主动取消/放弃流程 */
@@ -647,8 +644,6 @@ export function LoginDialog(props: LoginDialogProps) {
     onSubmitAnswer,
     onOpenVm,
     onRetry,
-
-    onResolveDuplicate,
     onHide,
     onCancel,
   } = props;
@@ -880,44 +875,6 @@ export function LoginDialog(props: LoginDialogProps) {
             取消登录
           </Button>
           <Button onClick={d.close}>在后台继续</Button>
-        </>
-      );
-      break;
-    }
-
-    case 'duplicate': {
-      const dup = flow.duplicate;
-      body = (
-        <div className="cz-mg-dup" role="status">
-          <p className="cz-adlg__text">
-            {dup?.message ?? '另一处已经有同一个账号了。'}
-          </p>
-          {dup?.emailHint && (
-            <p className="cz-mg-dup__hint">
-              已存在账号：{dup.emailHint}（{placeLabel(dup.existingPlace)}）
-            </p>
-          )}
-          <p className="cz-adlg__note">
-            选「改用这一处」会把分组、标签和停用状态一并转过来，原来的登录文件保留不动。
-          </p>
-        </div>
-      );
-      foot = () => (
-        <>
-          <Button
-            disabled={busy}
-            onClick={() => void onResolveDuplicate(flow.flowId, 'discard')}
-          >
-            放弃这次登录
-          </Button>
-          <Button
-            variant="primary"
-            data-autofocus
-            loading={busy}
-            onClick={() => void onResolveDuplicate(flow.flowId, 'use-new')}
-          >
-            改用这一处
-          </Button>
         </>
       );
       break;

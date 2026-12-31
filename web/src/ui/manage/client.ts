@@ -110,7 +110,6 @@ export interface ManageClient {
   confirmInstallVm(flowId: string): Promise<LoginFlowView>;
   retryLogin(flowId: string): Promise<LoginFlowView>;
   updateLoginRoute(flowId: string, route: Route): Promise<LoginFlowView>;
-  resolveDuplicate(flowId: string, decision: 'use-new' | 'discard'): Promise<LoginFlowView>;
   cancelLogin(flowId: string): Promise<LoginFlowView | Pick<LoginFlowView, 'status'>>;
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
   onReconnect(listener: () => void): () => void;
