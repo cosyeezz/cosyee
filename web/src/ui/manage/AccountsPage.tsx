@@ -1,9 +1,7 @@
-// 账号页：账号类型导航、进行中登录接回条、账号行、线路展开、能力驱动操作菜单。
 import { useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_DELEGATE_MAX_RUNS,
   familyOfKind,
-  quotaDecision,
   quotaSeverity,
   type AccountActionName,
   type AccountCapabilities,
@@ -11,19 +9,21 @@ import {
   type AccountRemovalCheck,
   type LoginFlowSummary,
   type ManagedAccountView,
-  type Route,
 } from '@cosyee/shared';
 import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
-import { Button, Dialog, Select, TextField } from '../kit';
+import { Button, Dialog, IconButton, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../kit';
+import { ListDetail, ListItem, PageHead } from './shell';
+import { useDismiss } from '../sidebar/useDismiss';
+import './accounts.css';
 import { CliInstall } from './CliInstall';
 import { DELEGATE_UI, KIND_UI } from './kindUi';
 import { KiroEngines } from './KiroEngines';
 import { AccountRow, type RemovalCheck, type RowMenuItem, type RowSummary } from '../sidebar/AccountManagerRow';
-import { UsageOverview, type UsageOverviewTarget } from '../ledger/UsageOverview';
+import { type UsageOverviewTarget } from '../ledger/UsageOverview';
 import { AccountTools } from './AccountTools';
 import { AccountEdit } from './AccountEdit';
-import { AccountHistory, accountFacts, probeText } from './accountFacts';
+import { accountFacts, probeText } from './accountFacts';
 import { quotaIssue } from '../sidebar/quotaBoardData';
 import { loginExpiry } from '../usage/format';
 import { QuotaLines, tightestWindow, knownWindow, windowTone, remainingOf, type QuotaWindow } from '../sidebar/AccountQuota';
@@ -33,16 +33,9 @@ import {
   isFlowActive,
   KINDS,
   kindTitle,
-  nextChoiceIndex,
-  sameRoute,
-  type MapAccountItem,
 } from './logic';
-import { RouteMap } from './RouteMap';
-import { RouteMenu, useRoutes } from './RouteMenu';
+import { useRoutes } from './RouteMenu';
 import type { AccountDisplayMeta, PageNotice, SnapshotState } from './types';
-
-/** 单行线路图里最多带几个走同一出口的账号 */
-const PEERS = 3;
 
 /** 本段无需参数界面即可直接执行的无参动作（按 AccountActionPayloadMap 契约判断，不按账号类型判断） */
 export type VoidAccountActionName = 'reset-probe' | 'service-status' | 'service-start' | 'service-stop';
@@ -82,67 +75,19 @@ function accountTitle(account: ManagedAccountView, meta?: AccountDisplayMeta): s
   return meta?.title || account.label || account.id;
 }
 
-function toMapItem(account: ManagedAccountView, meta?: AccountDisplayMeta): MapAccountItem {
-  return {
-    id: account.id,
-    kind: account.kind,
-    title: accountTitle(account, meta),
-    route: effectiveRoute(account),
-  };
-}
-
-function AccountRoute({
-  account,
-  accounts,
-  getMeta,
-  onPick,
-}: {
-  account: ManagedAccountView;
-  accounts: readonly ManagedAccountView[];
-  getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
-  onPick: (route: Route) => void;
-}) {
-  const curRoute = effectiveRoute(account);
-  const peers = accounts.filter((x) => x.id !== account.id && sameRoute(effectiveRoute(x), curRoute));
-  const more = peers.length - PEERS;
-  const mapItems = [account, ...peers.slice(0, PEERS)].map((a) => toMapItem(a, getMeta?.(a)));
-  const { nodes, error } = useRoutes().info(curRoute);
-
-  return (
-    <div className="cz-mg-route" id={`cz-mg-route-${account.id}`}>
-      {!error && <RouteMap accounts={mapItems} nodes={nodes} focusId={account.id} />}
-      <div className="cz-mg-route__foot">
-        <span>{more > 0 ? `另有 ${more} 个账号走这条线路` : ''}</span>
-        <RouteMenu
-          capabilities={account.capabilities}
-          label="改连接方式"
-          current={curRoute}
-          onPick={onPick}
-        >
-          <Button size="sm">
-            改连接方式
-            <Icon name="chevron-down" size={12} />
-          </Button>
-        </RouteMenu>
-      </div>
-    </div>
-  );
-}
-
 export interface AccountsPageProps {
   install?: boolean;
   accounts: readonly ManagedAccountView[];
   capabilitiesMap: Readonly<Partial<Record<AccountKind, AccountCapabilities>>>;
   flows: readonly LoginFlowSummary[];
   openFlowId: string | null;
-  chooseRoute: boolean;
   kind: AccountKind;
   onKind: (kind: AccountKind) => void;
   locateId?: string;
   onLocated?: () => void;
-  /** 展开着线路图的账号 */
-  mapId: string | null;
-  onMap: (id: string | null) => void;
+  onUsage(target: UsageOverviewTarget): void;
+  onTopology(vmId: string, account: ManagedAccountView): void;
+  runTask: import('./types').RunManageTask;
   getMeta?: (a: ManagedAccountView) => AccountDisplayMeta | undefined;
   client: import('./client').ManageClient;
   reload: () => void;
@@ -158,12 +103,11 @@ export interface AccountsPageProps {
   snapshotState?: SnapshotState;
   snapshotError?: string | null;
   onRetrySnapshot?: () => void;
-  onStartAdd: (kind: AccountKind, route: Route) => void;
+  onStartAdd(kind: AccountKind): void;
   onRelogin: (account: ManagedAccountView) => void;
   onRetryRoute: (account: ManagedAccountView) => void;
   onResumeFlow: (flowId: string) => void;
   onCancelFlow: (flowId: string) => void;
-  onChangeRoute: (account: ManagedAccountView, route: Route) => void;
   onPreviewRemove: (accountId: string) => Promise<AccountRemovalCheck>;
   onRemoveAccount: (accountId: string, force?: boolean) => Promise<void>;
   onShown: (account: ManagedAccountView, shown: boolean) => void;
@@ -177,13 +121,11 @@ export function AccountsPage({
   capabilitiesMap,
   flows,
   openFlowId,
-  chooseRoute,
   kind,
   onKind,
   locateId,
   onLocated,
-  mapId,
-  onMap,
+  onUsage, onTopology, runTask,
   getMeta,
   statusNotice,
   cancellingFlowIds,
@@ -198,27 +140,45 @@ export function AccountsPage({
   onRetryRoute,
   onResumeFlow,
   onCancelFlow,
-  onChangeRoute,
   onPreviewRemove,
   onRemoveAccount,
   onShown, onToggleDisabled,
   onTestAccount,
   onRunAction,
 }: AccountsPageProps) {
-  const [editing, setEditing] = useState<{ kind: AccountKind; id: string; tag: boolean; initial: string }>();
-  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
-  const [query, setQuery] = useState('');
-  const [issuesOnly, setIssuesOnly] = useState(false);
-  const [group, setGroup] = useState('all');
-  const [groupNames, setGroupNames] = useState(new Map<string, string>());
+  const [editing, setEditing] = useState<string>();
+  const [detail, setDetail] = useState(true);
+  const [tools, setTools] = useState<ManagedAccountView | 'cleanup' | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
-  function clearFilters() {
-    setQuery('');
-    setGroup('all');
-    setIssuesOnly(false);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  async function refreshAll() {
+    if (refreshing) return;
+    setRefreshing(true);
+    const queue = accounts.filter(a => !a.movedTo).values();
+    try {
+      await runTask('refresh-all', async () => {
+        let failed = 0;
+        await Promise.all(Array.from({ length: 3 }, async () => {
+          for (const a of queue) {
+            if (!mounted.current) return;
+            try { await client.refresh(a.kind, a.id); } catch { failed++; }
+          }
+        }));
+        reload();
+        if (failed) throw new Error(`${failed} 个账号刷新失败`);
+      }, { refresh: false, success: '账号已刷新' });
+    } finally { setRefreshing(false); }
   }
-  const [usage, setUsage] = useState<UsageOverviewTarget | 'all' | null>(null);
-  const [tools, setTools] = useState<ManagedAccountView | 'groups' | null>(null);
+  const back = () => {
+    const id = tools && tools !== 'cleanup' ? tools.id : null;
+    setTools(null);
+    requestAnimationFrame(() => Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-row]') ?? [])
+      .find(el => el.dataset.row === id)?.querySelector<HTMLElement>('.cz-am-more')?.focus());
+  };
+  const models = tools && tools !== 'cleanup' ? tools : null;
+  useDismiss(!!models, listRef, back, { modal: true });
   const routes = useRoutes();
   const [force, setForce] = useState(false);
   const [removingId, setRemovingId] = useState<string | null>(null);
@@ -253,29 +213,7 @@ export function AccountsPage({
   }, [removingId]);
 
   const list = accounts.filter((a) => a.kind === kind && !a.movedTo);
-  // 同族共享展示分组。只在组成员集合变化或关闭分组设置后读取，不跟随额度轮询。
-  const family = familyOfKind(kind);
-  const groupKeys = JSON.stringify([...new Set(list.flatMap(a => a.displayGroup ? [a.displayGroup] : []))].sort());
-  const configuring = !!tools;
-  useEffect(() => {
-    if (configuring || groupKeys === '[]') return;
-    let current = true;
-    void client.groups().then(groups => {
-      if (current) setGroupNames(new Map(groups.map(g => [`${g.family}:${g.groupId}`, g.name])));
-    }).catch(() => { /* 分组不可用时仍允许按身份搜索 */ });
-    return () => { current = false; };
-  }, [client, family, groupKeys, configuring]);
-  function groupName(a: ManagedAccountView) {
-    const id = a.displayGroup;
-    if (!id) return undefined;
-    return groupNames.get(`${a.family}:${id}`)
-      ?? (/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id) ? '未知分组' : id);
-  }
-  const groupOptions = new Map<string, string>();
-  for (const a of list) groupOptions.set(a.displayGroup ? `group:${a.displayGroup}` : 'none', groupName(a) ?? '未分组');
-  const term = query.trim().toLowerCase();
-  const filtering = !!term || issuesOnly || group !== 'all';
-  const metadata = new Map(accounts.map(a => [a, getMeta?.(a)]));
+  const metadata = new Map(list.map(a => [a, getMeta?.(a)]));
   const now = Date.now();
   function accountWarning(a: ManagedAccountView): AccountDisplayMeta['flag'] {
     const meta = metadata.get(a);
@@ -291,35 +229,10 @@ export function AccountsPage({
       return { text: quotaIssue(row.quota)!, tone: 'danger' };
     }
   }
-  function hasIssue(a: ManagedAccountView) {
-    const meta = metadata.get(a);
-    const row = meta?.row;
-    const route = effectiveRoute(a);
-    return !a.loggedIn || a.routeProblem || (route.place === 'vm' && !route.vmId) || routes.info(route).error
-      || meta?.problemText || accountWarning(a)
-      || (meta?.quotaWindows && quotaDecision(meta.quotaWindows.map(w => ({ ...w, resetsAt: w.resetsAt ?? null })), now).reason)
-      || (row && 'resetProbe' in row && row.resetProbe?.enabled && row.resetProbe.state === 'warn');
-  }
-  const visible = list.filter(a => {
-    if (group !== 'all' && group !== (a.displayGroup ? `group:${a.displayGroup}` : 'none')) return false;
-    if (issuesOnly && !hasIssue(a)) return false;
-    const meta = metadata.get(a);
-    return !term || [a.id, a.label, meta?.title, meta?.note, groupName(a)].some(v => v?.toLowerCase().includes(term));
-  });
   const kindCap = capabilitiesMap[kind];
   const ui = KIND_UI[kind];
-  const navRef = useRef<HTMLElement>(null);
   useEffect(() => {
-    const nav = navRef.current;
-    if (!nav || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      nav.setAttribute('aria-orientation', getComputedStyle(nav).flexDirection === 'row' ? 'horizontal' : 'vertical');
-    });
-    observer.observe(nav);
-    return () => observer.disconnect();
-  }, []);
-  useEffect(() => {
-    if (editing && (editing.kind !== kind || !list.some(a => a.id === editing.id))) setEditing(undefined);
+    if (editing && (!list.some(a => a.id === editing))) setEditing(undefined);
     if (removingId && !list.some(a => a.id === removingId)) {
       ++removalSeqRef.current;
       setRemovingId(null);
@@ -327,26 +240,16 @@ export function AccountsPage({
     }
   }, [accounts, kind, editing, removingId]);
   useEffect(() => {
-    navRef.current?.querySelector('.is-on')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }, [kind]);
-  useEffect(() => {
     if (!locateId || snapshotState !== 'ready') return;
-    if (filtering) { clearFilters(); return; }
+    if (!detail) { setDetail(true); return; }
     const row = Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-row]') ?? [])
       .find(el => el.dataset.row === locateId);
     if (row) {
-      setExpanded(prev => new Set(prev).add(`${kind}:${locateId}`));
       row.querySelector<HTMLElement>('.cz-am-row__head')?.focus({ preventScroll: true });
       row.scrollIntoView?.({ block: 'center' });
     }
     onLocated?.();
-  }, [locateId, kind, snapshotState, filtering, onLocated]);
-  useEffect(() => {
-    if (!mapId || snapshotState !== 'ready') return;
-    const route = document.getElementById(`cz-mg-route-${mapId}`);
-    route?.closest('[data-row]')?.querySelector<HTMLElement>('.cz-mg-net')?.focus({ preventScroll: true });
-    route?.scrollIntoView?.({ block: 'nearest' });
-  }, [mapId, kind, snapshotState]);
+  }, [locateId, kind, snapshotState, detail, onLocated]);
   const pendingFlows = flows.filter((f) => f.kind === kind && f.flowId !== openFlowId && isFlowActive(f.status));
 
   const openRemove = (account: ManagedAccountView, source: AccountDisplayMeta['row'], forced = false) => {
@@ -377,20 +280,19 @@ export function AccountsPage({
     const title = accountTitle(account, meta);
     const curRoute = effectiveRoute(account);
     const missingLocation = curRoute.place === 'vm' && !curRoute.vmId;
-    const showMap = !missingLocation && mapId === account.id;
-    const { label, error: routeLost } = routes.info(curRoute);
+    const routeLost = routes.info(curRoute).error;
+    const deleted = curRoute.place === 'vm' && !!curRoute.vmId && !!account.routeProblem?.includes('线路已删除');
     const stopping = flows.some(f => f.stopping && f.family === account.family
       && (f.targetAccountId === account.id || f.accountId === account.id));
-    const reloginReason = stopping ? '正在停止登录' : routeLost || account.routeProblem || account.reloginProblem;
+    const reloginReason = stopping ? '正在停止登录' : deleted ? undefined : routeLost || account.routeProblem || account.reloginProblem;
 
     const hasRouteProblem = Boolean(missingLocation || account.routeProblem || routeLost);
     const hasLoginProblem = !account.loggedIn;
 
-    // 节点不通优先于重新登录：先重试/换节点（不支持测试的类型不显示「重试」），纯登录失效才给重新登录
     const problem = hasRouteProblem
       ? {
-        text: routeLost || account.routeProblem || (missingLocation ? '请先选择运行位置和出口' : '代理节点暂时连不上'),
-        action: account.capabilities.supportsTest && !routeLost
+        text: account.routeProblem || routeLost || '运行位置不可用',
+        action: deleted ? { label: '重新登录', onClick: () => onRelogin(account) } : account.capabilities.supportsTest && !routeLost
           ? { label: '重试', onClick: () => onRetryRoute(account) }
           : undefined,
       }
@@ -413,8 +315,7 @@ export function AccountsPage({
       && (!(f.targetAccountId || f.accountId)?.trim() || f.targetAccountId === account.id || f.accountId === account.id));
     const removeReason = !row || !account.id.trim() || row.family !== account.family || row.id !== account.id || typeof row.isDefault !== 'boolean' || !['loggedIn', 'loggedOut', 'invalid'].includes(row.login?.status)
         || (row.running !== undefined && (!Number.isSafeInteger(row.running) || row.running < 0)) ? '无法确认账号状态'
-      : locked ? '正在登录或换位置' : flowListError || !flowListReady ? '无法确认登录状态' : undefined;
-    const edit = editing?.kind === kind && editing.id === account.id ? editing : undefined;
+      : locked ? '正在登录' : flowListError || !flowListReady ? '无法确认登录状态' : undefined;
     const quotaWindows: QuotaWindow[] = showQuota
       ? (meta?.quotaWindows ?? []).map((w) => ({
         key: w.key,
@@ -442,13 +343,17 @@ export function AccountsPage({
     const visibleActions = actions.filter(act => isVoidAccountAction(act.name)
       && !(act.name === 'reset-probe' && account.capabilities.supportsTest));
 
+    const editor = (field: '备注' | '并发上限' | '类型', initial: string): RowMenuItem => ({
+      key: field, label: field, icon: field === '并发上限' ? 'settings' : field === '类型' ? 'bookmark' : 'note',
+      editor: close => <AccountEdit field={field} initial={initial} close={close} save={async value => {
+        if (field === '并发上限') await client.setMaxRuns(kind, account.id, value ? +value : null);
+        else if (field === '类型') await client.runAction(kind, account.id, 'api-tag', { tag: value || null });
+        else await client.setLabel(kind, account.id, value);
+        reload();
+      }} />,
+    });
+    const label = row?.label ?? account.label ?? '';
     const menu: RowMenuItem[] = [
-      ...(missingLocation ? [] : [{
-        key: 'route',
-        label: showMap ? '收起线路' : '查看线路',
-        icon: 'swap-h' as const,
-        onSelect: () => onMap(showMap ? null : account.id),
-      }]),
       {
         key: 'relogin',
         label: '重新登录',
@@ -458,40 +363,43 @@ export function AccountsPage({
         title: reloginReason ?? undefined,
         onSelect: () => onRelogin(account),
       },
-      'sep',
-      {
-        key: 'usage', label: '查看用量', title: `查看「${title}」用量`,
-        onSelect: () => setUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
-      },
-      ...(ui.showRenew && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', label: '续期', onSelect: () => onRelogin(account) }] : []),
-      ...(canRename ? [{ key: 'rename', label: '改名', opensInlineEditor: true,
-        onSelect: () => setEditing({ kind, id: account.id, tag: false, initial: row?.label ?? account.label }) }] : []),
-      ...(canTag ? [{ key: 'tag', label: '类型', opensInlineEditor: true,
-        onSelect: () => setEditing({ kind, id: account.id, tag: true, initial: tag }) }] : []),
       ...(account.capabilities.supportsTest && canTest
         ? [{
           key: 'test',
           label: probe?.state === 'sending' || probe?.state === 'checking' ? '测试中…' : '测试连接',
           disabled: probe?.state === 'sending' || probe?.state === 'checking',
-          icon: 'refresh' as const,
+          icon: 'activity-list' as const,
           onSelect: () => hasProbe ? onRunAction(account, 'reset-probe') : onTestAccount(account),
         }]
         : []),
+      {
+        key: 'usage', icon: 'chart', label: '查看用量', title: `查看「${title}」用量`,
+        onSelect: () => onUsage({ backend: account.family, account: account.id, accountName: title, plan: meta?.plan }),
+      },
+      ...(curRoute.place === 'vm' && curRoute.vmId ? [{ key: 'route', label: '查看线路', icon: 'branch' as const,
+        onSelect: () => onTopology(curRoute.vmId!, account) }] : []),
+      ...(canRename ? [editor('备注', label)] : []),
+      editor('并发上限', String(account.maxRuns ?? '')),
+      { key: 'models', label: '模型与别名', icon: 'puzzle', onSelect: () => setTools(account) },
+      {
+        key: 'disabled', icon: account.disabled ? 'check' : 'stop',
+        label: account.disabled ? '启用账号' : '停用账号',
+        onSelect: () => onToggleDisabled(account),
+      },
+      ...(ui.showRenew && account.capabilities.supportsRelogin && !reloginReason ? [{ key: 'renew', icon: 'refresh' as const, label: '续期', onSelect: () => onRelogin(account) }] : []),
+      ...(canTag ? [editor('类型', tag)] : []),
+      ...(actions.some(a => a.name === 'reset-probe-enabled') ? [{ key: 'auto', icon: 'refresh' as const,
+        label: probe?.enabled ? '关闭自动重置探测' : '开启自动重置探测',
+        onSelect: () => void runTask('probe', () => client.runAction(kind, account.id, 'reset-probe-enabled', { enabled: !probe?.enabled })) }] : []),
+      ...(actions.some(a => a.name === 'create-main') ? [{ key: 'main', label: '创建主账号', icon: 'person' as const,
+        onSelect: () => void runTask('main', () => client.runAction(kind, account.id, 'create-main', label ? { label } : {})) }] : []),
       ...visibleActions.map((act) => ({
         key: `act-${act.name}`,
-        label: act.label,
+        label: act.label, icon: 'terminal' as const,
         onSelect: () => {
           if (isVoidAccountAction(act.name)) onRunAction(account, act.name);
         },
       })),
-      {
-        key: 'settings', label: '账号设置', onSelect: () => setTools(account),
-      },
-      {
-        key: 'disabled',
-        label: account.disabled ? '启用账号' : '停用账号',
-        onSelect: () => onToggleDisabled(account),
-      },
       'sep',
       {
         key: 'remove',
@@ -508,40 +416,6 @@ export function AccountsPage({
       },
     ];
 
-    const routeBar = (
-      <div className="cz-mg-row-bar">
-        {!missingLocation && <button
-          type="button"
-          className={`cz-mg-net${routeLost ? ' is-bad' : ''}`}
-          aria-expanded={showMap}
-          aria-controls={`cz-mg-route-${account.id}`}
-          title={routeLost ? '线路异常，点开查看或修改' : '查看线路'}
-          onClick={() => onMap(showMap ? null : account.id)}
-        >
-          <span>{label}</span>
-          <Icon name="chevron-down" size={11} />
-        </button>}
-        {hasRouteProblem && !showMap && (
-          <RouteMenu
-            capabilities={account.capabilities}
-            label="选择位置和出口"
-            current={curRoute}
-            onPick={(r) => onChangeRoute(account, r)}
-          >
-            <Button size="sm">
-              选择位置和出口
-              <Icon name="chevron-down" size={12} />
-            </Button>
-          </RouteMenu>
-        )}
-        {reloginReason && (stopping || (!hasRouteProblem && !hasLoginProblem)) && (
-          <span className="cz-mg-reason" title={reloginReason ?? undefined}>
-            {reloginReason}
-          </span>
-        )}
-      </div>
-    );
-
     return (
       <div key={rowKey} className="cz-mg-row-wrap" data-quota-tone={summaryTone}>
         <AccountRow
@@ -549,13 +423,11 @@ export function AccountsPage({
             key: account.id,
             title,
             plan: meta?.plan,
-            note: meta?.note ?? (!account.capabilities.supportsQuota ? '此类型不支持额度查询' : undefined),
             flag,
             active: false,
             disabled: account.disabled,
             badges: [
               ...(probe?.enabled && probe.state === 'warn' ? [{ text: probeText(probe)?.startsWith('探测失败') ? '探测失败' : '探测告警', title: probeText(probe), tone: 'danger' as const }] : []),
-              ...(account.displayGroup ? [{ text: groupName(account)! }] : []),
             ],
             summary,
             hasQuota: showQuota,
@@ -564,48 +436,24 @@ export function AccountsPage({
             sub: [meta?.note, row && 'api' in row && row.api?.origin, row && 'providerName' in row && row.providerName,
               !showQuota && row && (('api' in row && row.api) || ('authMode' in row && row.authMode === 'apiKey') || ('authType' in row && row.authType !== 'oauth')) && '按量计费',
               account.maxRuns != null && account.maxRuns !== DEFAULT_DELEGATE_MAX_RUNS && `并发 ${account.maxRuns}`].filter(Boolean).join(' · ') || undefined,
-            tag: tag || undefined,
-            editing: edit && <AccountEdit key={`${kind}:${account.id}:${edit.tag}`} initial={edit.initial} close={() => setEditing(undefined)}
-              tags={edit.tag ? [...new Set(accounts.flatMap(a => {
-                const source = getMeta?.(a)?.row;
-                return source && 'apiTag' in source && source.apiTag ? [source.apiTag] : [];
-              }))] : undefined}
-              save={async value => {
-                if (edit.tag) await client.runAction(kind, account.id, 'api-tag', { tag: value || null });
-                else await client.setLabel(kind, account.id, value);
-                reload();
-              }} />,
-            detail: row?.login && row.quota ? <><AccountHistory row={row} quota={showQuota} probe={probe} />{detailNode}</> : detailNode,
-            route: routeBar,
-            routeProblem: hasRouteProblem,
-            below: showMap && <AccountRoute
-              account={account}
-              accounts={accounts}
-              getMeta={getMeta}
-              onPick={(r) => onChangeRoute(account, r)}
-            />,
+            onRefresh: async () => { await runTask(`refresh-${kind}-${account.id}`, () => client.refresh(kind, account.id), { success: '账号已刷新' }); },
+            onRename: canRename ? () => setEditing(account.id) : undefined,
+            editing: editing === account.id && <AccountEdit initial={label || title} close={() => setEditing(undefined)}
+              save={async value => { await client.setLabel(kind, account.id, value); reload(); }} />,
+            detail: detailNode,
             menu,
             problem,
             remove: {
               confirmText: `移除「${title}」？`,
               note: row && 'codebuddy' in row && row.codebuddy
                 ? '只删除主代理账号，不影响关联的 CodeBuddy 账号、设置和会话历史。'
-                : '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在「分组与清理」中单独确认。',
+                : '仅从账号列表移除，保留目录、凭据和历史记录。彻底清理需在页头菜单中单独确认。',
               onConfirm: () => {
                 setRemovingId(null);
                 setRemovalCheck(null);
                 void onRemoveAccount(account.id);
               },
             },
-          }}
-          open={expanded.has(rowKey) || showMap}
-          onToggle={() => {
-            if (showMap) onMap(null);
-            setExpanded(prev => {
-              const next = new Set(prev);
-              if (!next.delete(rowKey) && !showMap) next.add(rowKey);
-              return next;
-            });
           }}
           removing={!force && removingId === account.id}
           removeUsage={removingId !== account.id ? null : removeReason || removalSource.current !== removalKey(account, row)
@@ -635,86 +483,30 @@ export function AccountsPage({
     );
   };
 
-  function selectKind(button: HTMLButtonElement, next: AccountKind) {
-    if (removingId || button.closest('.cz-am-body')?.querySelector('.cz-am-more[aria-expanded="true"]')) return;
-    if (next !== kind) {
-      onMap(null);
-      clearFilters();
-    }
-    onKind(next);
-    button.focus({ preventScroll: true });
-    button.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  const groups = new Map<string, ManagedAccountView[]>([['', []]]);
+  for (const a of list) {
+    const route = effectiveRoute(a);
+    const id = route.place === 'host' ? '' : route.vmId || 'unknown';
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id)!.push(a);
   }
-
-  return (
-    <div className="cz-am-body">
-      <div className="cz-am-types">
-      <nav ref={navRef} className="cz-am-nav" role="tablist" aria-label="账号类型" aria-orientation="vertical">
-        {KINDS.map((k, index) => {
-          const own = accounts.filter((a) => a.kind === k.kind && !a.movedTo);
-          const bad = own.filter(hasIssue).length;
-          return (
-            <button
-              key={k.kind}
-              type="button"
-              role="tab"
-              className={`cz-am-nav__item${k.kind === kind ? ' is-on' : ''}`}
-              aria-selected={k.kind === kind}
-              aria-controls="cz-mg-accounts"
-              disabled={!!removingId}
-              tabIndex={k.kind === kind ? 0 : -1}
-              onClick={e => selectKind(e.currentTarget, k.kind)}
-              onKeyDown={e => {
-                const next = nextChoiceIndex(e.key, index, KINDS.length);
-                if (next === undefined) return;
-                e.preventDefault();
-                const button = e.currentTarget.parentElement?.querySelectorAll('button')[next];
-                if (button) selectKind(button, KINDS[next]!.kind);
-              }}
-            >
-              <BrandIcon kind={k.kind} size={14} />
-              <span className="cz-am-nav__name">{k.title}</span>
-              {flows.some(f => f.kind === k.kind && f.mine && isFlowActive(f.status)) && <small>登录中</small>}
-              {bad > 0 && <i className="cz-am-nav__dot" title={`${bad} 个异常`} />}
-              <span className="cz-am-nav__count">{own.length}</span>
-            </button>
-          );
-        })}
-      </nav>
-      <Select className="cz-am-all" contentClassName="cz-am-options" aria-label="全部类型" value={kind}
-        disabled={!!removingId} renderValue={() => '全部类型'}
-        options={KINDS.map(k => ({ value: k.kind, label: k.title }))}
-        onValueChange={next => {
-          const target = navRef.current?.querySelectorAll('button')[KINDS.findIndex(k => k.kind === next)];
-          if (target) selectKind(target, next);
-        }} />
-      </div>
-      <section id="cz-mg-accounts" className="cz-am-main" aria-label={kindTitle(kind)}>
-        <div className="cz-am-main__head">
-          <h3 className="cz-am-main__title">
-            <BrandIcon kind={kind} size={16} />
-            {kindTitle(kind)}
-          </h3>
-          {usage && <UsageOverview initial={usage === 'all' ? null : usage} onClose={() => setUsage(null)} />}
-          {tools && <AccountTools client={client} kind={kind} family={familyOfKind(kind)} account={tools === 'groups' ? undefined : tools}
-            reload={reload} close={() => setTools(null)} />}
-          <div className="cz-am-head-acts">
-            <Button size="sm" onClick={() => setUsage('all')}>总用量</Button>
-            <Button size="sm" onClick={() => setTools('groups')}>分组与清理</Button>
-            <RouteMenu
-              capabilities={kindCap}
-              key={`${kind}:${chooseRoute}`}
-              initiallyOpen={chooseRoute}
-              label="新增账号"
-              onPick={(r) => onStartAdd(kind, r)}
-            >
-              <Button size="sm">
-                <Icon name="plus" size={13} />
-                新增账号
-              </Button>
-            </RouteMenu>
-          </div>
-        </div>
+  if (models) return <AccountTools account={models} client={client} family={models.family} kind={models.kind} close={back} reload={reload} />;
+  return <>
+    <PageHead title="账号">
+      <IconButton aria-label="刷新全部" title="刷新全部" disabled={refreshing} onClick={refreshAll}><Icon name="refresh" size={15} /></IconButton>
+      <Button size="sm" onClick={() => onStartAdd(kind)}><Icon name="plus" size={13} />新增账号</Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild><IconButton aria-label="账号维护"><Icon name="more" size={15} /></IconButton></DropdownMenuTrigger>
+        <DropdownMenuContent align="end"><DropdownMenuItem onSelect={() => setTools('cleanup')}><Icon name="trash" size={14} />清理账号</DropdownMenuItem></DropdownMenuContent>
+      </DropdownMenu>
+    </PageHead>
+    {tools === 'cleanup' && <AccountTools client={client} kind={kind} family={familyOfKind(kind)} close={() => setTools(null)} reload={reload} />}
+    <ListDetail label="账号类型" showDetail={detail} list={KINDS.map(k =>
+      <ListItem key={k.kind} selected={k.kind === kind} disabled={!!removingId} label={k.title} icon={<BrandIcon kind={k.kind} size={16} />}
+        meta={accounts.filter(a => a.kind === k.kind && !a.movedTo).length}
+        onClick={() => { onKind(k.kind); setDetail(true); setEditing(undefined); }} />)} detail={
+      <section className="cz-mc-body mc-accounts" id="cz-mg-accounts" aria-label={kindTitle(kind)} ref={listRef}>
+        <Button size="sm" variant="ghost" className="mc-engines" onClick={() => setDetail(false)}><Icon name="chevron-left" size={14} />{kindTitle(kind)}</Button>
         {statusNotice && (
           <div
             className={`cz-mg-notice${statusNotice.tone === 'danger' ? ' is-bad' : ''}`}
@@ -744,7 +536,7 @@ export function AccountsPage({
               <span className="cz-mg-pending__text">
                 <b>
                   {who
-                    ? `${who} ${f.mode === 'relocate' ? '换位置' : '重新登录'}`
+                    ? `${who} 重新登录`
                     : '未完成的登录'}
                 </b>
                 <span>
@@ -773,32 +565,12 @@ export function AccountsPage({
         {snapshotState === 'loading' ? (
           <div className="cz-mg-state" role="status">正在读取账号列表…</div>
         ) : snapshotState === 'error' ? (
-          <div className="cz-mg-state is-bad" role="alert">
-            <span>{snapshotError ?? '读取账号列表失败'}</span>
-            {onRetrySnapshot && (
-              <Button size="sm" variant="primary" onClick={onRetrySnapshot}>
-                重试
-              </Button>
-            )}
-          </div>
-        ) : list.length > 0 || filtering ? (
-          <>
-            <div className="cz-am-filters">
-              <TextField type="search" aria-label="搜索账号" placeholder="搜索账号" value={query}
-                onChange={e => setQuery(e.target.value)} />
-              {(groupKeys !== '[]' || group !== 'all') && <Select aria-label="展示分组" value={group}
-                contentClassName="cz-am-options" onValueChange={setGroup} placeholder="分组已移除"
-                options={[{ value: 'all', label: '全部分组' }, ...Array.from(groupOptions, ([value, label]) => ({ value, label }))]} />}
-              <Button aria-pressed={issuesOnly} variant={issuesOnly ? 'neutral' : 'ghost'} onClick={() => setIssuesOnly(!issuesOnly)}>异常</Button>
-              {filtering && <div className="cz-am-results">
-                <span role="status">{visible.length} / {list.length} 个账号</span>
-                <Button size="sm" variant="ghost" onClick={clearFilters}>清除筛选</Button>
-              </div>}
-            </div>
-            <div ref={listRef} className="cz-am-list" role="list">{visible.map(renderRow)}</div>
-          </>
-        ) : null}
+          <div role="alert">{snapshotError ?? '读取账号列表失败'} <Button size="sm" onClick={onRetrySnapshot}>重试</Button></div>
+        ) : Array.from(groups, ([id, rows]) => rows.length ? <section key={id} className="mc-location">
+          <h4>{id ? routes.machines?.find(m => m.id === id)?.name || (id === 'unknown' ? '未知虚拟机' : id) : '本机'} <small>{rows.length}</small></h4>
+          <div role="list">{rows.map(renderRow)}</div>
+        </section> : null)}
       </section>
-    </div>
-  );
+    } />
+  </>;
 }

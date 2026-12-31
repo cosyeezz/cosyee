@@ -8,7 +8,6 @@ import { ACCOUNT_KIND_ENGINE, familyOfKind } from '@cosyee/shared';
 import type {
   AccountCapabilities,
   AccountKind,
-  AccountPlace,
   ManagedAccountView,
   Route,
   StartLoginInput,
@@ -17,22 +16,17 @@ import { Icon } from '../icons/Icon';
 import { NetworkReview } from './NetworkReview';
 import { Button, Dialog } from '../kit';
 import { useMorph } from '../motion/morph';
-import { DialogError } from '../sidebar/accountDialogParts';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
 import { AccountsPage, type VoidAccountActionName } from './AccountsPage';
-import { extractLoginInProgress, type ManageClient } from './client';
+import { type ManageClient } from './client';
 import { LoginDialog, type LoginDraft } from './LoginDialog';
 import {
   effectiveRoute,
   methodsForPlace,
-  needsRelogin,
-  placeLabel,
-  relocateContinuityText,
-  sameRoute,
 } from './logic';
 import { NodesPage } from './NodesPage';
-import { AccountRoutes, useAccountRoutes } from './RouteMenu';
+import { RouteMenu, AccountRoutes, useAccountRoutes } from './RouteMenu';
 import type {
   ManageEnvironment,
   ManageTab,
@@ -68,18 +62,6 @@ function errorText(error: unknown, fallback = '操作失败，请重试'): strin
 
 const LOGIN_BUSY_TEXT = '上一个登录操作还没完成，请稍后再试';
 
-/** 去代理节点页之前在做什么 */
-
-
-
-/** 换位置遇重复时的等待确认态 */
-interface RelocateDuplicateState {
-  account: ManagedAccountView;
-  route: Route;
-  existingAccountId: string;
-  existingPlace: AccountPlace;
-}
-
 export interface ManageDialogProps {
   client: ManageClient;
   /** 可选外部登录画面（如内置浏览器画面流） */
@@ -112,14 +94,14 @@ export function ManageDialog({
   const [usageTarget, setUsageTarget] = useState<UsageOverviewTarget | null>(null);
   const [tab, setTab] = useState<ManageTab>(initialTab);
   const [kind, setKind] = useState<AccountKind>(initialKind ?? 'claude');
-  const [mapId, setMapId] = useState<string | null>(null);
   const [locateId, setLocateId] = useState(initialAccount);
-  const routes = useAccountRoutes();
   const [chooseRoute, setChooseRoute] = useState(false);
 
   const [accounts, setAccounts] = useState<ManagedAccountView[]>([]);
   const [capabilities, setCapabilities] = useState<AccountCapabilities[]>([]);
   const [env, setEnv] = useState<ManageEnvironment>(EMPTY_ENV);
+  const routes = useAccountRoutes(client, env.nodes);
+  const [repair, setRepair] = useState<ManagedAccountView>();
   const [snapshotState, setSnapshotState] = useState<SnapshotState>('loading');
   const [snapshotError, setSnapshotError] = useState<string | null>(null);
   const [pageNotice, setPageNotice] = useState<PageNotice | null>(null);
@@ -127,10 +109,6 @@ export function ManageDialog({
   const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const [draft, setDraft] = useState<LoginDraft | null>(null);
-  const [moving, setMoving] = useState<{ account: ManagedAccountView; route: Route } | null>(null);
-  const [moveError, setMoveError] = useState<string | null>(null);
-  const [moveBusy, setMoveBusy] = useState(false);
-  const [relocateDup, setRelocateDup] = useState<RelocateDuplicateState | null>(null);
 
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
@@ -321,7 +299,7 @@ export function ManageDialog({
       return;
     }
     const fallback = panel.querySelector<HTMLElement>(
-      '.cz-am-head-acts button:not(:disabled), .cz-am-row__head, .cz-mg-page button:not(:disabled), .cz-am-nav__item',
+      '.cz-mc-head__acts button:not(:disabled), .cz-am-row__head, .cz-mg-page button:not(:disabled), .cz-mc-item',
     );
     if (canFocus(fallback)) {
       fallback.focus({ preventScroll: true });
@@ -339,14 +317,10 @@ export function ManageDialog({
     [getMeta],
   );
 
-  const startAdd = useCallback((targetKind: AccountKind, route: Route) => {
-    setLoginBusyNotice(false);
-    // 打开新增草稿必须推进窗口编号，使更早发起的直接重登等请求归属失效，不再抢走草稿窗口
-    const windowGen = loginFlow.claimWindow();
-    setChooseRoute(false);
-    setDraft({ draftId: windowGen, kind: targetKind, route });
+  const startAdd = useCallback(() => {
+    loginFlow.claimWindow();
+    setChooseRoute(true);
   }, [loginFlow]);
-
   const [selection, setSelection] = useState<{ flowId: string; profile: string }>();
   const initialLoginOpened = useRef(false);
   const entryProfile = useRef(initialLogin?.profile);
@@ -356,12 +330,16 @@ export function ManageDialog({
     const pending = loginFlow.flows.find(f => f.mine && f.kind === initialKind && isFlowActive(f.status));
     if (pending?.stopping) return;
     if (pending) void loginFlow.open(pending.flowId);
-    else setChooseRoute(true);
+    else startAdd();
   }, [initialLogin, initialKind, capabilitiesMap, loginFlow, startAdd]);
 
-  const startRelogin = useCallback((account: ManagedAccountView) => {
-    const route = effectiveRoute(account);
-    const error = routes.info(route).error || account.routeProblem;
+  const startRelogin = useCallback((account: ManagedAccountView, replacement?: Route) => {
+    const route = replacement ?? effectiveRoute(account);
+    if (!replacement && route.place === 'vm' && route.vmId && account.routeProblem?.includes('线路已删除')) {
+      setRepair(account);
+      return;
+    }
+    const error = routes.info(route).error || (!replacement && account.routeProblem);
     if (error) { setPageNotice({ text: error, tone: 'danger' }); return; }
     const methods = methodsForPlace(account.capabilities, route.place);
     loginFlow.clearError();
@@ -399,116 +377,16 @@ export function ManageDialog({
       accountTitle: titleOf(account),
     });
   }, [getMeta, loginFlow, titleOf, routes]);
-
-  const executeRouteChange = useCallback(async (
-    account: ManagedAccountView,
-    route: Route,
-    opts?: { onDuplicate?: 'use-existing'; fromModal?: boolean },
-  ) => {
-    if (moveBusy) return;
-    setMoveBusy(true);
-    setMoveError(null);
-    loginFlow.clearError();
-    loginFlow.clearNotice();
-    let res;
-    try {
-      res = await client.setRoute(
-        account.kind, account.id,
-        route,
-        opts?.onDuplicate ? { onDuplicate: opts.onDuplicate } : undefined,
-      );
-    } catch (e) {
-      if (!mountedRef.current) return;
-      const inProgress = extractLoginInProgress(e);
-      if (inProgress) {
-        setMoving(null);
-        setRelocateDup(null);
-        setMoveBusy(false);
-        await loginFlow.open(inProgress.flowId);
-        return;
-      }
-      const msg = errorText(e, '换位置失败，请重试');
-      if (opts?.fromModal) {
-        setMoveError(msg);
-      } else {
-        setPageNotice({ text: msg, tone: 'danger' });
-      }
-      setMoveBusy(false);
-      return;
-    }
-
-    if (!mountedRef.current) return;
-    if (res.status === 'updated') {
-      setMoving(null);
-      setRelocateDup(null);
-      setPageNotice({
-        text: `已把「${titleOf(account)}」切换到「${routes.info(res.route).label}」`,
-        tone: 'info',
-      });
-    } else if (res.status === 'restored') {
-      setMoving(null);
-      setRelocateDup(null);
-      setPageNotice({
-        text: `已改用「${placeLabel(res.route.place)}」处已有的同一账号，原配置已同步`,
-        tone: 'info',
-      });
-    } else if (res.status === 'login-started') {
-      setMoving(null);
-      setRelocateDup(null);
-      await loginFlow.open(res.flow.flowId);
-    } else if (res.status === 'duplicate') {
-      setMoving(null);
-      setRelocateDup({
-        account,
-        route,
-        existingAccountId: res.existingAccountId,
-        existingPlace: res.existingPlace,
-      });
-    }
-    setMoveBusy(false);
-    // 换线路已经成功；随后刷新列表独立处理，刷新失败绝不误报成“换位置失败”
-    await loadSnapshot();
-  }, [client, routes, loadSnapshot, loginFlow, moveBusy, titleOf]);
-
-  const handleChangeRoute = useCallback((account: ManagedAccountView, route: Route) => {
-    const cur = effectiveRoute(account);
-    if (sameRoute(cur, route)) return;
-    setMoveError(null);
-    if (account.place && needsRelogin(cur, route)) {
-      setMoving({ account, route });
-    } else {
-      void executeRouteChange(account, route, { fromModal: false });
-    }
-  }, [executeRouteChange]);
-
   const showAccount = (a: ManagedAccountView) => {
     setKind(a.kind);
-    setMapId(null);
     setLocateId(a.id);
     setTab('accounts');
   };
 
-  const flowVmIds = [...new Set(loginFlow.flows.flatMap(f => f.kind === kind && f.route.place === 'vm' && f.route.vmId ? [f.route.vmId] : []))].join(',');
+  const needsLocations = accounts.some(a => a.place === 'vm') || loginFlow.flows.some(f => f.route.place === 'vm');
   useEffect(() => {
-    if (tab !== 'accounts') return;
-    const ids = new Set(flowVmIds ? flowVmIds.split(',') : []);
-    for (const item of accounts) {
-      if (item.kind === kind && item.route?.place === 'vm' && item.route.vmId) ids.add(item.route.vmId);
-    }
-    if (!ids.size) return;
-    void routes.load();
-    let cancelled = false;
-    const queue = ids.values();
-    async function readNext() {
-      while (!cancelled) {
-        const next = queue.next();
-        if (next.done) return;
-        await routes.load(next.value);
-      }
-    }
-    for (let i = 0; i < Math.min(3, ids.size); i++) void readNext();
-    return () => { cancelled = true; };
-  }, [accounts, flowVmIds, kind, tab]);
+    if (tab === 'accounts' && needsLocations) void routes.load();
+  }, [tab, needsLocations]);
 
   const activeFlow = loginFlow.activeFlow;
   useEffect(() => {
@@ -528,7 +406,13 @@ export function ManageDialog({
     };
   }, [activeFlow, selection]);
   const loginDialogOpen = Boolean(activeFlow || loginFlow.openFlowId || draft);
-  const subDialogOpen = Boolean(loginDialogOpen || moving || relocateDup);
+  const conflict = loginFlow.issue ?? (activeFlow?.code ? activeFlow : undefined);
+  const existing = conflict?.details;
+  const existingVm = existing?.route?.place === 'vm' ? existing.route.vmId : undefined;
+  const subDialogOpen = Boolean(loginDialogOpen || chooseRoute || repair || conflict);
+  useEffect(() => {
+    if (existing?.route?.place === 'vm' && !routes.machines) void routes.load();
+  }, [existing]);
   const prevSubDialogOpenRef = useRef(false);
 
   // 协调二级弹窗的进入与退出焦点：从下拉菜单打开时保证焦点落在弹窗内；关闭后无论中间是否按过 Tab 都回到触发按钮或合理位置
@@ -626,7 +510,7 @@ export function ManageDialog({
                 busyKeys={busyKeys}
                 runTask={runTask}
                 notice={pageNotice}
-                onAdd={(next) => { setKind(next); setTab('accounts'); setChooseRoute(true); }}
+                onAdd={(next) => { setKind(next); setTab('accounts'); startAdd(); }}
               />
             )}
             {tab === 'usage' && <UsagePage target={usageTarget} />}
@@ -639,13 +523,16 @@ export function ManageDialog({
                 capabilitiesMap={capabilitiesMap}
                 flows={loginFlow.flows}
                 openFlowId={loginFlow.openFlowId}
-                chooseRoute={chooseRoute}
                 kind={kind}
                 onKind={setKind}
                 locateId={locateId}
                 onLocated={() => setLocateId(undefined)}
-                mapId={mapId}
-                onMap={setMapId}
+                runTask={runTask}
+                onUsage={target => { setUsageTarget(target); setTab('usage'); }}
+                onTopology={(vmId, a) => {
+                  setVmTarget({ vmId, member: { engine: ACCOUNT_KIND_ENGINE[a.kind], id: a.id }, view: 'topology' });
+                  setTab('vm');
+                }}
                 getMeta={getMeta}
                 statusNotice={accountNotice}
                 cancellingFlowIds={loginFlow.cancellingIds}
@@ -666,14 +553,13 @@ export function ManageDialog({
                       pending: `正在重试「${titleOf(a)}」的节点连接…`,
                       success: (res) => (res.ok
                         ? `「${titleOf(a)}」节点连接已恢复（${res.ms}ms）`
-                        : `「${titleOf(a)}」节点仍连不上：${res.error ?? '请换一个节点'}`),
+                        : `「${titleOf(a)}」节点仍连不上：${res.error ?? '请稍后重试'}`),
                       refresh: true,
                     },
                   );
                 }}
                 onResumeFlow={(id) => void loginFlow.open(id)}
                 onCancelFlow={(id) => void loginFlow.cancel(id)}
-                onChangeRoute={handleChangeRoute}
                 onPreviewRemove={(id) => client.previewRemove(kind, id)}
                 onRemoveAccount={async (id, force) => {
                   await runTask(`remove-account-${kind}-${id}`, async () => {
@@ -755,7 +641,29 @@ export function ManageDialog({
       )}
 
       {client.topology && <NetworkReview model={client.topology} />}
-      {loginDialogOpen && (
+      {(chooseRoute || repair) && <RouteMenu key={kind} kind={kind} switchKind={setKind} capabilities={capabilitiesMap[kind]}
+        vmId={repair?.route?.place === 'vm' ? repair.route.vmId : undefined}
+        close={() => { setChooseRoute(false); setRepair(undefined); entryProfile.current = undefined; }}
+        onPick={route => {
+          setChooseRoute(false);
+          if (repair) { setRepair(undefined); startRelogin(repair, route); }
+          else setDraft({ draftId: loginFlow.claimWindow(), kind, route });
+        }} />}
+      {conflict ? <Dialog title="无法登录" dismiss="form" onClose={() => { setDraft(null); loginFlow.hide(); }}
+        footer={d => <><Button onClick={d.close}>关闭</Button>
+          {existing && <Button variant="primary" onClick={async () => {
+            const target = accounts.find(a => a.family === existing.family && a.id === existing.accountId);
+            d.close();
+            if (target) showAccount(target);
+            else {
+              await loadSnapshot();
+              setKind(activeFlow?.kind ?? kind); setLocateId(existing.accountId); setTab('accounts');
+            }
+          }}>查看该账号</Button>}
+        </>}>
+        {conflict.code === 'ACCOUNT_ROUTE_FIXED' ? '账号的登录位置和线路已固定，无法更改。' :
+          `该账号已在 ${existing?.route?.place === 'host' ? '本机' : existing?.route?.place === 'vm' ? routes.machines?.find(m => m.id === existingVm)?.name ?? '虚拟机' : '其他位置'} 登录`}
+      </Dialog> : loginDialogOpen && (
         <AuthProfileProvider value={browserProfile}>
         <LoginDialog
           client={client}
@@ -763,11 +671,6 @@ export function ManageDialog({
           flow={activeFlow}
           openFlowId={loginFlow.openFlowId}
           loading={loginFlow.loadingFlow}
-          switchKind={entryProfile.current && draft && !draft.accountId ? next => {
-            setKind(next);
-            setDraft(null);
-            setChooseRoute(true);
-          } : undefined}
           draft={loginFlow.openFlowId ? null : draft}
           capabilities={capabilitiesMap[activeFlow?.kind ?? draft?.kind ?? kind]}
           env={env}
@@ -784,7 +687,6 @@ export function ManageDialog({
           onSubmitCode={async (id, code) => { await loginFlow.submitCode(id, code); }}
           onSubmitAnswer={async (id, pid, val, sensitive) => { await loginFlow.submitAnswer(id, pid, val, sensitive); }}
           onRetry={async (id) => { await loginFlow.retry(id); }}
-          onUpdateRoute={async (id, route) => { await loginFlow.updateRoute(id, route); }}
           onResolveDuplicate={async (id, decision) => {
             await loginFlow.resolveDuplicate(id, decision);
             await loadSnapshot();
@@ -801,68 +703,6 @@ export function ManageDialog({
           }}
         />
         </AuthProfileProvider>
-      )}
-
-      {moving && (
-        <Dialog
-          title={`把「${titleOf(moving.account)}」换到「${routes.info(moving.route).label}」？`}
-          dismiss="form"
-          busy={moveBusy}
-          onClose={() => {
-            setMoving(null);
-            setMoveError(null);
-          }}
-          footer={({ close: cancel }) => (
-            <>
-              <Button disabled={moveBusy} onClick={cancel}>取消</Button>
-              <Button
-                variant="primary"
-                data-autofocus
-                loading={moveBusy}
-                onClick={() => void executeRouteChange(moving.account, moving.route, { fromModal: true })}
-              >
-                继续换位置
-              </Button>
-            </>
-          )}
-        >
-          <p className="cz-adlg__text">{relocateContinuityText(moving.account.kind)}</p>
-          {moveError && <DialogError>{moveError}</DialogError>}
-        </Dialog>
-      )}
-
-      {relocateDup && (
-        <Dialog
-          title="目标处已有同一个账号"
-          dismiss="form"
-          busy={moveBusy}
-          onClose={() => {
-            setRelocateDup(null);
-            setMoveError(null);
-          }}
-          footer={({ close: cancel }) => (
-            <>
-              <Button disabled={moveBusy} onClick={cancel}>取消</Button>
-              <Button
-                variant="primary"
-                data-autofocus
-                loading={moveBusy}
-                onClick={() => void executeRouteChange(relocateDup.account, relocateDup.route, {
-                  onDuplicate: 'use-existing',
-                  fromModal: true,
-                })}
-              >
-                改用那一个
-              </Button>
-            </>
-          )}
-        >
-          <p className="cz-adlg__text">
-            「{placeLabel(relocateDup.existingPlace)}」里已经存在同一个账号。是否直接改用那一个，并把当前账号的分组和标签转过去？
-          </p>
-          <p className="cz-adlg__note">不会修改任何现有登录文件；如果取消，什么都不会改变。</p>
-          {moveError && <DialogError>{moveError}</DialogError>}
-        </Dialog>
       )}
     </AccountRoutes.Provider>
   );
