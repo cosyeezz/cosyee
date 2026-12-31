@@ -1,0 +1,53 @@
+.vm-page.cz-mg-page { padding: 0; }
+.vm-page, .vm-detail { font-size: var(--fs-sm); color: var(--text-2); }
+.vm-detail { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.vm-page .cz-mc-split__list > .ui-btn { margin-top: auto; }
+.vm-page .cz-mc-split__list .cz-mc-head { padding-inline: var(--sp-2); }
+.vm-name { display: block; padding: 0; max-width: 100%; color: var(--text); font: inherit; background: transparent; border: none; cursor: text; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vm-detail .cz-mc-head__meta { flex: none; }
+.vm-detail .ui-seg { margin-right: var(--sp-2); }
+.vm-detail .ui-seg__item[data-state="on"] { box-shadow: none; border-color: transparent; font-weight: 600; }
+.vm-delete, .vm-overview [role="alert"] { color: var(--danger-text); }
+.vm-overview dl { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: var(--sp-2) 0; gap: var(--sp-2); }
+.vm-overview dt { font-size: var(--fs-xs); color: var(--text-3); }
+.vm-overview dd { margin: var(--sp-1) 0; font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; color: var(--text); }
+.vm-overview h4 { margin: var(--sp-5) 0 var(--sp-1); color: var(--text); padding: 0; font-size: var(--fs-sm); display: flex; align-items: center; justify-content: space-between; }
+.vm-overview .cz-am-install, .vm-overview .setting, .vm-mapping, .vm-overview form { display: flex; align-items: center; gap: var(--sp-2); min-height: var(--ctl-xl); padding: 0; }
+.vm-overview .cz-am-install { flex-wrap: nowrap; font-size: var(--fs-xs); }
+.vm-overview .cz-am-install strong { min-width: 7rem; font-weight: 500; color: var(--text); font-size: var(--fs-sm); }
+.vm-overview .cz-am-install [role="status"] { flex: 1; min-width: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.vm-overview .cz-am-install .ui-btn { flex: none; }
+.vm-overview form, .vm-mapping { flex-wrap: wrap; gap: var(--sp-3); }
+.vm-overview form .ui-input { width: 6rem; }
+.vm-overview form .setting:last-of-type { margin-left: auto; }
+.vm-mapping .ui-input { flex: 1 1 8rem; min-width: 0; }
+.cz-mg-vm p { overflow-wrap: anywhere; }
+.vm-network.cz-mc-body { display: flex; padding: 0; scrollbar-gutter: auto; }
+.vm-network .ntc, .vm-network .nt-view { background: transparent; }
+.vm-network .nt-canvas { overflow: hidden; scrollbar-gutter: auto; padding: var(--sp-2); }
+.vm-network #graph { height: 100%; }
+.vm-network .nt-stage { position: absolute; left: 50%; top: 50%; }
+.vm-network .nt-root .nt-stage { --avatar: 26px; --inner: var(--sp-2); }
+.vm-network .nt-root .heading { height: 36px; padding-inline: var(--sp-4); }
+.vm-network .nt-root .ns-title { height: 26px; }
+.vm-network .nt-root .typehead { height: 24px; --avatar: 18px; }
+.vm-network .nt-root .sub { font-size: var(--fs-xs); line-height: 1.35; }
+.vm-network .nt-root .mname { line-height: 1.2; }
+.vm-network .nt-root .sessions { height: var(--ctl-xs); padding-inline: var(--sp-1); }
+.vm-network .inline-type .typehead { height: 100%; width: 34%; }
+.vm-network .nt-root .inline-member { border-top: 0; border-left: 1px solid var(--nt-fine); }
+.vm-network .nt-root .host.below { display: flex; align-items: center; gap: var(--sp-3); text-align: left; }
+.vm-network .host.below .laptop { flex: none; width: 100%; }
+.vm-network .host.below h2 { white-space: nowrap; margin: 0; }
+.vm-network .nt-root .foot { border: none; background: transparent; min-height: var(--ctl-xl); }
+.vm-network .nt-root .account.is-focused { background: color-mix(in srgb, var(--nt-violet) 22%, var(--nt-card)); }
+.vm-network .is-focused .mname { font-weight: 700; }
+@container cz-am (min-width: 760px) { .vm-detail .cz-mc-head__back { display: none; } }
+@container cz-am (max-width: 840px) { .vm-detail .cz-mc-head__meta { display: none; } }
+@media (max-width: 480px) {
+  .vm-overview dl { grid-template-columns: 1fr 1fr; }
+  .vm-detail .cz-mc-head { gap: var(--sp-1); padding-inline: var(--sp-2); }
+  .vm-detail .cz-mc-head__acts .ui-btn { padding-inline: var(--sp-1); }
+  .vm-detail .ui-seg { margin-right: 0; }
+  .vm-overview .cz-am-install strong { min-width: 0; }
+}
