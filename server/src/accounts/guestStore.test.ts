@@ -40,7 +40,7 @@ function fixture(file = ':memory:') {
 
 it('uses only txId on login and refuses host fallback, legacy references and project mounts', async () => {
   const { store } = fixture();
-  const tx = await store.begin(key.id);
+  const tx = await store.begin(key.id, key.family);
   const login = guestClaudeSite(tx.source, false);
   expect(Object.keys(login.guestAccount!)).toEqual(['txId']);
   expect(login.mounts).toEqual([]);
@@ -62,7 +62,7 @@ it('uses only txId on login and refuses host fallback, legacy references and pro
 it('publishes a reference and replaces only its generation on relogin', async () => {
   const { store } = fixture();
   for (const generation of [1, 2]) {
-    await (await store.begin(key.id)).commit(data);
+    await (await store.begin(key.id, key.family)).commit(data);
     expect(db.get(key)).toMatchObject({ dir: null, guest: { engine: 'claude', accountId: key.id, vmId: vm, generation }, ...data });
     expect(db.placeOf(key)).toBe('vm');
     expect(db.legacyFields().accounts.list).toEqual([]);
@@ -70,9 +70,9 @@ it('publishes a reference and replaces only its generation on relogin', async ()
 });
 it('rolls back cancellation and an interrupted ready transaction', async () => {
   const f = fixture();
-  await (await f.store.begin(key.id)).rollback();
+  await (await f.store.begin(key.id, key.family)).rollback();
   expect(f.state()).toBe('rolled_back');
-  await f.store.begin(key.id);
+  await f.store.begin(key.id, key.family);
   await f.open().recover();
   expect(f.state()).toBe('rolled_back');
   expect(db.guestIntents(vm)).toEqual([]);
@@ -80,14 +80,14 @@ it('rolls back cancellation and an interrupted ready transaction', async () => {
 it('does not publish prepared metadata on timeout before guest commit', async () => {
   const f = fixture();
   f.options.timeout = true;
-  await expect((await f.store.begin(key.id)).commit(data)).rejects.toThrow();
+  await expect((await f.store.begin(key.id, key.family)).commit(data)).rejects.toThrow();
   expect(f.state()).toBe('rolled_back');
   expect(db.get(key)).toBeUndefined();
 });
 it('reconciles a lost commit response by txId', async () => {
   const f = fixture();
   f.options.lostReceipt = true;
-  await (await f.store.begin(key.id)).commit(data);
+  await (await f.store.begin(key.id, key.family)).commit(data);
   expect(db.get(key)?.guest?.generation).toBe(1);
 });
 it('reopens after a failed host write; never serializes the put body or extra fields', async () => {
@@ -97,7 +97,7 @@ it('reopens after a failed host write; never serializes the put body or extra fi
   const logs: unknown[][] = [];
   for (const method of ['warn', 'log', 'error', 'info'] as const) vi.spyOn(console, method).mockImplementation((...values) => { logs.push(values); });
   const apiKey = 'SYNTHETIC_KEY_42387';
-  const tx = await f.store.begin(key.id);
+  const tx = await f.store.begin(key.id, key.family);
   const api = { kind: 'api' as const, apiKey };
   await tx.put('cosyee-api.json', Buffer.from(JSON.stringify(api)));
   vi.spyOn(db, 'write').mockImplementationOnce(() => { throw new Error('power loss'); });
@@ -116,7 +116,7 @@ it('reopens after a failed host write; never serializes the put body or extra fi
 });
 it('queues purge atomically and does not start a stopped VM', async () => {
   const f = fixture();
-  await (await f.store.begin(key.id)).commit(data);
+  await (await f.store.begin(key.id, key.family)).commit(data);
   db.write([{ op: 'remove', key, at: 100 }]);
   f.options.offline = true;
   await expect(f.store.recover()).rejects.toThrow('虚拟机未运行');

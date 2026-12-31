@@ -488,7 +488,9 @@ def bind(ref, target, uid, engine):
         require(set(ref) == {'engine', 'accountId'})
         tid, account = None, Account(**ref)
         path, use = account.live, account.live_use
-    require(account.ref['engine'] == engine)
+    # Account manifest keys are not always CLI/runtime names.
+    runtime = {'kiro': 'kirocli'}.get(account.ref['engine'], account.ref['engine'])
+    require(runtime == engine)
     with contextlib.ExitStack() as held:
         # A commit is short; wait for it instead of failing a new session.
         with lock(account.mutex, wait=15):

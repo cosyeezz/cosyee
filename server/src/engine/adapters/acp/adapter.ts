@@ -1,3 +1,5 @@
+import { guestRuntimeSite, guestSessionRoot } from '../../../accounts/guestSessions.js';
+import type { GuestAccount } from '../../../vm/accountProtocol.js';
 import { access } from 'node:fs/promises';
 import path from 'node:path';
 import { ADAPTER_DECLARATIONS } from '../declarations.js';
@@ -12,6 +14,8 @@ export interface Account {
   id: string;
   label: string;
   home: string;
+  guest?: GuestAccount;
+  api?: boolean;
   state: EngineAccountInfo['state'];
   isDefault?: boolean;
   group?: string;
@@ -70,6 +74,10 @@ export function adapter(type: Family, o: AdapterOptions,
     if (a.state !== 'ready' && !(login && a.vm && a.state === 'auth-required') && !(a.state === 'disabled' && isTesting(type, id))) {
       throw accountReady({ type, accountId: id }, a) ?? fault('ACCOUNT_UNAVAILABLE', '指定账号不可用');
     }
+    if (a.guest) {
+      if (a.guest.accountId !== id) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
+      return { ...a, home: guestSessionRoot(a.guest) };
+    }
     if (!path.isAbsolute(a.home)) throw fault('ACCOUNT_UNAVAILABLE', '账号目录无效');
     if (type !== 'kirocli') await access(a.home).catch(() => { throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用'); });
     return a;
@@ -103,8 +111,8 @@ export function adapter(type: Family, o: AdapterOptions,
     watchAccounts: o.watchAccounts,
     async site(id, where) {
       const a = await account(id, where === 'sandbox');
-      const site = makeSite(a, where === 'sandbox');
-      site.unset = unsetIdentity();
+      const site = a.guest ? await guestRuntimeSite(type, id, a.guest, !!a.api, where === 'sandbox') : makeSite(a, where === 'sandbox');
+      site.unset = [...new Set([...unsetIdentity(), ...site.unset ?? []])];
       if (where === 'sandbox' && a.loopback?.length) site.loopback = a.loopback;
       return site;
     },

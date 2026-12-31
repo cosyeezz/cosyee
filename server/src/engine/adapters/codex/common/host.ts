@@ -27,7 +27,7 @@ export interface HostOptions {
   machine: string;
   accounts: {
     list(o?: { probe?: boolean }): { list: Entry[] };
-    accountFor(id: string): { dir: string | null; generation?: number } | null;
+    accountFor(id: string): { dir: string | null; generation?: number; guest?: GuestAccount; api?: boolean } | null;
   };
   watchAccounts?: EngineAdapter['watchAccounts'];
   // 旧绑定表没有 cwd 和模型，接线时与旧会话索引合并后传入。
@@ -43,6 +43,9 @@ export interface HostOptions {
   /** 运行时注入的位置解析与宿主回环转发能力；缺省时 login 明确报不支持。 */
   placement?: (() => LoginPlacement) | LoginPlacement;
 }
+
+import type { GuestAccount } from '../../../../vm/accountProtocol.js';
+import { guestRuntimeSite, guestSessionRoot } from '../../../../accounts/guestSessions.js';
 
 type LoginMode = 'chatgpt' | 'apiKey' | 'deviceAuth' | 'agy';
 
@@ -80,7 +83,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
   const list = () => options.accounts.list({ probe: true }).list;
   // 停用和未登录由启动前检查（runtime/ready.ts）拦；这里不拦，迁出会话、读历史仍要拿到目录。
   async function directory(id: string) {
-    const dir = options.accounts.accountFor(id)?.dir;
+    const entry = options.accounts.accountFor(id);
+    const dir = entry?.guest ? guestSessionRoot(entry.guest) : entry?.dir;
     if (!dir || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !path.isAbsolute(dir)) throw fault('ACCOUNT_NOT_FOUND', '找不到账号目录');
     const st = await lstat(dir).catch(() => null);
     if (!st?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用');
@@ -108,6 +112,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
       && options.accounts.list({ probe: false }).list.find(a => a.id === accountId)?.loggedIn === false) {
       throw fault('ACCOUNT_UNAVAILABLE', '这个账号还没登录，请登录后重发');
     }
+    const entry = options.accounts.accountFor(accountId);
+    if (entry?.guest) return guestRuntimeSite(type, accountId, entry.guest, !!entry.api, where === 'sandbox');
     const local = await directory(accountId);
     // 两个位置分开登录，不能通过错误的账号登记把凭据带到另一边。
     if (isIsolatedDir(local, type) !== (where === 'sandbox')) {
@@ -126,6 +132,7 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
 
   async function spawnLogin(placement: LoginPlacement, id: string, mode: LoginMode, signal?: AbortSignal): Promise<DriverProcess> {
     if (codex ? !['chatgpt', 'apiKey', 'deviceAuth'].includes(mode) : mode !== 'agy') throw fault('UNSUPPORTED', '不支持该登录方式');
+    if (options.accounts.accountFor(id)?.guest) throw fault('UNSUPPORTED', '虚拟机账号请通过账号管理重新登录');
     const account = ref(id);
     const vm = placement.resolve(account).mode === 'vm';
     const { home, env, unset } = await site(id, vm ? 'sandbox' : 'host');

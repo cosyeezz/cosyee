@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import { familyOfKind } from '@cosyee/shared';
+import { accountAuth, type AccountEngine } from '../vm/accountProtocol.js';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -38,11 +40,11 @@ export interface DisplayGroup extends AccountKey { name: string; position: numbe
 /** 服务端内部行，不是下发 DTO。默认账号不进 legacy.list，可能没有独立目录。 */
 export interface GuestLoginMetadata { label: string; identityHash?: string; api?: AccountApi }
 export interface GuestIntent {
-  vmId: string; accountId: string; txId: string; operation: 'login' | 'purge';
+  engine: AccountEngine; vmId: string; accountId: string; txId: string; operation: 'login' | 'purge';
   metadata?: GuestLoginMetadata;
 }
 export interface AccountRecord extends AccountKey {
-  guest?: { engine: 'claude'; accountId: string; vmId: string; generation: number };
+  guest?: { engine: AccountEngine; accountId: string; vmId: string; generation: number };
   /** 仅不允许使用目录时附带：未核实、无效或与所选位置不符。 */
   directoryPlace?: DirectoryPlace | 'pending';
   dir: string | null;
@@ -154,9 +156,12 @@ const lookupIndexSql = Object.entries(LOOKUP_INDEXES).map(([name, columns]) => (
 }));
 
 // models 只存 normalizeModelMap 重建的有界映射；不接受任意配置、响应或 state JSON。
+const cleanupJournal = `CREATE TABLE IF NOT EXISTS guest_cleanup (
+  engine TEXT NOT NULL, account_id TEXT NOT NULL, dir TEXT NOT NULL, PRIMARY KEY(engine,account_id)
+) STRICT;`;
 const guestJournal = `CREATE TABLE guest_intents (
-  vm_id TEXT NOT NULL, account_id TEXT NOT NULL UNIQUE, tx_id TEXT PRIMARY KEY,
-  operation TEXT NOT NULL CHECK(operation IN ('login','purge')), metadata TEXT CHECK(json_valid(metadata))
+  engine TEXT NOT NULL, family TEXT NOT NULL, vm_id TEXT NOT NULL, account_id TEXT NOT NULL, tx_id TEXT PRIMARY KEY,
+  operation TEXT NOT NULL CHECK(operation IN ('login','purge')), metadata TEXT CHECK(json_valid(metadata)), UNIQUE(family,account_id)
 ) STRICT;`;
 const SCHEMA = `
   ${guestJournal}
@@ -174,11 +179,12 @@ const SCHEMA = `
     kind TEXT, tag TEXT, models TEXT CHECK(models IS NULL OR json_valid(models)), custom INTEGER,
     api_auth TEXT, api_origin TEXT, kiro_method TEXT, kiro_email TEXT, codebuddy_id TEXT,
     effective_tag TEXT GENERATED ALWAYS AS (COALESCE(tag, CASE kind WHEN 'kiro' THEN 'kiro' WHEN 'codebuddy' THEN 'wb' END)) VIRTUAL,
-    guest_generation INTEGER,
+    guest_generation INTEGER, guest_engine TEXT,
     FOREIGN KEY(family,display_group) REFERENCES display_groups(family,id),
     PRIMARY KEY(family,id), CHECK(
-      (guest_generation IS NULL AND (id='default' OR dir IS NOT NULL)) OR
-      (guest_generation IS NOT NULL AND guest_generation>0 AND family='claude' AND id!='default'
+      (guest_generation IS NULL AND guest_engine IS NULL AND (id='default' OR dir IS NOT NULL)) OR
+      (guest_generation IS NOT NULL AND guest_generation>0 AND guest_engine IS NOT NULL AND id!='default'
+       AND (${Object.keys(accountAuth).map(engine => `(guest_engine='${engine}' AND family='${familyOfKind(engine as AccountEngine)}')`).join(' OR ')})
        AND place IS 'vm' AND vm_id IS NOT NULL AND dir IS NULL AND dir_key IS NULL AND directory_place IS NULL))
   ) STRICT;
   CREATE UNIQUE INDEX account_dirs ON accounts(dir_key);
@@ -264,7 +270,7 @@ function rowAccount(r: Row): AccountRecord {
   if (r.display_group !== null) a.displayGroup = r.display_group as string;
   if (r.place === 'host' || r.place === 'vm') a.place = r.place;
   if (r.place === 'vm' && r.vm_id != null) a.vmId = accountVmId(r.vm_id);
-  if (r.guest_generation != null) a.guest = { engine: 'claude', accountId: a.id, vmId: a.vmId!, generation: Number(r.guest_generation) };
+  if (r.guest_generation != null) a.guest = { engine: r.guest_engine as AccountEngine, accountId: a.id, vmId: a.vmId!, generation: Number(r.guest_generation) };
   const block = directoryBlock(r);
   if (block) a.directoryPlace = block;
   if (r.moved_to !== null && r.moved_to !== undefined) a.movedTo = String(r.moved_to);
@@ -458,7 +464,8 @@ export class AccountDatabase {
           }
         });
       }
-      if (!this.one("SELECT 1 FROM pragma_table_info('accounts') WHERE name='guest_generation'")) {
+      if (!this.one("SELECT 1 FROM pragma_table_info('accounts') WHERE name='guest_engine'") ||
+          !this.one("SELECT 1 FROM pragma_table_info('accounts') WHERE name='guest_generation'")) {
         check(expectedMigrationId === this.migrationId);
         // SQLite cannot relax the old directory check in place. Keep child tables intact.
         db.exec('PRAGMA foreign_keys=OFF');
@@ -467,14 +474,19 @@ export class AccountDatabase {
             const columns = this.all('PRAGMA table_info(accounts)').map(r => `"${String(r.name).replaceAll('"', '""')}"`).join(',');
             const table = SCHEMA.slice(SCHEMA.indexOf('CREATE TABLE accounts'), SCHEMA.indexOf('CREATE UNIQUE INDEX account_dirs'));
             this.db.exec(table.replace('CREATE TABLE accounts', 'CREATE TABLE next_accounts'));
-            this.db.exec(`INSERT INTO next_accounts(${columns}) SELECT ${columns} FROM accounts;
+            const previousJournal = columns.includes('"guest_generation"');
+            const projection = previousJournal ? `${columns},CASE WHEN guest_generation IS NOT NULL THEN family END` : columns;
+            this.db.exec(`INSERT INTO next_accounts(${columns}${previousJournal ? ',guest_engine' : ''}) SELECT ${projection} FROM accounts;
               DROP TABLE accounts; ALTER TABLE next_accounts RENAME TO accounts;`);
             this.db.exec(SCHEMA.slice(SCHEMA.indexOf('CREATE UNIQUE INDEX account_dirs'), SCHEMA.indexOf('CREATE TABLE active')));
+            if (previousJournal) this.db.exec('ALTER TABLE guest_intents RENAME TO old_intents');
             this.db.exec(guestJournal);
+            if (previousJournal) this.db.exec(`INSERT INTO guest_intents SELECT 'claude','claude',* FROM old_intents; DROP TABLE old_intents;`);
             check(!this.one('PRAGMA foreign_key_check'));
           });
         } finally { db.exec('PRAGMA foreign_keys=ON'); }
       }
+      db.exec(cleanupJournal);
       for (const raw of this.all(SELECT_ACCOUNT + " WHERE a.removed IS NULL AND (a.directory_place IS NULL OR a.directory_place IN ('invalid','inferred')) AND a.dir IS NOT NULL")) {
         this.verifyDirectory(rowAccount(raw));
       }
@@ -670,12 +682,12 @@ export class AccountDatabase {
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, family, a.id, a.dir, directoryKey(a.dir), a.label, a.createdAt, position,
       a.identityHash ?? null, a.source ?? null, pi.provider ?? null, pi.authType ?? null, pi.baseUrl ?? null);
   }
-  private setApi(id: string, cfg: AccountApi | null) {
+  private setApi(id: string, cfg: AccountApi | null, family: AccountFamily = 'claude') {
     check(id !== 'default');
     check(this.run(`UPDATE accounts SET kind=?,tag=?,models=?,custom=?,api_auth=?,api_origin=?,kiro_method=?,kiro_email=?,codebuddy_id=?
-      WHERE family='claude' AND id=? AND removed IS NULL`, cfg?.kind ?? null, cfg?.tag ?? null,
+      WHERE family=? AND id=? AND removed IS NULL`, cfg?.kind ?? null, cfg?.tag ?? null,
       cfg?.models ? JSON.stringify(cfg.models) : null, cfg?.modelsCustom === undefined ? null : bool(cfg.modelsCustom),
-      cfg?.authType ?? null, cfg?.origin ?? null, cfg?.kiroMethod ?? null, cfg?.kiroEmail ?? null, cfg?.codebuddyAccountId ?? null, id));
+      cfg?.authType ?? null, cfg?.origin ?? null, cfg?.kiroMethod ?? null, cfg?.kiroEmail ?? null, cfg?.codebuddyAccountId ?? null, family, id));
   }
   private readAccounts(key?: AccountKey, includeRemoved = false): AccountRecord[] {
     const args = key ? [key.family, key.id] : [];
@@ -975,10 +987,16 @@ export class AccountDatabase {
     this.run('UPDATE accounts SET generation=generation+1 WHERE family=? AND id=?', key.family, key.id);
     this.run('DELETE FROM observations WHERE family=? AND id=?', key.family, key.id);
   }
+  guestCleanup() {
+    return this.all('SELECT * FROM guest_cleanup').map(r => ({ engine: r.engine as AccountEngine, id: String(r.account_id), dir: String(r.dir) }));
+  }
+  finishGuestCleanup(engine: AccountEngine, id: string, dir: string) {
+    this.run('DELETE FROM guest_cleanup WHERE engine=? AND account_id=? AND dir=?', engine, id, dir);
+  }
   pendingGuestVms() { return this.all('SELECT DISTINCT vm_id FROM guest_intents').map(r => String(r.vm_id)); }
-  reserveGuest({ vmId, accountId: id, txId, operation }: GuestIntent) {
-    check(accountId(id) !== 'default');
-    this.run('INSERT INTO guest_intents(vm_id,account_id,tx_id,operation) VALUES(?,?,?,?)', accountVmId(vmId), id, txId, operation);
+  reserveGuest({ engine, vmId, accountId: id, txId, operation }: GuestIntent) {
+    check(accountId(id) !== 'default' && Object.hasOwn(accountAuth, engine));
+    this.run('INSERT INTO guest_intents(engine,family,vm_id,account_id,tx_id,operation) VALUES(?,?,?,?,?,?)', engine, familyOfKind(engine), accountVmId(vmId), id, txId, operation);
   }
   prepareGuest(txId: string, data: GuestLoginMetadata) {
     const metadata: GuestLoginMetadata = { label: text(data.label, 40) };
@@ -990,7 +1008,7 @@ export class AccountDatabase {
   }
   guestIntents(vmId: string): GuestIntent[] {
     return this.all('SELECT * FROM guest_intents WHERE vm_id=?', vmId).map(r => ({
-      vmId, accountId: String(r.account_id), txId: String(r.tx_id), operation: r.operation as GuestIntent['operation'],
+      engine: r.engine as AccountEngine, vmId, accountId: String(r.account_id), txId: String(r.tx_id), operation: r.operation as GuestIntent['operation'],
       ...(r.metadata ? { metadata: JSON.parse(String(r.metadata)) } : {}),
     }));
   }
@@ -1020,23 +1038,27 @@ export class AccountDatabase {
         check(intent?.metadata && Number.isSafeInteger(change.generation) && change.generation > 0);
         const data: GuestLoginMetadata = JSON.parse(String(intent.metadata));
         const id = accountId(intent.account_id), vm = accountVmId(intent.vm_id);
-        const key = { family: 'claude', id } as const;
-        const old = this.one("SELECT * FROM accounts WHERE family='claude' AND id=?", id);
+        const engine = intent.engine as AccountEngine, family = familyOfKind(engine);
+        check(intent.family === family && Object.hasOwn(accountAuth, engine));
+        const key = { family, id };
+        const old = this.one('SELECT * FROM accounts WHERE family=? AND id=?', family, id);
         if (old) {
-          check(old.removed == null && old.place === 'vm' && old.vm_id === vm && old.kind === (data.api ? 'api' : null));
+          check(old.removed == null && old.place === 'vm' && old.vm_id === vm && (!old.guest_engine || old.guest_engine === engine));
+          check(!old.guest_engine && family !== 'claude' || old.kind === (data.api ? 'api' : null));
           check(Number(old.guest_generation ?? 0) + 1 === change.generation);
+          if (old.dir) this.run('INSERT INTO guest_cleanup VALUES(?,?,?)', engine, id, String(old.dir));
           this.invalidate(key);
-          this.run(`UPDATE accounts SET dir=NULL,dir_key=NULL,directory_place=NULL,guest_generation=?,identity_hash=?,label=?
-            WHERE family='claude' AND id=?`, change.generation, data.identityHash ?? null, data.label, id);
+          this.run(`UPDATE accounts SET dir=NULL,dir_key=NULL,directory_place=NULL,guest_engine=?,guest_generation=?,identity_hash=?,label=?
+            WHERE family=? AND id=?`, engine, change.generation, data.identityHash ?? null, data.label, family, id);
         } else {
           check(change.generation === 1 && !this.hasReservedId(key));
-          this.run(`INSERT INTO accounts(family,id,place,vm_id,guest_generation,identity_hash,label,created,position)
-            SELECT 'claude',?,'vm',?,1,?,?,?,coalesce(max(position),0)+1 FROM accounts WHERE family='claude'`,
-            id, vm, data.identityHash ?? null, data.label, Date.now());
+          this.run(`INSERT INTO accounts(family,id,place,vm_id,guest_engine,guest_generation,identity_hash,label,created,position)
+            SELECT ?,?,'vm',?,?,1,?,?,?,coalesce(max(position),0)+1 FROM accounts WHERE family=?`,
+            family, id, vm, engine, data.identityHash ?? null, data.label, Date.now(), family);
         }
-        if (data.api) this.setApi(id, data.api);
+        if (data.api) this.setApi(id, data.api, family);
         const at = Date.now();
-        const observation = mergeObservation('claude', undefined, { at, login: { status: 'loggedIn', lastLoginAt: at } });
+        const observation = mergeObservation(family, undefined, { at, login: { status: 'loggedIn', lastLoginAt: at }, ...(data.api ? { authMode: 'apiKey' as const } : {}) });
         this.run('INSERT INTO observations VALUES(?,?,?)', key.family, id, JSON.stringify(observation));
         this.forgetGuest(change.txId);
         affected.touch(key);
@@ -1346,7 +1368,7 @@ export class AccountDatabase {
         this.clearDefaults(key, affected, true);
         if (row.display_group) affected.group(key.family, String(row.display_group));
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
-        if (row.guest_generation != null) this.reserveGuest({ vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
+        if (row.guest_generation != null) this.reserveGuest({ engine: row.guest_engine as AccountEngine, vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
         this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
         this.run('DELETE FROM panel WHERE key=?', keyOf(key));
         if (row.place) affected.touchPlace(key);

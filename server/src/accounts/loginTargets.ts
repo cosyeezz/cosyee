@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountRef, Route } from '@cosyee/shared';
+import type { AccountKind, AccountRef, Route } from '@cosyee/shared';
 import type { VmLoginExecution } from './types.js';
 import { fault } from '../engine/contract.js';
 
@@ -28,7 +28,7 @@ export function selectedVmId(route: Route): string {
 export interface LoginTarget extends AccountRef {
   execution: VmLoginExecution | null;
   dir?: string;
-  guest?: { txId: string; closed?: Promise<void> };
+  guest?: { kind: AccountKind; txId: string; closed?: Promise<void> };
   generation: number;
   flowId: string;
   attempt: number;

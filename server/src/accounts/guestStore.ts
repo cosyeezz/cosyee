@@ -1,11 +1,12 @@
 import fs from 'node:fs/promises';
+import { familyOfKind } from '@cosyee/shared';
 import path from 'node:path';
 import { verifyDirectoryPlace, vmAccountRoot } from './isolated.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { VmHost } from '../engine/contract.js';
 import type { VmLifecycle } from '../vm/lifecycle.js';
 import { accountClient } from '../vm/accountClient.js';
-import { accountAuth, type AccountTx } from '../vm/accountProtocol.js';
+import { accountAuth, type AccountEngine, type AccountTx } from '../vm/accountProtocol.js';
 import type { AccountDatabase, GuestIntent, GuestLoginMetadata } from './database.js';
 
 export type GuestRequest = ReturnType<typeof accountClient>;
@@ -13,17 +14,46 @@ const offline = { start: false };
 function failure(error: string) {
   return new Error(error === 'vm_not_running' ? '虚拟机未运行' : error === 'busy' ? '账号正在使用' : '虚拟机账号仓库操作失败');
 }
-function transaction({ accountId, txId }: GuestIntent): AccountTx { return { engine: 'claude', accountId, txId }; }
+function transaction({ engine, accountId, txId }: GuestIntent): AccountTx { return { engine, accountId, txId }; }
+
+// Independent of VM availability: a crash after SQL publication must not lose the old path.
+async function retryCleanup(db: AccountDatabase) {
+  for (const { engine, id, dir } of db.guestCleanup()) {
+    try {
+      if (!Object.hasOwn(accountAuth, engine) || dir !== path.join(vmAccountRoot(engine), id)) continue;
+      const entry = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
+      if (entry) {
+        if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== 'vm') continue;
+        for (const name of accountAuth[engine].files) {
+          let file = dir;
+          try {
+            const parts = name.split('/');
+            for (const part of parts.slice(0, -1)) {
+              file = path.join(file, part);
+              if (!(await fs.lstat(file)).isDirectory()) throw failure('rejected');
+            }
+            file = path.join(file, parts.at(-1)!);
+            if (!(await fs.lstat(file)).isFile()) throw failure('rejected');
+            await fs.unlink(file);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+        }
+      }
+      db.finishGuestCleanup(engine, id, dir);
+    } catch { console.warn('[guest-account] legacy cleanup pending'); }
+  }
+}
 
 /** One coordinator per VM. The caller owns the login lease and must close the sandbox before commit. */
 export class GuestStore {
   private readonly active = new Set<string>();
   constructor(private db: AccountDatabase, private vmId: string, private request: GuestRequest) {}
 
-  async begin(accountId: string) {
-    const old = this.db.get({ family: 'claude', id: accountId });
-    if (old && (old.vmId !== this.vmId || old.removedAt != null || old.api && old.api.kind !== 'api')) throw failure('rejected');
-    const intent = { vmId: this.vmId, accountId, txId: randomUUID(), operation: 'login' } as const;
+  async begin(accountId: string, engine: AccountEngine) {
+    const old = this.db.get({ family: familyOfKind(engine), id: accountId });
+    if (old && (old.vmId !== this.vmId || old.removedAt != null || old.guest && old.guest.engine !== engine)) throw failure('rejected');
+    const intent = { engine, vmId: this.vmId, accountId, txId: randomUUID(), operation: 'login' } as const;
     const tx = transaction(intent);
     this.db.reserveGuest(intent);
     this.active.add(tx.txId);
@@ -40,7 +70,7 @@ export class GuestStore {
     return {
       source: { txId: tx.txId }, rollback,
       put: async (name: string, body: Uint8Array) => {
-        if (!this.active.has(tx.txId) || !accountAuth.claude.put.includes(name)) throw failure('rejected');
+        if (!this.active.has(tx.txId) || !(accountAuth[engine].put as readonly string[]).includes(name)) throw failure('rejected');
         const file = { name, size: body.length, sha256: createHash('sha256').update(body).digest('hex') };
         const result = await this.request({ ...tx, op: 'put', file }, { ...offline, body });
         if (!result.ok) throw failure(result.error);
@@ -60,20 +90,9 @@ export class GuestStore {
     };
   }
 
-  private async publish({ accountId: id, txId }: GuestIntent, generation: number) {
-    const legacy = this.db.get({ family: 'claude', id })?.dir;
+  private async publish({ txId }: GuestIntent, generation: number) {
     this.db.write([{ op: 'publishGuest', txId, generation }]);
-    if (!legacy || legacy !== path.join(vmAccountRoot('claude'), id)) return;
-    // Never traverse a legacy tree, or delete anything before durable publication.
-    if (await verifyDirectoryPlace('claude', legacy) !== 'vm') return;
-    for (const name of accountAuth.claude.files) {
-      const file = path.join(legacy, name);
-      try {
-        if ((await fs.lstat(file)).isFile()) await fs.unlink(file);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') console.warn('[guest-account] legacy cleanup failed');
-      }
-    }
+    await retryCleanup(this.db);
   }
 
   private async settle(intent: GuestIntent) {
@@ -104,6 +123,7 @@ export class GuestStore {
     return this.recovery ??= this.reconcile().finally(() => { this.recovery = undefined; });
   }
   private async reconcile() {
+    await retryCleanup(this.db);
     const recovered = await this.request({ op: 'recover' }, offline);
     if (!recovered.ok) throw failure(recovered.error);
     for (const intent of this.db.guestIntents(this.vmId)) {
@@ -128,10 +148,10 @@ export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: 
   function resume(id: string) {
     try { void store(id).recover().catch(() => {}); } catch { /* unavailable VM: keep intent */ }
   }
+  void retryCleanup(db).catch(() => {});
   for (const id of db.pendingGuestVms()) resume(id);
   const unsubscribe = db.subscribe(event => {
     for (const key of event.keys) {
-      if (key.family !== 'claude') continue;
       const row = db.get(key);
       if (row?.guest && row.removedAt !== null) resume(row.guest.vmId);
     }

@@ -1,13 +1,11 @@
-import type { StartLoginInput } from '@cosyee/shared';
-import { claudeIdentityHash } from '../account.js';
-import { normalizeApiKey, normalizeBaseUrl } from './api-config.js';
+import { familyOfKind, type AccountKind, type StartLoginInput } from '@cosyee/shared';
 import type { AccountDatabase, AccountApi } from './database.js';
 import { guestEngines } from './guestEngines.js';
 import type { GuestStore } from './guestStore.js';
-import { findLoginUrl, stripAnsi, type VmLogin } from './index.js';
+import type { VmLogin } from './index.js';
 import type { AdapterLoginContext, AdapterLoginHandle, AdapterLoginOutcome } from './types.js';
 
-export interface GuestLoginServices { store(vmId: string): GuestStore; login: VmLogin }
+export interface GuestLoginServices { store(vmId: string): GuestStore; login(kind: AccountKind): VmLogin }
 export type GuestAttempt = Awaited<ReturnType<GuestStore['begin']>>;
 export type GuestOutcome = Pick<AdapterLoginOutcome, 'sameIdentity' | 'identityHash' | 'canCompareIdentity' | 'label' | 'previousIdentityHash' | 'afterCommit'> & {
   publish(label: string): Promise<void>;
@@ -17,36 +15,23 @@ export type FlowHandle = Omit<AdapterLoginHandle, 'done'> & { done: Promise<Flow
 
 export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestAttempt, input: StartLoginInput,
   id: string, flowId: string, signal: AbortSignal, waiting: AdapterLoginContext['onWaiting']): Promise<FlowHandle> {
-  const old = db.get({ family: 'claude', id });
+  const family = familyOfKind(input.kind), old = db.get({ family, id });
   const declaration = guestEngines[input.kind]!;
+  const method = declaration.method(input);
+  if (old?.guest && !!old.api !== (method.login === 'put')) throw new Error('重新登录不能切换认证类型');
   function outcome(identityHash: string | null, api?: AccountApi): GuestOutcome {
     return {
       label: old?.label, identityHash, canCompareIdentity: !!identityHash,
       sameIdentity: candidate => {
-        const row = db.get({ family: 'claude', id: candidate });
+        const row = db.get({ family, id: candidate });
         if (!row || !identityHash || row.api) return false;
-        if (row.place === 'vm') return row.identityHash === identityHash;
-        return (candidate === 'default' || !!row.dir) && claudeIdentityHash(row.dir) === identityHash;
+        return (row.place === 'vm' ? row.identityHash : declaration.hostIdentity(row)) === identityHash;
       },
       publish: label => tx.commit({ label, identityHash: identityHash ?? undefined, api }),
     };
   }
-  if (declaration.login === 'put') {
-    const done = (async () => {
-      const apiKey = normalizeApiKey(input.apiKey);
-      if (!apiKey) {
-        if (input.apiKey?.trim() || !old?.guest || old.api?.kind !== 'api') throw new Error('请填写有效的 API Key');
-        if (input.baseUrl !== undefined && normalizeBaseUrl(input.baseUrl) !== (old.api.origin ?? '')) throw new Error('修改接口地址时请重新填写 API Key');
-        return outcome(null, old.api);
-      }
-      const baseUrl = normalizeBaseUrl(input.baseUrl ?? old?.api?.origin);
-      if (baseUrl === null || baseUrl && (new URL(baseUrl).username || new URL(baseUrl).password)) throw new Error('接口地址无效');
-      const authType = (input.extra?.authType ?? old?.api?.authType) === 'authToken' ? 'authToken' : 'apiKey';
-      const bytes = Buffer.from(JSON.stringify({ apiKey, baseUrl, authType }));
-      try { await tx.put(declaration.auth.put[0]!, bytes); } finally { bytes.fill(0); }
-      return outcome(null, { ...old?.api, kind: 'api', origin: baseUrl, authType });
-    })();
-    return { done, cancel() {} };
+  if (method.login === 'put') {
+    return { done: method.write(tx, input, old ?? undefined).then(api => outcome(null, api)), cancel() {} };
   }
   const proc = await login.start(id, signal);
   const cancel = async () => { await proc.stop().catch(() => {}); };
@@ -56,23 +41,31 @@ export async function guestLogin(login: VmLogin, db: AccountDatabase, tx: GuestA
     let shown: ReturnType<VmLogin['page']>;
     try { shown = login.page({ accountId: id, flowId, label: input.label || old?.label || id, page: () => page }); }
     catch { await cancel(); throw new Error('无法打开虚拟机登录页面'); }
-    const read = (chunk: Buffer) => {
-      if (page || signal.aborted || output.length >= 16384) return;
-      output += chunk.toString().slice(0, 16384 - output.length);
-      page = findLoginUrl(stripAnsi(output)) ?? findLoginUrl(output);
-      if (page) waiting({ url: shown.url, authCode: 'optional' });
-    };
     proc.child.stdin?.on('error', () => {});
-    proc.child.stdout?.on('data', read);
-    proc.child.stderr?.on('data', read);
     try {
-      if ((await proc.exited).code !== 0) throw new Error('虚拟机登录失败');
+      if (method.login === 'interactive') {
+        await method.authorize({ proc, signal, show(url, details) {
+          if (!signal.aborted) { page = url; waiting({ ...details, url: shown.url }); }
+        } });
+      } else {
+        const read = (chunk: Buffer) => {
+          if (page || signal.aborted || output.length >= 16384) return;
+          output += chunk.toString().slice(0, 16384 - output.length);
+          page = method.url(output) ?? null;
+          if (page) waiting({ url: shown.url, authCode: 'optional' });
+        };
+        proc.child.stdout?.on('data', read);
+        proc.child.stderr?.on('data', read);
+        if ((await proc.exited).code !== 0) throw new Error();
+      }
       signal.throwIfAborted();
       const hash = (await login.profile(id))?.identityHash;
-      if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) throw new Error('无法确认登录身份');
+      if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) throw new Error();
       return outcome(hash);
-    } finally { await shown.end().catch(() => {}); }
+    } catch { await cancel(); throw new Error('虚拟机登录失败'); }
+    finally { await shown.end().catch(() => {}); }
   })();
+  if (method.login === 'interactive') return { done, cancel };
   return { done, cancel, submitCode(code) {
     if (!code.trim() || /[\r\n\0]/.test(code) || code.length > 2000 || !proc.child.stdin?.writable) throw new Error('授权码无效');
     proc.child.stdin.write(code.trim() + '\n');

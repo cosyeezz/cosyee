@@ -367,8 +367,15 @@ async function openSandbox(o: SandboxOptions, manager: CliManager, spec: Open, f
     const { guestAccount, home } = spec.site;
     const overlapsAccount = (guest: string) => guestAccount !== undefined &&
       (guest === home || guest.startsWith(home + '/') || home.startsWith(guest + '/'));
+    const nested = spec.site.mounts.filter(m => overlapsAccount(m.guest));
+    if (nested.length) {
+      if (!guestAccount || !('engine' in guestAccount)) throw invalid();
+      const { guestSessionMounts } = await import('../accounts/guestSessions.js');
+      const allowed = await guestSessionMounts(guestAccount);
+      if (nested.some(m => !allowed.some(a => m.guest === a.guest && m.host === a.host && m.mode === a.mode))) throw invalid();
+    }
     if (guestAccount !== undefined && (!/^\/home\/[\w.-]+(?:\/[\w.-]+)*$/.test(home)
-      || home.split('/').some(p => p === '.' || p === '..') || mounts.some(m => overlapsAccount(m.guest)))) throw invalid();
+      || home.split('/').some(p => p === '.' || p === '..') || dirs.some(m => overlapsAccount(m.guest)))) throw invalid();
     const active = new Map(mounts.map(m => [m.guest, m]));
     if (active.size !== mounts.length || mounts.some(m => mounts.some(n => m.guest.startsWith(n.guest + '/'))))
       throw invalid();

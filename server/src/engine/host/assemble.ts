@@ -487,6 +487,10 @@ export function createLocalDualRuntime(o: LocalDualOptions, main?: MainMailboxOw
       if (!adapter) throw unavailable();
       const inVm = registry.placement.resolve(refOf(engine, id)).mode === 'vm';
       const site = await adapter.site(id, inVm ? 'sandbox' : 'host');
+      if (inVm && site.guestAccount && 'engine' in site.guestAccount) {
+        const { guestSessionRoot } = await import('../../accounts/guestSessions.js');
+        return guestSessionRoot(site.guestAccount);
+      }
       if (inVm && site.isolatedRoot !== undefined) {
         if (!isIsolatedDir(site.isolatedRoot, engine)) throw unavailable();
         return site.isolatedRoot;
