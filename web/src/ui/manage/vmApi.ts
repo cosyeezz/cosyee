@@ -7,7 +7,12 @@ async function request<T>(url: string, body?: unknown): Promise<T> {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(typeof data?.error === 'string' ? data.error : data?.error?.message || '虚拟机操作失败');
+  if (!response.ok) {
+    const code = data?.error?.code ?? data?.code ?? data?.error;
+    if (code === 'UNSUPPORTED' && (body as { action?: string })?.action === 'terminal') throw new Error('只能在运行 Cosyee 的电脑上打开');
+    if (code === 'vm_not_running') throw new Error('虚拟机未运行，请先启动');
+    throw new Error(typeof data?.error === 'string' ? data.error : data?.error?.message || '虚拟机操作失败');
+  }
   return data as T;
 }
 

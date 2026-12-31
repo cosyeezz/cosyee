@@ -300,7 +300,7 @@ function buildImpact(view: TopologyView, req: TopologyRequest): TopologyImpact {
   };
 }
 
-function applyChanges(view: TopologyView, changes: import('../ui/evolve/topology/topology').TopologyChange[]): TopologyView {
+function applyChanges(view: TopologyView, changes: import('@cosyee/shared').TopologyChange[]): TopologyView {
   let namespaces = view.namespaces.map((ns) => ({ ...ns }));
   let nodes = view.nodes.map((n) => ({ ...n }));
   let subscriptions = view.subscriptions.map((s) => ({ ...s }));
@@ -385,7 +385,7 @@ function applyChanges(view: TopologyView, changes: import('../ui/evolve/topology
       case 'node.remove':
         nodes = nodes.filter((n) => n.id !== change.id);
         namespaces = namespaces.map((ns) => (ns.nodeId === change.id
-          ? { ...ns, nodeId: change.replaceWith ?? null, state: change.replaceWith ? 'ok' : 'blocked' }
+          ? { ...ns, nodeId: null, state: 'blocked' }
           : ns));
         break;
       case 'subscription.remove': {
@@ -393,7 +393,7 @@ function applyChanges(view: TopologyView, changes: import('../ui/evolve/topology
         subscriptions = subscriptions.filter((s) => s.id !== change.id);
         nodes = nodes.filter((n) => n.subscriptionId !== change.id);
         namespaces = namespaces.map((ns) => (ns.nodeId && removedIds.has(ns.nodeId)
-          ? { ...ns, nodeId: change.replaceWith ?? null, state: change.replaceWith ? 'ok' : 'blocked' }
+          ? { ...ns, nodeId: null, state: 'blocked' }
           : ns));
         break;
       }
