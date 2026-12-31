@@ -62,7 +62,7 @@
 
 ## 7. 虚拟机内的账号仓库
 
-- 虚拟机账号的登录信息只存在虚拟机的 `/var/lib/cosyee/accounts/<引擎>/<账号>`。Claude 会话仍存宿主 `<baseHome>/projects/<项目>`，只挂载当前项目到沙箱运行配置目录；认证目录单独挂载。实现：`engine-host/account_store.py`；宿主入口：`server/src/vm/accountClient.ts`。没有读取凭据的接口。
+- 虚拟机账号的登录信息只存在虚拟机的 `/var/lib/cosyee/accounts/<引擎>/<账号>`。会话文件仍存宿主，供历史、恢复和分叉读取：各引擎只把声明的会话子目录挂进沙箱（Claude 只挂当前项目的 `projects/<项目>`），认证目录单独挂载。没有客体登录信息的虚拟机账号不能执行，需要重新登录；宿主遗留的旧登录文件不导入，重新登录成功后按 `account-auth.json` 清理。实现：`engine-host/account_store.py`；宿主入口：`server/src/vm/accountClient.ts`。没有读取凭据的接口。
 - 磁盘上的属主固定。每个沙箱用带 uid 映射的挂载看到自己的 uid，因此同一账号可以并行开多个会话。需要客体内核 5.12 以上，不支持就报错，不退回宿主目录。
 - 登录是事务：`begin` 准备暂存目录，登录沙箱用 `{ txId }` 挂载，`commit` 原子换入。重新登录只替换 `account-auth.json` 列出的凭据，会话保留。`commit` 和 `purge` 要求账号没有沙箱在用，否则返回 `busy`；`begin` 不要求。
 - 中断后由 `recover` 或下一次操作收尾：要么是旧账号，要么是新账号，没有中间状态。
