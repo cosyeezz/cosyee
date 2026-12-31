@@ -7,7 +7,7 @@ import type { ProxyService } from './proxy/service.js';
 import { cliRoute } from './vm/cliRoute.js';
 import type { createLocalHubSession } from './hub/localSession.js';
 import { hubRoute } from './hub/routes.js';
-import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE } from '@cosyee/shared';
+import { DEFAULT_MAIN_ENGINE, hasAccountCatalog, isMainEngineId, MAIN_ENGINES, mainModelPolicy, LINES_ROUTES, TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE } from '@cosyee/shared';
 import { handleProxyFetch } from './proxy/fetchProxy.js';
 import { defaultMainEffort, handoffPrefKey } from '@cosyee/shared';
 import { randomUUID } from 'node:crypto';
@@ -231,7 +231,7 @@ export interface HttpDeps {
   direct?: Pick<import('./tailnet/directService.js').DirectService, 'request'>;
   /** 内置代理（本地网关，见 proxy/service.ts）；不传则 /api/proxy/* 返回 404 */
   proxy?: ProxyService;
-  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle' | 'fleet'>;
+  topology?: Pick<import('./egress/topology.js').TopologyService, 'handle' | 'fleet' | 'lines'>;
   /** 工具箱「Tailscale」节点管理（见 tailnet/nodes.ts）；不传则 /api/tailnet/* 返回 404 */
   tailnetNodes?: TailnetNodes;
   /** Tailscale 官方 API v2（OAuth 凭据与设备管理，见 tailnet/api.ts）；不传则 /api/tailnet/cred、devices*、auth-keys 返回 404 */
@@ -2765,9 +2765,13 @@ export function createHandler(deps: HttpDeps) {
       }
       throw new HttpError(405, '不支持的方法');
     }
-    if (p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
+    const lineRoute = Object.values(LINES_ROUTES).some(path => path === p);
+    if (lineRoute || p === VM_INSTANCES_ROUTE || Object.values(TOPOLOGY_ROUTES).some(path => path === p)) {
       if ((req as AuthedRequest).authKind !== 'session' || req.headers['x-cosyee-agent-token'] !== undefined) {
         throw new HttpError(403, '虚拟机与网络仅限界面会话');
+      }
+      if (lineRoute && !deps.topology?.lines && method === 'GET' && p === LINES_ROUTES.view) {
+        return sendJson(res, 200, { version: 0, nodes: [], subscriptions: [], readOnly: true, blocked: '线路库或虚拟机配置不可用，请检查后重启' });
       }
       if (!deps.topology) throw new HttpError(503, '虚拟机与网络不可用');
       const body = method === 'POST' ? await readJson(req, BODY_LIMIT, true) : undefined;
@@ -2775,6 +2779,11 @@ export function createHandler(deps: HttpDeps) {
       if (p === VM_INSTANCES_ROUTE && !fleet) throw new HttpError(503, '虚拟机管理不可用');
       if (!fleet && q.has('vmId')) throw new HttpError(503, '指定虚拟机不可用');
       try {
+        if (lineRoute) {
+          if (!deps.topology.lines) throw new HttpError(503, '线路库不可用');
+          const reply = await deps.topology.lines.handle(method, p, body);
+          return sendJson(res, reply.status, reply.body);
+        }
         if (p === VM_INSTANCES_ROUTE && fleet) {
           if (method === 'GET') {
             const type = q.get('type'), accountId = q.get('accountId');
@@ -2792,9 +2801,6 @@ export function createHandler(deps: HttpDeps) {
           if (!body || !['start', 'stop', 'sleep'].includes(body.action) || body.force) throw new HttpError(400, '请通过虚拟机管理确认此操作');
           await fleet.action({ action: body.action, id });
           return sendJson(res, 200, await fleet.forVm(id).vm.status());
-        }
-        if (fleet && Array.isArray(body?.changes) && body.changes.some((change: { member?: { kind?: string } }) => change?.member?.kind === 'account')) {
-          throw new HttpError(403, '请在账号管理中配置运行位置和出口');
         }
         const topology = fleet ? fleet.forVm(id).topology : deps.topology;
         const result = await topology.handle(method, p, body);
