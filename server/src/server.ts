@@ -2182,7 +2182,8 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
-    vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    guestQuota: (id, signal) => guestProbe('dsh', 'quota', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'dsh', accountId: id }, command, args, signal)),
     ...vmIO.dsh,
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),

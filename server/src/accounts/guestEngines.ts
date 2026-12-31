@@ -4,6 +4,7 @@ import type { AccountEngine } from '../vm/accountProtocol.js';
 import type { AccountApi, AccountRecord } from './database.js';
 import type { GuestAttempt } from './guestLogin.js';
 import type { AdapterLoginContext } from './types.js';
+import { dshGuest } from './guestDsh.js';
 import { piGuest } from './guestPi.js';
 import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
@@ -25,7 +26,7 @@ export interface GuestEngine {
   hostIdentity(row: AccountRecord): string | null | undefined;
   method(input: StartLoginInput, old?: AccountRecord): GuestMethod & { piProvider?: string };
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, pi: piGuest };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, pi: piGuest, dsh: dshGuest };
 
 export async function guestProbe(kind: AccountKind, operation: 'identity' | 'quota' | 'models' | 'test',
   spawn: (command: string, args: string[]) => Promise<DriverProcess>): Promise<Record<string, unknown>> {

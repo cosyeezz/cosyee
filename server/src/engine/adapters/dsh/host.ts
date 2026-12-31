@@ -8,7 +8,7 @@ export interface DshHostOptions {
   machine: string;
   accounts: {
     list(opts: { probe: false }): DshAccountList;
-    accountFor(id: string): { dir: string } | null;
+    accountFor(id: string): { dir: string; guest?: Account['guest'] } | null;
   };
   /** 旧账号服务只有构造时的 onChanged，由宿主转成可订阅的形式 */
   watch?(cb: () => void): () => void;
@@ -23,11 +23,12 @@ export function createDshHost(o: DshHostOptions): AdapterOptions {
     machine: o.machine,
     async accounts(): Promise<Account[]> {
       return o.accounts.list({ probe: false }).list.map(a => {
-        const home = a.loggedIn === false ? '' : o.accounts.accountFor(a.id)?.dir;
+        const ref = a.loggedIn === false ? null : o.accounts.accountFor(a.id);
+        const home = ref?.dir;
         const state: EngineAccountInfo['state'] = a.disabled ? 'disabled'
           : a.loggedIn === null ? 'unknown'
             : a.loggedIn && home ? 'ready' : 'auth-required';
-        return { id: a.id, label: a.label || a.email || a.id, home: home ?? '', state, isDefault: a.active,
+        return { id: a.id, label: a.label || a.email || a.id, home: home ?? '', ...(ref?.guest && { guest: ref.guest, api: true }), state, isDefault: a.active,
           ...(a.authMode && { group: a.authMode }), groupLabel: 'DeepSeek', icon: 'dsh' };
       });
     },

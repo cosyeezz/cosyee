@@ -117,12 +117,12 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
   let observation = a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined;
-  if ((a.family === 'claude' || a.family === 'pi') && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
+  if ((a.family === 'claude' || a.family === 'pi' || a.family === 'dsh') && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
     observation ??= mergeObservation(a.family, undefined, { at: 0, login: { status: 'invalid' } });
     observation.login.status = 'invalid';
   }
   return {
-    ...keyOnly(a), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
+    ...keyOnly(a), ...(a.family === 'dsh' && a.guest && { guest: a.guest }), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
     identityHash: typeof a.identityHash === 'string' ? a.identityHash : undefined,
     hiddenIdentity: typeof a.hiddenIdentity === 'string' ? a.hiddenIdentity : undefined,
@@ -553,7 +553,9 @@ export class AccountSnapshotIndex {
     const o = observationView(record.family, record.observation, now);
     if (!o.quota.value || !('wallets' in o.quota.value)) return o;
     const dir = this.#privateDirs.get(record);
-    const visible = this.options.walletVisible ? dir && this.options.walletVisible(record, dir) : o.authMode === 'apiKey';
+    const visible = record.family === 'dsh' && record.place === 'vm'
+      ? !!record.guest && o.authMode === 'apiKey' && o.login.status === 'loggedIn' && !record.api?.origin
+      : this.options.walletVisible ? dir && this.options.walletVisible(record, dir) : o.authMode === 'apiKey';
     return visible ? o : { ...o, quota: unavailableQuota };
   }
 

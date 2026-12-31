@@ -4,6 +4,7 @@ paths:
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
   - server/src/accounts/guestPi.ts
+  - server/src/accounts/guestDsh.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -38,7 +39,7 @@ paths:
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
 - Pi：API 和自定义接口通过 `put(pi-login.json)` 传单个提供方的补丁，登录探测在暂存区合并并删除补丁；OAuth 助手写入当前提供方。`auth.json`、可能含请求头的 `models.json` 及备份、能力快照只进客体。运行只挂 `sessions`，模型管理走 `vmProbe`，不在宿主准备配置。
 - CodeBuddy：深层认证文件、登出标记与关联主账号。
-- DSH：YAML 与账号描述文件配套、钱包绑定和来源复核。
+- DSH：仅允许 API Key 登录，`.credentials.yaml` 与 `cosyee-account.json` 在同一暂存区提交；不开放本机浏览器回调。只有官方接口在客体读取余额，`guestQuota` 返回币种和金额，宿主按账号代次复核。自定义接口不请求官方余额。会话只挂 `sessions`。
 
 ## 验证入口
 
