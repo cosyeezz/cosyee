@@ -156,6 +156,7 @@ export class Compaction {
   private retry?: { record: CompactionRecord; epoch?: number; attempts: number; waiting: boolean };
   private armed = true;
   private used = 0;
+  private nativeStart?: { at: number; before?: number };
   private closed = false;
   private failure?: string;
   private progressBytes = 0;
@@ -227,7 +228,7 @@ export class Compaction {
         this.progressBytes = data.progressBytes;
         this.timer?.refresh();
       }
-      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated);
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated, record.resume, data.beforeTokens);
       else if (data.phase === 'failed') {
         this.failure = data.error?.message;
         if (!this.io.running()) this.advance(() => this.settle());
@@ -237,18 +238,22 @@ export class Compaction {
     // 等待安全点时引擎先压了：不再压第二次。
     if (record) {
       if (data.phase === 'running') this.notify({ origin: record.origin, phase: 'compact', startedAt: at, before: record.before });
-      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated);
+      if (data.phase === 'done') this.compacted(data.afterTokens ?? undefined, data.afterEstimated, record.resume, data.beforeTokens);
       return;
     }
     if (data.phase === 'running') {
-      this.notify({ origin: 'native', phase: 'compact', startedAt: at, before: this.used || undefined });
+      // 进度帧可能重复；终态之前引擎可能已发布压缩后的 context。
+      this.nativeStart ??= { at, before: data.beforeTokens ?? (this.used || undefined) };
+      this.notify({ origin: 'native', phase: 'compact', startedAt: this.nativeStart.at, before: this.nativeStart.before });
       return;
     }
+    const start = this.nativeStart;
+    this.nativeStart = undefined;
     if (data.phase === 'failed') {
       this.notify({ origin: 'native', phase: 'failed', startedAt: at, error: data.error?.message ?? '压缩失败' });
       return;
     }
-    this.notify({ origin: 'native', phase: 'done', startedAt: at, before: this.used || undefined,
+    this.notify({ origin: 'native', phase: 'done', startedAt: start?.at ?? at, before: data.beforeTokens ?? start?.before,
       after: data.afterTokens ?? undefined, afterEstimated: data.afterEstimated });
     this.io.packed?.();
   }
@@ -330,6 +335,7 @@ export class Compaction {
 
   /** 会话已回退，旧压缩待办作废 */
   reset(): void {
+    this.nativeStart = undefined;
     if (this.active) this.finish('已取消');
     else if (this.record) this.clear();
   }
@@ -531,10 +537,10 @@ export class Compaction {
   }
 
   /** 已压完。先记下，等回合结束再解扣 */
-  private compacted(after?: number, afterEstimated?: boolean, resume = this.record!.resume): void {
+  private compacted(after?: number, afterEstimated?: boolean, resume = this.record!.resume, before?: number | null): void {
     if (this.record?.stage === 'inject') return;
     clearTimeout(this.timer);
-    this.save({ stage: 'inject', resume, ...(after !== undefined ? { after } : {}),
+    this.save({ stage: 'inject', resume, ...(before != null ? { before } : {}), ...(after !== undefined ? { after } : {}),
       ...(afterEstimated !== undefined ? { afterEstimated } : {}) });
     this.finishing = true;
     if (!this.io.running()) this.advance(() => this.inject());

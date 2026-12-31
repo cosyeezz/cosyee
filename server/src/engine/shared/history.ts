@@ -672,13 +672,14 @@ function compactMarkOfEntry(raw: Json, turn: number, after: string | null, at: n
       : null;
   if (!id || !md) return null;
   const pre = optNonNegNum(md.preTokens ?? md.pre_tokens);
-  if (pre === null) return null;
+  const afterEstimated = md.afterEstimated ?? md.after_estimated;
   return {
     id,
     turn,
     trigger: md.trigger === 'manual' ? 'manual' : 'auto',
     pre,
     post: optNonNegNum(md.postTokens ?? md.post_tokens),
+    ...(typeof afterEstimated === 'boolean' ? { afterEstimated } : {}),
     durationMs: optNonNegNum(md.durationMs ?? md.duration_ms),
     after,
     at,

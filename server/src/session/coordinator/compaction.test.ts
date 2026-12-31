@@ -47,6 +47,18 @@ it.each(['manual', 'threshold', 'quota'] as const)('暂停期间 %s 不开压缩
   expect(io.unhold).toHaveBeenCalledOnce();
 });
 
+it.each([171000, undefined])('原生压缩先收到压后 context：优先边界前值 %s，再用首次运行快照', beforeTokens => {
+  const { flow, progress } = setup();
+  flow.usage(160000, 0);
+  flow.compaction({ phase: 'running', trigger: 'auto' }, 1);
+  flow.usage(4000, 0);
+  flow.compaction({ phase: 'running', trigger: 'auto', progressBytes: 3 }, 2);
+  flow.compaction({ phase: 'done', trigger: 'auto', beforeTokens, afterTokens: 4000 }, 3);
+  expect(progress.at(-1)).toMatchObject({ phase: 'done', before: beforeTokens ?? 160000, after: 4000, startedAt: 1 });
+  flow.compaction({ phase: 'done', trigger: 'auto', afterTokens: 4000 }, 4);
+  expect(progress.at(-1)?.before).toBeUndefined();
+});
+
 describe('原压缩记录上的待办判定', () => {
   const record: CompactionRecord = { id: 'c', origin: 'request', stage: 'inject', attempt: 1, startedAt: 1, resume: true };
 

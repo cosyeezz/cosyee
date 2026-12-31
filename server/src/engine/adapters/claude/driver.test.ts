@@ -53,7 +53,7 @@ const order = () => events.filter(e => ['turn.start', 'turn.end', 'exit', 'reque
 const wait = (kind: DriverEvent['kind']) => vi.waitFor(() => expect(events.some(e => e.kind === kind)).toBe(true), { interval: 5 });
 
 beforeEach(async () => {
-  root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-driver-'));
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'cosyee-claude-driver-'));
   events.length = 0;
   cli = new FakeClaude(root);
   ctx = { machine: 'local', platform: process.platform, workDir: root,
@@ -70,6 +70,8 @@ afterEach(async () => {
   scheduler = undefined;
   vi.useRealTimers();
   vi.unstubAllEnvs();
+  expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
+  expect(path.basename(root)).toMatch(/^cosyee-claude-driver-/);
   await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -563,16 +565,43 @@ it('SDK 以实际请求的工具名调用宿主，热禁用后立即拒绝执行
   expect(p.stdin.at(-1)?.response.response.mcp_response.error).toBeTruthy();
 });
 
+it('AgentStart 从 Claude MCP 元数据传递原生 ID，不采用 RPC 编号、参数或通用元数据', async () => {
+  spec.resources.cosyeeTools.push({ name: 'AgentStart', category: 'agent', description: '委派', inputSchema: {} });
+  spec.resources.agentBinding = bindAgentTools('claude', spec.resources.cosyeeTools, 'mcp-id');
+  cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
+  const session = await start();
+  await session.prompt(prompt());
+  const p = cli.processes[0];
+  const mcp = async (id: string, metaId: unknown, tool_use_id?: string) => {
+    p.send({ type: 'control_request', request_id: id, request: {
+      subtype: 'mcp_message', server_name: 'cosyee', tool_use_id,
+      message: { id, method: 'tools/call', params: { name: 'AgentStart', arguments: { toolUseId: 'arg' },
+        _meta: { 'claudecode/toolUseId': metaId, toolUseId: 'other' } } },
+    } });
+    await cli.wait(id).entered;
+  };
+  await mcp('first', 'toolu_first');
+  await mcp('second', 'toolu_second');
+  await mcp('outer', 'ignored', 'toolu_outer');
+  await mcp('blank', '  ');
+  await mcp('invalid', 7);
+  expect(vi.mocked(ctx.host.callTool).mock.calls.map(([call]) => call.toolUseId))
+    .toEqual(['toolu_first', 'toolu_second', 'toolu_outer', undefined, undefined]);
+  cli.wait('hold').release();
+  await wait('turn.end');
+  await session.close();
+});
+
 it('子代理 assistant 中记录的 tool_use 才标记 subagent，主线程与未知编号均按主会话处理', async () => {
   spec.resources.cosyeeTools.push({ name: 'query', category: 'read', description: '读取', inputSchema: {} });
   cli.scripts.push([{ kind: 'gate', id: 'hold' }]);
   const session = await start();
   await session.prompt(prompt());
   const p = cli.processes[0];
-  const mcp = (id: string, toolUseId?: string) => p.send({ type: 'control_request', request_id: id, request: {
+  const mcp = (id: string, toolUseId?: string, metaId?: string) => p.send({ type: 'control_request', request_id: id, request: {
     subtype: 'mcp_message', server_name: 'cosyee',
     ...(toolUseId !== undefined ? { tool_use_id: toolUseId } : {}),
-    message: { id, method: 'tools/call', params: { name: 'query', arguments: {} } },
+    message: { id, method: 'tools/call', params: { name: 'query', arguments: {}, _meta: { 'claudecode/toolUseId': metaId } } },
   } });
   // 主线程 assistant 的 tool_use 不应让后续 MCP 调用标记为子代理
   p.send({ type: 'assistant', message: { role: 'assistant',
@@ -585,7 +614,7 @@ it('子代理 assistant 中记录的 tool_use 才标记 subagent，主线程与�
   // 带 parent_tool_use_id 的 assistant 中的 tool_use 记为子代理
   p.send({ type: 'assistant', parent_tool_use_id: 'parent-1', message: { role: 'assistant',
     content: [{ type: 'tool_use', id: 'sub-tool', name: 'query', input: {} }] } });
-  mcp('sub', 'sub-tool');
+  mcp('sub', undefined, 'sub-tool');
   await cli.wait('sub').entered;
   mcp('absent');
   await cli.wait('absent').entered;

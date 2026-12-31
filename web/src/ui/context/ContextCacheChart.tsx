@@ -587,7 +587,7 @@ export const ContextCacheChart = memo(forwardRef<ContextCacheChartHandle, Contex
           <div className="cz-ctx__cache-tip-title">会话压缩</div>
           {activeCompact.marks.map((m) => (
             <div key={m.id} className="cz-ctx__cache-tip-row">
-              压缩 {formatTokens(m.pre)} → {m.post !== null ? formatTokens(m.post) : '未知'}
+              压缩 {m.pre !== null ? formatTokens(m.pre) : '未知'} → {m.post !== null ? formatTokens(m.post) : '未知'}
               {m.trigger === 'manual' ? '（手动）' : ''}
             </div>
           ))}

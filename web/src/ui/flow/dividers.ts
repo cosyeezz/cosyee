@@ -1,6 +1,6 @@
 // 会话流里的分隔提示：模型切换与上下文压缩。纯函数，便于单测。
 import type { CachePoint, CompactMark, SessionMeta, Turn } from '@cosyee/shared';
-import { formatDuration, formatStamp, prettyModel } from './format';
+import { prettyModel } from './format';
 import type { TurnGroup } from './mergeSteer';
 
 export interface DividerAnchor {
@@ -43,26 +43,15 @@ export interface PlacedDividers {
   trailing: FlowDividerItem[];
 }
 
-const formatK = (tokens: number): string => `${Math.round(Math.max(0, tokens) / 1000)}k`;
-const formatExact = (tokens: number): string => Math.max(0, Math.round(tokens)).toLocaleString('en-US');
+const formatK = (tokens: number): string => tokens < 1000 ? String(Math.round(tokens)) : `${Math.round(tokens / 1000)}k`;
 
-function formatCompact(mark: CompactMark): { text: string; title: string } {
-  const head = mark.trigger === 'auto' ? '已自动压缩上下文' : '已压缩上下文';
-  // 旧记录缺来源，不能把压后值当成实测数。
-  const prefix = 'afterEstimated' in mark && mark.afterEstimated === false ? '' : '约 ';
-  const kRange = mark.post != null ? `${formatK(mark.pre)} → ${prefix}${formatK(mark.post)}` : formatK(mark.pre);
-  const hasDur = mark.durationMs != null && Number.isFinite(mark.durationMs);
-  const durText = hasDur ? formatDuration(mark.durationMs!) : '';
-
-  const textParts = [head, kRange];
-  if (durText) textParts.push(durText);
-
-  const exactRange = mark.post != null ? `${formatExact(mark.pre)} → ${prefix}${formatExact(mark.post)} tokens` : `${formatExact(mark.pre)} tokens`;
-  const titleParts = [`${head}：${exactRange}`];
-  if (durText) titleParts.push(`耗时 ${durText}`);
-  if (mark.at > 0 && Number.isFinite(mark.at)) titleParts.push(formatStamp(mark.at));
-
-  return { text: textParts.join(' · '), title: titleParts.join(' · ') };
+function formatCompact(mark: CompactMark): string {
+  const before = mark.pre == null ? '' : formatK(mark.pre);
+  if (mark.post == null) return before ? `压缩前 ${before}` : '压缩';
+  // 旧记录没有来源，不能把压后值当成实测数。
+  const prefix = mark.afterEstimated === false ? '' : '约 ';
+  const after = `${prefix}${formatK(mark.post)}`;
+  return before ? `压缩 · ${before} → ${after}` : `压缩后 ${after}`;
 }
 
 interface SortableDivider {
@@ -138,13 +127,11 @@ export function buildDividers(_allTurns: readonly Turn[], meta: SessionMeta | un
     const mark = compactions[i]!;
     const afterHit = mark.after != null ? cacheIndex.get(mark.after) : undefined;
     const pos: 'before' | 'after' = !afterHit || afterHit.pt.turn < mark.turn ? 'before' : 'after';
-    const { text, title } = formatCompact(mark);
     out.push({
       item: {
         key: `compact:${mark.id}`,
         kind: 'compact',
-        text,
-        title,
+        text: formatCompact(mark),
         anchor: { turn: mark.turn, pos },
         ...(pos === 'after' && afterHit ? { tools: toolsBefore(cache, afterHit.idx, mark.turn) } : {}),
       },
@@ -260,7 +247,19 @@ export function placeDividers(
     if (!Number.isFinite(n) || n < offset) continue;
     const h = home.get(n);
 
-    if (d.anchor.pos === 'after' && h) {
+    // 压缩只属于执行过程。可见轮在本轮开头；独立的隐藏命令归前一组末尾，
+    // 首轮前的命令归第一组开头。合并组中间的隐藏轮仍按原步骤定位。
+    if (d.kind === 'compact' && h && d.anchor.pos === 'before') {
+      pushInline(h.group, h.base, d);
+    } else if (d.kind === 'compact' && !h) {
+      const b = between(n, d.anchor.pos === 'before');
+      if (b) pushInline(b.group, b.at, d);
+      else if (groups.length) {
+        const next = ranges.findIndex(r => r.min > n);
+        const gi = next < 0 ? groups.length - 1 : Math.max(0, next - 1);
+        pushInline(gi, next === 0 ? 0 : groups[gi]!.turn.steps.length, d);
+      }
+    } else if (d.anchor.pos === 'after' && h) {
       const g = groups[h.group]!;
       const next = g.parts[h.part + 1];
       if (d.kind === 'compact' && next?.note === 'continue') {

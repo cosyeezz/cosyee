@@ -12,7 +12,7 @@ import { TurnCardsContext, TurnVaultCardsContext } from './browserCardContext';
 import { useFlowMeta } from './flowContext';
 import { FlowDivider } from './FlowDivider';
 import { CompressionHeading, CompressionStatus } from './CompressionStatus';
-import { compactTurnLabel, isActiveCompactTurn, isHiddenTurn, shouldShowStop } from './format';
+import { isActiveCompactTurn, isHiddenTurn, isTurnActive, shouldShowStop } from './format';
 import { groupSteered, type TurnGroup } from './mergeSteer';
 import { setFlowZoom, useFlowZoomControls } from './flowZoom';
 import { ReplyMarks, type ReplyMarksHandle } from './ReplyMarks';
@@ -49,7 +49,6 @@ export interface ConversationViewProps {
   /** 会话元信息（含模型记录与上下文压缩标记）；不传则不显示居中分隔提示 */
   meta?: SessionMeta;
   compression?: import('@cosyee/shared').CompressionProgress;
-  waitingMessages?: number;
   /** 在答复里选中文字后点「回复」：quote 是选中的文字，reply 是弹层里输入的内容，source 是原文定位。不传则不出现选中浮条 */
   onReplyOpenChange?: (open: boolean) => void;
   onReply?: (quote: string, reply: string, source?: SelectionSource) => void;
@@ -187,7 +186,8 @@ const TurnItem = memo(function TurnItem({
 }) {
   const flowMeta = useFlowMeta();
   const { parts, turn } = group;
-  const compacting = isActiveCompactTurn(turn);
+  const checking = turn.note === 'compact-check' && !turn.compacted && isTurnActive(turn);
+  const compacting = checking || isActiveCompactTurn(turn);
   const isRestartInterrupted = stop?.kind === 'interrupted';
   const displayTurn = useMemo<Turn>(
     () => (isRestartInterrupted && turn.status === 'done' ? { ...turn, status: 'interrupted', reason: '服务重启中断' } : turn),
@@ -198,7 +198,7 @@ const TurnItem = memo(function TurnItem({
     return (
       <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
         <div className="cz-flow__compression" data-kind="compacting">
-          <CompressionHeading label={compactTurnLabel(turn)} />
+          <CompressionHeading label={checking ? '压缩前检查' : '压缩中'} />
         </div>
       </section>
     );
@@ -206,25 +206,13 @@ const TurnItem = memo(function TurnItem({
   return (
     // 合并的组带上全部轮 id：花费图按原来的轮跳转，用 ~= 匹配
     <section className="cz-flow__item" data-turn-id={parts.map((p) => p.id).join(' ')}>
-      {parts.map((p, i) =>
-        p.note === 'compact-check' ? (
-          // 压缩前清单整理轮：宿主代发，不显示成用户气泡
-          <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="compact-check">
-            <span>压缩前整理纪要</span>
-          </div>
-        ) : p.note === 'idle-check' ? (
+      {parts.map((p) =>
+        p.note === 'idle-check' ? (
           // 闲置预压缩的看门狗消息：宿主代发，不显示成用户气泡；模型的回答照常显示在下面
           <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="idle-check">
             <span>缓存即将过期，已请模型判断是否预先压缩</span>
           </div>
-        ) : p.note === 'continue' ? (
-          // 并进前一组的续接轮：压缩分隔线已在组内实际发生的位置，这里不再单独占一行
-          i > 0 ? null : (
-          <div key={p.id} className="cz-flow__divider cz-flow__divider--note" role="note" data-kind="continue">
-            <span>已按模型请求压缩上下文，继续任务</span>
-          </div>
-          )
-        ) : p.local ? null : (
+        ) : p.note === 'continue' || p.note === 'compact-check' || p.local ? null : (
           // 本地命令轮（含宿主自动发的 /compact <focus>）后续带出了内容（如后台任务完成后 CLI 自动续轮）时整轮会显示，
           // 但命令本身不是用户说的话，不渲染成用户气泡
           <UserMessage
@@ -303,7 +291,6 @@ export function ConversationView({
   onForkAfter,
   header,
   compression,
-  waitingMessages,
   footer,
   stop = null,
   onResolveDelivery,
@@ -320,21 +307,32 @@ export function ConversationView({
   onEnsureSource,
 }: ConversationViewProps) {
   // 本地命令轮不渲染；轮的下标仍按原数组计（压缩标记 / 花费图的跳转用的是 turn.id）
-  const latestBoundary = meta?.compactions?.at(-1);
-  const alreadyDisplayed = compression?.phase === 'done' && latestBoundary && latestBoundary.at >= compression.startedAt;
-  const showProgress = !!compression && compression.phase !== 'waiting';
+  const showProgress = !!compression;
   const turns = useMemo(() => allTurns.filter((t, index) => {
     if (showProgress && index === allTurns.length - 1 && (isActiveCompactTurn(t) || (t.note === 'compact-check' && !t.compacted))) return false;
     if (showProgress && t.note === 'compact-check' && !t.compacted && index === allTurns.length - 2 && allTurns[index + 1]?.local) return false;
     return !isHiddenTurn(t);
   }), [allTurns, showProgress]);
   const groups = useMemo(() => groupSteered(turns), [turns]);
-  // buildDividers 只依赖 meta.cache / meta.compactions，流式文本增量时不重算
-  const builtDividers = useMemo(
-    () => buildDividers(allTurns, meta),
+  // 旧引擎可能只有完成通知；只在真实边界到达前补显示，不写回历史或用量统计。
+  const done = compression?.phase === 'done' ? compression : undefined;
+  const builtDividers = useMemo(() => {
+    const marks = meta?.compactions ?? [];
+    // 旧原生通知可能把完成时间当作开始时间；只对紧邻且前后用量均相同的边界去重。
+    if (!done || !allTurns.length || marks.some(m => m.at >= done.startedAt || (
+      done.startedAt - m.at <= 5000 && done.before != null && done.after != null &&
+      m.pre === done.before && m.post === done.after
+    ))) return buildDividers(allTurns, meta);
+    const index = allTurns.findLastIndex(t => t.startedAt <= done.startedAt);
+    const turn = turnOffset + (index < 0 ? allTurns.length - 1 : index);
+    return buildDividers(allTurns, { cache: meta?.cache, compactions: [...marks, {
+      id: `done:${done.startedAt}`, at: done.startedAt, turn, trigger: done.origin === 'native' ? 'auto' : 'manual',
+      pre: done.before ?? null, post: done.after ?? null, afterEstimated: done.afterEstimated,
+      durationMs: null, after: meta?.cache?.at(-1)?.id ?? null,
+    }] });
+    // 流式文本增量不改变轮次锚点。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [meta?.cache, meta?.compactions],
-  );
+  }, [meta?.cache, meta?.compactions, done, allTurns.length, turnOffset]);
   const placedDividers = useMemo(
     () => placeDividers(allTurns, groups, builtDividers, turnOffset),
     [allTurns, groups, builtDividers, turnOffset],
@@ -676,7 +674,7 @@ export function ConversationView({
           {stop?.undelivered && <StopNotice stop={stop} onResolveDelivery={onResolveDelivery} />}
           {/* 第一条消息就因缺配置没发出去：没有回合可挂，消息已退回输入框，这里只说原因和去处 */}
           {stop?.setup && !stop.undelivered && allTurns.length === 0 && <StopNotice stop={stop} />}
-          {compression && !alreadyDisplayed && <CompressionStatus progress={compression} waiting={waitingMessages} />}
+          {compression && compression.phase !== 'done' && <CompressionStatus progress={compression} />}
           {footer}
           <ReplyMarks
             ref={replyMarksRef}

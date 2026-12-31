@@ -1,6 +1,6 @@
 // 后台委派的收尾：委派任务快照（delegates）与完成通知（delegate-notification）。
 // 后台委派不随主轮结束，它的最终状态只来自这两处。同一个 delegate 调用在多轮里可能有多份副本
-// （resolveRun 把旧轮的子代理复制进当前轮），所以按 toolUseId 和本次 taskId 更新所有同代副本。
+// （resolveRun 把旧轮的子代理复制进当前轮），受理后按本次 taskId 更新所有同代副本。
 // 对外函数都是不可变更新：没变化的轮 / 运行保持原引用。
 
 import type { CachePoint, DelegateJobInfo, DelegateJobState, DelegateNotification, SubagentRun, Turn } from '@cosyee/shared';
@@ -12,8 +12,11 @@ import { mergeCachePoints } from './cacheHit';
 export const STOPPED_PREFIX = '（已停止）';
 
 function matches(run: SubagentRun, source: { toolUseId: string; taskId?: string; conversationId?: string }, known: boolean): boolean {
-  return run.delegate === true && run.toolUseId === source.toolUseId && !!source.taskId &&
-    (!run.conversationId || !source.conversationId || run.conversationId === source.conversationId) &&
+  if (!run.delegate || !source.taskId) return false;
+  if (run.conversationId && source.conversationId && run.conversationId !== source.conversationId) return false;
+  // SDK 可能不传原生调用号。已受理的任务可由回执中的会话号和任务号共同确认。
+  if (run.taskId && run.conversationId && run.conversationId === source.conversationId) return run.taskId === source.taskId;
+  return !!source.toolUseId && run.toolUseId === source.toolUseId &&
     (run.taskId === source.taskId || (!known && !run.taskId && !run.background && run.status === 'running'));
 }
 
@@ -110,14 +113,20 @@ function mapTurns(turns: Turn[], fn: (r: SubagentRun) => SubagentRun): Turn[] {
 export function applyDelegates(s: ConvState, jobs: DelegateJobInfo[], now: number = Date.now()): ConvState {
   const known = knownTasks(s.turns);
   const byId = new Map<string, DelegateJobInfo[]>();
+  const byTask = new Map<string, DelegateJobInfo[]>();
   for (const job of jobs) {
     const rows = byId.get(job.toolUseId);
     if (rows) rows.push(job);
     else byId.set(job.toolUseId, [job]);
+    if (job.taskId) {
+      const tasks = byTask.get(job.taskId);
+      if (tasks) tasks.push(job);
+      else byTask.set(job.taskId, [job]);
+    }
   }
   const turns = mapTurns(s.turns, (run) => {
     if (!isDelegate(run)) return run;
-    const rows = byId.get(run.toolUseId);
+    const rows = (run.taskId ? byTask.get(run.taskId) : undefined) ?? byId.get(run.toolUseId);
     if (!rows) return unconfirmed(run);
     const candidates = rows.filter(j => matches(run, j, !!j.taskId && known.has(j.taskId)));
     if (candidates.length !== 1) return run;
@@ -153,7 +162,7 @@ function settleNote(n: DelegateNotification, fill = false): Settle {
   return settleOf(n.status, '', n.error, fill);
 }
 
-/** 一次后台委派完成通知：找到所有轮里 toolUseId 相同的运行，落定状态（保留流式收到的回答） */
+/** 一次后台委派完成通知：找到所有轮里同一任务的运行，落定状态（保留流式收到的回答） */
 export function applyDelegateNotification(s: ConvState, n: DelegateNotification, now: number = Date.now()): ConvState {
   const st = settleNote(n);
   const known = knownTasks(s.turns).has(n.taskId);

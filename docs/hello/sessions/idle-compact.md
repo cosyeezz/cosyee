@@ -14,6 +14,9 @@ paths:
   - web/src/ui/flow/format.ts
   - server/src/claude/compressionHost.test.ts
   - web/src/ui/flow/CompressionStatus.tsx
+  - web/src/ui/flow/dividers.ts
+  - web/src/ui/flow/TurnView.tsx
+  - web/src/dev/compression.tsx
   - server/src/compactFlow.test.ts
   - shared/src/idleCompact.ts
   - shared/src/idleCompact.test.ts
@@ -35,7 +38,7 @@ paths:
 - `mainEngine.ts` 的 `compactBlocked` 检查 Claude 常驻后台任务、Agy 和 DSH 活跃后台任务。手动压缩会提示先结束后台命令，模型和普通阈值压缩入口由 `allowed` 拦截。
 - 闲置预压缩看门狗与 `claude/idleCompact.ts` 已移除，缓存过期预压缩与发送前三选一压缩卡也已去掉。全局设置 `state.json` 的 `idleCompact`（`shared/src/idleCompact.ts`、`POST /api/idle-compact`、`ContextPanel.tsx` 的 `IdleCompactRow`）暂时保留，当前不生效。
 - 等待安全点期间原生抢先压完，进入 `inject`，有在跑回合时等轮末再续接，不重复发命令。`mainEngine.deliver` 优先放行原队列或已有续接；没有接手方、记录要求 `resume` 且未暂挂或排空时，才尝试发送「继续」。
-- WS queue 快照附 compression，含触发来源、阶段、可用的用量或错误。会话重连随队列恢复，已有历史压缩分隔线时省略重复的完成提示。调试页 `?dev=compression`。
+- WS queue 快照附 compression，含触发来源、阶段、可用的用量或错误。会话重连随队列恢复。`CompressionStatus` 只显示单行当前阶段，成功后外部不保留完成卡或次数。`dividers.ts` 将压缩边界放进执行过程，展开才显示前后用量；Claude 优先使用 `compact_metadata.pre_tokens`，缺失才取开始时的快照；完成前已可能收到压缩后的 context，不可用当前用量回填前值。调试页 `?dev=compression`，折叠回放 `?dev=compression&history`。
 
 - **压缩请求与恢复（`engine/host/decisions.ts` / `engine/host/appTools.ts`）**：
   - `request_compaction` 不接受参数；受理不等于完成，阻塞时返回原因。
@@ -45,7 +48,7 @@ paths:
   - 每次发原生压缩命令前随阶段保存 `callBinding`（引擎、账号、原生编号）和 `callAt`；`snapshot` 仅兼容旧记录。命令阶段已有原生编号而当前缺失时不重压；轮换引擎仅在这个阶段按摘要证据核对，缺 previousNativeId 时取快照编号。进入 `inject` 同次写入压完后的 `completedBinding`，所有引擎（含 Agy）恢复前均核对引擎、账号、最新原生编号；缺失或不符时清记录、报失败并原样放行，既不重压也不带回。借号切回只允许账号不同。
   - 额度压缩（见 [额度压缩](../accounts/quota.md)）经 `startQuotaCompact` 发起，由 `quotaCompacts` 单独收尾，不走普通压缩的自动续接和队列投递。
 - **纪要独立于压缩**：不通过消息或 Claude `SessionStart(compact)` 回注纪要或路径。单句追加和按需整理见 [纪要](../plan/intent-and-decisions.md)。
-- **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，渲染成分隔线而不进用户消息气泡；新流程不生成清单轮，直接压缩显示「正在压缩上下文…」。历史里的旧 `idle-check` 轮仍按 `IDLE_CHECK_PREFIX` 渲染为分隔线。清单轮收到主线程边界后标记 `compacted`，即使压缩进度还在，也恢复展示步骤和普通状态行；历史带服务端元数据时也要标记。
+- **前端状态行与历史回放（`reducer/core.ts` / `live.ts` / `history.ts` / `format.ts` / `ConversationView.tsx`）**：`origin: 'compact-check'`（历史按 `COMPACT_CHECK_PREFIX` 识别）记 `note = 'compact-check'`，不进用户消息气泡，进行中显示「压缩前检查」；新流程不生成清单轮，直接压缩显示「压缩中」。历史里的旧 `idle-check` 轮仍按 `IDLE_CHECK_PREFIX` 渲染为分隔线。清单轮收到主线程边界后标记 `compacted`，即使压缩进度还在，也恢复展示步骤和普通状态行；历史带服务端元数据时也要标记。
 
 ## 踩坑
 - `CompressionHost` 只管理进度、计时观测和广播，实际推进和超时判断见协调器与运行时。新流程不进入 `check`，旧 `check` 按 `waiting` 恢复。发起压缩流程或进入 `compact` 时写库失败即放弃，不发原生命令；普通压缩解除占用、发布失败并放行暂存，额度压缩仍单独收尾。续接标记和压完后的 `inject`（含引擎自压缩）写失败只记日志，按内存继续。重启时若磁盘仍是 `compact`，按 `callAt` 核对完成证据。清库失败时同一实例恢复只重试清除，不重做已结束的记录；新记录写成功即覆盖。

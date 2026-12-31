@@ -101,14 +101,13 @@ const optNum = (v: unknown): number | null => (typeof v === 'number' && Number.i
 
 /**
  * compact_boundary → 压缩记录。历史条目是 camelCase（compactMetadata.preTokens），实时事件是 snake_case
- * （compact_metadata.pre_tokens），两种都认；没有 uuid 或 preTokens 的返回 null。
+ * （compact_metadata.pre_tokens），两种都认；缺失的用量保留为 null。
  */
 export function compactMarkOf(raw: Record<string, unknown>, turn: number, after: string | null, at: number): CompactMark | null {
   const id = str(raw.uuid);
   const md = isObj(raw.compactMetadata) ? raw.compactMetadata : isObj(raw.compact_metadata) ? raw.compact_metadata : null;
   if (!id || !md) return null;
   const pre = optNum(md.preTokens ?? md.pre_tokens);
-  if (pre === null) return null;
   const afterEstimated = md.afterEstimated ?? md.after_estimated;
   return {
     id,

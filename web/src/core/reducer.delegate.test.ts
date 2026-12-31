@@ -323,6 +323,22 @@ describe('后台委派：完成通知', () => {
     }
   });
 
+  it('SDK 未传调用号：按受理回执区分并行任务，恢复快照并接收终态', () => {
+    const lost = applyDelegates(launchedAndDone(), [], NOW);
+    const current = job({ toolUseId: '' });
+    const other = job({ toolUseId: '', taskId: 'task_2', conversationId: 'dlg_2', state: 'error' });
+    const active = applyDelegates(lost, [other, current], NOW);
+    expect(runOf(active)).toMatchObject({ status: 'running', toolUseId: D, taskId: 'task_1' });
+    expect(runOf(applyDelegates(active, [{ ...current, state: 'done' }, other], NOW)).status).toBe('done');
+    const text = note().replace(`tool_use_id: ${D}`, 'tool_use_id: ');
+    expect(runOf(deliver(active, text)).status).toBe('done');
+    expect(runOf(fromHistory(histEntries(text)))).toMatchObject({ status: 'done', toolUseId: D });
+    expect(applyDelegates(lost, [{ ...current, conversationId: 'dlg_other' }], NOW)).toBe(lost);
+    expect(applyDelegates(lost, [current, current], NOW)).toBe(lost);
+    const pending = play([user('等待受理'), call()]);
+    expect(runOf(applyDelegates(pending, [current], NOW)).taskId).toBeUndefined();
+  });
+
   it('缺任务号的快照不能凭调用号结算当前任务', () => {
     const s = launchedAndDone();
     expect(applyDelegates(s, [job({ taskId: undefined, state: 'done', tail: '误投' })], NOW)).toBe(s);

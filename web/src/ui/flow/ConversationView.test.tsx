@@ -209,23 +209,33 @@ describe('ConversationView：StopNotice 与重启中断展示', () => {
 
 describe('ConversationView：模型切换与上下文压缩分隔提示', () => {
   it.each([
-    ['waiting', '等待主会话到达安全点'], ['check', '正在做压缩前检查'], ['compact', '正在压缩上下文'],
-    ['restore', '正在恢复上下文'], ['inject', '正在带回纪要'],
-  ] as const)('压缩进度 %s：阶段、累计等待和停止含义', async (phase, label) => {
-    await mount({ turns: [], compression: { phase, origin: 'manual', startedAt: Date.now() - 141_000 }, waitingMessages: 2 });
+    ['waiting', '等待压缩'], ['check', '压缩前检查'], ['compact', '压缩中'],
+    ['restore', '恢复上下文'], ['inject', '带回纪要'],
+  ] as const)('压缩进度 %s：仅显示阶段', async (phase, label) => {
+    await mount({ turns: [], compression: { phase, origin: 'manual', startedAt: Date.now() - 141_000 } });
     const status = host!.querySelector('.cz-flow__compression')!;
-    expect(status.querySelector('strong')?.textContent).toBe(label);
-    expect(status.querySelector('[role="timer"]')?.textContent).toContain('已等待 2 分');
-    expect(status.textContent).toContain('不保证取消压缩');
-    expect(status.textContent).toContain('2 条消息等待发送');
+    expect(status.textContent).toBe(label);
+    expect(status.querySelector('[role="timer"]')).toBeNull();
   });
 
-  it('完成后显示估算值，不再显示计时和停止说明', async () => {
+  it('完成后没有外部提示', async () => {
     await mount({ turns: [], compression: { phase: 'done', origin: 'manual', startedAt: 1, before: 9000, after: 1234, afterEstimated: true } });
-    const status = host!.querySelector('.cz-flow__compression')!;
-    expect(status.textContent).toContain('9,000 → 约 1,234 tokens');
-    expect(status.querySelector('[role="timer"]')).toBeNull();
-    expect(status.textContent).not.toContain('停止');
+    expect(host!.querySelector('.cz-flow__compression')).toBeNull();
+  });
+
+  it('仅有 done 也能展开，晚到边界及重启后只显示一次', async () => {
+    const turns = [makeTurn('t0', { startedAt: 1, answer: '答复' })];
+    const compression = { phase: 'done', origin: 'native', startedAt: 2, before: 171000, after: 4000 } as const;
+    const meta: SessionMeta = { compactions: [{ id: 'real', trigger: 'auto', turn: 0, pre: 171000, post: 4000, after: null, durationMs: 5000, at: 3 }] };
+    await mount({ turns, compression });
+    expect(host!.textContent).not.toContain('压缩');
+    await act(async () => host!.querySelector<HTMLButtonElement>('.cz-flow__status')!.click());
+    for (const props of [{ compression }, { compression, meta }, { compression: { ...compression, startedAt: 1000 }, meta }, { meta }]) {
+      await act(async () => root!.render(<ConversationView turns={turns} {...props} />));
+      expect(host!.querySelector('.cz-flow__compression')).toBeNull();
+      expect(host!.querySelectorAll('[role="separator"]')).toHaveLength(1);
+      expect(host!.querySelector('.cz-flow__steps [role="separator"]')?.textContent).toBe('压缩 · 171k → 约 4k');
+    }
   });
 
   it('未传 meta 时不渲染任何分隔提示', async () => {
@@ -233,7 +243,7 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     expect(host!.querySelectorAll('[role="separator"]')).toHaveLength(0);
   });
 
-  it('在正确位置渲染模型切换、手动 /compact（隐藏轮）与末尾压缩（位于 footer 之前）', async () => {
+  it('无工具时跨轮、末尾压缩可在各自执行内展开，模型切换位置保持不变', async () => {
     const turns = [
       makeTurn('t0', { answer: '第一轮答复' }),
       makeTurn('t1', { local: true, userText: '/compact', answer: '' }), // 隐藏轮
@@ -285,15 +295,17 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
 
     expect(seq).toEqual([
       'turn:t0',
-      'sep:已压缩上下文 · 120k → 约 18k · 9 秒',
       'sep:已切换到 Sonnet 4.6',
       'turn:t2',
-      'sep:已压缩上下文 · 80k',
       'footer',
     ]);
+    expect(col.textContent).not.toContain('压缩');
+    await act(async () => col.querySelectorAll<HTMLButtonElement>('.cz-flow__status').forEach(el => el.click()));
+    expect(Array.from(col.querySelectorAll('.cz-flow__steps [role="separator"]'), el => el.textContent))
+      .toEqual(['压缩 · 120k → 约 18k', '压缩前 80k']);
   });
 
-  it('轮中途自动压缩只在展开的过程里显示（对应步骤之后），收起时状态行显示压缩次数', async () => {
+  it('轮中途自动压缩只在展开的过程里显示（对应步骤之后），收起时不显示次数', async () => {
     const tool = (id: string) => ({ kind: 'tool' as const, id, name: 'Bash', input: {}, summary: `Bash: ${id}` });
     const turns = [
       makeTurn('t0', { answer: '第一轮', steps: [tool('a'), tool('b')] }),
@@ -324,9 +336,9 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     // 轮间不再有分隔提示
     expect(col.querySelectorAll(':scope > [role="separator"]')).toHaveLength(0);
     const turnEl = col.querySelector('[data-turn-id="t0"] .cz-flow__turn')!;
-    // 收起：不渲染压缩分隔线，状态行带上次数
+    // 收起：不渲染压缩分隔线或次数
     expect(turnEl.querySelectorAll('[role="separator"]')).toHaveLength(0);
-    expect(turnEl.querySelector('.cz-flow__status .cz-st-meta')!.textContent).toContain('压缩 1 次');
+    expect(turnEl.textContent).not.toContain('压缩');
 
     // 展开：分隔提示位于两个工具步骤之间
     await act(async () => {
@@ -335,10 +347,10 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     const stepsEl = turnEl.querySelector('.cz-flow__steps')!;
     const seq = Array.from(stepsEl.children).map((el) => (el.getAttribute('role') === 'separator' ? 'sep' : el.textContent?.includes('Bash: a') ? 'a' : el.textContent?.includes('Bash: b') ? 'b' : '?'));
     expect(seq).toEqual(['a', 'sep', 'b']);
-    expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('已自动压缩上下文 · 182k → 约 24k · 12 秒');
+    expect(stepsEl.querySelector('[role="separator"]')!.textContent).toBe('压缩 · 182k → 约 24k');
   });
 
-  it('进行中的压缩轮显示「正在压缩上下文…」/「压缩 2/2：生成摘要」；compact-check 与 continue 轮渲染系统提示而非用户气泡', async () => {
+  it('本地进行中只显示阶段，清单与续接轮保留正文，不重复显示提示', async () => {
     const turns = [
       makeTurn('t0', { local: true, userText: '/compact focus', status: 'understanding', statusText: '正在压缩上下文…', answer: '' }),
       makeTurn('t1', { note: 'compact-check', userText: '【压缩前清单】压缩前先做两件事', status: 'done', answer: '已整理纪要' }),
@@ -348,12 +360,13 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     await mount({ turns });
 
     const compacting = Array.from(host!.querySelectorAll('[data-kind="compacting"]')).map((el) => el.textContent);
-    expect(compacting).toEqual(['正在压缩上下文…', '压缩 2/2：生成摘要']);
+    expect(compacting).toEqual(['压缩中', '压缩中']);
 
     const check = host!.querySelector('[data-kind="compact-check"]');
-    expect(check?.textContent).toBe('压缩前整理纪要');
+    expect(check).toBeNull();
+    expect(host!.textContent).toContain('已整理纪要');
     const cont = host!.querySelector('[data-kind="continue"]');
-    expect(cont?.textContent).toBe('已按模型请求压缩上下文，继续任务');
+    expect(cont).toBeNull();
     // 不会渲染任何用户气泡
     expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(0);
     expect(host!.textContent).toContain('继续处理');
@@ -375,14 +388,14 @@ describe('ConversationView：模型切换与上下文压缩分隔提示', () => 
     await mount({ turns });
 
     const compacting = Array.from(host!.querySelectorAll('[data-kind="compacting"]')).map((el) => el.textContent);
-    expect(compacting).toEqual(['正在压缩上下文…']);
+    expect(compacting).toEqual(['压缩中']);
     // t0 已 compacted 且无内容 → 被隐藏
     expect(host!.querySelector('[data-turn-id="t0"]')).toBeNull();
     // t1 已有 steps → 按普通轮渲染且无用户气泡
     expect(host!.querySelector('[data-turn-id="t1"] .cz-flow__turn')).not.toBeNull();
     expect(host!.querySelectorAll('.cz-flow__bubble')).toHaveLength(0);
     // t2 未完成且无内容 → 仍显示压缩占位
-    expect(host!.querySelector('[data-turn-id="t2"] [data-kind="compacting"]')?.textContent).toBe('正在压缩上下文…');
+    expect(host!.querySelector('[data-turn-id="t2"] [data-kind="compacting"]')?.textContent).toBe('压缩中');
   });
 
   it.each([false, true])('边界收尾：清单轮 compacted=%s 决定是否展示后续步骤', async compacted => {

@@ -83,7 +83,7 @@ describe('buildDividers', () => {
     });
   });
 
-  it('压缩：按 after 所在轮决定 before / after，格式化手动/自动、post 为 null、durationMs 为 null 与 title', () => {
+  it('压缩：按 after 所在轮决定 before / after，只显示用量，区分估算与实测', () => {
     const turns = [makeTurn('t0'), makeTurn('t1', { local: true, answer: '' }), makeTurn('t2')];
     const meta: SessionMeta = {
       cache: [pt('m0', 0, 'claude-sonnet-4-6'), pt('m1', 2, 'claude-sonnet-4-6')],
@@ -103,27 +103,32 @@ describe('buildDividers', () => {
     expect(res[0]).toMatchObject({
       key: 'compact:c0',
       kind: 'compact',
-      text: '已自动压缩上下文 · 182k → 约 24k · 12 秒',
+      text: '压缩 · 182k → 约 24k',
       anchor: { turn: 0, pos: 'before' },
     });
     expect(meta.compactions?.[0]).toMatchObject({ afterEstimated: true });
-    expect(res[0]!.title).toContain('182,400 → 约 24,100 tokens');
+    expect(res[0]!.title).toBeUndefined();
 
     expect(res[1]).toMatchObject({
       key: 'compact:c1',
       kind: 'compact',
-      text: '已压缩上下文 · 96k',
+      text: '压缩前 96k',
       anchor: { turn: 1, pos: 'before' },
     });
-    expect(res[1]!.title).toContain('95,600 tokens');
-    expect(res[1]!.title).not.toContain('耗时');
+    expect(res[1]!.title).toBeUndefined();
 
     expect(res[2]).toMatchObject({
       key: 'compact:c2',
       kind: 'compact',
-      text: '已自动压缩上下文 · 150k → 30k · 1 分 5 秒',
+      text: '压缩 · 150k → 30k',
       anchor: { turn: 2, pos: 'after' },
     });
+  });
+
+  it('前值或后值缺失时保留真实用量，不补零', () => {
+    const mark = compactMarkOf({ uuid: 'c', compact_metadata: { post_tokens: 432 } }, 0, null, 1)!;
+    expect(buildDividers([], { compactions: [mark] })[0]?.text).toBe('压缩后 约 432');
+    expect(buildDividers([], { compactions: [{ ...mark, post: null }] })[0]?.text).toBe('压缩');
   });
 
   it('同位置连续多条事件按发生顺序排列', () => {
@@ -145,7 +150,7 @@ describe('buildDividers', () => {
 });
 
 describe('placeDividers', () => {
-  it('隐藏轮（如手动 /compact）自动跳过到下一个可见组之前；末尾隐藏轮落到 trailing', () => {
+  it('跨轮、末尾的隐藏命令归前一个执行组，模型切换仍在组外', () => {
     const allTurns = [
       makeTurn('t0'),
       makeTurn('t1', { local: true, answer: '' }), // 中间的 /compact
@@ -165,12 +170,11 @@ describe('placeDividers', () => {
 
     const placed = placeDividers(allTurns, groups, buildDividers(allTurns, meta));
     expect(placed.beforeGroup[0]).toEqual([]);
-    // 隐藏轮 1 的压缩与第 2 轮的模型切换都落在可见组 1（t2）之前，且压缩在前
-    expect(placed.beforeGroup[1]!.map((d) => d.key)).toEqual(['compact:c1', 'model:m1']);
+    expect(placed.beforeGroup[1]!.map((d) => d.key)).toEqual(['model:m1']);
+    expect(placed.inGroup.map(list => list.map(d => d.item.key))).toEqual([['compact:c1'], ['compact:c2']]);
     expect(placed.afterGroup[0]).toEqual([]);
     expect(placed.afterGroup[1]).toEqual([]);
-    // 末尾隐藏轮 3 的压缩落到 trailing
-    expect(placed.trailing.map((d) => d.key)).toEqual(['compact:c2']);
+    expect(placed.trailing).toEqual([]);
   });
 
   it('插话合并组：插话轮之前的提示与轮中途压缩都插进组内，按工具定位到步骤之间', () => {
@@ -240,7 +244,8 @@ describe('placeDividers', () => {
     const placed = placeDividers(allTurns, groups, buildDividers(allTurns, meta));
     // 负下标被忽略，超出末尾的 before 落到 trailing
     expect(placed.beforeGroup[0]).toEqual([]);
-    expect(placed.trailing.map((d) => d.key)).toEqual(['compact:c-high', 'model:m1']);
+    expect(placed.trailing.map((d) => d.key)).toEqual(['model:m1']);
+    expect(placed.inGroup[0]!.map(d => d.item.key)).toEqual(['compact:c-high']);
   });
 
   it('进行中的 /compact 轮与 note=continue 轮不被 isHiddenTurn 隐藏；续接轮并进前一组，压缩分隔提示落在组内续接轮的步骤开头', () => {

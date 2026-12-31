@@ -76,7 +76,8 @@ it('Claude 失败、自动钩子、下一次手动和无标记压缩分别归属
   } });
   await vi.waitFor(() => expect(compactions()).toHaveLength(3), { interval: 5 });
   await expect(session.compact!({ operationId: 'overlap' })).rejects.toMatchObject({ code: 'CONFLICT' });
-  proc.send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { post_tokens: 9 } });
+  proc.send({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 171000, post_tokens: 9 } });
+  expect(compactions().at(-1)?.data).toMatchObject({ phase: 'done', beforeTokens: 171000, afterTokens: 9 });
   await session.compact!({ operationId: 'next' });
   await ended(2);
   await session.compact!({});

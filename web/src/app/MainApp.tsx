@@ -3785,7 +3785,6 @@ export function MainApp() {
             key={view?.id ?? 'none'}
             turns={flow.turns}
             compression={view?.compression}
-            waitingMessages={view?.queue.filter(q => q.held === 'compact').length}
             meta={meta}
             onReplyOpenChange={setSelectionReplyOpen}
             onReply={onReply}

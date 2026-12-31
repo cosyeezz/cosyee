@@ -37,7 +37,7 @@ const bgEntries = [
   { type: 'system', subtype: 'turn_duration', durationMs: 10 },
 ];
 const job = (over: Partial<DelegateJobInfo> = {}): DelegateJobInfo => ({
-  toolUseId: D, conversationId: 'c1', description: '重构', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
+  toolUseId: D, conversationId: 'dlg_1', taskId: 'task_1', description: '重构', background: true, state: 'running', startedAt: 1, pending: 0, tail: '', ...over,
 });
 const msg = (jobs: DelegateJobInfo[]) => ({ t: 'delegates', sessionId: SID, jobs }) as ServerMsg;
 
@@ -96,10 +96,10 @@ describe('useSessionStream 委派快照', () => {
     expect(last!.delegatesKnown).toBe(true);
     expect(run().status).toBe('unconfirmed');
     expect(run().turn.answer).toBe('');
-    emit(msg([job({ state: 'resuming', taskId: 'task_1' })]));
+    emit(msg([job({ state: 'resuming', toolUseId: '' })]));
     expect(run()).toMatchObject({ status: 'running', delegateState: 'resuming' });
     const error = 'Pi 超过 15 分钟没有输出，已停止';
-    emit(msg([job({ state: 'error', taskId: 'task_1', error })]));
+    emit(msg([job({ state: 'error', toolUseId: '', error })]));
     emit(msg([]));
     expect(run()).toMatchObject({ status: 'error', turn: { reason: error } });
   });
@@ -107,7 +107,7 @@ describe('useSessionStream 委派快照', () => {
   it('重连立即清旧等待，保留旧任务供展示，但不把旧快照重放到补拉的历史上', async () => {
     h.history.mockResolvedValueOnce({ entries: [] }).mockResolvedValueOnce({ entries: bgEntries });
     await show(SID);
-    const oldJobs = [job({ toolUseId: 'old' })];
+    const oldJobs = [job({ toolUseId: 'old', taskId: 'task_old', conversationId: 'dlg_old' })];
     emit(msg(oldJobs));
     emit({ t: 'waiting', sessionId: SID, waiting: { delegates: 1, awaited: 0, queued: 1 } });
     act(() => h.reconnect.mock.calls[0]![0]());

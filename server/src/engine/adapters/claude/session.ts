@@ -67,7 +67,7 @@ export class ClaudeSession implements DriverSession {
   private exited = false;
   private terminal?: Extract<DriverEvent, { kind: 'exit' }>['data'];
   private replacing?: ClaudeCli;
-  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string; progressBytes: number };
+  private compacting?: { trigger: 'manual' | 'auto'; operationId?: string; progressBytes: number; beforeTokens?: number | null };
   private rotating?: Promise<void>;
   private settingsRead = 0;
   private modelGeneration = 0;
@@ -547,10 +547,14 @@ export class ClaudeSession implements DriverSession {
         }
         const controller = new AbortController();
         this.calls.set(id, { controller, rpcId: req.message.id });
-        const subagent = typeof req.tool_use_id === 'string' && this.subagentTools.has(req.tool_use_id);
+        // Claude Code 也会仅在 MCP 元数据中传原生编号；不改写下方主会话授权所用的原始请求。
+        const metaId = req.message.params?._meta?.['claudecode/toolUseId'];
+        const toolUseId = typeof req.tool_use_id === 'string' && req.tool_use_id.trim() ? req.tool_use_id
+          : typeof metaId === 'string' && metaId.trim() ? metaId : undefined;
+        const subagent = toolUseId !== undefined && this.subagentTools.has(toolUseId);
         const calls = this.turn?.calls;
         const invoke = () => sdkRequest(this.ctx.host, req.message, this.current,
-          { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId: req.tool_use_id, subagent },
+          { sessionId: this.spec.sessionId, turnId: this.turn?.id, toolUseId, subagent },
           controller.signal, this.boot);
         const guarded = !!(this.spec as BoundStart)[mainCalls] && req.message.method === 'tools/call';
         const request = guarded ? calls?.run(req, controller.signal, invoke) : invoke();
@@ -803,6 +807,12 @@ export class ClaudeSession implements DriverSession {
       this.startCompaction('auto');
       if (this.turn) this.turn.compacted = true;
       const metadata = msg.compact_metadata ?? {};
+      const pre = metadata.pre_tokens;
+      if (this.compacting && typeof pre === 'number' && Number.isFinite(pre) && pre >= 0) this.compacting.beforeTokens = pre;
+      else if (this.compacting?.beforeTokens != null) {
+        // 同一条边界也送到实时历史；只有缺值时才补开始前的快照。
+        msg.compact_metadata = { ...metadata, pre_tokens: this.compacting.beforeTokens };
+      }
       this.lastContext = contextFrom({ totalTokens: metadata.post_tokens, maxTokens: this.lastContext?.windowTokens }, false, this.lastWindow?.source);
       this.emit({ kind: 'context', data: this.lastContext });
       if (this.compacting?.trigger === 'auto') this.endCompaction();
@@ -910,16 +920,16 @@ export class ClaudeSession implements DriverSession {
 
   private startCompaction(trigger: 'manual' | 'auto', operationId?: string) {
     if (this.compacting) return;
-    this.compacting = { trigger, operationId, progressBytes: 0 };
+    this.compacting = { trigger, operationId, progressBytes: 0, beforeTokens: this.lastContext?.usedTokens };
     this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
       data: { phase: 'running', trigger, beforeTokens: this.lastContext?.usedTokens } });
   }
 
   private endCompaction(error?: EngineTurnEnd['error']) {
     if (!this.compacting) return;
-    const { trigger, operationId } = this.compacting;
+    const { trigger, operationId, beforeTokens } = this.compacting;
     this.emit({ kind: 'compaction', ...(operationId !== undefined && { operationId }),
-      data: { phase: error ? 'failed' : 'done', trigger, error, afterTokens: this.lastContext?.usedTokens } });
+      data: { phase: error ? 'failed' : 'done', trigger, error, beforeTokens, afterTokens: this.lastContext?.usedTokens } });
     this.compacting = undefined;
   }
 

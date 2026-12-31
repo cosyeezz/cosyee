@@ -1209,59 +1209,25 @@ button.cz-flow__diagram { cursor: zoom-in; }
   .cz-flow__stop.is-handoff .cz-flow__stop-btn { min-height: calc(var(--ctl-xl) + var(--sp-2)); }
 }
 
-/* 两条轨道只随阶段标题伸缩，不让计时、队列或长错误挤偏中线。 */
 .cz-flow__compression {
-  --compression-tone: var(--dot-running);
-  --compression-period: 2.2s;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--sp-1);
   padding-block: var(--sp-1);
   color: var(--text-2);
   font-size: calc(var(--fs-xs) * var(--cz-flow-zoom, 1));
-  font-variant-numeric: tabular-nums;
   line-height: 1.5;
-  text-align: center;
-  text-wrap: balance;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
-.cz-flow__compression[data-phase="done"] { --compression-tone: var(--ok); }
-.cz-flow__compression[data-phase="failed"] { --compression-tone: var(--warn); }
 .cz-flow__compression-heading {
   display: grid;
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: var(--sp-3);
 }
-.cz-flow__compression-phase.ui-badge {
-  min-width: 0;
-  gap: var(--sp-2);
-  padding: var(--sp-1) var(--sp-3);
-  font-size: calc(var(--fs-sm) * var(--cz-flow-zoom, 1));
-  white-space: normal;
-  color: var(--text);
-  background: color-mix(in srgb, var(--compression-tone) 6%, var(--bg));
-  border-color: color-mix(in srgb, var(--compression-tone) 18%, var(--border));
-  box-shadow: var(--mat-hi);
-}
-.cz-flow__compression-phase strong { font-weight: 550; }
-.cz-flow__compression-phase .icon { color: var(--compression-tone); }
 .cz-flow__compression-rail {
   height: 1px;
   overflow: hidden;
   background: linear-gradient(to right, transparent, var(--border), var(--border-strong));
 }
 .cz-flow__compression-rail:last-child { transform: scaleX(-1); }
-.cz-flow__compression-meta,
-.cz-flow__compression-detail {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: var(--sp-1) var(--sp-4);
-}
-.cz-flow__compression-detail:empty { display: none; }
-.cz-flow__compression-hint { color: var(--text-3); }
-.cz-flow__compression-hint > span { display: inline-block; max-width: 100%; }
 
 /* 光带从两侧向内收束；进入终态即停止，不暗示实际百分比。 */
 :root:not([data-motion="reduce"]) .cz-flow__compression-heading[data-active] .cz-flow__compression-rail::before {
@@ -1269,24 +1235,11 @@ button.cz-flow__diagram { cursor: zoom-in; }
   display: block;
   width: 44%;
   height: 100%;
-  background: linear-gradient(to right, transparent, var(--compression-tone), transparent);
-  animation: cz-compression-gather var(--compression-period) ease-in-out infinite;
-}
-:root:not([data-motion="reduce"]) .cz-flow__compression-phase .icon-compact {
-  animation: cz-compression-squeeze var(--compression-period) ease-in-out infinite;
-}
-:root:not([data-motion="reduce"]) .cz-flow__compression-phase strong {
-  animation: cz-compression-phase var(--dur) var(--ease);
+  background: linear-gradient(to right, transparent, currentColor, transparent);
+  animation: cz-compression-gather 2.2s ease-in-out infinite;
 }
 @keyframes cz-compression-gather {
   0% { transform: translateX(-100%); opacity: 0; }
   55% { opacity: .8; }
   85%, 100% { transform: translateX(230%); opacity: 0; }
-}
-@keyframes cz-compression-squeeze {
-  0%, 40%, 100% { transform: scaleY(1); }
-  70% { transform: scaleY(.68); }
-}
-@keyframes cz-compression-phase {
-  from { transform: translateY(3px); opacity: 0; }
 }

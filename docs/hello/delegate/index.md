@@ -2,5 +2,5 @@
 - 进程池、后端、模型、用量、Kiro/DSH→backends.md
 - agy重载、守卫→agy.md
 - 自动压缩、续接→compact.md
-- steer/queue、通知、分页、EOF 回执、未读、补投、快照缺项、状态未确认、taskId、换模同步、交接→send-display.md
+- steer/queue、通知、分页、EOF 回执、未读、补投、快照缺项、状态未确认、taskId、Claude 调用号缺失、换模同步、交接→send-display.md
 - 账号授权、调度、并发、重试、续接、路线回退→routes.md

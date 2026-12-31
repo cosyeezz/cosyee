@@ -235,8 +235,9 @@ export interface CompactMark {
   turn: number;
   trigger: 'auto' | 'manual';
   /** 压缩前 / 后的上下文 token（CLI 报告） */
-  pre: number;
+  pre: number | null;
   post: number | null;
+  afterEstimated?: boolean;
   /** 压缩耗时（毫秒） */
   durationMs: number | null;
   /** 压缩前最后一次请求的 CachePoint id（图上把标记画在它之后）；会话开头就压缩时为 null */
