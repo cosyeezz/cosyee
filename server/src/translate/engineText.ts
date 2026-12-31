@@ -4,6 +4,7 @@ import { createEngineRunnerFactory, type EngineRunnerFactoryOptions } from '../e
 import { StaleTranslateAccountError, type TextRouteStep, type TranslateRunner, type TranslateRunnerFactory } from './engine.js';
 
 export type EngineTextOptions = Required<Pick<EngineRunnerFactoryOptions, 'cwd' | 'executionGeneration' | 'accountKind'>> & {
+  backgroundAvailable?: EngineRunnerFactoryOptions['backgroundAvailable'];
   /** undefined 表示还不确定，由引擎启动时判断 */
   cliInstalled(backend: DelegateBackendId): boolean | undefined;
   registry(): EngineRunnerFactoryOptions['registry'] | undefined;

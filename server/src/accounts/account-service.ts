@@ -11,7 +11,7 @@ import {
   accountsRoot, agyAccountsRoot, baseClaudeHome, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot,
   normalizeDir, pathKey,
 } from '../paths.js';
-import { isolatedBinding, quotaBinding } from './quota-binding.js';
+import { quotaBinding } from './quota-binding.js';
 import { AccountCollector, type AccountCollectorDeps, type ClaudeQuotaRunner, type QuotaRunner } from './account-collector.js';
 import { accountUseCount, acquireAccountUse, assertAccountAvailable, createAccountPurge, type PurgeProtection } from './account-purge.js';
 import { localCredFile } from './codebuddy-env.js';
@@ -75,9 +75,6 @@ const roots = {
 };
 const token = ({ family, id }: AccountKey) => `${family}:${id}`;
 type Target = Pick<AccountRecord, 'family' | 'id' | 'generation' | 'disabled' | 'removedAt' | 'identityHash' | 'directoryPlace'> & {
-  checking?: Promise<object | undefined>;
-  verified?: object;
-  sampledAt?: number | null;
   binding?: string;
   origin?: Pick<AccountRecord, 'family' | 'id' | 'dir' | 'api' | 'place' | 'vmId' | 'directoryPlace' | 'guest'>;
   kiro: boolean; hidden: boolean; observing?: AbortSignal; localChanged?: boolean;
@@ -262,10 +259,10 @@ export class AccountService implements AccountSnapshots {
   retryDirectory(key: AccountKey) {
     if (this.targets.get(token(key))?.directoryPlace) this.deps.db.retryDirectory(key);
   }
-  refresh(key: AccountKey): Promise<boolean> {
+  refresh(key: AccountKey, onStopped?: () => void): Promise<boolean> {
     this.retryDirectory(key);
     const target = this.targets.get(token(key));
-    const work = this.collector.refresh(key);
+    const work = this.collector.refresh(key, onStopped);
     if (!target) return work;
     const shared = this.receipts.get(work);
     if (shared) return shared;
@@ -306,8 +303,6 @@ export class AccountService implements AccountSnapshots {
     const binding = row.observation?.quotaBinding;
     const origin = binding ? { family, id, dir: row.dir, api: row.api, guest: row.guest, place: row.place, vmId: row.vmId, directoryPlace: row.directoryPlace } : undefined;
     if (removedAt === null && generation === old?.generation && disabled === old.disabled && old.directoryPlace === row.directoryPlace) {
-      if (old.binding !== binding || old.origin?.vmId !== origin?.vmId || old.sampledAt !== row.observation?.quota.fullAt) old.checking = old.verified = undefined;
-      old.sampledAt = row.observation?.quota.fullAt;
       old.binding = binding;
       old.origin = origin;
       // 在提交栈外复核，覆盖采样后、增量投影期间发生的改写。
@@ -317,7 +312,7 @@ export class AccountService implements AccountSnapshots {
       return;
     }
     const target = { ...key, generation, disabled, removedAt, binding, origin, directoryPlace: row.directoryPlace,
-      sampledAt: row.observation?.quota.fullAt, identityHash: row.identityHash,
+      identityHash: row.identityHash,
       kiro: row.api?.kind === 'kiro', hidden: row.hiddenIdentity !== undefined };
     if (removedAt !== null) this.targets.delete(tag);
     else this.targets.set(tag, target);
@@ -356,26 +351,8 @@ export class AccountService implements AccountSnapshots {
     if (!target?.origin || target.directoryPlace || generation !== target.generation) return;
     const row = this.ready().view(key);
     if (!row || fullSample(row).sample.bindingLost) return;
-    if (target.origin.place === 'vm' && target.binding?.startsWith('vm:')) return;
     if (quotaBinding(target.origin) === target.binding) return;
     this.deps.db.write([{ op: 'observe', key: { family, id }, generation, value: { at: Date.now(), quotaBinding: null } }]);
-  }
-
-  verifyIsolated(key: AccountKey, fresh = false) {
-    const target = this.targets.get(token(key));
-    const origin = target?.origin;
-    const binding = target?.binding;
-    if (!target || origin?.place !== 'vm' || !origin.vmId || origin.directoryPlace || !origin.dir || !binding?.startsWith('vm:')) return;
-    if (!fresh && target.checking) return target.checking;
-    target.verified = undefined;
-    const check: Promise<object | undefined> = isolatedBinding(origin.dir, target.identityHash).then(current => {
-      if (this.available() && this.targets.get(token(key)) === target && target.checking === check) {
-        if (current === binding) return target.verified = {};
-        this.deps.db.write([{ op: 'observe', key, generation: target.generation, value: { at: Date.now(), quotaBinding: null } }]);
-      }
-    }).finally(() => { if (target.checking === check) target.checking = undefined; });
-    target.checking = check;
-    return check;
   }
 
   quotaSource(key: AccountKey, forAdvice = false) {
@@ -383,7 +360,7 @@ export class AccountService implements AccountSnapshots {
     const target = this.targets.get(token(key));
     if (forAdvice && target) this.verifyBinding(target);
     const row = this.ready().view(key);
-    if (target && row) return { row, generation: target.generation, epoch: target as object, isolated: target.origin?.place === 'vm' && target.binding?.startsWith('vm:'), verified: target.verified, hasBinding: !!target.binding, blocked: !!target.directoryPlace || !!target.checking };
+    if (target && row) return { row, generation: target.generation, epoch: target as object, hasBinding: !!target.binding, blocked: !!target.directoryPlace || target.binding?.startsWith('vm:') === true };
   }
 
   /** 即时读取复用采集的租约与身份检查，独立于周期任务的三分钟捷径。 */
@@ -400,11 +377,8 @@ export class AccountService implements AccountSnapshots {
       const row = db.get(key);
       if (row?.generation === generation && row.removedAt === null && !row.disabled && !row.directoryPlace) return row;
     };
-    // 周期采集也要先复核，不能让三分钟捷径沿用已失效的隔离样本。
-    const verification = !immediate && this.verifyIsolated(key);
-    if (verification) await verification;
     const before = current();
-    if (!before) return false;
+    if (!before || (family === 'claude' && before.place === 'vm' && !before.guest && (!before.api || before.api.kind === 'api'))) return false;
     this.verifyBinding(before);
     assertAccountAvailable(db, key);
     const lease = acquireAccountUse(db, key, 'collection');
@@ -419,7 +393,7 @@ export class AccountService implements AccountSnapshots {
       if (!target || target.generation !== generation) return false;
       target.observing = signal;
       try {
-        if (seed && !seed.controller.signal.aborted) await seed.result;
+        if (seed && !seed.controller.signal.aborted && !(manual && before.guest)) await seed.result;
         else if ('observeStatus' in source) {
           if (!await source.observeStatus(id, generation, signal)) return false;
         } else await source.observeLocalLogin?.(id, generation, signal);
@@ -446,11 +420,11 @@ export class AccountService implements AccountSnapshots {
         const isolated = row.place === 'vm';
         // 没发请求不是失败，返回 true 避免采集器进入失败退避，放开后才能马上再查。
         if (!isolated && this.deps.hostBlocked?.(id)) return true;
-        // 隔离订阅已由 observeStatus 异步核对登录，回包再异步核对身份。
+        // 客体账号只比较仓库代次；宿主账号仍复核本地凭据。
         if (!row.api && !isolated && !this.subscriptionCurrent(row)) return false;
         const sampled = await this.fetch(row, signal, manual);
         // 虚拟机独立账号未绑定节点或虚拟机未运行时取不到属常态，返回 true 避免采集器进入失败退避。
-        return isolated || !!sampled;
+        return (isolated && (!row.guest || !manual)) || !!sampled;
       }
       if (!source.supportsSnapshotRefresh(id)) return observed;
       if (!current()) return false;
@@ -491,9 +465,6 @@ export class AccountService implements AccountSnapshots {
     const { family, id, generation } = key;
     try {
       if (signal.aborted || !this.available() || this.deps.sources[family].isLoggingIn(id)) return;
-      const verification = this.verifyIsolated(key);
-      if (verification) await verification;
-      if (signal.aborted || !this.available()) return;
       this.verifyBinding(key);
       assertAccountAvailable(this.deps.db, key);
       const lease = acquireAccountUse(this.deps.db, key, 'collection');
@@ -664,9 +635,8 @@ export class AccountService implements AccountSnapshots {
     // 没有发出请求，不记成失败，保留原来的额度
     if (!isolated && this.deps.hostBlocked?.(id)) return null;
     if (isolated && !row.guest && !row.api) return null;
-    const vmDir = isolated && !row.api && row.dir;
-    const binding = vmDir ? await isolatedBinding(vmDir, row.identityHash) : quotaBinding(row);
-    if (signal.aborted || (vmDir && row.identityHash && !binding)) return null;
+    const binding = quotaBinding(row);
+    if (signal.aborted) return null;
     let quota: Sample | undefined;
     try {
       if (row.api?.kind === 'kiro') {
@@ -679,13 +649,15 @@ export class AccountService implements AccountSnapshots {
           : await this.deps.usage(id, id === 'default' ? null : row.dir, signal, manual);
         if (info && info.at >= started) quota = { kind: 'claude', info };
       }
-    } catch { /* 服务商异常只记录失败，保留原值。 */ }
+    } catch (error) {
+      if (row.guest && manual) throw error;
+      // 服务商异常只记录失败，保留原值。
+    }
     if (signal?.aborted) return null;
     if (!quota && isolated) return null;
-    if (vmDir && (binding !== await isolatedBinding(vmDir, row.identityHash) || signal.aborted)) return null;
     const current = this.current(id, generation);
     if (!current || current.directoryPlace || current.place !== row.place || current.vmId !== row.vmId || (current.observation?.quota.checkedAt ?? -1) >= started) return null;
-    if (!vmDir && binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
+    if (binding !== quotaBinding(current)) { this.verifyBinding(current); return null; }
     if (row.api ? current.api?.kind !== 'kiro' : !isolated && !this.subscriptionCurrent(current)) return null;
     const at = quota?.kind === 'claude' ? quota.info.at : started;
     const committed = this.deps.db.write([{ op: 'observe', key: { family: 'claude', id }, generation,

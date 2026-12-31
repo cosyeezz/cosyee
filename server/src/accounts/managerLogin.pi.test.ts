@@ -24,6 +24,8 @@ import { LoginTargets } from './loginTargets.js';
 import { createAccountFacade, type AccountFacadeDeps } from './facade.js';
 import * as staging from './loginStaging.js';
 import { PiAccounts } from './pi.js';
+import { GuestStore, type GuestRequest } from './guestStore.js';
+import { guestRuntimeSite } from './guestSessions.js';
 import { readCustomModels, readPiCustomRange } from './pi-status.js';
 import { createRouteResolver } from './route.js';
 import type { AdapterLoginContext, AdapterLoginOutcome } from './types.js';
@@ -265,6 +267,47 @@ it('自定义接口收到地址、模型范围和密钥，留空自动读取或�
   await s.wait(s.facade.startLogin({ ...custom, apiKey: 'another' }).flowId, 'done');
   expect(readPiCustomRange(s.prepared()!.dir)).toBe('auto');
   expect(s.deps.fetchModels).toHaveBeenCalledTimes(2);
+});
+
+it('Pi 仓库：API 补丁仅走二进制，回执丢失按代次发布，失败保留旧引用，只挂载 sessions', async () => {
+  const s = setup();
+  vi.stubEnv('COSYEE_HOME', s.tmp);
+  const secret = 'sentinel-pi-key';
+  let deny = false, puts = 0;
+  const unexpected = () => { throw new Error('不应启动登录助手'); };
+  const request = async (req: Parameters<GuestRequest>[0], opts: { start: boolean; body?: Uint8Array }) => {
+    expect(opts.start).toBe(false);
+    expect(JSON.stringify(req)).not.toContain(secret);
+    if (req.op === 'put') {
+      expect(req.file.name).toBe('pi-login.json');
+      expect(JSON.parse(Buffer.from(opts.body!).toString()).key === secret).toBe(true);
+      puts++;
+      if (deny) return { ok: false, error: 'busy' };
+    }
+    if (req.op === 'commit') return { ok: false, error: 'busy' };
+    return { ok: true, result: { state: 'committed', generation: 1, txGeneration: 1 } };
+  };
+  const store = new GuestStore(s.db, 'legacy', request as GuestRequest);
+  const h = loginFacade(family, s.manager, s.db, {
+    vmLifecycle: { acquire: async () => ({ release() {} }) } as never,
+    guest: { store: () => store, login: () => ({ start: unexpected, page: unexpected, profile: async () => ({ loggedIn: true }) }) },
+  });
+  const login = { ...options, apiKey: secret, route: { place: 'vm', vmId: 'legacy', via: 'direct' } } as const;
+  try {
+    const id = await h.add(login), key = { family, id } as const;
+    const row = s.db.get(key)!;
+    expect(row).toMatchObject({ dir: null, provider: 'anthropic', guest: { generation: 1, engine: 'pi' } });
+    expect(s.manager.accountFor(id)?.guest).toEqual(row.guest);
+    const site = await guestRuntimeSite('pi', id, row.guest!, true, true);
+    expect(site.mounts.map(m => m.guest)).toEqual(['/home/self/.pi/agent/sessions']);
+    deny = true;
+    await h.wait(h.start({ ...login, accountId: id }), 'failed');
+    expect(puts).toBe(2);
+    expect(s.db.get(key)).toEqual(row);
+    expect(JSON.stringify([s.db.snapshot(), s.db.guestIntents('legacy'), s.launches])).not.toContain(secret);
+    expect(fs.existsSync(path.join(vmAccountRoot(family), id, 'auth.json'))).toBe(false);
+    await expect(s.manager.testAccount(id)).rejects.toThrow('虚拟机未运行');
+  } finally { await h.facade.dispose(); }
 });
 
 function guestAccounts() {

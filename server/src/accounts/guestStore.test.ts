@@ -2,6 +2,10 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Accounts } from './index.js';
+import { hasExecutionSource } from './record-kind.js';
+import { configuredClaudeAccount } from '../engine/host/defaultInventory.js';
+import { ledgerAccountKind } from '../engine/host/ledgerAccountKind.js';
 import type { AccountRequest } from '../vm/accountProtocol.js';
 import { emptyFields } from './account-migration.js';
 import { AccountDatabase } from './database.js';
@@ -38,7 +42,49 @@ function fixture(file = ':memory:') {
   return { store: open(), open, options, state: () => state };
 }
 
-it('uses only txId on login and refuses host fallback, legacy references and project mounts', async () => {
+it('执行账号检查引用、账号族与仓库，拒绝空来源及错配', async () => {
+  const { store } = fixture();
+  await (await store.begin(key.id, key.family)).commit(data);
+  const row = db.get(key)!;
+  expect(hasExecutionSource(row)).toBe(true);
+  expect(hasExecutionSource({ ...row, guest: undefined })).toBe(false);
+  expect(hasExecutionSource({ ...row, guest: undefined, dir: 'old-vm' })).toBe(false);
+  expect(hasExecutionSource({ ...row, guest: undefined, place: 'host' })).toBe(false);
+  // 当前 SQL 只接受 Claude 引用，模拟后续引擎接入时的映射。
+  const kiro = { ...row, api: { kind: 'kiro' } as const, guest: { ...row.guest! } };
+  Object.assign(kiro.guest, { engine: 'kirocli' });
+  expect(hasExecutionSource(kiro)).toBe(true);
+  expect(hasExecutionSource({ ...row, id: 'other' })).toBe(false);
+  expect(hasExecutionSource({ ...row, family: 'codex' })).toBe(false);
+  expect(hasExecutionSource({ ...row, vmId: 'other' })).toBe(false);
+  expect(hasExecutionSource({ ...row, api: { kind: 'kiro' } })).toBe(false);
+});
+
+it.each([true, false])('客体清单和账本按来源判断，不读宿主个人目录，API=%s', async api => {
+  const { store } = fixture();
+  await (await store.begin(key.id, key.family)).commit(api ? { label: 'test', api: { kind: 'api' } } : data);
+  const claude = { disabled: () => false, guestAccount: () => ({ source: db.get(key)?.guest, api }),
+    dirFor: () => { throw Error('host path'); }, isApi: () => false, isKiro: () => false };
+  expect(configuredClaudeAccount(key.id, claude)).toEqual({ id: key.id });
+  expect(ledgerAccountKind('claude', key.id, { claude, known: () => true })).toBe(api ? 'api' : 'subscription');
+});
+
+it('重启保留客体委派默认，模型菜单和分组选项只取非敏感登记信息', async () => {
+  const { store } = fixture();
+  const models = { alias: { sonnet: { id: 'guest-model' } } };
+  await (await store.begin(key.id, key.family)).commit({ label: 'test', api: { kind: 'api', tag: 'test', models } });
+  db.write([{ op: 'delegate', group: 'api', id: key.id }]);
+  const accounts = new Accounts({ store: { accountDb: db, state: db.legacyFields(), isAccountDisabled: () => false } as never,
+    running: () => 0, stop: async () => {}, onChanged: () => {} });
+  accounts.init();
+  expect(db.legacyFields().delegateDefaultAccounts.api).toBe(key.id);
+  expect(accounts.has(key.id)).toBe(true);
+  expect(accounts.currentUsageGeneration(key.id)).toBe(db.get(key)?.generation);
+  expect(accounts.guestModels(key.id)).toMatchObject(models);
+  expect(await accounts.apiGroupModelMap('test')).toMatchObject({ members: 1, options: ['guest-model'] });
+});
+
+it('uses only txId on login and refuses host fallback, legacy references and credential mounts', async () => {
   const { store } = fixture();
   const tx = await store.begin(key.id, key.family);
   const login = guestClaudeSite(tx.source, false);
@@ -46,8 +92,9 @@ it('uses only txId on login and refuses host fallback, legacy references and pro
   expect(login.mounts).toEqual([]);
   const dirFor = vi.fn(() => { throw Error('host path'); });
   const accounts = { dirFor, guestAccount: () => ({ api: true, disabled: false, source: db.get(key)?.guest }) };
-  const sites = new AccountSites({ accounts, platform: 'linux' } as never);
+  const sites = new AccountSites({ accounts, baseHome: tmpdir(), platform: 'linux' } as never);
   await expect(sites.site(key.id, 'sandbox')).rejects.toThrow('重新登录');
+  await expect(sites.login(key.id)).rejects.toThrow('重新登录');
   await tx.commit({ label: 'synthetic', api: { kind: 'api' } });
   await expect(sites.site(key.id, 'host')).rejects.toThrow('不可用');
   const site = await sites.site(key.id, 'sandbox');
@@ -55,7 +102,11 @@ it('uses only txId on login and refuses host fallback, legacy references and pro
   expect(site.mounts).toEqual([]);
   expect(site.env.COSYEE_GUEST_API).toBe('1');
   expect(site.env.ANTHROPIC_API_KEY).toBeUndefined();
-  expect(sites.projectMounts(key.id, { hostCwd: '/work', guestCwd: '/work' })).toEqual([]);
+  expect(site.env.CLAUDE_SECURESTORAGE_CONFIG_DIR).toBe(site.home);
+  expect(site.env.CLAUDE_CONFIG_DIR).not.toBe(site.home);
+  expect(sites.projectMounts(key.id, { hostCwd: '/work', guestCwd: '/mnt/work' })).toEqual([{
+    host: join(tmpdir(), 'projects', '-work'), guest: site.env.CLAUDE_CONFIG_DIR + '/projects/-mnt-work', mode: 'rw', create: true,
+  }]);
   expect(dirFor).not.toHaveBeenCalled();
 });
 

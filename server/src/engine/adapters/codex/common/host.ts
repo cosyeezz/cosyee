@@ -1,4 +1,4 @@
-import { lstat } from 'node:fs/promises';
+import { lstat, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { ADAPTER_DECLARATIONS } from '../../declarations.js';
 import { ENGINE_LABELS, REQUIRED_CAPS, type EngineAccountInfo } from '@cosyee/shared';
@@ -86,6 +86,8 @@ export function createAdapter(type: Family, options: HostOptions, createDriver: 
     const entry = options.accounts.accountFor(id);
     const dir = entry?.guest ? guestSessionRoot(entry.guest) : entry?.dir;
     if (!dir || !/^[a-zA-Z0-9_-]{1,64}$/.test(id) || !path.isAbsolute(dir)) throw fault('ACCOUNT_NOT_FOUND', '找不到账号目录');
+    // 虚拟机账号首次运行前还没有会话目录，先建好才能迁入会话
+    if (entry?.guest) await mkdir(dir, { recursive: true }).catch(() => {});
     const st = await lstat(dir).catch(() => null);
     if (!st?.isDirectory()) throw fault('ACCOUNT_UNAVAILABLE', '账号目录不可用');
     return path.resolve(dir);

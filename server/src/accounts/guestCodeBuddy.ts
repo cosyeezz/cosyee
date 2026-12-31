@@ -11,7 +11,7 @@ try {
   if (!stat || ['.logged-out','.logout-origin.json'].some(s => fs.lstatSync(file+s,{throwIfNoEntry:false}))) {
     process.stdout.write('{"loggedIn":false}');
   } else {
-    if (!stat.isFile() || stat.size > 1048576) throw Error();
+    if (!stat.isFile() || stat.size > 1048576 || fs.realpathSync(file) !== file) throw Error();
     const {auth,account} = JSON.parse(fs.readFileSync(file,'utf8'));
     const uid = account.uid.trim();
     if (!uid || typeof auth.accessToken !== 'string' || !auth.accessToken) throw Error();
@@ -25,6 +25,15 @@ try {
 
 export const codeBuddyGuest: GuestEngine = {
   engine: 'codebuddy', home, sessions: ['.codebuddy/projects'], probe,
+  project: {
+    identity({ loggedIn, identityHash, nickname, type }) {
+      if (loggedIn === false) return { loggedIn };
+      if (loggedIn !== true || typeof identityHash !== 'string' || !/^[a-f0-9]{64}$/.test(identityHash)) return;
+      if (nickname !== undefined && (typeof nickname !== 'string' || !/^[\p{L}\p{N} ._-]{1,40}$/u.test(nickname))) return;
+      if (type !== undefined && (typeof type !== 'string' || !/^[\w.-]{1,30}$/.test(type))) return;
+      return { loggedIn, identityHash, ...(nickname && { nickname }), ...(type && { type }) };
+    },
+  },
   site: guestAccount => ({ home, guestAccount, mounts: [], env: { HOME: home, CODEBUDDY_CONFIG_DIR: home + '/.codebuddy' } }),
   hostIdentity: row => row.place === 'host' && row.dir ? readAccountCred(row.dir).uidHash : null,
   method(input) {

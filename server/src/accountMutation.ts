@@ -43,7 +43,7 @@ export function beginAccountMutation(service: Pick<AccountSnapshots, 'revision' 
       throw new HttpError(503, '账号快照暂不可用');
     }
   }
-  return (res: ServerResponse, extra: { value: unknown } | { refreshed?: false }) => {
+  return (res: ServerResponse, extra: { value: unknown } | { refreshed?: false; refreshError?: 'vm_not_running' }) => {
     const result = receipt();
     let body: string;
     try {

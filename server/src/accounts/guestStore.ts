@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import { familyOfKind } from '@cosyee/shared';
 import path from 'node:path';
+import { accountsRoot, agyAccountsRoot, codebuddyAccountsRoot, codexAccountsRoot, dshAccountsRoot, piAccountsRoot } from '../paths.js';
 import { verifyDirectoryPlace, vmAccountRoot } from './isolated.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { VmHost } from '../engine/contract.js';
@@ -16,14 +17,23 @@ function failure(error: string) {
 }
 function transaction({ engine, accountId, txId }: GuestIntent): AccountTx { return { engine, accountId, txId }; }
 
+const hostRoots: Partial<Record<AccountEngine, () => string>> = {
+  claude: accountsRoot, codex: codexAccountsRoot, agy: agyAccountsRoot,
+  codebuddy: codebuddyAccountsRoot, dsh: dshAccountsRoot, pi: piAccountsRoot,
+};
+
 // Independent of VM availability: a crash after SQL publication must not lose the old path.
 async function retryCleanup(db: AccountDatabase) {
   for (const { engine, id, dir } of db.guestCleanup()) {
     try {
-      if (!Object.hasOwn(accountAuth, engine) || dir !== path.join(vmAccountRoot(engine), id)) continue;
+      if (!Object.hasOwn(accountAuth, engine)) continue;
+      const hostRoot = hostRoots[engine]?.();
+      const place = dir === path.join(vmAccountRoot(engine), id) ? 'vm'
+        : hostRoot && dir === path.join(hostRoot, id) ? 'host' : undefined;
+      if (!place) continue;
       const entry = await fs.lstat(dir).catch(e => { if (e.code !== 'ENOENT') throw e; });
       if (entry) {
-        if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== 'vm') continue;
+        if (!entry.isDirectory() || await verifyDirectoryPlace(engine, dir) !== place) continue;
         const files: string[] = [...accountAuth[engine].files];
         if (engine === 'codebuddy') {
           // Legacy VM directories used the host platform's auth path, including logout sidecars.

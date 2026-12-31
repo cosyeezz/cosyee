@@ -24,6 +24,7 @@ import {
   type TranslateUsageMeta,
 } from '../../translate/engine.js';
 import { translateSystemPromptHot, translateUserMessage } from '../../translate/prompt.js';
+import { auxiliaryStartAllowed, withVmStart, vmStartAllowed } from '../../vm/startScope.js';
 import { withDirectScope } from './directScope.js';
 
 /** 旧路线单步 + 放宽 backend 为任意引擎类型（未知引擎也可直接作为路线） */
@@ -44,6 +45,7 @@ export type EngineAccountOrder = (
 ) => readonly string[] | Promise<readonly string[]>;
 
 export interface EngineRunnerFactoryOptions {
+  backgroundAvailable?(backend: string, id: string): boolean;
   registry: EngineRegistry;
   /** 固定空工作目录（通常 translate/）；字符串或延迟取值的函数 */
   cwd: string | (() => string);
@@ -205,8 +207,9 @@ const PROBE_CACHE_TTL_MS = 60_000;
 async function loadModels(engine: Engine, accountId?: string, signal?: AbortSignal): Promise<EngineModel[] | undefined> {
   try {
     const account = accountId ? { type: engine.type, machine: engine.machine, accountId } : undefined;
-    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal, startVm: true });
-    return await engine.models({ ...(account ? { account } : {}), startVm: true });
+    const startVm = auxiliaryStartAllowed();
+    if (signal && engine instanceof LocalEngine) return await engine.models({ account, openSignal: signal, startVm });
+    return await engine.models({ ...(account ? { account } : {}), startVm });
   } catch {
     return;
   }
@@ -247,7 +250,7 @@ function cachedProbe<T>(
     cache = entries;
   }
   const { machine, type } = engine;
-  const key = JSON.stringify([machine, type, accountId, kind, generation]);
+  const key = JSON.stringify([machine, type, accountId, kind, generation, auxiliaryStartAllowed()]);
   const hit = cache.get(key);
   // 可取消的预检只共享成功结果；在途请求由引擎单飞，分别计数等待者。
   if (hit && !hit.cancellable && hit.expires > Date.now()) return hit.result as Promise<T | undefined>;
@@ -353,7 +356,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
     accountCache.set(cacheKey(type, machine), accounts);
   };
 
-  function readCache(route: EngineRouteStep, exclude: readonly string[]): { accountId?: string; account?: EngineAccountInfo } {
+  function readCache(route: EngineRouteStep, exclude: readonly string[], available: (id: string) => boolean): { accountId?: string; account?: EngineAccountInfo } {
     const cached = accountCache.get(cacheKey(route.backend, deps.machine));
     if (!cached) return {};
     let ids: string[] | Promise<string[]>;
@@ -363,7 +366,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       return {};
     }
     if (isPromise(ids)) return {};
-    const id = pickAccount(ids, exclude);
+    const id = pickAccount(ids.filter(available), exclude);
     return { accountId: id, account: id ? cached.find((a) => a.ref.accountId === id) : undefined };
   }
 
@@ -381,16 +384,18 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
     create(route, opts) {
       const exclude = opts?.exclude ? [...opts.exclude] : [];
       const { candidates, executionGeneration } = deps;
+      const startVm = opts?.startVm === true && vmStartAllowed();
+      const available = (id: string) => startVm || deps.backgroundAvailable?.(route.backend, id) !== false;
       let picked: ReturnType<typeof pickTranslateAccount>;
       if (candidates) {
-        picked = pickTranslateAccount(candidates(route), exclude, executionGeneration
+        picked = pickTranslateAccount(candidates(route).filter(available), exclude, executionGeneration
           ? { executionGeneration: (id) => executionGeneration(route.backend, id) } : {});
         if (!picked) throw missingAccount(route.backend);
       }
       // 选定后账号重新登录过就失效。已释放不算失效：调用方在跑完之后还要核对一次。
       const current = picked?.accountCurrent ?? (() => true);
       const checkAccount = () => { if (!current()) throw new StaleTranslateAccountError(); };
-      const cached = picked ? {} : readCache(route, exclude);
+      const cached = picked ? {} : readCache(route, exclude, available);
       let accountId: string | undefined = picked?.accountId ?? cached.accountId;
       let selectedAccount: EngineAccountInfo | undefined = cached.account;
       let modelLabel: string | undefined = !deps.actualModelOnly && typeof route.model === 'string' && route.model ? route.model : undefined;
@@ -478,7 +483,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
       };
 
       const withTextDirect = <T>(fn: () => T): T =>
-        isDelegateBackendId(route.backend) ? withDirectScope({ origin: 'text', backend: route.backend }, fn) : fn();
+        withVmStart(startVm, () => isDelegateBackendId(route.backend) ? withDirectScope({ origin: 'text', backend: route.backend }, fn) : fn());
 
       const init = async (): Promise<void> => {
         try {
@@ -499,13 +504,13 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
           let chosen = picked
             // 候选已由旧链路筛过。unknown 放行，由引擎启动时判断；测试链中允许停用账号。
             ? accounts.find((a) => a.ref.accountId === accountId && (a.state !== 'disabled' || isTesting(engine.type, accountId)) && a.state !== 'auth-required')
-            : accountId ? eligibleAccount(accounts, route, accountId, exclude) : undefined;
+            : accountId && available(accountId) ? eligibleAccount(accounts, route, accountId, exclude) : undefined;
           if (!chosen && picked) throw missingAccount(route.backend);
           if (!chosen) {
             accountId = undefined;
             const ids = await orderedAccountIds(route, accounts, deps.order);
             if (disposed) return;
-            const id = pickAccount(ids, exclude);
+            const id = pickAccount(ids.filter(available), exclude);
             chosen = id ? accounts.find((a) => a.ref.accountId === id) : undefined;
             if (!chosen) throw missingAccount(engine.type);
             accountId = chosen.ref.accountId;
@@ -693,7 +698,7 @@ export function createEngineRunnerFactory(deps: EngineRunnerFactoryOptions): Eng
         }
       };
 
-      const started = init();
+      const started = withVmStart(startVm, init);
       let active: Promise<TranslateRunResult> | undefined;
       let stopping: Promise<void> | undefined;
       function stop(): Promise<void> {
@@ -838,7 +843,7 @@ export async function runAccountTest(
     try {
       vmLease = await (deps.vmUseFor ? deps.vmUseFor(ref) : deps.vmUse).acquire(
         { kind: 'account-test', id: `account-test:${opts.type}:${opts.id}:${randomUUID()}` },
-        { start: opts.startVm === true, signal: opts.signal },
+        { start: opts.startVm === true && vmStartAllowed(), signal: opts.signal },
       );
     } catch (e) {
       if (opts.signal?.aborted) {
@@ -877,7 +882,7 @@ export async function runAccountTest(
       }
       runner = deps.factory(opts.id, { vm: isVm }).create(
         { backend: opts.type, group: opts.type, model: chosenModel, effort: chosenEffort },
-        { systemPrompt: opts.systemPrompt ?? 'Reply with OK only.', rawMessage: true },
+        { systemPrompt: opts.systemPrompt ?? 'Reply with OK only.', rawMessage: true, startVm: opts.startVm === true },
       );
       const result = await runner.run({ text: opts.prompt, lang: 'en', signal: ac.signal, onDelta: () => {} });
       const trimmed = result.text.trim();
@@ -904,7 +909,7 @@ export async function runAccountTest(
     }
   };
   try {
-    return await (isVm ? exec() : testingAccount({ type: opts.type, accountId: opts.id }, exec));
+    return await withVmStart(opts.startVm === true, () => isVm ? exec() : testingAccount({ type: opts.type, accountId: opts.id }, exec));
   } finally {
     vmLease?.release();
   }

@@ -43,12 +43,15 @@ it('三类后台装配按账号类型转发，和 Codex、签到共用运行状�
   expect(onStatus).toHaveBeenCalledWith(notify);
   running = true;
   const signal = new AbortController().signal;
-  for (const [service, type] of [[io.pi, 'pi'], [io.dsh, 'dsh'], [io.checkin, 'codebuddy']] as const) {
+  for (const [service, type] of [[io.pi, 'pi'], [io.dsh, 'dsh']] as const) {
     await service.vmFetch('one', 'test', { signal });
     expect(vmFetch).toHaveBeenLastCalledWith({ machine: 'local', type, accountId: 'one' }, 'test', { signal });
   }
-  await expect(io.codebuddy.vmProbe('two', signal)).rejects.toThrow('模拟结束');
-  expect(vmProbe).toHaveBeenCalledWith({ machine: 'local', type: 'codebuddy', accountId: 'two' }, 'codebuddy', ['--acp'], signal);
+  expect(io.checkin).not.toHaveProperty('vmFetch');
+  for (const op of ['identity', 'checkin']) {
+    await expect(io.codeBuddyProbe('two', '/usr/local/bin/node', ['-e', op], signal)).rejects.toThrow('模拟结束');
+    expect(vmProbe).toHaveBeenLastCalledWith({ machine: 'local', type: 'codebuddy', accountId: 'two' }, '/usr/local/bin/node', ['-e', op], signal);
+  }
 });
 
 it('后台只读账号绑定机状态，同名跨引擎隔离，未绑定不借默认机也不启动', () => {

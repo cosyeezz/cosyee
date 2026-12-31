@@ -22,6 +22,7 @@ import { codebuddySpawnSpec, isNodeScript, parseCodeBuddyVersion, resolveCodeBud
 import { CodeBuddyUsageAdapter, parseCodeBuddyQuota } from './engine/adapters/codebuddy/requestUsage.js';
 import { CodeBuddyGateway } from './codebuddy/gateway.js';
 import { GatewayKeyStore } from './codebuddy/keys.js';
+import { GuestStore, type GuestRequest } from './accounts/guestStore.js';
 import { isolatedAccountsRoot } from './accounts/isolated.js';
 import { allocateStagingDir, hasStagingMarker } from './accounts/loginStaging.js';
 import { StateStore } from './workspaces.js';
@@ -344,20 +345,15 @@ describe('CodeBuddyAccounts', () => {
     vi.stubEnv('COSYEE_HOME', tmp);
     cleanups.push(() => { vi.unstubAllEnvs(); });
     let installed = false, running = false;
-    const guest = vi.fn(async () => {
-      const child = userInfoAcp([])('', {});
-      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
-      return { child, exited, pid: 0, async stop() { child.kill(); } };
-    });
+    const guest = vi.fn(guestStatus);
     const runTest = vi.fn(async () => ({ ok: true, model: 'one', ms: 1 }));
     const { store, acc, envs, local } = await setup({ resolveCodeBuddy: () => installed ? 'fake' : null,
-      vmRunning: () => running, vmProbe: guest, runTest });
-    const dir = path.join(isolatedAccountsRoot('codebuddy'), 'guest001');
+      vmRunning: () => running, guestStatus: guest, runTest });
+    await publishGuest(store);
     const host = path.join(tmp, 'local001');
-    for (const file of [credFileIn(dir), credFileIn(host), local]) writeCred(file);
+    for (const file of [credFileIn(host), local]) writeCred(file);
     store.accountDb.write([
       { op: 'add', family: 'codebuddy', place: 'host', directoryPlace: 'host', account: { id: 'local001', dir: host, createdAt: 1, label: '' } },
-      { op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: { id: 'guest001', dir, createdAt: 2, label: '' } },
       { op: 'active', family: 'codebuddy', id: 'local001' },
     ]);
     expect(acc.activeId()).toBe('guest001');
@@ -366,14 +362,17 @@ describe('CodeBuddyAccounts', () => {
     await acc.triggerRefresh('guest001');
     expect(guest).not.toHaveBeenCalled();
     expect(acc.verifySource('guest001')).toBe(false);
-    expect(acc.listRaw().find(a => a.id === 'guest001')?.place).toBe('vm');
+    expect(acc.listRaw().find(a => a.id === 'guest001')).toBeUndefined();
+    expect(acc.checkinSources().find(a => a.id === 'guest001')).toMatchObject({ place: 'vm', dir: '' });
     const gateway = new CodeBuddyGateway({ listAccounts: () => acc.listRaw(), loggedIn: () => true,
       resolveMainKey: () => 'guest001', shareKey: new GatewayKeyStore(() => tmp) });
     expect(gateway.candidates({ kind: 'share' }).map(a => a.id)).toEqual(['local001']);
     expect(gateway.candidates({ kind: 'main', accountId: 'guest001' })).toEqual([]);
+    await expect(acc.testAccount('guest001')).rejects.toThrow('虚拟机未运行');
+    expect(runTest).not.toHaveBeenCalled();
+    running = true;
     expect(await acc.testAccount('guest001')).toMatchObject({ ok: true });
     expect(runTest).toHaveBeenCalledOnce();
-    running = true;
     await acc.triggerRefresh('guest001');
     expect(guest).toHaveBeenCalledOnce();
     expect(store.accountDb.get({ family: 'codebuddy', id: 'guest001' })?.observation?.login.status).toBe('loggedIn');
@@ -391,10 +390,18 @@ describe('CodeBuddyAccounts', () => {
     return isolatedAccountsRoot('codebuddy');
   }
 
+  async function guestStatus() { return { loggedIn: true, identityHash: hashUid('uid-1')!, nickname: '小明' }; }
+
+  async function publishGuest(store: StateStore) {
+    const repo = new GuestStore(store.accountDb, 'legacy', (async () => ({ ok: true, result: { generation: 1, state: 'committed', txId: 'test' } })) as GuestRequest);
+    await (await repo.begin('guest001', 'codebuddy')).commit({ label: '', identityHash: hashUid('uid-1')! });
+    return 'guest001';
+  }
+
   function registerGuest(store: StateStore, dir: string) {
     const id = path.basename(dir);
     writeCred(credFileIn(dir));
-    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', directoryPlace: 'vm', account: {
+    store.accountDb.write([{ op: 'add', family: 'codebuddy', place: 'vm', vmId: 'legacy', directoryPlace: 'vm', account: {
       id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')!,
     } }]);
     return id;
@@ -437,21 +444,21 @@ describe('CodeBuddyAccounts', () => {
   });
 
   it.each(['成功', '失败', '中止', '成功但停止报错'])('虚拟机探测%s：请求停止后等真实退出才释放占用并返回', async mode => {
-    const root = guestRoot();
+    guestRoot();
     const controller = new AbortController();
-    const child = mode.startsWith('成功') ? userInfoAcp([])('', {}) : fakeAcp((m, send) => {
-      if (mode === '中止') queueMicrotask(() => controller.abort());
-      else send({ id: m.id, error: { message: '探测失败' } });
-      return 'none';
-    });
     let exit!: () => void;
     const exited = new Promise<{ code: number; signal: null }>(resolve => { exit = () => resolve({ code: 0, signal: null }); });
     const stop = vi.fn(async () => {
-      child.kill();
       if (mode === '成功但停止报错') throw new Error('停止失败');
     });
-    const { store, acc } = await setup({ vmRunning: () => true, vmProbe: async () => ({ child, exited, pid: 0, stop }) });
-    const id = registerGuest(store, path.join(root, 'guest001'));
+    const { store, acc } = await setup({ vmRunning: () => true, guestStatus: async () => {
+      if (mode === '中止') controller.abort();
+      await stop().catch(() => {});
+      await exited;
+      if (mode === '失败') throw Error('探测失败');
+      return guestStatus();
+    } });
+    const id = await publishGuest(store);
     const key = { family: 'codebuddy', id } as const;
     const settled = vi.fn();
     const result = acc.refreshSnapshot(id, store.accountDb.get(key)!.generation, controller.signal).finally(settled);
@@ -468,41 +475,30 @@ describe('CodeBuddyAccounts', () => {
   it.each(['换代成功', '换代失败', '换位置成功', '换位置失败', '停机后立即开机', '进程启动后停机并立即开机', '主动取消'])('虚拟机探测途中%s，丢弃结果且下次列表立即重试', async reason => {
     vi.stubEnv('COSYEE_HOME', tmp);
     cleanups.push(() => { vi.unstubAllEnvs(); });
-    const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
-    const key = { family: 'codebuddy', id } as const;
     const controller = new AbortController();
-    const probe = async () => {
-      const child = userInfoAcp([])('', {});
-      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
-      return { child, exited, pid: 0, async stop() { child.kill(); } };
-    };
-    const guest = vi.fn(probe);
-    const { store, acc, changed } = await setup({ vmRunning: () => true, vmProbe: guest });
+    const guest = vi.fn(guestStatus);
+    const { store, acc, changed } = await setup({ vmRunning: () => true, guestStatus: guest });
     const db = store.accountDb;
-    writeCred(credFileIn(dir), { nickname: '' });
-    db.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    const id = await publishGuest(store);
+    const key = { family: 'codebuddy', id } as const;
     const before = db.get(key)!;
     guest.mockImplementationOnce(async () => {
       if (reason.startsWith('换代')) db.write([{ op: 'invalidate', key }]);
-      if (reason.startsWith('换位置')) db.setPlace(key, 'host');
+      if (reason.startsWith('换位置')) vi.spyOn(db, 'get').mockReturnValueOnce({ ...before, place: 'host' });
       if (reason === '主动取消') controller.abort();
       if (reason === '停机后立即开机') throw fault('vm_not_running', '停机');
-      if (reason === '进程启动后停机并立即开机') {
-        const child = fakeAcp(() => 'none');
-        setImmediate(() => child.emit('close', -1, null));
-        return { child, exited: Promise.resolve({ code: -1, signal: null }), pid: 0, async stop() {} };
-      }
+      if (reason === '进程启动后停机并立即开机') throw fault('TRANSPORT_LOST', '连接断开');
       if (reason.endsWith('失败') || controller.signal.aborted) throw fault('INTERNAL', '断网');
-      return probe();
+      return guestStatus();
     });
     changed.mockClear();
     const result = await acc.refreshSnapshot(id, before.generation, controller.signal);
     expect(guest).toHaveBeenCalledOnce();
     expect(changed).not.toHaveBeenCalled();
     expect(result).toBe(false);
-    expect(db.get(key)).toEqual({ ...before, generation: before.generation + Number(reason.startsWith('换代')),
-      ...(reason.startsWith('换位置') ? { place: 'host', directoryPlace: 'vm' } : { place: 'vm' }) });
-    if (reason.startsWith('换位置')) db.setPlace(key, 'vm');
+    const expected = { ...before };
+    if (reason.startsWith('换代')) { expected.generation++; delete expected.observation; }
+    expect(db.get(key)).toEqual(expected);
     const refresh = vi.spyOn(acc, 'triggerRefresh');
     acc.list();
     await Promise.all(refresh.mock.results.map(r => r.value));
@@ -516,19 +512,17 @@ describe('CodeBuddyAccounts', () => {
     vi.stubEnv('COSYEE_HOME', tmp);
     cleanups.push(() => { vi.unstubAllEnvs(); });
     let now = Date.now(), running = true, stopDuringProbe = false, success = true;
-    const guest = vi.fn(async () => {
+    const guest = vi.fn(async (_id: string, signal: AbortSignal) => {
       if (stopDuringProbe) running = false;
       if (!success && failure === '启动失败') throw new Error('启动失败');
       if (!success && failure === '运行中取消错误') throw fault('CANCELLED', '超时');
-      const child = success ? userInfoAcp([])('', {}) : fakeAcp(() => 'none');
-      const exited = new Promise<{ code: number; signal: null }>(resolve => child.once('close', () => resolve({ code: 0, signal: null })));
-      return { child, exited, pid: 0, async stop() { child.kill(); } };
+      if (!success) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      return guestStatus();
     });
-    const { store, acc, envs } = await setup({ now: () => now, vmRunning: () => running, vmProbe: guest, probeTimeoutMs: 15 });
-    const id = 'guest001', dir = path.join(isolatedAccountsRoot('codebuddy'), id);
-    writeCred(credFileIn(dir), { nickname: '' });
+    const { store, acc, envs } = await setup({ now: () => now, vmRunning: () => running, guestStatus: guest, probeTimeoutMs: 15 });
+    const id = await publishGuest(store);
     const key = { family: 'codebuddy', id } as const;
-    store.accountDb.write([{ op: 'add', family: key.family, place: 'vm', directoryPlace: 'vm', account: { id, dir, createdAt: 1, label: '', identityHash: hashUid('uid-1')! } }]);
+    now = Date.now() + 1;
     await acc.triggerRefresh(id);
     const old = store.accountDb.get(key)?.observation;
     expect(old?.login.status).toBe('loggedIn');

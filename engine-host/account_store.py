@@ -383,8 +383,8 @@ class Account:
                 try:
                     stage.mkdir(mode=0o700)
                     sync(self.staging)
-                    # A browser re-login must not refresh or revoke the live CodeBuddy grant.
-                    if generation and self.ref['engine'] != 'codebuddy':
+                    # Agy must not reuse stale ACP state; CodeBuddy authenticate revokes the prior grant.
+                    if generation and self.ref['engine'] not in ('agy', 'codebuddy'):
                         copy_auth(self.rule, self.live, stage, True)
                     if op == 'import':
                         require(isinstance(req['files'], list) and req['files'])

@@ -19,6 +19,7 @@ import { StateStore } from '../workspaces.js';
 import { accountUseCount } from './account-purge.js';
 import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper.js';
 import { createCodebuddyAdapter } from './adapters/codebuddy.js';
+import { guestLogin } from './guestLogin.js';
 import { GuestStore, type GuestRequest } from './guestStore.js';
 import { CodeBuddyAccounts, codebuddyAcpSpawnEnv, hashUid } from './codebuddy.js';
 import { codebuddyAccountEnv, credFileIn } from './codebuddy-env.js';
@@ -185,10 +186,7 @@ async function guestSetup(timeout = 5000, missing = false) {
   }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
   const changed = vi.fn();
   const manager = new CodeBuddyAccounts({ store, onChanged: changed, resolveCodeBuddy: () => null, spawnAcp: unused,
-    loginBlocked: unused, localCredFile: unused, vmLogin: {
-      start: (id, signal) => sandbox.start(family, id, signal),
-      page: login => { pages++; readPage = login.page; return { url: 'local-page', end: async () => { pages--; } }; },
-    } });
+    loginBlocked: unused, localCredFile: unused });
   db.subscribe(e => { if (e.keys.length) changed(); });
   const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never,
     guest: { store: () => repository, login: () => ({
@@ -244,16 +242,14 @@ it('客体启动返回前取消：收到迟到的进程后先停止，真实退�
     await pending;
     return { child: child as unknown as ChildProcess, pid: 0, stop, exited };
   });
-  const manager = new CodeBuddyAccounts({ ...s.deps, vmLogin: { start, page: vi.fn() } });
+  const controller = new AbortController();
   try {
-    const handle = await manager.beginAccountLogin({ accountId: path.basename(dir), dir, flowId, kind: family,
-      route: vmRoute, method: 'browser', mode: 'add', signal: new AbortController().signal, onWaiting: vi.fn(),
-      vmLogin: { dir, browser: 'vm' } });
-    expect(start).toHaveBeenCalledOnce();
     const settled = vi.fn();
-    const done = handle.done.then(settled, error => { settled(); return error; });
-    handle.cancel();
-    const cleanup = Promise.resolve(handle.cleanup!()).then(settled);
+    const done = guestLogin({ start, page: vi.fn(), profile: vi.fn() }, s.db, {} as never,
+      { kind: family, route: vmRoute, method: 'browser' }, path.basename(dir), flowId, controller.signal, vi.fn())
+      .then(settled, error => { settled(); return error; });
+    expect(start).toHaveBeenCalledOnce();
+    controller.abort(new Error('已取消'));
     started();
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(stop).toHaveBeenCalledOnce();
@@ -261,9 +257,8 @@ it('客体启动返回前取消：收到迟到的进程后先停止，真实退�
     expect(settled).not.toHaveBeenCalled();
     exit();
     expect(await done).toMatchObject({ message: '已取消' });
-    await cleanup;
-    expect(settled).toHaveBeenCalledTimes(2);
-  } finally { started(); exit(); manager.dispose(); }
+    expect(settled).toHaveBeenCalledOnce();
+  } finally { started(); exit(); }
 });
 
 it('客体重登失败只由门面按流程标记清理暂存目录，管理器不提前尝试删除', async () => {
@@ -390,23 +385,17 @@ it('虚拟机不提供导入，手工请求也拒绝；缺命令行只提示安�
   expect(r.db.snapshot()).toEqual(before);
 });
 
-it('未装配虚拟机登录、登记位置不符或暂存标记不符时不启动进程', async () => {
+it('旧虚拟机登录入口即使传入隔离目录也不启动进程', async () => {
   const s = setup();
   const dir = path.join(s.tmp, 'outside');
   const ctx: AdapterLoginContext = { accountId: 'original', dir, flowId: 'flow', kind: family, route: vmRoute,
     method: 'browser', mode: 'add', signal: new AbortController().signal, onWaiting: vi.fn(), vmLogin: { dir, browser: 'vm' } };
-  await expect(s.manager.beginAccountLogin(ctx)).rejects.toThrow('虚拟机登录不可用');
-  const start = vi.fn();
-  const manager = new CodeBuddyAccounts({ ...s.deps, vmLogin: { start, page: vi.fn() } });
-  try {
-    await expect(manager.beginAccountLogin(ctx)).rejects.toThrow('虚拟机登录目录不可用');
-    vi.stubEnv('COSYEE_HOME', s.tmp);
-    const isolated = path.join(s.tmp, 'engine-isolated', 'accounts', family, ctx.accountId);
-    fs.mkdirSync(isolated, { recursive: true });
-    await expect(manager.beginAccountLogin({ ...ctx, dir: isolated, vmLogin: { dir: isolated, browser: 'vm' } })).rejects.toThrow('虚拟机登录目录不可用');
-    expect(start).not.toHaveBeenCalled();
-    expect(s.children).toHaveLength(0);
-  } finally { manager.dispose(); }
+  await expect(s.manager.beginAccountLogin(ctx)).rejects.toThrow('请通过管理界面登录虚拟机账号');
+  vi.stubEnv('COSYEE_HOME', s.tmp);
+  const isolated = path.join(s.tmp, 'engine-isolated', 'accounts', family, ctx.accountId);
+  fs.mkdirSync(isolated, { recursive: true });
+  await expect(s.manager.beginAccountLogin({ ...ctx, dir: isolated, vmLogin: { dir: isolated, browser: 'vm' } })).rejects.toThrow('请通过管理界面登录虚拟机账号');
+  expect(s.children).toHaveLength(0);
 });
 
 it('本机仍以原命令、参数、环境启动网页登录', async () => {

@@ -19,6 +19,8 @@ import { loginDeps, loginFacade, occupyIdentity } from './managerLoginTestHelper
 import { createDshAdapter } from './adapters/dsh.js';
 import { AccountDatabase } from './database.js';
 import { DshAccounts } from './dsh.js';
+import { GuestStore, type GuestRequest } from './guestStore.js';
+import { guestRuntimeSite } from './guestSessions.js';
 import { DSH_LOGIN_SCRIPT, guestLogin } from './dsh-vm-login.js';
 import { DSH_CRED_FILE, readDshAccountMeta } from './dsh-status.js';
 import { LoginTargets } from './loginTargets.js';
@@ -101,6 +103,51 @@ function setup(timeout = 5000) {
   return { tmp, root, before, deps, manager, db, changed, facade, start, wait, finish, request, release, prepared: () => prepared, context: () => context };
 }
 
+it('DSH 仓库：配套提交、回执恢复、拒绝半次重登、停机不测试、仅挂载会话', async () => {
+  const s = setup();
+  vi.stubEnv('COSYEE_HOME', s.tmp);
+  const secret = 'sentinel-dsh-key';
+  const files: string[] = [];
+  let deny = false;
+  const unexpected = () => { throw new Error('不应启动登录助手'); };
+  const request = async (req: Parameters<GuestRequest>[0], opts: { start: boolean; body?: Uint8Array }) => {
+    expect(opts.start).toBe(false);
+    expect(JSON.stringify(req)).not.toContain(secret);
+    if (req.op === 'put') {
+      files.push(req.file.name);
+      const body = Buffer.from(opts.body!).toString();
+      expect(body.includes(secret)).toBe(req.file.name === DSH_CRED_FILE);
+      if (req.file.name === 'cosyee-account.json') {
+        expect(JSON.parse(body)).toEqual({ method: 'apiKey', baseUrl: options.baseUrl });
+        if (deny) return { ok: false, error: 'busy' };
+      }
+    }
+    if (req.op === 'commit') return { ok: false, error: 'busy' };
+    return { ok: true, result: { state: 'committed', generation: 1, txGeneration: 1 } };
+  };
+  const store = new GuestStore(s.db, 'legacy', request as GuestRequest);
+  const h = loginFacade(family, s.manager, s.db, {
+    vmLifecycle: { acquire: async () => ({ release() {} }) } as never,
+    guest: { store: () => store, login: () => ({ start: unexpected, page: unexpected, profile: async () => ({ loggedIn: true }) }) },
+  });
+  const login = { ...options, apiKey: secret, route: { place: 'vm', vmId: 'legacy', via: 'direct' } } as const;
+  try {
+    const id = await h.add(login), key = { family, id } as const;
+    const row = s.db.get(key)!;
+    expect(row).toMatchObject({ dir: null, guest: { generation: 1, engine: 'dsh' } });
+    expect(s.manager.accountFor(id)?.guest).toEqual(row.guest);
+    const site = await guestRuntimeSite('dsh', id, row.guest!, true, true);
+    expect(site.mounts.map(m => m.guest)).toEqual(['/home/self/.dsh/sessions']);
+    deny = true;
+    await h.wait(h.start({ ...login, accountId: id }), 'failed');
+    expect(files).toEqual([DSH_CRED_FILE, 'cosyee-account.json', DSH_CRED_FILE, 'cosyee-account.json']);
+    expect(s.db.get(key)).toEqual(row);
+    expect(JSON.stringify([s.db.snapshot(), s.db.guestIntents('legacy'), s.request.mock.calls])).not.toContain(secret);
+    expect(fs.existsSync(path.join(vmAccountRoot(family), id, DSH_CRED_FILE))).toBe(false);
+    await expect(s.manager.testAccount(id)).rejects.toThrow('虚拟机未运行');
+  } finally { await h.facade.dispose(); }
+});
+
 async function vmSetup(timeout: number) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-dsh-vm-'));
   vi.stubEnv('COSYEE_HOME', tmp);
@@ -124,23 +171,24 @@ async function vmSetup(timeout: number) {
     ports++; (params[1] as () => void)(); return this;
   });
   vi.spyOn(Server.prototype, 'close').mockImplementation(function (this: Server, cb) { ports--; cb?.(); return this; });
+  let drained: Promise<unknown> | undefined;
   const sandbox = loginSandbox('local', {
     network, vmUse, paths: { toGuest: unused, toHost: unused },
     host: { open: async ({ site, namespaceId }) => {
-      dir = network.loginTarget(namespaceId)!.dir!;
-      expect(path.dirname(dir)).toBe(vmAccountRoot(family));
-      expect(hasStagingMarker(dir)).toBe(true);
-      expect(site.mounts).toEqual([{ host: dir, guest: '/home/engine/.dsh', mode: 'rw', create: false }]);
+      const target = network.loginTarget(namespaceId)!;
+      expect(target.dir).toBeFalsy();
+      expect(site.guestAccount).toEqual({ txId: target.guest!.txId });
+      expect(site.home).toBe('/home/self/.dsh');
+      expect(site.mounts).toEqual([]);
       const { a, b } = memoryLink(); opened++;
       shutdown = () => b.close();
-      return { link: a, mount: unused, close: async () => { opened--; a.close(); } };
+      return { link: a, mount: unused, close: async () => { opened--; a.close(); await drained; } };
     } },
     connect: async link => ({ driver: {} as never, spawn: async (command, args, opts) => {
-      expect(command).toBe('node'); expect(args[0]).toBe('-e');
+      expect(command).toBe('/usr/local/bin/node'); expect(args[0]).toBe('-e');
       expect(args.join('').includes('synthetic')).toBe(false);
       expect(Object.keys(opts?.env ?? {}).some(k => /proxy|key|token/i.test(k))).toBe(false);
-      expect(opts?.env).toEqual({ DSH_HOME: '/home/engine/.dsh', DSH_AGENTS_HOME: '/home/engine/.dsh/agents',
-        DSH_TELEMETRY_DISABLED: '1', DSH_PERMISSION_MODE: 'danger-full-access' });
+      expect(opts?.env).toBeUndefined();
       return fakeGuest(args[1], link);
     } }),
   }, {} as never, async () => ({ guestInstall: async () => ({}) }) as never);
@@ -166,7 +214,8 @@ async function vmSetup(timeout: number) {
         if (op === 'balance') {
           if (mode === 'failure') return new Response(null, { status: 401 });
           if (mode !== 'success') return new Promise(() => {});
-          return Response.json({ balance_infos: [] });
+          expect((init.headers as Record<string, string>).authorization).toBe('Bearer synthetic');
+          return Response.json({ balance_infos: [{ currency: 'CNY', total_balance: '10' }] });
         }
         const ok = (biz_data: unknown) => Response.json({ code: 0, data: { biz_code: 0, biz_data } });
         if (op === 'auth_init') {
@@ -196,15 +245,34 @@ async function vmSetup(timeout: number) {
         return server;
       };
       // 直接执行传给客体的脚本，只提供假回调和假出口。
-      const guest = Object.assign(new EventEmitter(), { stdin, stdout, exit: finish });
+      const guest = Object.assign(new EventEmitter(), { stdin, stdout, exit: finish, argv: ['node','identity','dsh'] });
+      if (script !== DSH_LOGIN_SCRIPT) {
+        drained = exited;
+        stdout.once('readable', () => finish(0));
+        Object.defineProperty(guest, 'exitCode', { set: finish });
+      }
       runInNewContext(script, { process: guest,
-        require: (id: string) => id === 'node:http' ? { createServer } : id === 'node:os' ? os : unused(),
+        require: (id: string) => id === 'node:http' ? { createServer } : id === 'node:os' ? os : id === 'node:fs' ? {
+          lstatSync: () => ({ isFile: () => true, nlink: 1, size: 128 }),
+          readFileSync: (file: string) => stage.get(path.basename(file))!.toString(),
+        } : unused(),
         fetch: request, URL, Buffer, AbortSignal, setTimeout, clearTimeout });
       return { child, pid: 0, exited, stop: async () => { guest.emit('SIGTERM'); await exited; } };
   }
   const manager = new DshAccounts({ store, resolveDsh: host, loginBlocked: host, fetch: host, platformOrigin: 'https://platform.invalid',
     vmLogin: { start: (id, signal) => sandbox.start(family, id, signal) } });
-  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never });
+  let stage = new Map<string, Buffer>(), committed = new Map<string, Buffer>(), generation = 0;
+  const repository = new GuestStore(db, 'legacy', (async (req: Parameters<GuestRequest>[0], opts: { start: boolean; body?: Uint8Array }) => {
+    expect(opts.start).toBe(false);
+    expect(JSON.stringify(req)).not.toContain('synthetic');
+    if (req.op === 'begin') { stage = new Map(committed); dir = path.join(tmp, req.txId); }
+    if (req.op === 'put') stage.set(req.file.name, Buffer.from(opts.body!));
+    if (req.op === 'commit') { committed = stage; generation++; }
+    if (req.op === 'rollback') stage.clear();
+    return { ok: true, result: { generation } };
+  }) as GuestRequest);
+  const h = loginFacade(family, manager, db, { loginTargets: network.loginTargets, loginTimeoutMs: timeout, vmLifecycle: vmUse as never,
+    guest: { store: () => repository, login: () => ({ start: unused, page: unused, profile: id => sandbox.profile(family, id) }) } });
   teardown = async () => {
     await h.facade.dispose(); manager.dispose(); db.close(); await vm.dispose();
     if (path.dirname(tmp) === os.tmpdir() && path.basename(tmp).startsWith('cosyee-dsh-vm-')) fs.rmSync(tmp, { recursive: true, force: true });
@@ -240,14 +308,14 @@ async function vmSetup(timeout: number) {
     if (!baseUrl) await vi.waitFor(() => expect(requests.includes('balance')).toBe(true), { interval: 5 });
     if (mode === 'cancel') await h.facade.cancelLogin(flow);
     if (mode === 'stop') shutdown();
-    if (mode === 'dispose') manager.dispose();
+    if (mode === 'dispose') { manager.dispose(); await h.facade.dispose(); }
     const view = await h.wait(flow, mode === 'success' ? 'done' : 'failed');
     expect([live, leases, ports, opened]).toEqual([0, 0, 0, 0]);
     expect(view.error?.includes('synthetic') ?? false).toBe(false);
     if (mode === 'success') expect(requests).toEqual(baseUrl ? [] : ['balance']);
     return { dir, id: view.accountId! };
   }
-  return { run, db, manager };
+  return { run, db, manager, committed: () => committed };
 }
 
 it('客体拒绝错误、缺失、重复 state 和错误路径或方法，不消耗随后正确的回调', async () => {
@@ -307,12 +375,13 @@ it('首次写入同步失败后，即使 stop 已返回也要等客体退出才�
     }
     const { dir, id } = await s.run(method, 'success');
     expect(s.manager.reloginProblem(id)).toBeNull();
-    expect((await s.manager.inspectAccountDir(dir, 'vm')).loggedIn).toBe(true);
-    const old = fs.readFileSync(path.join(dir, DSH_CRED_FILE));
+    expect(s.manager.accountFor(id)?.guest).toMatchObject({ generation: 1 });
+    expect(fs.existsSync(dir)).toBe(false);
+    const old = Buffer.from(s.committed().get(DSH_CRED_FILE)!);
     const retry = await s.run(method, mode, id);
     expect(retry.dir).not.toBe(dir); expect(fs.existsSync(retry.dir)).toBe(false);
     expect(s.db.get({ family, id })).toMatchObject({ place: 'vm', generation: mode === 'success' ? 2 : 1 });
-    if (mode !== 'success') expect(old.equals(fs.readFileSync(path.join(dir, DSH_CRED_FILE)))).toBe(true);
+    if (mode !== 'success') expect(old.equals(s.committed().get(DSH_CRED_FILE)!)).toBe(true);
     expect(accountUseCount(s.db, { family, id })).toBe(0);
   });
 }
@@ -320,7 +389,8 @@ it('首次写入同步失败后，即使 stop 已返回也要等客体退出才�
 it('虚拟机自定义接口只检查沙箱，不向官方验证密钥', async () => {
   const s = await vmSetup(5000);
   const { dir } = await s.run('apiKey', 'success', undefined, options.baseUrl);
-  expect(readDshAccountMeta(dir)?.baseUrl).toBe(options.baseUrl);
+  expect(fs.existsSync(dir)).toBe(false);
+  expect(JSON.parse(s.committed().get('cosyee-account.json')!.toString()).baseUrl).toBe(options.baseUrl);
 });
 
 it('更换密钥更新身份但保留账号编号，清空默认通知一次', async () => {

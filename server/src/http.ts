@@ -2526,7 +2526,8 @@ export function createHandler(deps: HttpDeps) {
           throw new HttpError(400, `未知委派后端: ${backend}`);
         }
         const agent = (q.get('agent') ?? '').trim() || 'research';
-        const configDir = deps.accounts?.activeDir?.() ?? baseClaudeHome();
+        const active = deps.accounts?.activeId?.();
+        const configDir = active && deps.accounts?.guestAccount?.(active) ? '' : deps.accounts?.activeDir?.() ?? baseClaudeHome();
         const agents = await listAllAgentsAsync({ configDir, cwd: '' });
         try {
           return sendJson(
@@ -3651,7 +3652,7 @@ export function createHandler(deps: HttpDeps) {
       const raw = await readRaw(req, 4096, '账号请求体超过 4KB');
       const finish = beginAccountMutation(service, dbRevision);
       const refreshed = await refreshAccount(deps, service, raw);
-      return finish(res, refreshed === false ? { refreshed } : {});
+      return finish(res, refreshed === 'vm_not_running' ? { refreshed: false, refreshError: refreshed } : refreshed === false ? { refreshed } : {});
     }
     if (p === '/api/checkin' || p.startsWith('/api/checkin/')) return checkinRoutes(req, res, method, p, q);
     if (deps.components && (p === '/api/components' || p.startsWith('/api/components/'))) {

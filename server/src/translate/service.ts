@@ -171,7 +171,7 @@ export class TranslateService {
         onUsage,
         // 额度用尽换号（引擎已记日志）：告诉前端，只做提示不保存
         onSwitch: (message) => write({ type: 'switch', message }),
-      });
+      }, true); // 用户正在等待本次流式翻译；待命预热不继承许可。
       if (ac.signal.aborted) return;
       const result = out.text.replace(/\s+$/, '');
       if (!result.trim()) return fail('翻译结果为空');

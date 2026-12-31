@@ -13,21 +13,22 @@ export function baseClaudeHome(): string {
 }
 
 /** 当前账号的配置目录；null = 默认账号（用基础目录） */
-let activeDir: string | null = null;
+let activeDir: string | null | undefined = null;
 
 /** 切换账号时由 accounts 模块设置；传 null 回到默认账号 */
-export function setActiveConfigDir(dir: string | null): void {
+export function setActiveConfigDir(dir: string | null | undefined): void {
   activeDir = dir;
 }
 
 /** 非默认账号的配置目录；默认账号返回 null（此时子进程不设置 CLAUDE_CONFIG_DIR，沿用外部环境） */
 export function activeConfigDir(): string | null {
+  if (activeDir === undefined) throw new Error('虚拟机账号没有宿主配置目录');
   return activeDir;
 }
 
 /** 当前账号的 Claude 配置目录。只读使用。 */
 export function claudeHome(): string {
-  return activeDir ?? baseClaudeHome();
+  return activeConfigDir() ?? baseClaudeHome();
 }
 
 /** 会话记录目录：所有账号共用基础目录下的 projects（账号目录里的 projects 是指向它的链接） */

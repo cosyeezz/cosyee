@@ -17,6 +17,8 @@ import { RuntimeGate } from './gate.js';
 import { trackStartSpawn } from './startAttempt.js';
 
 /** 供仅在本机运行的宿主（如无拓扑/无虚拟机的独立引擎装配）使用的固定位置解析器（唯一定义）。 */
+import { vmStartAllowed } from '../../vm/startScope.js';
+
 export function hostOnlyRouteResolver(): RouteResolver {
   return {
     routeOf: () => ({ place: 'host' }),
@@ -147,6 +149,7 @@ export class RuntimePlacement implements Placement {
   }
 
   async prepare(ref: AccountRef, o?: { startVm?: boolean }) {
+    if (!vmStartAllowed()) o = { startVm: false };
     const target = this.resolve(ref);
     const info = this.egress(ref);
     // applying 可能是别人正在建立网关，等同一次结果；正在切换节点时 ensure 会拒绝，仍按当前状态报错。
@@ -252,6 +255,7 @@ export class RuntimePlacement implements Placement {
   private async site(ref: AccountRef, target: PlacementTarget, retryClosed = true, o?: { startVm?: boolean }): Promise<Site> {
     this.check(ref, target);
     const key = accountKey(ref);
+    if (!vmStartAllowed()) o = { startVm: false };
     const wantStart = o?.startVm !== false;
     let item = this.sites.get(key);
     if (item?.closing || (item && !same(item.target, target))) throw blocked();
@@ -320,7 +324,7 @@ export class RuntimePlacement implements Placement {
   }
 
   async driver(ref: AccountRef, options?: { startVm?: boolean }): Promise<{ driver: EngineDriver; account: DriverAccount; paths?: PathMap }> {
-    if (options?.startVm === false) {
+    if (!vmStartAllowed() || options?.startVm === false) {
       return this.withDriver(ref, { startVm: false }, async site => site);
     }
     const { driver, account, paths } = await this.site(ref, await this.prepare(ref));
@@ -334,7 +338,7 @@ export class RuntimePlacement implements Placement {
   ): Promise<T> {
     const { signal } = options;
     signal?.throwIfAborted();
-    if (options.startVm === false) {
+    if (!vmStartAllowed() || options.startVm === false) {
       const target = this.resolve(ref);
       const vmUse = this.sandboxFor(ref, target)?.vmUse;
       if (vmUse) {

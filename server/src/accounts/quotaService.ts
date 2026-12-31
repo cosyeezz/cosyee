@@ -53,88 +53,12 @@ export class QuotaService {
     return { ...snapshot, stale, querySucceeded };
   }
 
-  private candidate(key: AccountKey, proofs?: Map<string, object>): Result {
-    const source = this.accounts.quotaSource(key, true);
-    const result = this.read(key, source);
-    if (source?.isolated && !(source.verified && proofs?.get(key.id) === source.verified)) result.querySucceeded = false;
-    return result;
-  }
-
-  peek(key: AccountKey): Result { return this.candidate(key); }
-
-  /** 证明仅供本次选择使用；采样更换或下一次核对都会使旧证明失效。 */
-  advice<T>(ids: string[], choose: (peek: (key: AccountKey) => Result) => T, update?: (result: T) => void): T | Promise<T> {
-    const proofs = new Map<string, object>();
-    let last: string | undefined, expired = false;
-    const verify = (id: string, fresh: boolean) => {
-      if (fresh) proofs.delete(id);
-      return this.accounts.verifyIsolated({ family: claude.family, id }, fresh)?.catch(() => undefined).then(proof => {
-        last = id;
-        if (proof && !expired) proofs.set(id, proof);
-      });
-    };
-    const checks: Promise<void>[] = [];
-    for (const id of ids) {
-      const check = verify(id, false);
-      if (check) checks.push(check);
-    }
-    const pick = () => choose(key => this.candidate(key, proofs));
-    if (!checks.length) return pick();
-    const selected = (value: T) => value && typeof value === 'object' && 'account' in value
-      && typeof value.account === 'string' ? value.account : undefined;
-    let result: T;
-    const finish = async () => {
-      await Promise.all(checks);
-      if (expired) return;
-      result = pick();
-      if (checks.length === 1 || !proofs.size) return;
-      // 等待慢候选时，先完成的凭据可能已被原址改写。仅复核获选者，失效后再选。
-      let id = selected(result);
-      if (id !== undefined) {
-        while (id !== undefined && id !== last && proofs.has(id)) {
-          await verify(id, true);
-          if (expired) return;
-          result = pick();
-          if (proofs.has(id) && selected(result) !== id) proofs.delete(id);
-          id = selected(result);
-        }
-      } else {
-        const members = [...proofs.keys()];
-        const survivors: string[] = [];
-        let boundary: number | undefined;
-        let first = true;
-        const completed = await Promise.all(members.map(async id => {
-          await verify(id, true);
-          const at = performance.now();
-          if (proofs.has(id)) survivors.push(id);
-          if (first) {
-            first = false;
-            // 从 Promise 回调排入 nextTick，等本批微任务排空，避免把快返回的时间差当作挂起。
-            process.nextTick(() => { boundary = performance.now(); });
-          }
-          return at;
-        }));
-        if (!expired && survivors.length > 0 && completed.some(at => boundary !== undefined && at >= boundary)) {
-          await Promise.all(survivors.map(id => verify(id, true)));
-        }
-        if (!expired) result = pick();
-      }
-    };
-    let timer: NodeJS.Timeout;
-    const timeout = new Promise<void>(done => {
-      timer = setTimeout(() => { expired = true; proofs.clear(); done(); }, 5000);
-      timer.unref();
-    });
-    const final = Promise.race([finish(), timeout]).then(() => expired ? pick() : result).finally(() => clearTimeout(timer));
-    if (!update) return final;
-    void final.then(update).catch(() => {});
-    return pick();
+  peek(key: AccountKey): Result {
+    return this.read(key, this.accounts.quotaSource(key, true));
   }
 
   async get(key: AccountKey, { refresh = false, turn = false, signal }: Options = {}): Promise<Result> {
     if (refresh) this.accounts.retryDirectory(key);
-    const verification = this.accounts.verifyIsolated(key);
-    if (verification) await verification;
     const source = this.accounts.quotaSource(key, true);
     const old = this.read(key, source);
     if (!source || source.blocked || source.row.disabled || signal?.aborted || ['unsupported', 'vm_unsupported', 'custom_base_url'].includes(old.unavailableReason ?? '')) return old;

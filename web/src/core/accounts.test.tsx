@@ -409,6 +409,10 @@ it('刷新未成功仍先应用失败观察，保留旧采样并提示；切用�
   const delta = { ...frame(2), upserts: [{ ...key, quota }] };
   reply({ revision: 2, delta, refreshed: false });
   await expect(refreshAccount(key)).rejects.toThrow('本次未能刷新，请稍后重试');
+  reply({ revision: 2, delta: null, refreshed: false, refreshError: 'vm_not_running' });
+  await expect(refreshAccount(key)).rejects.toThrow('虚拟机未运行');
+  reply({ revision: 2, delta: null, refreshed: false, refreshError: 'PRIVATE' });
+  await expect(refreshAccount(key)).rejects.toThrow('本次未能刷新，请稍后重试');
   expect(accountStore.getSnapshot()).toMatchObject({ revision: 2, rows: [{ ...key, quota }] });
   const old = deferred();
   for (let i = 0; i < 3; i++) fetcher.mockReturnValueOnce(old.promise.then(r => r.clone()));

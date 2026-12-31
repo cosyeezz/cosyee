@@ -53,7 +53,7 @@ import { Accounts, DEFAULT_ID, type VmLogin } from './accounts/index.js';
 import { AGY_TEST_PROMPT, pickAgyTestModel } from './accounts/agy-reset-probe.js';
 import { pickCodeBuddyTestModel, pickCodexTestModel, pickDshTestModel, pickPiTestModel, TEST_PROMPT, TEST_TIMEOUT_MS } from './accounts/reset-probe.js';
 import { ACCOUNT_KIND_ENGINE } from '@cosyee/shared';
-import { kindOfRecord } from './accounts/record-kind.js';
+import { hasExecutionSource, kindOfRecord } from './accounts/record-kind.js';
 import { forceDeleteAccount, preflightForceDeleteAccount } from './accounts/forceDelete.js';
 import { loginProfileAccount, loginProfileType, type LoginProfileType } from './egress/loginProfile.js';
 import { isIsolatedDir } from './accounts/isolated.js';
@@ -571,7 +571,7 @@ async function assembleServer(
       assertAccountAvailable(accountDb, key);
       const row = accountDb.get(key);
       if (!row || row.family !== family || row.id !== id || row.removedAt !== null || (row.disabled !== false && !isTesting(backend, id)) ||
-          row.hiddenIdentity !== undefined || (id !== DEFAULT_ID && !row.dir) ||
+          row.hiddenIdentity !== undefined || !hasExecutionSource(row) ||
           (backend === 'kirocli' && row.api?.kind !== 'kiro') || !Number.isSafeInteger(row.generation) ||
           row.generation < 1 || runtimeSources[family].isLoggingIn(id) || !accountsOpen()) return;
       return row;
@@ -673,7 +673,13 @@ async function assembleServer(
   });
   const claudeModels = {
     // 委派模型列表按账号的模型映射（Kiro / 配了映射的 API 账号），强度取该账号的 CLI 模型表
-    apiConfigFor: resolveApi,
+    apiConfigFor: (id: string) => {
+      const guest = accounts?.guestAccount(id);
+      if (!guest) return resolveApi(id);
+      if (!guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (executionGeneration('claude', id) === undefined) throw new HttpError(409, 'Claude 账号配置不可用');
+      return guest.api ? { models: accounts?.guestModels(id) } : null;
+    },
     cliModelList: (id: string, refresh: boolean) => cliModels.get(refresh, null, id).then((r) => r?.models ?? null).catch(() => null),
     accountLabel: (id: string) => routesReady() && accounts ? accounts.displayName(id) : null,
     subagentAccountId: () => routesReady() && accounts ? accounts.subagentClaudeId() : '',
@@ -1021,6 +1027,14 @@ async function assembleServer(
   /** 翻译、标题、邮件等文本任务。指定 pin 时只用这个账号 */
   const textFactory = (pin?: string) => createEngineTextFactory({
     registry: () => dual.local.registry, cwd: translateCwd, candidates: translateCandidates,
+    backgroundAvailable: (type, accountId) => {
+      const ref = { machine: 'local', type, accountId };
+      try {
+        if (placement.routing.route.routeOf(ref).place !== 'vm') return true;
+        const lifecycle = owned?.fleet ? owned.fleet.forAccount(ref).vmLifecycle : owned?.vmLifecycle;
+        return lifecycle?.status().state === 'running';
+      } catch { return false; }
+    },
     executionGeneration: (backend, id) => executionGeneration(backend as DelegateBackendId, id),
     // Claude 由 Runtime 按实际账号检查 CLI。
     cliInstalled: b => b === 'codex' ? !!resolveCodexInfo() : b === 'pi' ? !!resolvePiInfo() : undefined,
@@ -1518,6 +1532,8 @@ async function assembleServer(
     },
     accounts: {
       resolve: (id) => accounts!.resolve(id),
+      guestAccount: id => accounts?.guestAccount(id),
+      guestModels: id => accounts?.guestModels(id),
       resolveForFork: (id) => accounts!.resolveForFork(id),
       resolveApi,
       sessionAccountState: (id) => accounts!.sessionAccountState(id),
@@ -1550,20 +1566,19 @@ async function assembleServer(
       store.setLastDraftAccount(account);
     },
     onSessionCreated,
-    suggestAccount: (exclude, engine, model, update) => {
+    suggestAccount: (exclude, engine, model) => {
       if (!routesReady() || !accounts) return null;
       const list = hasAccountCatalog(engine)
         ? accounts.subscriptionCandidates().map(id => ({ backend: engine, id }))
         : accountSnapshots.subagentAccounts(true);
-      const verify = hasAccountCatalog(engine) ? list.filter(a => a.id !== exclude).map(a => a.id) : [];
-      return quotaService.advice(verify, peek => suggestSessionAccount(exclude, engine, model, list, key => {
+      return suggestSessionAccount(exclude, engine, model, list, key => {
         const { id } = key;
         if (!canRun(engine, id) || !(environment[engine].installed || isVmAccount(engine)(id))) return;
         if (hasAccountCatalog(engine)) return {};
         const row = accountSnapshots.quotaSource(key)?.row;
         if (!row || row.disabled || row.login.status !== 'loggedIn' || sources[key.family].isLoggingIn(id)) return;
         return 'provider' in row ? { provider: row.provider } : {};
-      }, peek), update);
+      }, key => quotaService.peek(key));
     },
   });
   onGlobalChanged = () => manager.onGlobalInjectionChanged();
@@ -1690,7 +1705,7 @@ async function assembleServer(
       if (closingAccounts) return null;
       let a: { id: string; dir: string | null };
       if (accountId) {
-        const dir = accounts?.guestAccount(accountId)?.source ? null : accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
+        const dir = accounts?.guestAccount(accountId) ? null : accounts?.dirFor(accountId) ?? (accountId === DEFAULT_ID ? null : undefined);
         if (dir === undefined) throw new HttpError(404, '账号不存在');
         a = { id: accountId, dir };
       } else {
@@ -1787,7 +1802,7 @@ async function assembleServer(
   function guestVmLogin(kind: keyof typeof ACCOUNT_KIND_ENGINE): VmLogin {
     const type = ACCOUNT_KIND_ENGINE[kind];
     return {
-      start: (id, signal) => dual.local.vmLogin.start(type, id, signal),
+      start: (id, signal, args) => dual.local.vmLogin.start(type, id, signal, args),
       profile: id => dual.local.vmLogin.profile(type, id),
       page: opts => {
         if (!loginProfileType(type)) throw fault('UNSUPPORTED', '虚拟机登录不可用');
@@ -1950,14 +1965,12 @@ async function assembleServer(
   agyAccounts = new AgyAccounts({
     store, activeStagingDirs,
     hostBlocked: hostBlocked('agy'),
-    // 这时其他账号服务还没建好，不能在这里取引擎，登录时才取。
-    vmLogin: {
-      start: (id, signal) => dual.local.vmLogin.start('agy', id, signal),
-      page: vmLoginPage('agy'),
-    },
+    vmRunning: accountId => vmIO.vmRunning({ machine: 'local', type: 'agy', accountId }),
+    guestStatus: (id, signal) => guestProbe('agy', 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'agy', accountId: id }, command, args, signal)),
     vmQuota: vmAgyQuota,
     runTest: (id, timeoutMs) => runAccountTest(accountTestDeps, {
-      type: 'agy', id, timeoutMs, prompt: AGY_TEST_PROMPT,
+      type: 'agy', id, timeoutMs, startVm: false, prompt: AGY_TEST_PROMPT,
       pickModel: list => ({
         model: pickAgyTestModel(list.map(m => ({ id: m.id, name: m.label })), list.find(m => m.isDefault)?.id ?? null),
       }),
@@ -2013,15 +2026,10 @@ async function assembleServer(
   codexAccounts.init();
   codebuddyAccounts = new CodeBuddyAccounts({
     ...vmIO.codebuddy,
-    guestStatus: (id, signal) => guestProbe('codebuddy', 'identity', (command, args) =>
-      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'codebuddy', accountId: id }, command, args, signal)),
+    guestStatus: (id, signal) => guestProbe('codebuddy', 'identity', (command, args) => vmIO.codeBuddyProbe(id, command, args, signal)),
     store, activeStagingDirs,
     hostBlocked: hostBlocked('codebuddy'),
     loginBlocked: loginBlocked('codebuddy'),
-    vmLogin: {
-      start: (id, signal) => dual.local.vmLogin.start('codebuddy', id, signal),
-      page: accountLoginPage('codebuddy'),
-    },
     running: (id) => running({ family: 'codebuddy', id }),
     ...externalOccupancy('codebuddy'),
     stopAccount: (id, force) => dualStop('codebuddy', id, force),
@@ -2086,8 +2094,7 @@ async function assembleServer(
     vmFetch: async (id, url, init) => {
       const row = accountDb.get({ family: 'codebuddy', id });
       if (!row?.guest || !row.identityHash || row.generation !== codebuddyAccounts?.balanceGeneration(id)) throw Error('虚拟机账号不可用');
-      return guestCheckin(url, init, row.identityHash, (command, args, signal) =>
-        dual.local.registry.placement.vmProbe({ machine: 'local', type: 'codebuddy', accountId: id }, command, args, signal));
+      return guestCheckin(url, init, row.identityHash, (command, args, signal) => vmIO.codeBuddyProbe(id, command, args, signal));
     },
     hostBlocked: hostBlocked('codebuddy'),
     file: path.join(opts.stateFile ? path.dirname(opts.stateFile) : cosyeeHome(), 'checkin.json'),
@@ -2191,7 +2198,8 @@ async function assembleServer(
     store, activeStagingDirs,
     hostBlocked: hostBlocked('dsh'),
     loginBlocked: loginBlocked('dsh'),
-    vmLogin: { start: (id, signal) => dual.local.vmLogin.start('dsh', id, signal) },
+    guestQuota: (id, signal) => guestProbe('dsh', 'quota', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'dsh', accountId: id }, command, args, signal)),
     ...vmIO.dsh,
     running: (id) => running({ family: 'dsh', id }),
     ...externalOccupancy('dsh'),
@@ -2218,6 +2226,9 @@ async function assembleServer(
     hostBlocked: hostBlocked('pi'),
     isVmAccount: isVmAccount('pi'),
     ...vmIO.pi,
+    guestProbe: (id, request, signal) => guestProbe('pi', request ? 'models' : 'identity', (command, args) =>
+      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'pi', accountId: id }, command,
+        request ? [...args, JSON.stringify(request)] : args, signal)),
     loginBlocked: loginBlocked('pi'),
     vmLogin: {
       start: (id, signal, args) => dual.local.vmLogin.start('pi', id, signal, args),
@@ -2768,6 +2779,7 @@ async function assembleServer(
         recall: true,
         // 只读保存的设置。activeId() 会回退到其他可用账号，不能用在这里。
         claudeAccount: () => accountsOpen() && accounts ? configuredClaudeAccount(store.state.accounts.active, {
+          guestAccount: id => accounts!.guestAccount(id),
           dirFor: id => accounts!.dirFor(id), disabled: id => store.isAccountDisabled('claude', id),
         }) : undefined,
       }),
@@ -2816,7 +2828,9 @@ async function assembleServer(
     cliModels: { get: async (refresh, session, account) => {
       const id = account || (session && isSafeId(session) && accounts ? accounts.resolve(session) : activeAccount()).id;
       if (!id || !accountsOpen()) return null;
-      if (id !== DEFAULT_ID && accounts?.dirFor(id) == null) throw new HttpError(404, '账号不存在');
+      const guest = accounts?.guestAccount(id);
+      if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (!guest && id !== DEFAULT_ID && !accounts?.has(id)) throw new HttpError(404, '账号不存在');
       const list = await delegateBackends.claude.models({ cwd: os.homedir(), accountId: id, refresh });
       return { models: list.models, at: list.at };
     } },

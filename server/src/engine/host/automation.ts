@@ -8,6 +8,7 @@ import {
 } from '../consumers/automation.js';
 import { raceAbort } from '../runtime/cancellation.js';
 import { withDirectScope } from './directScope.js';
+import { withVmStart } from '../../vm/startScope.js';
 import { fitEffort } from './oneshotRunner.js';
 
 export type AgentPayload = AutomationPayload;
@@ -63,9 +64,9 @@ export async function executeAgent(
     registry: deps.registry,
     toolkitCommand: deps.toolkitCommand,
   });
-  const result = isDelegateBackendId(payload.backend)
-    ? await withDirectScope({ origin: 'automation', backend: payload.backend }, runAgent)
-    : await runAgent();
+  const result = await withVmStart(false, () => isDelegateBackendId(payload.backend)
+    ? withDirectScope({ origin: 'automation', backend: payload.backend }, runAgent)
+    : runAgent());
   return mergeAgentReport(result, deps.report?.(run.id));
 }
 
@@ -147,13 +148,13 @@ export function createScheduledAgent(options: ScheduledAgentOptions) {
       const listeners = new Set<AgentRun>();
       const current: Running = {
         controller, listeners,
-        result: Promise.resolve().then(() => execute(payload, {
+        result: Promise.resolve().then(() => withVmStart(false, () => execute(payload, {
           ...run, signal: controller.signal,
           onSession(id, account) {
             current.accepted = [id, account];
             for (const waiter of listeners) waiter.onSession(id, account);
           },
-        })).finally(() => active.delete(key)),
+        }))).finally(() => active.delete(key)),
       };
       active.set(key, current);
       entry = current;

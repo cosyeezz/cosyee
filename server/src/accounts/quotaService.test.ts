@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
+import { guestEngines } from './guestEngines.js';
 import { quotaAdviceUntil, type UsageInfo } from '@cosyee/shared';
 import { suggestSessionAccount } from './quotaAdvice.js';
 import { credFileIn } from './codebuddy-env.js';
@@ -12,7 +13,7 @@ import { AgyAccounts } from './agy.js';
 import { PiAccounts } from './pi.js';
 import { KirocliAccountSource } from './kirocli-env.js';
 import { DshAccounts } from './dsh.js';
-import { claudeIdentityHash } from '../account.js';
+import { claudeIdentityHash, localHash } from '../account.js';
 import { Accounts } from './index.js';
 import { sanitize, StateStore } from '../workspaces.js';
 import { Scheduler } from '../scheduler/engine.js';
@@ -21,7 +22,7 @@ import { AccountService } from './account-service.js';
 import { AccountSnapshotIndex } from './account-snapshot.js';
 import { AccountDatabase } from './database.js';
 import { isolatedAccountsRoot } from './isolated.js';
-import { isolatedBinding, quotaBinding } from './quota-binding.js';
+import { quotaBinding } from './quota-binding.js';
 import { QuotaService } from './quotaService.js';
 
 function deferred<T>() {
@@ -43,6 +44,24 @@ afterEach(async () => {
   for (const close of cleanup.splice(0)) await close();
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.useRealTimers();
 });
+function publishGuest(db: AccountDatabase) {
+  const txId = 'test-guest-login';
+  db.reserveGuest({ engine: 'claude', vmId: vmPlacement.vmId, accountId: key.id, txId, operation: 'login' });
+  db.prepareGuest(txId, { label: '', identityHash: localHash({ uuid: 'first', emailHash: null })! });
+  db.write([{ op: 'publishGuest', txId, generation: 1 }]);
+}
+
+// 升级前的 vm: 采样仍需验证；只注入历史观测，不能让旧目录重新登录或发起采集。
+async function historicalSample(db: AccountDatabase, id: string, dir: string) {
+  const target = { ...key, id };
+  const row = db.get(target)!;
+  const binding = 'vm:legacy-host-proof';
+  const at = Date.now();
+  return !!db.write([{ op: 'observe', key: target, generation: row.generation, value: {
+    at, login: { status: 'loggedIn' }, quotaBinding: binding, quota: { kind: 'claude', info: sample(at) },
+  } }]);
+}
+
 async function subscription(mode: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-bind-'));
   for (const name of ['COSYEE_HOME', 'COSYEE_ACCOUNTS_DIR', 'CLAUDE_CONFIG_DIR', 'HOME', 'USERPROFILE']) vi.stubEnv(name, path.join(root, name));
@@ -51,14 +70,19 @@ async function subscription(mode: string) {
   await store.load();
   const db = store.accountDb;
   const scheduler = new Scheduler();
-  const main = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {}, resolveClaude: () => null });
-  const isolated = mode === '隔离';
+  const main = new Accounts({ store, running: () => 0, stop: async () => {}, onChanged: () => {}, resolveClaude: () => null,
+    guestStatus: async () => ({ loggedIn: true, identityHash: localHash({ uuid: 'first', emailHash: null }) }) });
+  const historical = mode === '历史隔离';
+  const isolated = historical || mode === '隔离';
   const dir = path.join(isolated ? isolatedAccountsRoot('claude') : process.env.COSYEE_ACCOUNTS_DIR!, key.id);
   fs.mkdirSync(dir, { recursive: true });
   const identity = (id: string) => fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: id } }));
   const credential = (n: string) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'synthetic-only-' + n } }));
   identity('first'); credential('1');
-  db.write([{ op: 'add', family: key.family, ...(isolated ? vmPlacement : hostPlacement), account: { id: key.id, dir, label: '', createdAt: 1 } }]);
+  if (isolated && !historical) publishGuest(db);
+  else db.write([{ op: 'add', family: key.family, ...(isolated ? vmPlacement : hostPlacement), account: {
+    id: key.id, dir, label: '', createdAt: 1, ...(historical && { identityHash: localHash({ uuid: 'first', emailHash: null })! }),
+  } }]);
   let change = false, pushed = false, broadcasts = 0;
   const usage = vi.fn(async (): Promise<UsageInfo | null> => { if (change && mode === '采集中换') replace(); return sample(Date.now()); });
   const replace = () => {
@@ -82,8 +106,9 @@ async function subscription(mode: string) {
     fs.rmSync(root, { recursive: true, force: true });
   });
   const quota = new QuotaService(accounts, () => Date.now());
-  await vi.waitFor(() => expect(db.get(key)?.generation).toBe(2));
-  const collect = () => accounts.collectQuota(key, 2, true);
+  if (!isolated) await vi.waitFor(() => expect(db.get(key)?.generation).toBe(2));
+  else await db.directoriesReady();
+  const collect = () => historical ? historicalSample(db, key.id, dir) : accounts.collectQuota(key, isolated ? 1 : 2, true);
   expect(await collect()).toBe(true);
   const web = () => quotaAdviceUntil(accounts.snapshot().rows.find(a => a.id === key.id)!.quota);
   if (!isolated) {
@@ -205,7 +230,7 @@ it.each(['同时换', '只换凭据', '只换身份', '身份文件读取失败'
   }
 });
 
-function fixture(vm = false) {
+function fixture(vm: boolean | 'legacy' = false) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cosyee-quota-synthetic-'));
   expect(path.dirname(root)).toBe(path.resolve(os.tmpdir()));
   expect(path.basename(root)).toMatch(/^cosyee-quota-synthetic-/);
@@ -217,8 +242,9 @@ function fixture(vm = false) {
   fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'unit' } }));
   fs.writeFileSync(path.join(dir, '.credentials.json'), 'synthetic');
   const at = Date.now() - 200_000;
-  db.write([{ op: 'add', ...(vm ? vmPlacement : hostPlacement), directoryPlace: vm ? 'vm' : 'host', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
-  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quotaBinding: quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at) } } }]);
+  if (vm === true) publishGuest(db);
+  else db.write([{ op: 'add', ...(vm ? vmPlacement : hostPlacement), directoryPlace: vm ? 'vm' : 'host', family: 'claude', account: { id: key.id, label: '', dir, createdAt: 1 } }]);
+  db.write([{ op: 'observe', key, generation: 1, value: { at, login: { status: 'loggedIn' }, quotaBinding: vm ? undefined : quotaBinding(db.get(key)!), quota: { kind: 'claude', info: sample(at) } } }]);
   const source = { isLoggingIn: () => false, supportsSnapshotRefresh: () => true, refreshSnapshot: async () => false };
   const claude = { isLoggingIn: vi.fn(() => false), observeStatus: async () => true, currentUsageGeneration: (id: string) => db.get({ ...key, id })?.generation };
   const usage = vi.fn<ConstructorParameters<typeof AccountService>[0]['usage']>(async () => sample(Date.now()));
@@ -336,13 +362,13 @@ it('隔离订阅用异步身份观测采集历史，不同步读取身份或凭�
   const calls = syncCalls(file => file.includes('engine-isolated'));
   expect(usage).toHaveBeenCalledOnce();
   expect(quota.peek(key).windows.length).toBeGreaterThan(0);
-  expect(main.currentUsageGeneration(key.id)).toBeUndefined();
+  expect(main.currentUsageGeneration(key.id)).toBe(1);
   await collect();
   const rows = main.list().list.map(a => ({ backend: 'claude' as const, id: a.id }));
-  const pick = await quota.advice([key.id], peek => suggestSessionAccount('other', 'claude', undefined, rows,
-    k => main.validateTarget(k.id).ok ? {} : undefined, peek));
+  const pick = suggestSessionAccount('other', 'claude', undefined, rows,
+    k => main.validateTarget(k.id).ok ? {} : undefined, k => quota.peek(k));
   expect(calls).toEqual([]);
-  expect(main.validateTarget(key.id)).toEqual({ ok: true, dir });
+  expect(main.validateTarget(key.id)).toEqual({ ok: true, dir: null });
   expect(pick?.account).toBe(key.id);
 });
 
@@ -383,7 +409,8 @@ it.each(['codex', 'agy', 'codebuddy', 'pi', 'dsh', 'claude', 'api', 'kiro', 'kir
     observe.mockRestore();
     expect(calls).toEqual([]);
     expect(ref).toBeNull();
-    expect(rows.find(a => a.id === id)).toMatchObject({ loggedIn: true, active: true });
+    const requiresLogin = kind in guestEngines && db.selectedPlace(target) === 'vm';
+    expect(rows.find(a => a.id === id)).toMatchObject({ loggedIn: !requiresLogin, active: true });
     expect(db.placeOf(target)).toBeNull();
   };
   try {
@@ -516,12 +543,16 @@ it('核验中重选显式的本机位置，真实归属不能覆盖用户选择'
   expect(db.placeOf(target)).toBeNull();
 });
 
-it('隔离采集要求登记身份一致', async () => {
-  const { dir, db } = await subscription('隔离');
-  const identity = db.get(key)!.identityHash;
-  expect(identity).toBeTruthy();
-  expect(await isolatedBinding(dir, identity)).toBeTruthy();
-  expect(await isolatedBinding(dir, 'different')).toBeUndefined();
+it('旧虚拟机账号即使有完整历史，也不从宿主核验或推荐', async () => {
+  const { db, accounts, service } = fixture('legacy');
+  const read = vi.spyOn(fs.promises, 'readFile');
+  const stat = vi.spyOn(fs.promises, 'stat');
+  const sync = vi.spyOn(fs, 'readFileSync');
+  db.write([{ op: 'observe', key, generation: 1, value: { at: Date.now(), quotaBinding: 'vm:legacy', quota: { kind: 'claude', info: sample(Date.now()) } } }]);
+  expect(quotaBinding(db.get(key)!)).toBeUndefined();
+  expect(service.peek(key).querySucceeded).toBe(false);
+  expect(await accounts.collectQuota(key, 1, true)).toBe(false);
+  for (const spy of [read, stat, sync]) expect(spy.mock.calls.filter(([file]) => /(?:\.credentials|\.claude)\.json$/.test(String(file)))).toEqual([]);
 });
 
 it('登录中即使列表仍显示登录也不作为停止候选', async () => {
@@ -743,58 +774,12 @@ it('目录失败拒绝运行，重启补验；关闭后不提交', async () => {
   again.close();
 });
 
-it('隔离绑定未变但完整采样推进也撤销旧证明', async () => {
-  const { accounts, db, collect } = await subscription('隔离');
-  const proof = await accounts.verifyIsolated(key);
-  expect(proof).toBeDefined();
-  const before = db.get(key)!.observation!;
-  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-  expect(await collect()).toBe(true);
-  const after = db.get(key)!.observation!;
-  expect(after.quotaBinding).toBe(before.quotaBinding);
-  expect(after.quota.fullAt).toBeGreaterThan(before.quota.fullAt!);
-  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
-});
-
-it('隔离目录受阻即使保有采样绑定也不发起凭据核验', async () => {
-  const { db, accounts, dir } = await subscription('隔离');
-  const target = { ...key, id: 'blocked' }, at = Date.now();
-  db.write([{ op: 'add', family: key.family, ...vmPlacement, directoryPlace: 'invalid',
-    account: { id: target.id, dir: path.join(dir, target.id), label: '', createdAt: 1 } },
-  { op: 'observe', key: target, generation: 1, value: { at, login: { status: 'loggedIn' },
-    quotaBinding: db.get(key)!.observation!.quotaBinding, quota: { kind: 'claude', info: sample(at) } } }]);
-  expect(accounts.quotaSource(target)).toMatchObject({ isolated: true, blocked: true });
-  expect(accounts.verifyIsolated(target, true)).toBeUndefined();
-});
-
-it('隔离强制核验立即撤证并阻塞，旧检查结束不能解除新检查的阻塞', async () => {
-  const { accounts } = await subscription('隔离');
-  expect(await accounts.verifyIsolated(key)).toBeDefined();
-  const gate = deferred<void>();
-  const stat = fs.promises.stat;
-  const first = accounts.verifyIsolated(key, true);
-  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
-  expect(accounts.quotaSource(key)?.blocked).toBe(true);
-  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (file, opts) => {
-    await gate.promise;
-    return stat(file, opts);
-  });
-  const second = accounts.verifyIsolated(key, true);
-  try {
-    expect(await first).toBeUndefined();
-    expect(accounts.verifyIsolated(key)).toBe(second);
-    expect(accounts.quotaSource(key)?.blocked).toBe(true);
-  } finally { gate.resolve(); await second; }
-  expect(accounts.quotaSource(key)?.blocked).toBe(false);
-});
-
-it('隔离账号换代后旧对象核验即使凭据未变也不签发证明', async () => {
-  const { accounts, db } = await subscription('隔离');
-  const pending = accounts.verifyIsolated(key, true);
-  expect(pending).toBeDefined();
-  db.write([{ op: 'invalidate', key }]);
-  expect(await pending).toBeUndefined();
-  expect(accounts.quotaSource(key)?.verified).toBeUndefined();
+it('客体额度绑定只随仓库代次变化，不取宿主文件证明', () => {
+  const row = { family: 'claude', id: 'g', place: 'vm', vmId: 'unit-vm', dir: null,
+    guest: { engine: 'claude', accountId: 'g', generation: 1, vmId: 'unit-vm' } } as const;
+  const first = quotaBinding(row);
+  expect(first).toBeTruthy();
+  expect(quotaBinding({ ...row, guest: { ...row.guest, generation: 2 } })).not.toBe(first);
 });
 
 it('受阻来源即使完整采样仍在推荐期内也不能报告查询成功', async () => {
@@ -806,31 +791,8 @@ it('受阻来源即使完整采样仍在推荐期内也不能报告查询成功'
   expect((await service.get(key)).querySucceeded).toBe(false);
 });
 
-it('隔离核验在途停荐、合并请求，旧核验不撤销新采样', async () => {
-  const { accounts, quota, credential, collect, db } = await subscription('隔离');
-  const gate = deferred<void>();
-  const stat = fs.promises.stat;
-  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (file, opts) => {
-    await gate.promise;
-    return stat(file, opts);
-  });
-  const first = accounts.verifyIsolated(key);
-  expect(first).toBeDefined();
-  expect(accounts.verifyIsolated(key)).toBe(first);
-  expect(quota.peek(key).querySucceeded).toBe(false);
-  credential('next');
-  vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 5000);
-  await collect();
-  const binding = db.get(key)?.observation?.quotaBinding;
-  expect(binding).toBeTruthy();
-  expect(await quota.advice([key.id], peek => peek(key).querySucceeded)).toBe(true);
-  gate.resolve(); await first;
-  expect(db.get(key)?.observation?.quotaBinding).toBe(binding);
-  expect(await quota.advice([key.id], peek => peek(key).querySucceeded)).toBe(true);
-});
-
 it('登记时识别指向隔离目录的别名，不给本机绑定', async () => {
-  const { dir, db, main } = await subscription('隔离');
+  const { dir, db, main } = await subscription('历史隔离');
   const alias = path.join(process.env.COSYEE_ACCOUNTS_DIR!, 'alias');
   fs.mkdirSync(path.dirname(alias), { recursive: true });
   fs.symlinkSync(dir, alias, 'junction');
@@ -865,218 +827,29 @@ it('别名实际归属与明确选择冲突时保留位置，拒绝换号和采�
   expect(usage).toHaveBeenCalledOnce();
 });
 
-it.each(['建议', '聚合'])('隔离批次等待慢候选期间改写凭据，不补发旧%s', async mode => {
-  const { accounts, quota, credential, web } = await subscription('隔离');
-  const slow = deferred<object | undefined>();
-  const verify = accounts.verifyIsolated.bind(accounts);
-  const calls = vi.spyOn(accounts, 'verifyIsolated').mockImplementation(k => k.id === 'slow' ? slow.promise : verify(k));
-  const update = vi.fn();
-  expect(quota.advice([key.id, 'slow'], peek => peek(key).querySucceeded
-    ? mode === '建议' ? { account: key.id } : true : null, update)).toBeNull();
-  await vi.waitFor(() => expect(accounts.quotaSource(key)?.verified).toBeDefined());
-  credential('mid-batch');
-  slow.resolve(undefined);
-  await vi.waitFor(() => expect(update.mock.calls).toEqual([[null]]));
-  expect(calls).toHaveBeenCalledTimes(3);
-  expect(web()).toBeNull();
-});
-
-it.each([false, true])('多候选仅重验早到的获选账号，五秒内重验超时=%s', async timeout => {
-  const { accounts, quota } = await subscription('隔离');
-  const slow = deferred<object>(), recheck = deferred<object>();
-  const verify = accounts.verifyIsolated.bind(accounts);
-  const calls = vi.spyOn(accounts, 'verifyIsolated');
-  const update = vi.fn();
-  const proof = await verify(key);
-  calls.mockImplementation((k, fresh) => k.id === 'slow' ? slow.promise : fresh ? recheck.promise : Promise.resolve(proof));
-  vi.useFakeTimers();
-  quota.advice([key.id, 'slow'], peek => peek(key).querySucceeded ? { account: key.id } : null, update);
-  await vi.advanceTimersByTimeAsync(4900);
-  slow.resolve({});
-  await vi.advanceTimersByTimeAsync(99);
-  expect(calls).toHaveBeenLastCalledWith(key, true);
-  expect(update).not.toHaveBeenCalled();
-  if (timeout) await vi.advanceTimersByTimeAsync(1);
-  recheck.resolve(proof!);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(update.mock.calls).toEqual([[timeout ? null : { account: key.id }]]);
-  expect(calls).toHaveBeenCalledTimes(3);
-});
-
-async function aggregate(ids: string[]) {
-  const { accounts, quota } = await subscription('隔离');
-  const source = accounts.quotaSource(key, true)!;
-  const verified = new Map(ids.map(id => [id, {}]));
-  // 原址变更不会主动清除已发出的证明，必须再验才能发现。
-  const valid = new Map(verified);
-  vi.spyOn(accounts, 'quotaSource').mockImplementation(k => ({ ...source, verified: verified.get(k.id) }));
-  const fresh: string[] = [];
-  const verify = vi.spyOn(accounts, 'verifyIsolated');
-  vi.useFakeTimers();
-  const run = (wait: (id: string) => Promise<void> | undefined) => {
-    verify.mockImplementation(async (k, force) => {
-      if (force) {
-        fresh.push(k.id);
-        const gate = wait(k.id);
-        if (gate) await gate;
-      }
-      return valid.get(k.id);
-    });
-    return quota.advice(ids, peek => ids.filter(id => peek({ ...key, id }).querySucceeded));
-  };
-  return { valid, fresh, run };
-}
-
-it('双候选聚合也重验首轮最后完成者，剔除刷新挂起期间失效的账号', async () => {
-  const { valid, fresh, run } = await aggregate(['a', 'b']);
-  const gate = deferred<void>();
-  const pending = run(() => gate.promise);
-  await vi.advanceTimersByTimeAsync(1);
-  expect(fresh).toEqual(['a', 'b']);
-  valid.delete('b');
-  gate.resolve();
-  expect(await pending).toEqual(['a']);
-});
-
-it('双候选聚合慢同伴失证，唯一早到证明在等待期间失效也要剔除', async () => {
-  const { valid, fresh, run } = await aggregate(['a', 'b']);
-  const gate = deferred<void>();
-  const pending = run(id => id === 'b' ? gate.promise : undefined);
-  await vi.advanceTimersByTimeAsync(1);
-  valid.clear();
-  gate.resolve();
-  expect(await pending).toEqual([]);
-  expect(fresh).toEqual(['a', 'b', 'a']);
-});
-
-it('双候选聚合慢同伴失证，两个隔离订阅原址凭据改写后本批即为空', async () => {
-  const { db, accounts, quota, credential, dir } = await subscription('隔离');
-  const second = { ...key, id: 'second' };
-  const other = path.join(path.dirname(dir), second.id);
-  fs.mkdirSync(other);
-  fs.writeFileSync(path.join(other, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'second' } }));
-  fs.copyFileSync(path.join(dir, '.credentials.json'), path.join(other, '.credentials.json'));
-  db.write([{ op: 'add', family: key.family, ...vmPlacement, account: { id: second.id, dir: other, label: '', createdAt: 1 } }]);
-  await db.directoriesReady();
-  await vi.waitFor(() => expect(db.get(second)?.generation).toBe(2));
-  expect(await accounts.collectQuota(second, 2, true)).toBe(true);
-  const verify = accounts.verifyIsolated.bind(accounts);
-  const gate = deferred<void>(), early = deferred<object | undefined>();
-  vi.spyOn(accounts, 'verifyIsolated').mockImplementation(async (k, fresh) => {
-    if (fresh && k.id === second.id) await gate.promise;
-    const proof = await verify(k, fresh);
-    if (fresh && k.id === key.id) early.resolve(proof);
-    return proof;
-  });
-  const query = () => quota.advice([key.id, second.id], peek =>
-    [key, second].filter(k => peek(k).querySucceeded).map(k => k.id));
-  const pending = query();
-  expect(await early.promise).toBeDefined();
-  await new Promise<void>(resolve => setImmediate(resolve));
-  credential('changed');
-  fs.writeFileSync(path.join(other, '.credentials.json'), '{}');
-  gate.resolve();
-  expect(await pending).toEqual([]);
-  expect(await query()).toEqual([]);
-});
-
-it('聚合慢同伴耗尽五秒预算，迟到后不再发起收敛刷新', async () => {
-  const { fresh, run } = await aggregate(['a', 'b']);
-  const gate = deferred<void>();
-  const pending = run(id => id === 'b' ? gate.promise : undefined);
-  const done = vi.fn();
-  void Promise.resolve(pending).then(done);
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(done.mock.calls).toEqual([[[]]]);
-  expect(fresh).toEqual(['a', 'b']);
-  gate.resolve();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(fresh).toEqual(['a', 'b']);
-});
-
-it('三候选聚合剔除先完成刷新、等待慢同伴时失效的账号', async () => {
-  const { valid, fresh, run } = await aggregate(['a', 'b', 'c']);
-  const gate = deferred<void>();
-  const pending = run(id => id === 'b' ? gate.promise : undefined);
-  await vi.advanceTimersByTimeAsync(80);
-  expect(fresh).toEqual(['a', 'b', 'c']);
-  valid.delete('a');
-  gate.resolve();
-  expect(await pending).toEqual(['b', 'c']);
-  expect(fresh.slice(3).sort()).toEqual(['a', 'b', 'c']);
-});
-
-it('聚合快速并跑即使微任务层数不同也只强制刷新一轮', async () => {
-  const ids = ['a', 'b', 'c'];
-  const { fresh, run } = await aggregate(ids);
-  expect(await run(id => id === 'b' ? Promise.resolve() : undefined)).toEqual(ids);
-  expect(fresh).toEqual(ids);
-});
-
-it('聚合收敛刷新共用入口五秒预算，迟到证明不放行', async () => {
-  const { fresh, run } = await aggregate(['a', 'b']);
-  const slow = deferred<void>(), tail = deferred<void>();
-  const done = vi.fn();
-  const pending = run(id => fresh.length > 2 ? tail.promise : id === 'b' ? slow.promise : undefined);
-  void Promise.resolve(pending).then(done);
-  await vi.advanceTimersByTimeAsync(4900);
-  slow.resolve();
-  await vi.advanceTimersByTimeAsync(99);
-  expect(fresh).toHaveLength(4);
-  expect(done).not.toHaveBeenCalled();
-  await vi.advanceTimersByTimeAsync(1);
-  expect(done.mock.calls).toEqual([[[]]]);
-  tail.resolve();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(done).toHaveBeenCalledTimes(1);
-});
-
-it('隔离停止建议立即显示，五秒超时不放行', async () => {
-  const { quota } = await subscription('隔离');
-  const gate = deferred<void>();
-  const stat = fs.promises.stat;
-  vi.spyOn(fs.promises, 'stat').mockImplementationOnce(async (file, opts) => {
-    await gate.promise;
-    return stat(file, opts);
-  });
-  vi.useFakeTimers();
-  try {
-    const update = vi.fn();
-    expect(quota.advice([key.id], peek => peek(key).querySucceeded, update)).toBe(false);
-    await vi.advanceTimersByTimeAsync(4999);
-    expect(update).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(update).toHaveBeenCalledWith(false);
-  } finally { vi.useRealTimers(); gate.resolve(); }
+it('同步停止建议不选旧 VM 或未知账号', () => {
+  const { service } = fixture('legacy');
+  const rows = [key.id, 'unknown'].map(id => ({ backend: 'claude' as const, id }));
+  expect(suggestSessionAccount('other', 'claude', undefined, rows, () => ({}), k => service.peek(k))).toBeNull();
 });
 
 it('停止建议逐次复核隔离绑定，同步读取永不沿用旧凭据', async () => {
-  const { quota, credential, web } = await subscription('隔离');
-  const pick = () => quota.advice([key.id], peek => peek(key).querySucceeded);
-  expect(quota.peek(key).querySucceeded).toBe(false);
-  expect(await pick()).toBe(true);
-  credential('changed');
-  expect(quota.peek(key).querySucceeded).toBe(false);
-  expect(await pick()).toBe(false);
-  expect(web()).toBeNull();
-});
-
-it('隔离完整采集恢复推荐，凭据续期后复核失效', async () => {
-  const { quota, web, credential, collect } = await subscription('隔离');
-  expect(web()).not.toBeNull();
-  credential('renewed');
-  await quota.get(key);
-  expect(web()).toBeNull();
-  await collect();
-  expect(web()).not.toBeNull();
+  const { db, service, at } = fixture('legacy');
+  for (const [i, quotaBinding] of ['vm:legacy', 'vm:renewed'].entries()) {
+    const time = at + i + 1;
+    db.write([{ op: 'observe', key, generation: 1, value: { at: time, quotaBinding, quota: { kind: 'claude', info: sample(time) } } }]);
+    expect(service.peek(key).querySucceeded).toBe(false);
+    expect((await service.get(key)).querySucceeded).toBe(false);
+  }
 });
 
 it('隔离订阅采集中身份变化时不采纳回包', async () => {
-  const { dir, db, collect, usage } = await subscription('隔离');
+  const { db, collect, usage } = await subscription('隔离');
   const before = db.get(key)!.observation!.quota.fullAt!;
   vi.spyOn(Date, 'now').mockReturnValue(before + 1000);
   usage.mockImplementationOnce(async () => {
-    fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'other' } }));
+    db.write([{ op: 'patch', key, patch: { identityHash: 'b'.repeat(64) } },
+      { op: 'observe', key, generation: 2, value: { at: before, quota: { kind: 'claude', info: sample(before) } } }]);
     return sample(Date.now());
   });
   await collect();
@@ -1085,7 +858,7 @@ it('隔离订阅采集中身份变化时不采纳回包', async () => {
 });
 
 it('隔离目录核验不探文件，旧本机绑定只展示历史', () => {
-  const { db, service, at } = fixture(true);
+  const { db, service, at } = fixture('legacy');
   db.write([{ op: 'observe', key, generation: 1, value: { at: at + 1, quotaBinding: 'old', quota: { kind: 'claude', info: sample(at + 1) } } }]);
   const stat = vi.spyOn(fs, 'statSync').mockImplementation(() => { throw new Error('禁止访问'); });
   const lstat = vi.spyOn(fs, 'lstatSync').mockImplementation(() => { throw new Error('禁止访问'); });
@@ -1104,7 +877,7 @@ it('隔离目录核验不探文件，旧本机绑定只展示历史', () => {
 });
 
 it('隔离账号已登记身份但完整采集无法绑定：保留历史、停荐，不连续补采', async () => {
-  const { db, service, usage, accounts } = fixture(true);
+  const { db, service, usage, accounts } = fixture('legacy');
   const collect = vi.spyOn(accounts, 'collectQuota');
   db.write([{ op: 'patch', key, patch: { identityHash: 'a'.repeat(64) } }]);
   const at = Date.now() - 1000;
