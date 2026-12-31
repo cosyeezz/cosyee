@@ -978,11 +978,11 @@ describe('统一管理的旧行为', () => {
     return { client, id, patch, update: () => update() };
   };
 
-  it('没有账号时留白，只显示操作区，不显示空态或异常点', async () => {
+  it('没有账号时保留操作区，显示空态，不显示异常点', async () => {
     await mountWithClient(createMockManageClient('empty'), { initialKind: 'agy' });
     const panel = document.querySelector('#cz-mg-accounts')!;
     expect(panel.closest('[role="tabpanel"]')?.querySelector('.cz-mc-head__acts')?.textContent).toContain('新增账号');
-    expect(panel.children).toHaveLength(1);
+    expect(panel.querySelector('[role=status]')?.textContent).toBe('还没有账号');
     expect(tab('Antigravity').querySelector('small')?.textContent).toBe('0');
     expect(tab('Antigravity').querySelector('.cz-am-nav__dot')).toBeNull();
   });
@@ -1006,7 +1006,8 @@ describe('统一管理的旧行为', () => {
     await act(async () => update());
     expect(document.querySelector('[data-row], .cz-mg-notice, .cz-am-nav__dot')).toBeNull();
     expect(nav().querySelector('small')?.textContent).toBe('0');
-    expect(bodyText()).not.toMatch(/已移除账号|还没有|本机默认账号/);
+    expect(bodyText()).not.toMatch(/已移除账号|本机默认账号/);
+    expect(bodyText()).toContain('还没有账号');
   });
 
   it('移除失败保留行和原因，重试成功清掉旧提示，失效手动账号和已登录本机账号仍显示', async () => {
@@ -1413,7 +1414,7 @@ describe('统一管理的旧行为', () => {
     client.listAccounts = async () => list.map(a => a.kind === 'kiro' ? { ...a, delegateDefaults: [], place: 'vm', route: { place: 'vm', via: 'direct' } } : a);
     await mountWithClient(client, { initialKind: 'kiro' });
     const row = document.querySelector('[data-row="acc-kiro-1"]')!;
-    expect(row.querySelector('button[aria-label="在额度面板显示"]')?.hasAttribute('disabled') ?? true).toBe(true);
+    expect(row.querySelector('.cz-am-eye')).toBeNull();
     await openMenu(row.querySelector('button[title="更多操作"]')!.getAttribute('aria-label')!);
     expect(bodyText()).not.toContain('设为委派默认');
     await pickMenuItem('模型与别名');
@@ -1677,7 +1678,11 @@ describe('管理操作接线', () => {
     const shown = vi.spyOn(client, 'setShown');
     const delegate = vi.spyOn(client, 'setDelegateDefault');
     const row = () => document.querySelector<HTMLElement>('[data-row="acc-claude-vm"]')!;
-    await act(async () => row().querySelector<HTMLElement>('.cz-am-eye')!.click());
+    expect(row().querySelectorAll('.cz-am-actions button')).toHaveLength(2);
+    await openMenu('「demo-work@example.test」更多操作');
+    const toggle = queryAll('[role="menuitemcheckbox"]').find(el => el.textContent?.includes('在额度面板显示'))!;
+    expect(toggle.getAttribute('aria-checked')).toBe('true');
+    await act(async () => toggle.click());
     expect(shown).toHaveBeenCalledWith('claude', 'acc-claude-vm', false);
     await openMenu('「demo-work@example.test」更多操作');
     expect(bodyText()).not.toMatch(/设为默认|设为委派默认/);

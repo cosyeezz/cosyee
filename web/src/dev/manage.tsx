@@ -93,7 +93,6 @@ function detectTheme(): 'dark' | 'light' {
 }
 
 export default function ManageDevPage() {
-  useLayoutEffect(installManageMocks, []);
   const [scene, setScene] = useState<MockScene>(() => readScene());
   const [seed, setSeed] = useState(0);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => detectTheme());
@@ -136,7 +135,9 @@ export default function ManageDevPage() {
     setTheme(next);
   };
 
+  const [closed, setClosed] = useState(false);
   const client = useMemo(() => createMockManageClient(scene), [scene, seed]);
+  useLayoutEffect(() => installManageMocks(client, scene), [client, scene]);
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--bg)' }}>
@@ -185,14 +186,14 @@ export default function ManageDevPage() {
         </div>
       )}
 
-      <ManageDialog
+      {!closed && <ManageDialog
         key={`${scene}-${seed}`}
         client={client}
         initialTab={initialTab}
         initialFlowId={client.initialFlowId}
         loginView={(flow) => <FakeLoginSurface flow={flow} client={client} />}
-        onClose={() => {}}
-      />
+        onClose={() => { if (readParam('closable') === '1') setClosed(true); }}
+      />}
     </div>
   );
 }

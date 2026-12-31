@@ -2,7 +2,7 @@ import { TOPOLOGY_ROUTES, VM_INSTANCES_ROUTE, type EngineVmStatus, type VmInstan
 import { topologyFetch } from '../topologyMock';
 
 /** 虚拟机预览数据。所有请求都在页面内应答，不会碰到正在运行的服务。 */
-export function vmMock(scene = '') {
+export function vmMock(scene = '', client?: import('./mock').MockManageClient) {
   const running: EngineVmStatus = { kind: 'wsl2', state: 'running', version: '1.0.0', diskBytes: 2.1e9, memoryBytes: 6.4e8 };
   const vm = (id: string, name: string, status: EngineVmStatus, accounts: VmInstanceView['accounts'] = []): VmInstanceView =>
     ({ id, name, distro: `demo-${id}`, directories: [], status, manuallyStopped: false, uses: [], accounts });
@@ -40,6 +40,19 @@ export function vmMock(scene = '') {
       if (init?.method === 'POST') cli[type] = { state: 'current', version: '1.0.0' };
       return Response.json(cli[type] ?? { state: 'missing' });
     }
-    if (path.startsWith(TOPOLOGY_ROUTES.view) || path === TOPOLOGY_ROUTES.vm) return topologyFetch(path, init);
+    if (path.startsWith(TOPOLOGY_ROUTES.view) || path === TOPOLOGY_ROUTES.vm) {
+      const result = topologyFetch(path, init);
+      if (!client || !result || path !== TOPOLOGY_ROUTES.view) return result;
+      return result.then(async response => {
+        if (!response.ok) return response;
+        const view = await response.json() as import('@cosyee/shared').TopologyView;
+        const { nodes, subscriptions } = await client.getEnvironment();
+        for (const ns of view.namespaces) {
+          if (ns.nodeId === 'tokyo') ns.nodeId = 'node-jp';
+          if (ns.nodeId === 'us') ns.nodeId = 'node-us';
+        }
+        return Response.json({ ...view, nodes, subscriptions });
+      });
+    }
   };
 }

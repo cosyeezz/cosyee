@@ -80,8 +80,8 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
       </Stack>
     </div>
   </>;
-  return <Dialog title="清理账号" dismiss="form" onClose={close} busy={busy || !!review} className="acct-tools">
-    <fieldset className="cz-mg-tools" disabled={busy || !!review}>
+  return <Dialog title="清理账号" dismiss="outside" onClose={close} busy={busy || !!review} className="acct-tools">
+    <fieldset className="cz-mg-tools" disabled={busy}>
         <Button onClick={() => setReview({ title: `清理 ${family} 系列的重复账号？`, apply: async () => {
           const result = await client.dedupe(family);
           setMessage(`已移除 ${result.removed} 个，跳过 ${result.skipped} 个`); reload(); return 'stay';
@@ -96,7 +96,7 @@ export function AccountTools({ client, kind, family, account, close, reload }: P
     </fieldset>
     {message && <p role="status">{message}</p>}
     {error && <DialogError>{error}</DialogError>}
-    {review && <Dialog title={review.title} alert dismiss="form" onClose={() => setReview(undefined)}>
+    {review && <Dialog title={review.title} alert dismiss="outside" onClose={() => setReview(undefined)}>
       <Button data-autofocus onClick={() => setReview(undefined)}>取消</Button>
       <Button variant="danger" onClick={() => {
         setReview(undefined);

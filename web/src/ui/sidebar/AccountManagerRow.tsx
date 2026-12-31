@@ -122,7 +122,7 @@ function RemoveConfirm({ model, usage, onCancel }: { model: RowModel; usage?: Re
     <Dialog
       title={model.remove.confirmText}
       size="md"
-      dismiss="form"
+      dismiss="outside"
       alert
       onClose={onCancel}
       footer={({ close, leave }) => (
@@ -172,6 +172,14 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
     else setSubmenu(null);
     setOpen(next);
   };
+  const backToMenu = () => {
+    const trigger = contentRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded="true"]');
+    setSubmenu(null);
+    trigger?.focus();
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) trigger?.focus();
+    });
+  };
   // 去掉首尾 / 连续的分隔线
   const list = open ? items.filter((it, i) => it !== 'sep' || (i > 0 && items[i - 1] !== 'sep' && i < items.length - 1)) : [];
   return (
@@ -194,6 +202,11 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
         </IconButton>
       </DropdownMenuTrigger>
       <DropdownMenuContent ref={contentRef} align="end" className="cz-am-menu" aria-label={`「${title}」的操作`}
+        onPointerDownOutside={e => {
+          if (!submenu) return;
+          e.preventDefault();
+          backToMenu();
+        }}
         onCloseAutoFocus={e => {
           // Radix 卸载时会延迟归焦触发器，不要覆盖编辑框或用户随后选择的焦点。
           if (!focusToEditor.current) return;
@@ -221,8 +234,7 @@ function RowMenu({ title, items }: { title: string; items: RowMenuItem[] }) {
               // Radix 子菜单默认会关闭整个根菜单；这里仅退回上一级，并阻止同一次 Esc 传到管理面板。
               e.stopImmediatePropagation();
               e.preventDefault();
-              contentRef.current?.querySelector<HTMLElement>('[aria-haspopup="menu"][aria-expanded="true"]')?.focus();
-              setSubmenu(null);
+              backToMenu();
             }}>
               {it.editor?.(() => changeOpen(false))}
               {it.sub?.map((sub) => sub.checked !== undefined ? (
@@ -314,24 +326,15 @@ export function AccountRow({ model: m, removing, removeUsage, onCancelRemove }: 
       {planText && <span className="cz-am-plan" title={m.plan ?? undefined}>{planText}</span>}
       {m.disabled && <Badge>已停用</Badge>}
       <span className="cz-am-actions">
-          <IconButton
-            className={`cz-am-eye${eyeOn ? ' is-on' : ''}`}
-            aria-pressed={eyeOn}
-            aria-label="在额度面板显示"
-            disabled={!m.hasQuota}
-            title={!m.hasQuota ? NO_QUOTA_TITLE : eyeOn ? '在额度面板显示中，点击隐藏' : '点击在额度面板显示'}
-            onClick={(e) => {
-              e.stopPropagation();
-              m.onToggleQuota?.(!m.shown);
-            }}
-          >
-            <Icon name={eyeOn ? 'eye' : 'eye-off'} size={16} />
-          </IconButton>
         <IconButton aria-label="刷新账号" title="刷新账号" disabled={refreshing} onClick={async () => {
           setRefreshing(true);
           try { await m.onRefresh?.(); } finally { setRefreshing(false); }
         }}><Icon name="refresh" size={15} /></IconButton>
-        <RowMenu title={m.title} items={m.menu} />
+        <RowMenu title={m.title} items={[{
+          key: 'quota', label: '在额度面板显示', icon: eyeOn ? 'eye' : 'eye-off', checked: eyeOn,
+          disabled: !m.hasQuota, title: m.hasQuota ? undefined : NO_QUOTA_TITLE,
+          onSelect: () => m.onToggleQuota?.(!m.shown),
+        }, ...m.menu]} />
       </span>
     </div>
     {m.sub && <div className="cz-am-sub">{m.sub}</div>}

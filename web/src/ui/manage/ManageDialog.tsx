@@ -15,6 +15,7 @@ import type {
 import { Icon } from '../icons/Icon';
 import { NetworkReview } from './NetworkReview';
 import { Button, Dialog } from '../kit';
+import { DialogFocusScope } from '../kit/Dialog';
 import { useMorph } from '../motion/morph';
 import { useDismiss } from '../sidebar/useDismiss';
 import { useFocusTrap } from '../sidebar/useFocusTrap';
@@ -252,7 +253,12 @@ export function ManageDialog({
   const lastPanelFocusRef = useRef<HTMLElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const { requestClose } = useMorph(panelRef, { scrimRef, restoreFocus: true });
-  const close = useCallback(() => requestClose(onClose), [requestClose, onClose]);
+  const close = useCallback(() => {
+    // 直接复用页内返回路径。容器查询隐藏的并排详情返回键不参与退出。
+    const back = panelRef.current?.querySelector<HTMLButtonElement>('[data-manage-back]');
+    if (back && (!back.closest('.cz-mc-split') || back.getClientRects().length)) back.click();
+    else requestClose(onClose);
+  }, [requestClose, onClose]);
   useFocusTrap(panelRef);
   useDismiss(true, panelRef, close);
   useEffect(() => {
@@ -266,7 +272,7 @@ export function ManageDialog({
     const panel = panelRef.current;
     if (!panel) return;
     const remember = (target: EventTarget | null) => {
-      if (!(target instanceof HTMLElement) || !panel.contains(target)) return;
+      if (!(target instanceof Element) || !panel.contains(target)) return;
       const interactive = target.closest<HTMLElement>(
         'button:not(:disabled), a[href], [role="tab"], [tabindex]:not([tabindex="-1"])',
       );
@@ -298,15 +304,38 @@ export function ManageDialog({
       preferred.focus({ preventScroll: true });
       return;
     }
-    const fallback = panel.querySelector<HTMLElement>(
-      '.cz-mc-head__acts button:not(:disabled), .cz-am-row__head, .cz-mg-page button:not(:disabled), .cz-mc-item',
-    );
+    const fallback = Array.from(panel.querySelectorAll<HTMLElement>(
+      '#cz-mc-panel :is(.cz-am-more, .cz-mc-item[aria-current], .cz-mc-head__acts button, .cz-mg-page button)',
+    )).find(canFocus);
     if (canFocus(fallback)) {
       fallback.focus({ preventScroll: true });
       return;
     }
     panel.focus({ preventScroll: true });
   }, []);
+
+  const captureDialogFocus = useCallback((dialog: HTMLElement, active: Element | null) => {
+    // 嵌套确认优先回父弹窗；Radix 菜单项在打开弹窗时已卸载，回到面板里的菜单开关。
+    const parent = active instanceof HTMLElement ? active.closest<HTMLElement>('.ui-dialog') : null;
+    const trigger = lastPanelFocusRef.current;
+    const panel = panelRef.current;
+    // 菜单在卸载后异步把焦点还给开关，此时新对话框已经打开。
+    const redirect = () => {
+      (dialog.querySelector<HTMLElement>('[data-autofocus]:not(:disabled)') ?? dialog).focus({ preventScroll: true });
+    };
+    panel?.addEventListener('focusin', redirect);
+    return () => {
+      panel?.removeEventListener('focusin', redirect);
+      requestAnimationFrame(() => {
+        const current = document.activeElement;
+        if (!panelRef.current || (current !== document.body && current !== panelRef.current && current !== parent)) return;
+        if (parent?.isConnected && active instanceof HTMLElement) {
+          active.focus({ preventScroll: true });
+          if (!parent.contains(document.activeElement)) parent.focus({ preventScroll: true });
+        } else restoreFocusToPanel(trigger);
+      });
+    };
+  }, [restoreFocusToPanel]);
 
   const getMeta = useCallback(
     (a: ManagedAccountView) => client.getAccountDisplayMeta?.(a.kind, a.id),
@@ -477,6 +506,7 @@ export function ManageDialog({
         : pageNotice;
 
   return (
+    <DialogFocusScope.Provider value={captureDialogFocus}>
     <AccountRoutes.Provider value={routes}>
       {createPortal(
         <div ref={scrimRef} className="ui-dialog__scrim cz-modal-scrim">
@@ -650,7 +680,7 @@ export function ManageDialog({
           if (repair) { setRepair(undefined); startRelogin(repair, route); }
           else setDraft({ draftId: loginFlow.claimWindow(), kind, route });
         }} />}
-      {conflict ? <Dialog title="无法登录" dismiss="form" onClose={() => { setDraft(null); loginFlow.hide(); }}
+      {conflict ? <Dialog title="无法登录" dismiss="outside" onClose={() => { setDraft(null); loginFlow.hide(); }}
         footer={d => <><Button onClick={d.close}>关闭</Button>
           {existing && <Button variant="primary" onClick={async () => {
             const target = accounts.find(a => a.family === existing.family && a.id === existing.accountId);
@@ -702,5 +732,6 @@ export function ManageDialog({
         </AuthProfileProvider>
       )}
     </AccountRoutes.Provider>
+    </DialogFocusScope.Provider>
   );
 }

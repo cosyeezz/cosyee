@@ -80,6 +80,7 @@ export interface MockManageOptions {
 }
 
 export interface MockManageClient extends ManageClient {
+  publishLines(view: import('@cosyee/shared').LinesView): void;
   /** 当前场景打开时建议直接展开的流程 ID */
   readonly initialFlowId: string | null;
   /** 模拟浏览器端完成授权或进入失败态 */
@@ -977,6 +978,11 @@ export function createMockManageClient(
 
   const catalogs = new Map<string, Awaited<ReturnType<ManageClient['accountModels']>>>();
   const client: MockManageClient = {
+    publishLines(view) {
+      nodes = view.nodes;
+      subscriptions = view.subscriptions;
+      emitState();
+    },
     initialFlowId,
 
     async listAccounts(kind?: AccountKind): Promise<ManagedAccountView[]> {

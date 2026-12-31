@@ -654,7 +654,7 @@ export function LoginDialog(props: LoginDialogProps) {
         <Dialog
           title="读取登录进度失败"
           size="lg"
-          dismiss="form"
+          dismiss="outside"
           onClose={onHide}
           className="cz-mg-login"
           footer={(d: DialogHandle) => (

@@ -8,6 +8,9 @@
 .cz-usage .cz-uov__nav { padding: 0 var(--sp-2) var(--sp-3); background: transparent; }
 .cz-usage .cz-uov__row { min-height: var(--ctl-xl); border-radius: var(--r-md); }
 .cz-usage .cz-uov__row-count { font-size: var(--fs-2xs); font-weight: 400; }
+@container cz-uov (max-width: 800px) {
+  .cz-usage .cz-uov__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @container cz-uov (min-width: 641px) {
   .cz-usage .cz-uov__body { grid-template-columns: 200px minmax(0, 1fr); }
 }

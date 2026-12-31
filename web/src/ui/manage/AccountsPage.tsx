@@ -14,7 +14,6 @@ import { BrandIcon } from '../icons/BrandIcon';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, IconButton, DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from '../kit';
 import { ListDetail, ListItem, PageHead } from './shell';
-import { useDismiss } from '../sidebar/useDismiss';
 import './accounts.css';
 import { CliInstall } from './CliInstall';
 import { DELEGATE_UI, KIND_UI } from './kindUi';
@@ -178,7 +177,6 @@ export function AccountsPage({
       .find(el => el.dataset.row === id)?.querySelector<HTMLElement>('.cz-am-more')?.focus());
   };
   const models = tools && tools !== 'cleanup' ? tools : null;
-  useDismiss(!!models, listRef, back, { modal: true });
   const routes = useRoutes();
   const [force, setForce] = useState(false);
   const [creatingMain, setCreatingMain] = useState<string>();
@@ -484,7 +482,7 @@ export function AccountsPage({
             setRemovalCheck(null);
           }}
         />
-        {creatingMain === rowKey && <Dialog title={`为「${title}」创建主账号？`} alert dismiss="form" onClose={() => setCreatingMain(undefined)}
+        {creatingMain === rowKey && <Dialog title={`为「${title}」创建主账号？`} alert dismiss="outside" onClose={() => setCreatingMain(undefined)}
           footer={({ close }) => <>
             <Button data-autofocus onClick={close}>取消</Button>
             <Button variant="primary" onClick={() => {
@@ -494,7 +492,7 @@ export function AccountsPage({
           </>}>
           {label ? `将使用备注「${label}」。` : '将使用当前 CodeBuddy 账号。'}
         </Dialog>}
-        {force && removingId === account.id && <Dialog title={`强制删除「${title}」？`} alert dismiss="form"
+        {force && removingId === account.id && <Dialog title={`强制删除「${title}」？`} alert dismiss="outside"
           onClose={() => { ++removalSeqRef.current; setRemovingId(null); }}
           footer={({ close }) => <>
             <Button data-autofocus onClick={close}>取消</Button>
@@ -538,7 +536,7 @@ export function AccountsPage({
           onKind(k.kind); setDetail(true); setEditing(undefined);
         }} />)} detail={
       <section className="cz-mc-body mc-accounts" id="cz-mg-accounts" aria-label={kindTitle(kind)} ref={listRef}>
-        <Button size="sm" variant="ghost" className="mc-engines" onClick={() => setDetail(false)}><Icon name="chevron-left" size={14} />{kindTitle(kind)}</Button>
+        <Button size="sm" variant="ghost" data-manage-back className="mc-engines" onClick={() => setDetail(false)}><Icon name="chevron-left" size={14} />{kindTitle(kind)}</Button>
         {statusNotice && (
           <div
             className={`cz-mg-notice${statusNotice.tone === 'danger' ? ' is-bad' : ''}`}
@@ -598,6 +596,8 @@ export function AccountsPage({
           <div className="cz-mg-state" role="status">正在读取账号列表…</div>
         ) : snapshotState === 'error' ? (
           <div role="alert">{snapshotError ?? '读取账号列表失败'} <Button size="sm" onClick={onRetrySnapshot}>重试</Button></div>
+        ) : !list.length ? (
+          <div className="cz-mg-state" role="status">还没有账号</div>
         ) : Array.from(groups, ([id, rows]) => rows.length ? <section key={id} className="mc-location">
           <h4>{id ? routes.machines?.find(m => m.id === id)?.name || (id === 'unknown' ? '未知虚拟机' : id) : '本机'} <small>{rows.length}</small></h4>
           <div role="list">{rows.map(renderRow)}</div>

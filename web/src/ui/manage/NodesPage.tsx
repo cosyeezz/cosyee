@@ -170,10 +170,10 @@ export function NodesPage(_props: {
         </div>)}
       </section>)}
     </div>
-    {editor?.kind === 'add' && <Dialog title="添加节点" dismiss="outside" size="lg" busy={busy} onClose={() => open()}>
+    {editor?.kind === 'add' && <Dialog title="添加节点" dismiss="form" size="lg" busy={busy} onClose={() => open()}>
       <AddNodeBox busy={busy} onSubmit={changes => void run(changes)} />{message}
     </Dialog>}
-    {editor?.kind === 'rename' && <Dialog title="节点改名" dismiss="outside" busy={busy} onClose={() => open()}
+    {editor?.kind === 'rename' && <Dialog title="节点改名" dismiss="form" busy={busy} onClose={() => open()}
       footer={<Button size="sm" variant="primary" loading={busy} disabled={!name.trim()} onClick={() => void run([{ op: 'node.rename', id: editor.target.id, name: name.trim() }])}>保存</Button>}>
       <TextField data-autofocus aria-label="节点名称" value={name} onChange={e => setName(e.target.value)} />{message}
     </Dialog>}

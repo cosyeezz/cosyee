@@ -14,7 +14,7 @@
 .mc-rename { flex: 1; min-width: 0; }
 .mc-rename input { width: 100%; background: var(--bg-input); }
 .mc-rename [role=alert] { position: absolute; left: 0; top: 100%; background: var(--bg-menu); color: var(--danger-text); }
-.mc-copy, .cz-am-actions { flex: none; }
+.mc-copy, .mc-accounts .cz-am-row__head > :not(.mc-name-slot) { flex: none; white-space: nowrap; }
 .cz-am-actions { margin-left: auto; }
 .cz-am-plan, .cz-am-sub, .mc-accounts .cz-acctq__reset, .mc-accounts .cz-acctq__cap { font-size: var(--fs-xs); color: var(--text-2); overflow-wrap: anywhere; }
 .cz-am-problem, .cz-am-flag, .mc-editor [role=alert] { font-size: var(--fs-xs); color: var(--danger-text); overflow-wrap: anywhere; }

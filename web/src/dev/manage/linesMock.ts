@@ -1,7 +1,7 @@
 import { LINES_ROUTES, type LineNode, type LinesApply, type LinesView, type LineUse } from '@cosyee/shared';
 import { PLACES } from '../../ui/evolve/topology/art';
 
-export function linesMock(scene = '') {
+export function linesMock(scene = '', publish?: (view: LinesView) => void) {
   const now = Date.now();
   const day = 86400000;
   const usedBy: LineUse[] = [{ vmId: 'vm1', vmName: '开发环境', label: '工作账号', member: { kind: 'account', type: 'claude', accountId: 'a1' } }];
@@ -9,10 +9,10 @@ export function linesMock(scene = '') {
   const view: LinesView = {
     version: 1, readOnly: scene === 'readonly', nodes: [
       { ...node('1', '香港 · 中环', 'HK'), usedBy, latencyMs: 18 },
-      { ...node('2', '东京 · 02', 'JP'), protocol: 'ss', latencyMs: 55 },
-      { ...node('3', '新加坡 · 01', 'SG'), stale: true, usedBy, protocol: 'vmess', latencyMs: 72 },
+      { ...node('node-jp', '东京 · 02', 'JP'), protocol: 'ss', latencyMs: 55 },
+      { ...node('node-sg', '新加坡 · 01', 'SG'), stale: true, usedBy, protocol: 'vmess', latencyMs: 72 },
       { ...node('4', '法兰克福', 'DE'), latencyMs: 192, expiresAt: now + 4 * day },
-      { ...node('5', '洛杉矶', 'US'), latencyMs: 141, protocol: 'hysteria2' },
+      { ...node('node-us', '洛杉矶', 'US'), latencyMs: 141, protocol: 'hysteria2' },
       { ...node('6', '备用节点'), state: 'unknown' },
     ], subscriptions: [{ id: 'asia', name: '亚太专线', nodeCount: 3, expiresAt: now + 12 * day, usedBy }],
   };
@@ -21,13 +21,16 @@ export function linesMock(scene = '') {
     view.subscriptions = [];
     view.nodes = scene === 'empty' ? [] : Object.entries(PLACES).map(([id, p]) => node(id, p.country, id.toUpperCase()));
   }
+  publish?.(view);
   let conflict = scene === 'conflict';
   return (path: string, init?: RequestInit) => {
     if (path === LINES_ROUTES.view) return Response.json(view);
     const body = JSON.parse(String(init?.body ?? '{}'));
     if (path === LINES_ROUTES.test) {
       const n = view.nodes.find(n => n.id === body.nodeId)!;
-      return Response.json(Object.assign(n, { state: 'ok', latencyMs: 42, exit: { country: 'GB', ip: '192.0.2.1', checkedAt: Date.now() } }));
+      Object.assign(n, { state: 'ok', latencyMs: 42, exit: { country: 'GB', ip: '192.0.2.1', checkedAt: Date.now() } });
+      publish?.(view);
+      return Response.json(n);
     }
     if (conflict || body.version !== view.version) {
       conflict = false;
@@ -53,6 +56,7 @@ export function linesMock(scene = '') {
       }
     }
     view.version++;
+    publish?.(view);
     return Response.json(view);
   };
 }

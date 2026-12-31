@@ -55,7 +55,7 @@ export function PageHead({ title, meta, onBack, children }: { title: ReactNode; 
   return (
     <header className="cz-mc-head">
       {onBack && (
-        <button type="button" className="cz-mc-head__back" aria-label="返回" title="返回" onClick={onBack}>
+        <button type="button" data-manage-back className="cz-mc-head__back" aria-label="返回" title="返回" onClick={onBack}>
           <Icon name="chevron-left" size={16} />
         </button>
       )}
@@ -69,7 +69,11 @@ export function PageHead({ title, meta, onBack, children }: { title: ReactNode; 
 /** 二级列表加详情。窄屏只显示其中一栏，由 showDetail 决定。 */
 export function ListDetail({ label, list, detail, showDetail = false }: { label: string; list: ReactNode; detail: ReactNode; showDetail?: boolean }) {
   return (
-    <div className="cz-mc-split" data-detail={showDetail || undefined}>
+    <div className="cz-mc-split" data-detail={showDetail || undefined} onClickCapture={event => {
+      if (!(event.target instanceof Element) || !event.target.closest('[data-manage-back]')) return;
+      const split = event.currentTarget;
+      requestAnimationFrame(() => split.querySelector<HTMLElement>('.cz-mc-split__list [aria-current]')?.focus());
+    }}>
       <nav className="cz-mc-split__list" aria-label={label}>{list}</nav>
       <div className="cz-mc-split__detail">{detail}</div>
     </div>

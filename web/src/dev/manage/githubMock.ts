@@ -30,11 +30,11 @@ export function githubMock(scene = '') {
   };
 }
 
-export function installManageMocks() {
+export function installManageMocks(client: import('./mock').MockManageClient, scene: string) {
   const query = new URLSearchParams(location.search);
-  const lines = linesMock(query.get('lines') ?? query.get('scene') ?? '');
+  const lines = linesMock(query.get('lines') ?? scene, client.publishLines);
   const github = githubMock(query.get('github') ?? '');
-  const vm = vmMock(query.get('scene') ?? '');
+  const vm = vmMock(scene, client);
   const original = window.fetch;
   window.fetch = (resource, init) => {
     const url = new URL(resource instanceof Request ? resource.url : resource.toString(), location.href);

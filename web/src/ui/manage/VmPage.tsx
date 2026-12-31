@@ -190,7 +190,7 @@ function VmEditor({ editor, close, apply }: { editor: Editor; close(): void; app
   const [name, setName] = useState('');
   const deleting = editor.action === 'delete';
   const label = deleting ? '删除' : '停止';
-  return <Dialog title={vm ? `${label}${vm.name}？` : '新建虚拟机'} dismiss="form" alert={!!vm} onClose={close} footer={({ close: cancel, leave }) => <>
+  return <Dialog title={vm ? `${label}${vm.name}？` : '新建虚拟机'} dismiss={vm ? 'outside' : 'form'} alert={!!vm} onClose={close} footer={({ close: cancel, leave }) => <>
     <Button data-autofocus={!!vm || undefined} onClick={cancel}>取消</Button>
     <Button variant={vm ? 'danger' : 'primary'} disabled={!vm && !name.trim()} onClick={() => leave(() => {
       close();
