@@ -85,7 +85,16 @@ export interface StartLoginOptions {
   secrets?: readonly string[];
 }
 
+type LoginIssue = Pick<LoginFlowView, 'code' | 'details'>;
+
+function loginIssue(error: unknown): LoginIssue | undefined {
+  if (!error || typeof error !== 'object') return;
+  const body = ('body' in error && error.body || error) as LoginIssue;
+  if (body.code === 'ACCOUNT_ALREADY_AUTHORIZED' || body.code === 'ACCOUNT_ROUTE_FIXED') return body;
+}
+
 export interface UseLoginFlowResult {
+  issue?: LoginIssue;
   cleanText: (text: string) => string;
   /** 全部进行中流程的脱敏摘要 */
   flows: LoginFlowSummary[];
@@ -148,6 +157,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   const [busy, setBusy] = useState(false);
   const [cancellingIds, setCancellingIds] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [issue, setIssue] = useState<LoginIssue>();
   const [cancelError, setCancelError] = useState<string | null>(null);
   const [pollError, setPollError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -402,6 +412,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
       return view;
     } catch (e) {
       if (belongsToWindow()) {
+        setIssue(loginIssue(e));
         setError(cleanText(errorMessage(e)));
       }
       return null;
@@ -510,6 +521,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
         return existing;
       }
       if (mountedRef.current && windowGenRef.current === gen) {
+        setIssue(loginIssue(e));
         setError(cleanText(errorMessage(e)));
       }
       return null;
@@ -520,6 +532,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
   }, [client, adoptFlowView, cleanText, cleanView, fetchFlow, refreshList]);
 
   const hide = useCallback(() => {
+    setIssue(undefined);
     windowGenRef.current += 1;
     openFlowIdRef.current = null;
     setOpenFlowId(null);
@@ -600,7 +613,7 @@ export function useLoginFlow(client: ManageClient): UseLoginFlowResult {
     loadingFlow,
     busy,
     cancellingIds,
-    error,
+    error, issue,
     cancelError,
     pollError,
     notice,

@@ -80,6 +80,7 @@ export function extractLoginInProgress(error: unknown): LoginInProgressInfo | nu
 }
 
 export interface ManageClient {
+  listLocations?(): Promise<{ id: string; name: string }[]>;
   /** 账号列表 */
   listAccounts(kind?: AccountKind): Promise<ManagedAccountView[]>;
   /** 能力声明列表 */
@@ -116,7 +117,7 @@ export interface ManageClient {
   subscribeLoginEvents(listener: (event: LoginFlowEvent) => void): () => void;
   onReconnect(listener: () => void): () => void;
 
-  /** 换位置与账号维护 */
+  /** 账号维护 */
   setRoute(kind: AccountKind, accountId: string, route: Route, options?: RouteChangeOptions): Promise<RouteChangeResult>;
   previewRemove(kind: AccountKind, accountId: string): Promise<AccountRemovalCheck>;
   removeAccount(kind: AccountKind, accountId: string, force?: boolean): Promise<void>;

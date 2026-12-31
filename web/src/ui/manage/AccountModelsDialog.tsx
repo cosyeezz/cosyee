@@ -2,12 +2,12 @@ import { useEffect, useState } from 'react';
 import type { MainEngineId } from '@cosyee/shared';
 import type { AccountModels, ModelEdit } from '../../core/accountModels';
 import { effortLabel } from '../../core/effort';
-import { Button, Dialog, TextField } from '../kit';
+import { Button, TextField } from '../kit';
 import { DialogError } from '../sidebar/accountDialogParts';
 import type { ManageClient } from './client';
 
-export function AccountModelsDialog({ client, backend, account, label, close }: {
-  client: ManageClient; backend: MainEngineId; account: string; label: string; close(): void;
+export function AccountCatalog({ client, backend, account }: {
+  client: ManageClient; backend: MainEngineId; account: string;
 }) {
   const [data, setData] = useState<AccountModels>();
   const [busy, setBusy] = useState<'read' | ModelEdit['op'] | null>('read');
@@ -36,7 +36,7 @@ export function AccountModelsDialog({ client, backend, account, label, close }: 
   const models = list?.models ?? [];
   const needle = query.trim().toLowerCase();
   const matches = needle ? models.filter(m => `${m.value} ${m.displayName}`.toLowerCase().includes(needle)) : models;
-  return <Dialog title={`可用模型 · ${label}`} dismiss="form" onClose={close}>
+  return (
     <div className="cz-mg-catalog">
       <div className="cz-mg-tools">
         <span role="status">{busy === 'read' ? '正在读取…' : list ? `${models.length} 个模型 · ${new Date(list.at).toLocaleString()} 更新` : '暂无模型目录'}</span>
@@ -65,5 +65,5 @@ export function AccountModelsDialog({ client, backend, account, label, close }: 
       })}
       {matches.length > limit && <Button onClick={() => setLimit(limit + 30)}>显示更多</Button>}
     </div>
-  </Dialog>;
+  );
 }

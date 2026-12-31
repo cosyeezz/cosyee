@@ -21,7 +21,7 @@ import { LoginLinkActions } from '../sidebar/LoginLinkActions';
 import { Icon } from '../icons/Icon';
 import { Button, Dialog, SegmentedControl, Select, TextField, type DialogHandle } from '../kit';
 import { DeviceCodeBlock, DialogError, KEEP_FORM, LoginLead } from '../sidebar/accountDialogParts';
-import { RouteMenu, useRoutes } from './RouteMenu';
+import { useRoutes } from './RouteMenu';
 import {
   isFlowActive,
   kindTitle,
@@ -298,9 +298,8 @@ const isLocalImport = (id?: string) => ['kiroIde', 'kiroCli', 'importLocal'].inc
 
 /** 启动前配置弹窗：选择登录方式 + 填写服务端声明的 fields */
 function DraftLoginDialog({
-  client, draft, switchKind,
+  client, draft,
   capabilities,
-  env,
   busy,
   error,
   onStart,
@@ -308,9 +307,7 @@ function DraftLoginDialog({
 }: {
   client?: ManageClient;
   draft: LoginDraft;
-  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
-  env: ManageEnvironment;
   busy: boolean;
   error: string | null;
   onStart: (draftId: number, input: StartLoginInput, secrets: readonly string[]) => Promise<void>;
@@ -493,11 +490,7 @@ function DraftLoginDialog({
         </>
       )}
     >
-      {switchKind && <label className="ui-field">
-        <span>账号类型</span>
-        <Select aria-label="账号类型" value={draft.kind} disabled={busy} onValueChange={switchKind}
-          options={KINDS.map(k => ({ value: k.kind, label: k.title }))} />
-      </label>}
+
       <p className="cz-mg-login__route">{routes.info(draft.route).label}</p>
       {!currentMethod ? (
         <DialogError>
@@ -593,7 +586,6 @@ export interface LoginDialogProps {
   loading?: boolean;
   /** 尚未开始的表单草稿 */
   draft?: LoginDraft | null;
-  switchKind?: (kind: AccountKind) => void;
   capabilities?: AccountCapabilities;
   env: ManageEnvironment;
   /** 原账号标题（重登或换位置时用于标题显示） */
@@ -613,7 +605,7 @@ export interface LoginDialogProps {
   onSubmitAnswer: (flowId: string, promptId: string, value: string, sensitive?: boolean) => Promise<void>;
   onOpenVm?: () => void;
   onRetry: (flowId: string) => Promise<void>;
-  onUpdateRoute: (flowId: string, route: Route) => Promise<void>;
+
   onResolveDuplicate: (flowId: string, decision: 'use-new' | 'discard') => Promise<void>;
   /** 关窗不结束进行中流程 */
   onHide: () => void;
@@ -655,7 +647,7 @@ export function LoginDialog(props: LoginDialogProps) {
     onSubmitAnswer,
     onOpenVm,
     onRetry,
-    onUpdateRoute,
+
     onResolveDuplicate,
     onHide,
     onCancel,
@@ -709,9 +701,7 @@ export function LoginDialog(props: LoginDialogProps) {
       <DraftLoginDialog
         client={props.client}
         draft={draft}
-        switchKind={props.switchKind}
         capabilities={capabilities}
-        env={env}
         busy={busy}
         error={error}
         onStart={onStart}
@@ -750,7 +740,7 @@ export function LoginDialog(props: LoginDialogProps) {
       body = (
         <p className="cz-adlg__text">
           请先为所选虚拟机安装运行环境。
-          {flow.route.place === 'vm' && flow.route.vmId && routes.views.get(flow.route.vmId)?.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
+          {flow.route.place === 'vm' && flow.route.vmId && env.vm.needs === 'wsl' ? `${host} 上会弹出管理员确认，请点“是”；装完可能需要重启电脑。` : ''}
         </p>
       );
       foot = () => (
@@ -834,23 +824,12 @@ export function LoginDialog(props: LoginDialogProps) {
       body = (
         <>
           <DialogError>{flow.error ?? '节点连不上'}</DialogError>
-          <p className="cz-adlg__note">你可以重试当前节点、换一个节点，或改用直连（出口与本机相同，绝不会自动切换）。</p>
+
         </>
       );
       foot = () => (
         <>
-          <RouteMenu
-            capabilities={capabilities}
-            label="换节点"
-            current={flow.route}
-            nodesOnly
-            onPick={(r) => void onUpdateRoute(flow.flowId, r)}
-          >
-            <Button disabled={busy}>
-              换节点
-              <Icon name="chevron-down" size={12} />
-            </Button>
-          </RouteMenu>
+
           <Button
             variant="primary"
             data-autofocus
