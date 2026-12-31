@@ -136,7 +136,7 @@ function setup(timeout = 5000) {
       await vi.waitFor(() => expect(view().status).toBe(status), { timeout: 3000, interval: 10 });
       expect(job.proc.exitCode).not.toBeNull();
       if (accountId) expect(manager.isLoggingIn(accountId)).toBe(false);
-      if (status !== 'duplicate') expect(facade.activeStagingDirs().size).toBe(0);
+      expect(facade.activeStagingDirs().size).toBe(0);
       return view();
     };
     return { ...job, flowId, view, wait };
@@ -429,7 +429,7 @@ it('缺命令行时只提示当前位置的安装要求，既不安装也不换�
   }
 });
 
-it.each(['one', 'other'])('本机换到虚拟机只用目标处新登录，提交前复核身份：%s', async identity => {
+it('本机账号拒绝换到虚拟机', async () => {
   const r = await vmSetup(5000);
   const id = 'original';
   const dir = path.join(r.tmp, 'host', id);
@@ -438,19 +438,8 @@ it.each(['one', 'other'])('本机换到虚拟机只用目标处新登录，提�
   const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
   r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id, dir, label: '原名', createdAt: 1, identityHash } }]);
   const before = r.db.snapshot();
-  const job = await r.start('deviceAuth', id, true);
-  expect(fs.existsSync(job.auth)).toBe(false);
-  job.complete(identity);
-  if (identity === 'one') {
-    const next = await job.wait('done');
-    expect(next).not.toBe(id);
-    expect(r.db.get({ family, id })?.removedAt).not.toBeNull();
-    expect(r.db.get({ family, id: next })?.dir).toBe(job.dir);
-  } else {
-    await job.wait('failed');
-    expect(r.db.snapshot()).toEqual(before);
-    expect(fs.existsSync(job.dir)).toBe(false);
-  }
+  await expect(r.start('deviceAuth', id, true)).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+  expect(r.db.snapshot()).toEqual(before);
 });
 
 describe.each(['deviceAuth', 'apiKey'])('Codex 虚拟机 %s', method => {
@@ -573,18 +562,24 @@ describe('Codex 管理器与门面', () => {
     expect((await r.manager.inspectAccountDir(first.dir, 'host')).identityHash).toBe(hash);
   });
 
-  it.each(['host', 'vm'] as const)('重登拒绝 %s 已占用的密钥与网页身份，旧文件逐字节不变', async place => {
+  it.each(['host', 'vm'] as const)('重登允许 %s 相同密钥，拒绝相同网页身份且保留原凭据', async place => {
     const r = setup(); r.resume();
     const first = await r.start('apiKey'); first.complete();
     const id = (await first.wait('done')).accountId!;
-    const old = fs.readFileSync(first.auth);
+
     for (const method of ['apiKey', 'deviceAuth']) {
       const other = await r.start(method, undefined, 'synthetic-other'); other.complete();
       const otherId = (await other.wait('done')).accountId!;
       if (place === 'vm') r.db.write([{ op: 'place', key: { family, id: otherId }, place, vmId: 'legacy' }]);
+      const old = fs.readFileSync(first.auth);
       const before = r.db.snapshot();
       const retry = await r.start(method, id, 'synthetic-other'); retry.complete();
-      expect((await retry.wait('failed')).error).toContain('已经添加');
+      if (method === 'apiKey') {
+        expect(await retry.wait('done')).toMatchObject({ accountId: id, authClass: 'api' });
+        expect(r.facade.list(family).map(a => a.id)).toEqual(expect.arrayContaining([id, otherId]));
+        continue;
+      }
+      expect(await retry.wait('failed')).toMatchObject({ code: 'ACCOUNT_ALREADY_AUTHORIZED', details: { accountId: otherId } });
       expect(old.equals(fs.readFileSync(first.auth))).toBe(true);
       expect(r.db.snapshot()).toEqual(before);
     }
@@ -624,7 +619,7 @@ describe('Codex 管理器与门面', () => {
     await vi.waitFor(() => expect(fs.existsSync(job.dir)).toBe(false));
   });
 
-  it('同族登录互斥，门面提交一次，同位置重复拒绝，另一位置待确认不占位', async () => {
+  it('同族登录互斥，门面提交一次，同位置重复拒绝，另一位置也拒绝', async () => {
     const r = setup(); r.resume();
     const first = await r.start();
     expect(first.view().status).toBe('waiting');
@@ -644,10 +639,10 @@ describe('Codex 管理器与门面', () => {
     r.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }]);
     const dup = await r.start();
     dup.complete();
-    await dup.wait('duplicate');
+    expect((await dup.wait('failed')).code).toBe('ACCOUNT_ALREADY_AUTHORIZED');
     const next = await r.start();
     expect(next.view().status).toBe('waiting');
-    await r.facade.resolveDuplicate(dup.flowId, 'discard');
+
     next.close(1);
     await next.wait('failed');
     expect(fs.existsSync(dup.dir)).toBe(false);

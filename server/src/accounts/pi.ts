@@ -313,7 +313,7 @@ export class PiAccounts implements PiAccountSource {
       const { dir, provider, generation } = row;
       if (row.place === 'vm' && !safeGuestDir(dir)) return null;
       // 快照的同身份胜者优先当前账号，再按创建时间、位置、ID 排序。只查同哈希行。
-      if (row.identityHash && this.s.active !== id) {
+      if (row.authType === 'oauth' && row.identityHash && this.s.active !== id) {
         const peers = this.db.byIdentity('pi', row.identityHash);
         if (peers.length > 1) {
           const active = this.activeId();
@@ -602,7 +602,7 @@ export class PiAccounts implements PiAccountSource {
     const kept: typeof rows = [];
     const hiddenIds: string[] = [];
     for (const r of ordered) {
-      const h = r.a.identityHash && `${this.db.placeOf({ family: 'pi', id: r.a.id })}:${r.a.identityHash}`;
+      const h = r.a.authType === 'oauth' && r.a.identityHash && `${this.db.placeOf({ family: 'pi', id: r.a.id })}:${r.a.identityHash}`;
       if (h) {
         if (seen.has(h)) {
           hiddenIds.push(r.a.id);
@@ -1266,7 +1266,7 @@ export class PiAccounts implements PiAccountSource {
       at, login: { status: 'loggedIn' as const, lastLoginAt: at }, email,
       name: providerName(job.provider, baseUrl), plan: planOf(job.provider, authType), origin: baseUrl,
     };
-    const sameIdentity = (id: string) => !!identity && this.db.get({ family, id })?.identityHash === identity;
+    const sameIdentity = (id: string) => authType === 'oauth' && !!identity && this.db.get({ family, id })?.identityHash === identity;
     const stored = job.target;
     if (stored) {
       const key = { family, id: stored.id } as const;

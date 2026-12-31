@@ -6,6 +6,7 @@ paths:
   - server/src/accountUsage.ts
   - server/src/egress/accountNetwork.ts
   - server/src/accounts/manageRoutes.ts
+  - server/src/accounts/record-kind.ts
   - server/src/accounts/forceDelete.ts
   - web/src/ui/manage/RouteMenu.tsx
   - server/src/accounts/types.ts
@@ -49,9 +50,10 @@ paths:
 - Codex 的 ChatGPT 本机浏览器回调仅本机可选；虚拟机支持设备码或 API Key，不要求本机安装 CLI。`loginFlow.ts` 对 VM 声明为宿主浏览器或非空回调端口的执行计划一律拒绝，不启动宿主监听。`stageRelogin` 让门面先分配隔离暂存目录，再用同一目录登记目标并传给管理器；重登保留正式账号编号和 `ctx.dir`，不把正式目录挂给登录进程。客体退出以 `DriverProcess.exited` 为准，不能拿客体进程号在本机结束进程。门面在换入或失败后清理暂存。
 - Codex 只由门面经适配器调用 `beginAccountLogin`，登录占位保留到进程关闭，重登还要等换入或回滚。默认目录取自管理器的 `accountFor('default')`，不回退到宿主用户目录。门面新增在标记目录验凭据，同位置重复直接拒绝，另一位置重复等用户决定。换位置仍核对已有身份；Codex 重登只在 `swapCredentials` 内换入临时凭据，同步提交失败恢复旧文件，提交后再刷新缓存和通知。
 
-- 新增、换位置和重登由门面筛选可见同类账号，调用登录结果 `sameIdentity(id)` 核对单个候选，不调管理器列表。Claude 按当前凭据比较，双方都有编号时比编号，否则比邮箱哈希；Kiro 比当前配置邮箱。确认替换前复核匹配时登记值及当前身份，查重命中的本机默认账号用本次身份隐藏，换位置的原账号优先用登记值。
-- 七类重登由管理器返回 `canCompareIdentity`，门面优先使用原账号行的身份，缺失时用管理器从旧凭据等取得的 `previousIdentityHash`。Claude、Agy、Codex 网页登录无法确认新身份视为未完成；其余可比的登录在原身份已知时读不到新身份也拒绝；Kiro 读不到邮箱、新旧任一侧为密钥或 Pi 自定义接口时允许更换凭据并保留编号。只要新身份可读，就在写绑定和写库前排除自己、跨位置查重，冲突时拒绝并保留原凭据。换位置仍核对两端可读的身份，不套用重登豁免。
-- `setRoute(id, route, 'kiro', { login })` 可显式传 `method`、`extra.startUrl`、`extra.region` 或重新填写 `apiKey`。省略方式时沿用原账号方式；企业地址、地区只保存在账号私有配置中，缺失时提示补齐。目标不支持原方式时须显式改选，不回退到 Builder ID。Kiro 登记目录随 Claude 账号族使用 `accountsRoot()`（本机）或 `isolatedAccountsRoot('kirocli')`（虚拟机），不是 CLI 会话目录。
+- `LoginFlowView`、`ManagedAccountView` 必带 `authClass`。`record-kind.ts` 把 api/apiKey、kiro/apiKey、codex/apiKey、pi/apiKey、pi/custom、dsh/apiKey 归为 `api`，不查重。历史按账号类型、Pi authType、Kiro kiroMethod 或观测 authMode 推断，未知按 `oauth`。
+- 授权登录核对本机及所有 VM 的可见同类账号，按 `sameIdentity(id)` 比当前凭据，不调管理器列表。Claude 双方都有编号时比编号，否则比邮箱哈希；Kiro 比当前配置邮箱。命中即 `failed`，`code: ACCOUNT_ALREADY_AUTHORIZED`、`details: { family, accountId, label, route }`。只清本次临时态，不替换原账号，不再有确认请求。
+- 七类重登由管理器返回 `canCompareIdentity`，门面优先使用原账号行的身份，缺失时用管理器从旧凭据等取得的 `previousIdentityHash`。Claude、Agy、Codex 网页登录无法确认新身份视为未完成；其余可比的登录在原身份已知时读不到新身份也拒绝；Kiro 读不到邮箱、新旧任一侧为密钥或 Pi 自定义接口时允许更换凭据并保留编号。授权重登排除自己；若换成另一已有身份，优先报授权重复，恢复原凭据。
+- 未配置位置的旧 Kiro 账号首次配置时，`setRoute(id, route, 'kiro', { login })` 可显式传 `method`、`extra.startUrl`、`extra.region` 或重新填写 `apiKey`。省略方式时沿用原账号方式；企业地址、地区只保存在账号私有配置中，缺失时提示补齐。目标不支持原方式时须显式改选，不回退到 Builder ID。Kiro 登记目录随 Claude 账号族使用 `accountsRoot()`（本机）或 `isolatedAccountsRoot('kirocli')`（虚拟机），不是 CLI 会话目录。
 - 无本机默认账号的管理器通过 `clearActive()` 串行清空显式默认并通知变化，不改变自动选择规则。
 - 普通 API 的 `Accounts.beginApiLogin` 与旧 `saveApi` 共用 `prepareApi`。新增只写指定目录，重登在同步提交前复核执行中任务及重新启动的空闲进程，只有仍空闲且进程已停才换入凭据，写库失败时恢复原文件。旧入口在串行区内立即提交，门面提交成功后才调 `afterCommit`，刷新失败只附警告。
 - `loginStaging.commitStagedAccount` 将新行、附加变更与按顺序的迁移合为一次写入。第一项迁入原账号属性，其余只接管默认指向。
@@ -72,23 +74,22 @@ paths:
   - `setDisabled` 实现最终停用规则（默认账号不可停用，写库后触发 `onDelegateDefaultChanged`）；
   - `checkOccupancy` 核对执行中的任务、登录/换位置流程及共享账号锁。移除、停用和账号流转复用它，`boundSessions` 只供界面确认；
   - 普通移除预检和提交用 `checkRemoval`，在占用检查之外用 `byCodeBuddyReference` 拦截仍被未移除主账号引用的 CodeBuddy 来源。`CodeBuddyAccounts.removeOne` 停进程前和写库前都复查；手动移除保留凭据和历史关联，自动去重仍用 `hasCodeBuddyReference` 保护全部关联。不要把移除专属限制套到停用或换位置。
-  - **统一被替换账号核对**：`verifyAccountForTransition` 收口所有原账号、恢复候选与目标处重复账号的核对（活跃/可恢复状态、位置、身份匹配、运行占用、进行中流程互斥），返回 `ok` / `busy` / `changed`；`setRoute` 恢复旧登录、改用已有账号及 `finalizeCommit` 写绑定后/写库前全部走这一处核对；`expectedIdentity` 传 `undefined` 不核对、传 `null` 表示当初没有身份（中途有了算 `changed`）；
-  - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`，由 `facade.ts` 复用）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
-  - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对所有改绑定/迁移操作（`setRoute`、使用目标处已有账号、恢复旧登录、`resolveDuplicate`、`finalizeCommit`）按**全部涉及账号**（发起账号、目标账号、被替换账号、恢复候选账号）原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkOccupancy` 及重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
-  - `setRoute` 先查目标处同类型同身份的可见活跃账号：未传 `onDuplicate: 'use-existing'` 时直接返回 `{ status: 'duplicate', existingAccountId, existingPlace }`（不启 VM、不建目录）；传入后拒绝把默认账号切到已停用目标，否则原子占齐原账号与目标账号再走单事务 `replaceMoved`；恢复旧登录路上通过统一闭包 `recheckOriginAndCandidates` 在每次 `await` 后同时核对原账号与候选账号，任一变化立即拒绝，不再检查目录也不转新登录；`resolveAccountDir` 对默认账号取 `defaultAccountDir()`、非默认账号缺 `dir` 直接报错，绝不回落到 `rootDir`；
-  - **关闭保护**：`dispose()` 幂等（重复调用返回同一 Promise），一旦开始即拒绝新的 `setRoute`、登录启动与交互操作，并通过 `disposeAbort` 中止进行中的 VM 申请；等待进行中的 `setRoute` 与 `commitPromise` 均受 `cleanupTimeoutMs` 上限保护；等提交超时那一刻立即把流程置为唯一 `failed` 终态、发一次终态事件、退出进行中列表、释放 VM 占用并保留带标记暂存目录；超限后醒来的提交/恢复绝不写账号库、不再发事件，已经写出去的绑定只允许撤回成原值（这是唯一允许发生在关闭之后的写入）；
+  - `verifyAccountForTransition` 仅用于历史未配置账号的首次选址，复核位置、代次、身份、占用和类型。已配置账号不再寻找恢复或替换候选。
+  - **统一网络绑定读写与撤回**：`withNetworkBindingRollback`（定义于 `loginFlow.ts`）在每次写网络绑定前先经 `readNetworkBinding` 读取原始绑定（读坏/不可读直接拒绝且绝不写或清空）；读完原绑定、写新绑定前必须经必填的 `beforeWrite` 再核对一次关闭状态与账号，不通过就一个字都不写；写入或后续写库失败时，原已绑定则还原原绑定、原无绑定才清空；还原失败记日志并抛含「网络出口未能恢复，请检查」的错误；
+  - **统一账号占用互斥**：`AccountLockPool`（定义于 `loginFlow.ts`，门面与 `LoginFlowManager` 共享同一实例）对历史首次选址和 `finalizeCommit` 按涉及账号原子获取占用，取不全则一个不占并立即可重试 `CONFLICT` 拒绝（不排队、不死锁）；`checkOccupancy` 及重登同样核对该占用；账号被占用（运行、登录、换位置、切换出口）一律抛 `AccountBusyFault`（`CONFLICT` 且可重试），不要另写占用错误；取得占用后的每一步都要在 `try` 里，保证抛错也归还；
+  - 新增须明确本机或 `vmId` 加直连或节点。已配置账号 `setRoute` 拒绝并报 `ACCOUNT_ROUTE_FIXED`（HTTP 409）。HTTP 重登省略线路时沿用原路由，传入不同位置或线路同样拒绝。节点离线不能换；节点已删除、原绑定解析为 `unset` 时只能重登在同一 VM 另选节点或直连。`resolveAccountDir` 对默认账号取 `defaultAccountDir()`、非默认账号缺 `dir` 直接报错，绝不回落到 `rootDir`；
+  - **关闭保护**：`dispose()` 幂等（重复调用返回同一 Promise），一旦开始即拒绝新的 `setRoute`、登录启动与交互操作；等待 `commitPromise` 受 `cleanupTimeoutMs` 上限保护；等提交超时那一刻立即把流程置为唯一 `failed` 终态、发一次终态事件、退出进行中列表、释放 VM 占用并保留带标记暂存目录；超限后醒来的提交/恢复绝不写账号库、不再发事件，已经写出去的绑定只允许撤回成原值（这是唯一允许发生在关闭之后的写入）；
   - `listLogins()` 仅返回脱敏摘要 `LoginFlowSummary[]`（不含 `url`、`userCode`、`prompt`、`emailHint`），完整视图仅由 `getLogin(flowId)` 返回。
 - **登录流程与暂存**：
   - `server/src/accounts/loginStaging.ts` 统一分配带 `.cosyee-login-staging` 标记的最终目录、成功清除标记、失败丢弃与启动清理；`verifyStagingMarker` 校验普通文件非符号链接、≤4096 字节、合法 JSON、`version === 1`、`family` 与可选 `flowId` 归属；`verifyStagingForRemoval` 统一收口 `discardStagingDir` / `discardStagingDirSync` 与 `cleanupStagingDirs` 的归属判断（紧挨删除前二次核对 `dev`/`ino`、标记、活跃列表与账号表含墓碑，异步重试每轮均重新核对），且删除时经 `removeDirContentsThenMarkerSync` 先删其余内容、最后删 `.cosyee-login-staging` 与空目录；`activeDirs` 与 `activeStagingDirs()` 均经 `pathKey(path.resolve(...))` 规范化，兼容 Windows 盘符大小写差异。
   - `server/src/accounts/loginFlow.ts` 维护全局内存进行中登录表：
     - 同一账号已有进行中 `relogin` / `relocate` 流程或 `setRoute` 时拒绝再开，抛 `LoginInProgressFault`（继承 `AccountBusyFault`，可重试；经 `getLoginInProgressInfo` 取 `{ code: 'login-in-progress', flowId, message }`）；换位置自提交时排除自身 `flowId`；
-    - 换位置登录成功后核对身份一致性（双方均有 `identityHash` 且不同时直接失败并清理暂存目录）；若目标处在此期间已出现同身份可见活跃账号则转 `duplicate`，选「改用本次新登录」时经 `commitAccount({ ..., replaces })` 在同一事务同时替换原账号（排第一）与目标处重复账号；若待替换账号仅暂时被占用（`busy`），撤回网络绑定、复位提交锁并释放 VM 占用，保持 `duplicate`、保留暂存目录/标记/登录结果并抛可重试 `CONFLICT`，仅 `changed` 才进入 `failed`；提交期间用户取消时先等提交，提交成功以成功为准，没提交成（含 `busy` 退回）就执行取消；并发的第二次确认拿到可重试的 `CONFLICT`；
-    - 换位置流程 `updateRoute` 以数据库 `placeOf` 为准拒绝改回原账号所在位置（提示取消换位置），仍允许同目标位置切换出口；
+    - `assertUnique` 在拿到登录结果后和 `commitOutcome` 同步写库前各执行一次，末次检查与写入之间不能等待。并发同身份只有先提交者成功；后提交者撤回本次绑定和暂存。
     - 进程结束状态收口为唯一 `processConfirmedEnded` 标志与 `activeCleanupPromise`（防重复调 `cleanup()`）：`beginLogin` 起置 `false`，仅 `cancel`/`cleanup` 确认结束置 `true`（超时或抛错均保持 `false` 且不吞错，迟到成功可改回 `true`）；暂存目录能否删除收口为唯一判断函数 `canDiscardStagedDir`（要求 `processConfirmedEnded === true` 且未发生 `commitTimedOutOnDispose`），取消、失败、放弃、关闭超时、换线路、重试全部只问这一处，不满足即脱离活跃列表并保留带标记目录留待启动清理；
-    - 进入 `need-vm`、`install-failed`、`restart`、`node-down`、`duplicate` 时立即释放 `VmLease`，重试时重新申请；`updateRoute` 先同步切状态并递增 `runToken` 再异步清目录，晚到 `vmLifecycle.acquire` 只释放局部 `lease` 不覆盖新尝试；
+    - 进入 `need-vm`、`install-failed`、`restart`、`node-down` 时立即释放 `VmLease`，重试时重新申请；`updateRoute` 先同步切状态并递增 `runToken` 再异步清目录，晚到 `vmLifecycle.acquire` 只释放局部 `lease` 不覆盖新尝试；
     - VM 提交先走 `withNetworkBindingRollback` 再写库；写库后删暂存标记失败仅记 `warning` 并保持 `done`，绝不回退 `failed`；
     - `sanitizeLoginMessage` 从最早的敏感起点截到**整条消息末尾**换成 `[已隐藏]`，只判断从哪里开始、不判断到哪里结束，所以值里有空格、引号、换行都不会漏；起点包括任意 `协议://`、盘符路径、任何反斜杠（UNC/WSL、转义过的 JSON）、不紧跟文字数字的绝对路径、紧跟中文的常见绝对路径、`~/`、`$HOME/`、Bearer/Basic、名字像凭据的键（半角或全角冒号）、邮箱、常见凭据前缀；前面没有可读文字时用该操作的默认中文提示；“登录/注册”、状态码、区域、节点名、日期、`1/2` 不受影响。要加新格式时只加起点，不要恢复逐行或逐值判断。
-- **数据库迁移与换位置**：
+- **历史迁移读取与旧账号初次选址**：
   - `server/src/accounts/database.ts` 新增可空列 `moved_to`、`byIdentityAll`、`resolveMovedTo`（覆盖软移除与隐藏默认账号，防成环/悬空），以及原子操作 `restore`、`replaceMoved`（支持 `claude`/`codex` 本机 `default` 隐藏记 `moved_to` 与迁回恢复）。
   - `setRoute` 在旧账号 `place` 为空且选 `host` 时落库写回 `'host'`。
 
@@ -100,5 +101,5 @@ paths:
 
 ## 关键变更
 
-- 登录详情、摘要和推送的 `stopping` 为真时撤下等待与重复确认提示，不能再续接；账号仍被占用，收尾后才发布失败并清除此标记。所有账号在登录协议结束时立即撤下已用过的提示，不等清理和提交完成。此时状态仍可能是 `waiting`，重复账号确认另看 `duplicate`。
+- 登录详情、摘要和推送的 `stopping` 为真时撤下等待提示，不能再续接；账号仍被占用，收尾后才发布失败并清除此标记。所有账号在登录协议结束时立即撤下已用过的提示，不等清理和提交完成。此时状态仍可能是 `waiting`。
 - 账号管理只走 `/api/manage/`。旧账号 HTTP 入口返回 404，不作转发。快照与单项刷新、Kiro 桌面管理和 CodeBuddy 桌面网关仍走原地址。虚拟机登录页必须携带门面 `flowId`，未装配授权回调时禁止打开；Claude 本机和虚拟机统一走 `beginClaudeLogin`，管理器只保留执行句柄、进程独占和凭据恢复，登录状态和总超时归门面。查重首次读取当前凭据，提交复核只复用本次流程内文件标记未变的身份。Agy 本机和虚拟机统一走 `beginAccountLogin`。提交前取消或超时会等进程退出、恢复原凭据并清理暂存；重登换入文件和回滚时独占账号，进入提交后取消等待提交结果，不再另设总超时。Kiro 本机与虚拟机也只走 `beginAccountLogin`，重登等换入或回滚结束才释放账号、发布终态。新增可在等待重复确认时让出执行入口；放弃时回收本次服务资源，保留有外部占用的目录。重登换凭据读不到邮箱时不继承原邮箱，单纯的额度查询缺邮箱不会清空已有值。`importAvailability()` 只检查导入路径，不查服务或安装状态。

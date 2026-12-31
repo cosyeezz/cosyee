@@ -17,7 +17,7 @@ paths:
 - 虚拟机 Kiro 的同步、异步列表均从账号库投影 `kiro.vm`，不读隔离目录。重登期间不把旧登录观测展示成已登录；Claude 的 `AccountSites` 靠此标记排除仅供 Kiro CLI 使用的账号。
 - 添加 Kiro 和普通 API 账号都用 `LoginDialog`，按门面提供的登录方式和字段显示表单。
 - Kiro 登录方式（`KiroLoginMethod`）与官方登录页一致：`google`、`github`、`builderId`、`idc`，另有 IDE / CLI 导入和 API Key。Google / GitHub 由 `kiro/social.ts` 的 `startSocialAuth` 走 PKCE：本机固定端口监听回调，或 `POST /api/manage/logins/:flowId/code` 提交粘贴的链接，只认先到的一个；登记的方式以回调里的 `login_option` 为准。拿到令牌后仍走 `KiroAccountAdmin.addAccount / relogin`，不用 kiro.rs 自带的社交登录接口，它会绕过归属核对、查重和回滚。
-- 运行时 `joinApiConfig` 核对类型、CodeBuddy 源账号和普通 API 的 `origin`，不符不拼接。托管网关允许端口变化。普通 API 查重只按来源索引缩小候选，仍在原目录比完整地址与密钥。旧官方空地址单独查，不等同于显式填写官方域名，不能拿计费分类代替查重。
+- 运行时 `joinApiConfig` 核对类型、CodeBuddy 源账号和普通 API 的 `origin`，不符不拼接。托管网关允许端口变化。普通 API 的 `prepareApi` 新增、编辑均不比较其他账号的地址或密钥；同一地址和密钥能建多个独立编号和目录。Kiro 的 `apiKey` 也不按邮箱去重。密钥只用于各自凭据校验，不把计费分类当身份。
 - SQLite 登记为订阅的非本机 Claude 账号，若独立目录里出现未登记且能解析为合法配置的 `cosyee-api.json`，登录检查按未登录处理，不能靠残留订阅凭据执行，也不自动改写私有配置。`observeStatus` 只在采集该目标时异步核对。确认冲突后按未登录更新，旧身份和额度失效，近期实测成功也不能兜底。检查或读取暂时失败、解析失败、符号链接等非普通文件都保留原观测，不据此认定已退出。
 - 类型标签 `ApiConfig.tag`（小写字母数字 - _，≤16）：`normalizeApiTag` 校验，`effectiveApiTag(cfg)` 取生效值。没有 tag 字段时按来源推断：kiro 元数据 → `kiro`，codebuddy 元数据 → `wb`，普通 API 无；写成空字符串 = 用户明确清空，不再推断。下发为 `AccountEntry.apiTag`。
 - `Accounts.apiTagOf(id): string | null` 原供主会话同类型自动换号用；自动换号已移除（见 quota.md），目前服务端没有调用方。tag 只用于展示与组映射，不进入委派分组 `DelegateAccountGroup` 与默认委派账号逻辑。

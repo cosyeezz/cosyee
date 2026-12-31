@@ -185,7 +185,18 @@ export interface LoginDuplicateInfo {
 }
 
 /** 返回给发起登录界面的完整流程视图（仅 getLogin/操作返回值携带敏感提示字段） */
+export type AuthClass = 'oauth' | 'api';
+export interface AuthorizedAccount {
+  family: AccountFamily;
+  accountId: string;
+  label: string;
+  route: Route | null;
+}
+
 export interface LoginFlowView {
+  authClass: AuthClass;
+  code?: 'ACCOUNT_ALREADY_AUTHORIZED' | 'ACCOUNT_ROUTE_FIXED';
+  details?: AuthorizedAccount;
   flowId: string;
   kind: AccountKind;
   family: AccountFamily;
@@ -264,6 +275,7 @@ export interface StartLoginInput {
 }
 
 export interface ManagedAccountView {
+  authClass: AuthClass;
   id: string;
   family: AccountFamily;
   kind: AccountKind;

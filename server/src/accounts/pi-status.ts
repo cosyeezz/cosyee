@@ -95,7 +95,7 @@ function sha(s: string): string {
 
 /**
  * 凭据 → 身份：
- * - API Key：sha256(provider + key)，同一个 Key 添加两次算重复；
+ * - API Key：sha256(provider + key)，仅用于校验凭据是否变化，不用于账号查重；
  * - OAuth：凭据里的 accountId / email，或 access 令牌（JWT）里的邮箱 / 账号 id / sub；都没有时为 null（不去重）。
  */
 export function piIdentity(provider: string, cred: PiCredential | null): PiIdentity {

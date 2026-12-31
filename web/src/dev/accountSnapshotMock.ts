@@ -369,6 +369,7 @@ export function createAccountSnapshotMock(params: URLSearchParams, now = Date.no
     const family = familyOfKind(kind);
     const failed = params.get('state') === 'failed';
     const flow: LoginFlowView = {
+      authClass: method === 'apiKey' || method === 'custom' ? 'api' : 'oauth',
       stopping: false,
       kind, family, flowId: `${kind}-L${++seq}`, route: { place: 'host' }, mode: 'add', targetAccountId: null,
       accountId: null, status: failed ? 'failed' : 'waiting', createdAt: now, updatedAt: now,

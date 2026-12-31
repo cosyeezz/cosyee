@@ -1389,7 +1389,7 @@ export class Accounts {
         entry: e,
         info: i,
         kind: stored?.kind ?? (api?.kiro ? 'kiro' : api?.codebuddy ? 'codebuddy' : api ? 'api' : 'claude'),
-        key: api?.kiro ? kiroIdentity(api.kiro) : api?.codebuddy ? api.codebuddy.accountId : api ? `${api.baseUrl}\0${api.apiKey}` : null,
+        key: api?.kiro && api.kiro.method !== 'apiKey' ? kiroIdentity(api.kiro) : api?.codebuddy?.accountId ?? null,
       });
     }
 
@@ -1863,19 +1863,6 @@ export class Accounts {
     this.notifyChange({ notify: 'refresh' });
   }
 
-  /** origin 仅限定候选。完整路径与凭据在原目录比较，空地址不等同于显式官方域名。 */
-  private assertApiUnique(cfg: ApiConfig, api: AccountApi, except?: string): void {
-    for (const { id } of this.db.byApiOrigin(api.origin ?? null)) {
-      if (id === except) continue;
-      const row = this.record(id);
-      if (row?.api?.kind !== 'api' || row.api.origin !== api.origin) continue;
-      const other = joinApiConfig(readApiConfig(row.dir), row.api);
-      if (other && other.baseUrl === cfg.baseUrl && other.apiKey === cfg.apiKey) {
-        throw new HttpError(409, '这个 Base URL 和 API Key 已经添加过了');
-      }
-    }
-  }
-
   /** 只允许编辑仍在库中的普通 API 账号。托管网关的内部密钥不参与表单请求。 */
   private editableApi(id: unknown) {
     if (typeof id !== 'string') throw new HttpError(400, 'id 不合法');
@@ -1977,8 +1964,6 @@ export class Accounts {
           changes.push({ op: 'invalidate', key });
         }
         if (opts.label !== undefined) changes.push({ op: 'patch', key, patch: { label: cleanLabel(opts.label) } });
-        const checkedRevision = addressChanged ? this.db.revision : undefined;
-        if (addressChanged) this.assertApiUnique(next, api, a.id);
         try { await this.stopAccountProcesses(a.id); }
         catch { throw new HttpError(500, '无法停止账号进程'); }
         const commitAccount = () => {
@@ -1993,7 +1978,6 @@ export class Accounts {
           throw new HttpError(409, '账号状态已变化');
         }
         assertAccountAvailable(this.db, key);
-        if (addressChanged && revision !== checkedRevision) this.assertApiUnique(next, api, a.id);
         let original: Buffer | undefined;
         if (credentialsChanged) {
           try {
@@ -2024,8 +2008,6 @@ export class Accounts {
 
       const cfg = apiTarget(opts);
       const api = projectApi({ ...cfg, ...(models ? { models, modelsCustom: true } : {}), tag: tag ?? undefined });
-      const revision = this.db.revision;
-      this.assertApiUnique(cfg, api);
       const vm = (ctx ? ctx.route.place : opts.place) === 'vm';
       const root = vm ? isolatedAccountsRoot('claude') : accountsRoot();
       const id = ctx?.accountId ?? this.newAccountId(root);
@@ -2053,7 +2035,6 @@ export class Accounts {
         commitAccount: (commit?: LoginCommit) => {
           ctx?.signal.throwIfAborted();
           const current = this.db.revision;
-          if (revision !== current) this.assertApiUnique(cfg, api);
           try {
             commitStagedAccount(this.db, { op: 'add', family: 'claude', api, directoryPlace,
               account: { id, label: cleanLabel(opts.label), dir, createdAt: this.now() } }, [], commit, current);

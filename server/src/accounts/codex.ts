@@ -1015,7 +1015,7 @@ export class CodexAccounts implements CodexAccountSource {
       return {
         idx: 0,
         createdAt: stored?.createdAt ?? 0,
-        hash: this.identityHashOf(id, stored), vm,
+        hash: authMode === 'apiKey' ? null : this.identityHashOf(id, stored), vm,
         entry: {
           id,
           label: isDefault ? '' : label,
@@ -1642,7 +1642,7 @@ export class CodexAccounts implements CodexAccountSource {
         ?? this.deps.store.accountDb.get({ family: 'codex', id: job.target })?.observation?.authMode) !== 'apiKey'),
       dir, identityHash: hash, emailHint: meta.email, label: job.label,
       sameIdentity: id => {
-        if (!hash || (id === DEFAULT_ID && !this.isDefaultVisible())) return false;
+        if (meta.authMode === 'apiKey' || !hash || (id === DEFAULT_ID && !this.isDefaultVisible())) return false;
         const row = this.deps.store.accountDb.get({ family: 'codex', id });
         if (row?.identityHash) return row.identityHash === hash;
         if (id === DEFAULT_ID) return this.identityHashOf(id) === hash;

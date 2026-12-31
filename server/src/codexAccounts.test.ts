@@ -102,6 +102,7 @@ afterEach(async () => {
   flows = undefined;
   vi.unstubAllEnvs();
   store?.closeAccounts();
+  if (path.dirname(tmp) !== os.tmpdir() || !path.basename(tmp).startsWith('cosyee-codex-acc-')) throw new Error('测试目录越界');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -343,7 +344,7 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     expect((await flows!.wait(st3, 'failed')).error).toContain('1455');
   });
 
-  it('apiKey 登录：key 只进 stdin，不进命令行与状态；判重生效', async () => {
+  it('apiKey 登录：key 只进 stdin，不进命令行与状态；相同密钥可重复添加', async () => {
     let capturedArgs: string[] = [];
     let procRef = makeFakeProc();
     let lastHome = '';
@@ -365,12 +366,12 @@ describe('CodexAccounts 管理、缓存与三种登录', () => {
     await flows!.wait(st, 'done');
     expect(JSON.stringify(store.state.codexAccounts)).not.toContain(secret);
 
-    // 相同 API Key 判重拒绝
+    // 相同 API Key 独立登记
     const st2 = await begin({ method: 'apiKey', apiKey: secret });
     writeApiKeyAuth(lastHome, secret);
     procRef.close(0);
     await new Promise((r) => setTimeout(r, 20));
-    expect((await flows!.wait(st2, 'failed')).error).toContain('已经添加过');
+    expect(await flows!.wait(st2, 'done')).toMatchObject({ authClass: 'api' });
   });
 
   it('重登原子替换 auth.json（保留 sessions 等文件），并在前后调用 resetAccount', async () => {

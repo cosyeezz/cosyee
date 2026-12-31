@@ -286,7 +286,7 @@ it.each(['成功', '失败', '取消', '超时', '虚拟机停止', '应用退�
   }
 });
 
-it.each(['one', 'other'])('换到虚拟机须用相同身份重新登录：%s', async identity => {
+it('本机账号拒绝换到虚拟机', async () => {
   const r = await guestSetup();
   const id = 'original';
   const dir = path.join(r.tmp, 'host', id);
@@ -294,17 +294,8 @@ it.each(['one', 'other'])('换到虚拟机须用相同身份重新登录：%s', 
   const identityHash = (await r.manager.inspectAccountDir(dir, 'host')).identityHash!;
   r.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id, dir, label: '', createdAt: 1, source: 'browser', identityHash } }]);
   const before = r.db.snapshot();
-  const job = await r.start(id, true);
-  job.finish(identity);
-  const next = await job.wait(identity === 'one');
-  if (identity === 'one') {
-    expect(r.db.get({ family, id })?.removedAt).not.toBeNull();
-    expect(r.db.get({ family, id: next })).toMatchObject({ place: 'vm', dir: job.dir, identityHash });
-    expect((await r.manager.inspectAccountDir(job.dir, 'vm')).identityHash).toBe(identityHash);
-  } else {
-    expect(r.db.snapshot()).toEqual(before);
-    expect(fs.existsSync(job.dir)).toBe(false);
-  }
+  await expect(r.start(id, true)).rejects.toMatchObject({ code: 'ACCOUNT_ROUTE_FIXED' });
+  expect(r.db.snapshot()).toEqual(before);
 });
 
 it('虚拟机不提供导入，手工请求也拒绝；缺命令行只提示安装', async () => {
@@ -432,7 +423,7 @@ it.each(['failure', 'cancel', 'timeout', 'restart'])('新增 %s 清理目录和�
   expect(s.facade.listLogins()).toEqual([]);
 });
 
-it('门面导入一次通知；重复待确认不占位；原账号优先且整批回滚', async () => {
+it('门面导入一次通知；跨位置登录不覆盖原账号', async () => {
   const s = setup();
   s.release();
   const first = s.facade.startLogin({ ...options, kind: family, route }).flowId;
@@ -445,19 +436,14 @@ it('门面导入一次通知；重复待确认不占位；原账号优先且整�
   expect(s.db.get(key)).toMatchObject({ label: 'A', source: 'importLocal' });
   s.db.write([{ op: 'place', key, place: 'vm', vmId: 'legacy' }, { op: 'patch', key, patch: { maxRuns: 3 } }]);
   const flow = s.facade.startLogin({ ...options, kind: family, route }).flowId;
-  await s.wait(flow, 'duplicate');
+  await s.wait(flow, 'failed');
+  expect(s.facade.getLogin(flow)?.code).toBe('ACCOUNT_ALREADY_AUTHORIZED');
   const next = await s.start();
   await expect(s.manager.beginAccountLogin(s.context())).rejects.toMatchObject({ error: { code: 'CONFLICT', retryable: true } });
   await s.facade.cancelLogin(next);
   await s.wait(next, 'failed');
   const result = s.prepared()!;
   expect(result.label).toBe('A');
-  const id = path.basename(result.dir);
-  const commit = (second: string) => result.commitAccount({ id, dir: result.dir, place: 'host', label: 'B', identityHash: result.identityHash,
-    replaces: [{ key }, { key: { family, id: second } }] });
-  const before = s.db.snapshot();
-  expect(() => commit('missing1')).toThrow(); expect(s.db.snapshot()).toEqual(before);
-  s.db.write([{ op: 'add', family, place: 'host', directoryPlace: 'host', account: { id: 'other001', label: 'C', dir: path.join(s.tmp, 'other001'), createdAt: 1 } }]);
-  commit('other001');
-  expect(s.db.get({ family, id })?.maxRuns).toBe(3);
+  expect(s.db.get(key)?.maxRuns).toBe(3);
+  expect(fs.existsSync(result.dir)).toBe(false);
 });
