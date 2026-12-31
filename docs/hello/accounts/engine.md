@@ -36,6 +36,7 @@ paths:
 - `migratePiRoutes` 在启动和目录写入后检查旧 Pi 配置，只有候选账号目录齐全且唯一命中才写回完整 ID；不改历史或存活会话。无法确认时保留原配置，请重新选择。详见 `docs/architecture/account-models.md`。
 
 ## 概要
+- VM Claude 订阅与普通 API 通过[客体账号引用](guest-credentials.md)选择模型探测分支，不再靠宿主隔离目录识别；其他引擎仍使用原有路径。
 
 - `DEFAULT_MAIN_ENGINE` 是旧会话缺字段时的默认引擎。`MAIN_ENGINES` 的 `family` 决定交接查哪张账号表，`extraGroups` 只扩展委派组，不改变交接键。账号目录用裸账号键，其余用 `引擎:账号`。新草稿按 `mainModelPolicy` 分流：扩展档、目录声明档和仅默认档先校验模型，动态档先预热，固定档与账号目录直接建草稿。主会话和委派模型强刷共用 `sessionOnlyModelRefresh` 门禁。
 

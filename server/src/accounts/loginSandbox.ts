@@ -3,6 +3,8 @@ import { fault, type AccountSite, type EngineAdapter, type Link, type Placement 
 import type { SandboxClient, SandboxOptions } from '../engine/runtime/sandbox.js';
 import { forwardLogin, withLoginForward } from '../engine/runtime/loginForward.js';
 import { NamespaceNetworks } from '../egress/network.js';
+import { guestClaudeSite } from '../engine/adapters/claude/accounts.js';
+import { guestProbe } from './guestEngines.js';
 import { isIsolatedDir } from './isolated.js';
 import type { ActiveLogin } from './loginTargets.js';
 import type { LoginSiteServices, VmLoginExecution } from './types.js';
@@ -32,7 +34,7 @@ export function loginSandbox(machine: string, single: SandboxOptions | undefined
     const sandbox = forAccount ? forAccount(ref).sandbox : single;
     const net = sandbox?.network;
     const t = net instanceof NamespaceNetworks && net.loginTargets.lookup(ref);
-    if (!t || !t.execution || t.route.place !== 'vm' || !t.namespaceId || !isIsolatedDir(t.dir, type))
+    if (!t || !t.execution || t.route.place !== 'vm' || !t.namespaceId || (t.guest ? type !== 'claude' : !isIsolatedDir(t.dir, type)))
       throw fault('ACCOUNT_UNAVAILABLE', '虚拟机登录目标不可用');
     const { execution, namespaceId, lifetime } = t;
     const check = () => {
@@ -42,11 +44,14 @@ export function loginSandbox(machine: string, single: SandboxOptions | undefined
       if (!sandbox?.connect) throw fault('UNSUPPORTED', '虚拟机不可用');
       if (forAccount && !sandbox.guestInstall) throw fault('UNSUPPORTED', '缺少登录虚拟机安装配置');
       const install = sandbox.guestInstall ? await sandbox.guestInstall(type) : await (await adapter(type)).guestInstall();
-      const site = await execution.site(t, sites);
+      const site = t.guest ? guestClaudeSite({ txId: t.guest.txId }, false) : await execution.site({ ...t, dir: t.dir! }, sites);
       check();
       const handle = await sandbox.host.open({ key: `${type}:${accountId}:${t.generation}:${t.attempt}`,
         type, namespaceId, site, startVm: false, updateCli: true });
-      const close = () => { void handle.close().catch(() => console.error('[login-sandbox] close-failed')); };
+      const close = () => {
+        const closed = handle.close().catch(() => console.error('[login-sandbox] close-failed'));
+        if (t.guest) t.guest.closed = closed;
+      };
       if (lifetime.aborted) close();
       check();
       lifetime.addEventListener('abort', close, { once: true });
@@ -86,7 +91,8 @@ export function loginSandbox(machine: string, single: SandboxOptions | undefined
       return client.fetch(url, { ...init, signal });
     },
     async profile(type: MainEngineId, id: string) {
-      const { execution, place } = await at(type, id);
+      const { execution, place, site, ref } = await at(type, id);
+      if (site.guestAccount) return guestProbe('claude', 'identity', (command, args) => place.spawn(ref, command, args));
       if (!execution.profile) throw fault('UNSUPPORTED', '无法读取登录资料');
       return execution.profile(id, sites, place);
     },

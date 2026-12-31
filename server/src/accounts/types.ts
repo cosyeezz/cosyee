@@ -124,7 +124,7 @@ export interface VmLoginExecution {
   readonly browser: 'vm' | 'host' | 'none';
   readonly command: string;
   readonly port: number | null | 'dynamic';
-  site(target: ActiveLogin, sites: LoginSiteServices): Promise<AccountSite> | AccountSite;
+  site(target: ActiveLogin & { dir: string }, sites: LoginSiteServices): Promise<AccountSite> | AccountSite;
   args(site: AccountSite, input: readonly string[]): readonly string[];
   profile?(id: string, sites: LoginSiteServices, placement: Pick<Placement, 'spawn'>): Promise<Record<string, unknown> | null>;
 }

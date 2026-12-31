@@ -27,7 +27,8 @@ export function selectedVmId(route: Route): string {
 
 export interface LoginTarget extends AccountRef {
   execution: VmLoginExecution | null;
-  dir: string;
+  dir?: string;
+  guest?: { txId: string; closed?: Promise<void> };
   generation: number;
   flowId: string;
   attempt: number;

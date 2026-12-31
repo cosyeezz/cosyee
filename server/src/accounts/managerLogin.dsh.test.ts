@@ -127,7 +127,7 @@ async function vmSetup(timeout: number) {
   const sandbox = loginSandbox('local', {
     network, vmUse, paths: { toGuest: unused, toHost: unused },
     host: { open: async ({ site, namespaceId }) => {
-      dir = network.loginTarget(namespaceId)!.dir;
+      dir = network.loginTarget(namespaceId)!.dir!;
       expect(path.dirname(dir)).toBe(vmAccountRoot(family));
       expect(hasStagingMarker(dir)).toBe(true);
       expect(site.mounts).toEqual([{ host: dir, guest: '/home/engine/.dsh', mode: 'rw', create: false }]);

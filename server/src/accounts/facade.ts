@@ -55,7 +55,8 @@ import {
   type VmBoundRoute,
 } from './loginFlow.js';
 import type { RouteResolver } from './route.js';
-import type { AccountAdapter, AdapterLoginOutcome } from './types.js';
+import type { AccountAdapter } from './types.js';
+import type { FlowOutcome, GuestLoginServices } from './guestLogin.js';
 
 export { AccountBusyFault, getLoginInProgressInfo, LoginInProgressFault, withNetworkBindingRollback };
 export type { NetworkBindingOps, RawNetworkBinding, VmBoundRoute };
@@ -72,6 +73,7 @@ export interface ManagementSources {
 }
 
 export interface AccountFacadeBaseDeps extends NetworkBindingOps {
+  guest?: GuestLoginServices;
   forVm?: (id: string) => LoginVm;
   forceRemove?(ref: AccountRef): Promise<void>;
   loginTargets: import('./loginTargets.js').LoginTargets;
@@ -601,12 +603,13 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
     return res;
   }
 
-  function findDuplicate(kind: AccountKind, outcome: AdapterLoginOutcome, exclude: readonly string[]): DuplicateMatch | null {
+  function findDuplicate(kind: AccountKind, outcome: FlowOutcome, exclude: readonly string[]): DuplicateMatch | null {
     if (!outcome.identityHash) return null;
     const adapter = adapterOfKind(kind);
     for (const row of deps.db.snapshot().accounts) {
       if (!isVisibleActiveRow(row) || !adapter.ownsRecord(row) || exclude.includes(row.id)) continue;
-      if (recordAuthClass(kind, row) === 'api' || !outcome.sameIdentity(row.id)) continue;
+      if (recordAuthClass(kind, row) === 'api') continue;
+      if (kind === 'claude' && row.place === 'vm' ? row.identityHash !== outcome.identityHash : !outcome.sameIdentity(row.id)) continue;
       return { family: row.family, accountId: row.id, label: row.label, route: resolveRouteForRow(row, kind).route };
     }
     return null;
@@ -624,7 +627,7 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
   }
 
   const loginManager = new LoginFlowManager({
-    db: deps.db,
+    db: deps.db, guest: deps.guest,
     getAdapter: adapterOfKind,
     forVm: deps.forVm, vmLifecycle: deps.vmLifecycle,
     loginTargets: deps.loginTargets,
@@ -672,9 +675,9 @@ export function createAccountFacade(deps: AccountFacadeDeps): AccountFacade {
       if (!check.canRemove) throw new AccountBusyFault(`账号正在使用，无法重登：${check.reasons.join('；')}`);
       assertReloginRoute(input.kind, row.id, input.route);
       const adapter = adapterOfKind(input.kind);
-      const problem = input.kind === 'api' && adapter.reloginProblem(row.id);
+      const problem = input.kind === 'api' && row.place !== 'vm' && adapter.reloginProblem(row.id);
       if (problem) throw new AccountRefusal(problem);
-      const existingDir = resolveAccountDir(adapter, row);
+      const existingDir = row.guest ? null : resolveAccountDir(adapter, row);
       return loginManager.start(input, {
         mode: 'relogin',
         expectedGeneration: row.generation,

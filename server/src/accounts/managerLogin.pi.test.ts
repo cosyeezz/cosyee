@@ -388,7 +388,7 @@ function guestSetup(timeout = 5000, missing = false) {
     network, vmUse, paths: { toGuest: unexpected, toHost: unexpected },
     host: { open: async spec => {
       if (missing) throw fault('VM_CLI_REQUIRED', shared.VM_CLI_REQUIRED_MESSAGE);
-      dir = network.loginTarget(spec.namespaceId)!.dir;
+      dir = network.loginTarget(spec.namespaceId)!.dir!;
       expect(spec.site.mounts).toEqual([{ host: dir, guest: '/home/engine/.pi/agent', mode: 'rw', create: false }]);
       expect(spec.updateCli).toBe(true);
       const { a, b } = memoryLink(); shutdown = () => b.close(); boxes++;

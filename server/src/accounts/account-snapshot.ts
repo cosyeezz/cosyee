@@ -116,6 +116,11 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
   const removedAt = a.removedAt === null ? null : natural(a.removedAt);
   if (removedAt === undefined) return;
   const maxRuns = natural(a.maxRuns);
+  let observation = a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined;
+  if (a.family === 'claude' && a.place === 'vm' && a.vmId && !a.guest && (!a.api || a.api.kind === 'api')) {
+    observation ??= mergeObservation('claude', undefined, { at: 0, login: { status: 'invalid' } });
+    observation.login.status = 'invalid';
+  }
   return {
     ...keyOnly(a), place: a.place, directoryPlace: a.directoryPlace, label: text(a.label, 40) ?? '', dir: null, removedAt,
     position: natural(a.position) ?? 0, createdAt: natural(a.createdAt) ?? 0, generation: natural(a.generation) ?? 0,
@@ -127,7 +132,7 @@ function cleanRecord(a: AccountRecord): AccountRecord | undefined {
     provider: text(a.provider, 64) ?? '', authType: choice(a.authType, 'apiKey', 'custom', 'oauth'),
     source: choice(a.source, 'browser', 'importLocal'),
     api: a.family === ACCOUNT_KIND_FAMILY.api && a.api ? cleanApi(a.api) : undefined,
-    observation: a.observation ? cleanObservation(a.family, a.observation, !!a.directoryPlace) : undefined,
+    observation,
   };
 }
 

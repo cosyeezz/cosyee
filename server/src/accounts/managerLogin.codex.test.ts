@@ -342,7 +342,7 @@ async function vmSetup(timeout: number, missingCli = false) {
     host: { open: async ({ site, namespaceId }) => {
       if (missingCli) throw fault('VM_CLI_REQUIRED', VM_CLI_REQUIRED_MESSAGE);
       const target = network.loginTarget(namespaceId)!;
-      dir = target.dir; activeId = target.accountId; guest = site.home;
+      dir = target.dir!; activeId = target.accountId; guest = site.home;
       expect(site.mounts).toEqual([{ host: dir, guest, mode: 'rw' }]);
       expect(guest).toBe(`/home/engine/.codex-accounts/${activeId}`);
       const { a, b } = memoryLink();

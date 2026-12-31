@@ -7,6 +7,8 @@ import { isTesting } from '../../runtime/diagnostic.js';
 import { resolveCli } from './cli.js';
 
 const storage = '/storage';
+import { guestProbe } from '../../../accounts/guestEngines.js';
+
 const config = '/home/self/.claude';
 const unsupported = () => fault('UNSUPPORTED', 'macOS 的 Claude 暂只支持直连');
 
@@ -33,6 +35,7 @@ export interface ClaudeAccounts {
   activeId(): string;
   subagentClaudeId(): string;
   dirFor(id: string): string | null | undefined;
+  guestAccount?(id: string): { source?: { engine: string; accountId: string }; api: boolean; disabled: boolean } | undefined;
   sessionAccountState(id: string): { id: string; missing: boolean };
 }
 
@@ -62,6 +65,13 @@ export interface AccountOptions {
   /** 注册或更新指定账号的网关路由，返回只监听回环的 Claude API 入口。 */
   bindBridge?(binding: ClaudeBridge): Promise<string>;
   isIsolatedDir(dir: string): boolean;
+}
+
+export function guestClaudeSite(guestAccount: NonNullable<AccountSite['guestAccount']>, api: boolean): AccountSite {
+  return { home: config, guestAccount, mounts: [],
+    env: { CLAUDE_CONFIG_DIR: config, CLAUDE_SECURESTORAGE_CONFIG_DIR: config,
+      CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', ...(api && { COSYEE_GUEST_API: '1' }) },
+    unset: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'] };
 }
 
 export class AccountSites {
@@ -101,7 +111,7 @@ export class AccountSites {
     const preferred = delegate ? this.o.accounts.subagentClaudeId() : this.o.accounts.activeId();
     // 没有可用账号时返回空串，不能回落到 default。
     if (!preferred) return null;
-    const isolated = (id: string) => this.isIsolated(this.o.accounts.dirFor(id) ?? null);
+    const isolated = (id: string) => !!this.o.accounts.guestAccount?.(id) || this.isIsolated(this.o.accounts.dirFor(id) ?? null);
     // 选中独立账号但它还没登录时，只能换另一个独立账号，不能改用本机账号。
     const onlyIsolated = isolated(preferred);
     const ready = (await this.list()).filter(a => a.state === 'ready' && (!onlyIsolated || isolated(a.ref.accountId)));
@@ -116,6 +126,7 @@ export class AccountSites {
     const entry = list.find(a => a.id === id);
     if (!entry) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (entry.kiro?.vm) throw fault('ACCOUNT_UNAVAILABLE', '这个账号只能用于 Kiro');
+    if (this.o.accounts.guestAccount?.(id)) throw fault('ACCOUNT_UNAVAILABLE', '虚拟机账号没有本机目录');
     const dir = this.o.accounts.dirFor(id);
     const state = this.info(entry).state;
     const loggedIn = entry.loggedIn && entry.codebuddy?.loggedIn !== false;
@@ -167,6 +178,13 @@ export class AccountSites {
   async site(id: string, where: 'host' | 'sandbox'): Promise<AccountSite> {
     const sandbox = where === 'sandbox';
     if (sandbox) this.checkSandbox();
+    const guest = this.o.accounts.guestAccount?.(id);
+    if (guest) {
+      if (!sandbox || guest.disabled && !isTesting('claude', id)) throw fault('ACCOUNT_UNAVAILABLE', '虚拟机账号不可用');
+      if (!guest.source || guest.source.engine !== 'claude' || guest.source.accountId !== id || !isSafeId(id))
+        throw fault('ACCOUNT_UNAVAILABLE', '旧虚拟机账号需要重新登录');
+      return guestClaudeSite({ engine: guest.source.engine, accountId: id }, guest.api);
+    }
     return this.buildSite(id, sandbox, await this.resolve(id));
   }
 
@@ -217,20 +235,16 @@ export class AccountSites {
 
   projectMounts(id: string, p: { hostCwd: string; guestCwd: string }): SandboxMount[] {
     this.checkSandbox();
+    if (this.o.accounts.guestAccount?.(id)) return [];
     if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (!path.isAbsolute(p.hostCwd) || !path.posix.isAbsolute(p.guestCwd)) throw fault('INVALID_ARGUMENT', '需要绝对项目路径');
     return [{ host: path.join(this.base, 'projects', encodeCwd(p.hostCwd)),
       guest: config + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
   }
 
-  /** 沙箱里登录后的账号展示信息。只取 oauthAccount，不含凭据 */
+  /** 只允许客体返回规范化身份摘要。 */
   async loginProfile(id: string, placement: Pick<Placement, 'spawn'> = this.o.placement!()): Promise<Record<string, unknown> | null> {
-    const p = await placement.spawn(this.ref(id), '/bin/cat', [config + '/.claude.json']);
-    let text = '';
-    p.child.stdout?.on('data', (d: Buffer) => { if (text.length < 1 << 20) text += d.toString('utf8'); });
-    const { code } = await p.exited;
-    const oauth = code === 0 ? JSON.parse(text)?.oauthAccount : null;
-    return oauth && typeof oauth === 'object' && !Array.isArray(oauth) ? oauth : null;
+    return guestProbe('claude', 'identity', (command, args) => placement.spawn(this.ref(id), command, args));
   }
 
   // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
