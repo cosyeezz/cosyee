@@ -107,6 +107,21 @@ describe('NamespaceNetworks', () => {
       expect(fake.starts).toHaveLength(2);
     } finally { await network.close(); vi.useRealTimers(); }
   });
+  it('已到期但定时器还没执行时切换其他配置，仍会停掉过期出口', async () => {
+    vi.useFakeTimers();
+    const fake = fakeDriver();
+    const cfg = config([{ id: 'ns1', nodeId: 'n1' }]);
+    cfg.nodes[0].subscriptionId = 'sub';
+    cfg.subscriptions = [{ id: 'sub', expiresAt: Date.now() + 500 }] as Configuration['subscriptions'];
+    const network = new NamespaceNetworks(fake.driver, () => cfg);
+    try {
+      await network.ensure('ns1');
+      vi.setSystemTime(Date.now() + 501);
+      await network.switch(new Set(), async () => {});
+      expect(fake.gateways[0].stopped).toBe(true);
+      expect(network.state('ns1')).toBe('blocked');
+    } finally { await network.close(); vi.useRealTimers(); }
+  });
   it('临时登录出口到期停止，已过期时拒绝再次登记，手动节点不受影响', async () => {
     vi.useFakeTimers();
     const fake = fakeDriver();

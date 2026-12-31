@@ -125,7 +125,9 @@ export class GuestStore {
     const tx = transaction(intent);
     if (intent.operation === 'purge') {
       const result = await this.request({ ...tx, op: 'purge' }, offline);
-      if (result.ok) this.db.forgetGuest(tx.txId);
+      if (!result.ok) return false;
+      await this.clearUnpublished(intent);
+      this.db.forgetGuest(tx.txId);
       return false;
     }
     const inspected = await this.request({ ...tx, op: 'inspect' }, offline);
@@ -140,11 +142,14 @@ export class GuestStore {
       const rolled = await this.request({ ...tx, op: 'rollback' }, offline);
       if (!rolled.ok) return false;
     }
-    // 同步失败由登录流程补偿；恢复时只解除未发布新账号的绑定，不清掉重登账号原线路。
-    if (intent.metadata && !this.db.get({ family: familyOfKind(intent.engine), id: intent.accountId }))
-      await this.clearBinding?.(intent);
+    await this.clearUnpublished(intent);
     this.db.forgetGuest(tx.txId);
     return false;
+  }
+
+  /** 线路先于登录元数据写入，所以不看元数据；已登记账号（含重登）的原线路不动。 */
+  private async clearUnpublished(intent: GuestIntent) {
+    if (!this.db.get({ family: familyOfKind(intent.engine), id: intent.accountId })) await this.clearBinding?.(intent);
   }
 
   private recovery?: Promise<void>;
@@ -155,9 +160,12 @@ export class GuestStore {
     await retryCleanup(this.db);
     const recovered = await this.request({ op: 'recover' }, offline);
     if (!recovered.ok) throw failure(recovered.error);
+    let failed: unknown;
     for (const intent of this.db.guestIntents(this.vmId)) {
-      if (!this.active.has(intent.txId)) await this.settle(intent);
+      // 单个账号失败时保留其意图，下次再试，不挡住其他账号。
+      if (!this.active.has(intent.txId)) await this.settle(intent).catch(error => { failed ??= error; });
     }
+    if (failed) throw failed;
   }
 }
 
@@ -182,7 +190,7 @@ export function guestStores(db: AccountDatabase, resolve: (id: string) => { vm: 
   const unsubscribe = db.subscribe(event => {
     for (const key of event.keys) {
       const row = db.get(key);
-      if (row?.vmId && row.removedAt !== null) resume(row.vmId);
+      if (row && row.removedAt !== null) for (const id of db.pendingGuestVms()) resume(id);
     }
   });
   return { store, dispose() { unsubscribe(); for (const entry of stores.values()) entry.off(); stores.clear(); } };

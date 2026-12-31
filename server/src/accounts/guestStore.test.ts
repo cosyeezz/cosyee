@@ -202,6 +202,35 @@ it('同族的 Claude、Kiro 和 API 不互相占用授权身份', async () => {
   expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
 });
 
+it('写入线路后、准备元数据前中断，恢复会解除线路；一个账号清理失败不挡住其他账号', async () => {
+  const f = fixture();
+  // 两个意图由上一个进程留下，都没有元数据。
+  for (const accountId of ['badclear', 'goodtx']) db.reserveGuest({ engine: key.family, vmId: vm, accountId, txId: `tx${accountId}`, operation: 'login' });
+  f.clear.mockImplementation(async (...a: unknown[]) => { if ((a[0] as { accountId: string }).accountId === 'badclear') throw new Error('网络配置不可读'); });
+  await expect(f.store.recover()).rejects.toThrow('网络配置不可读');
+  expect(db.guestIntents(vm)).toMatchObject([{ accountId: 'badclear' }]);
+  f.clear.mockImplementation(async () => {});
+  await f.store.recover();
+  expect(db.guestIntents(vm)).toEqual([]);
+  expect(f.clear).toHaveBeenCalledTimes(3);
+});
+
+it('换到虚拟机的登录未结算时删除来源账号，新账号一并清理并释放授权身份', async () => {
+  const f = fixture();
+  const origin = { family: 'claude' as const, id: 'origin' };
+  db.write([{ op: 'add', family: 'claude', directoryPlace: 'host', account: { id: origin.id, label: '', dir: join(tmpdir(), 'cosyee-origin'), createdAt: 1 } }]);
+  const tx = await f.store.begin(key.id, 'claude');
+  Object.assign(f.options, { lostReceipt: true, noInspect: true });
+  await expect(tx.commit({ ...data, origin: { id: origin.id, generation: db.get(origin)!.generation } })).rejects.toThrow('未确认');
+  db.write([{ op: 'remove', key: origin, at: 2 }]);
+  expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
+  await f.store.recover();
+  expect(f.state()).toBe('purged');
+  expect(f.clear).toHaveBeenCalledTimes(1);
+  expect(db.guestIntents(vm)).toEqual([]);
+  expect(db.get(key)).toBeUndefined();
+});
+
 it('虚拟机一直运行时，下一次登录先补核对未确认的提交', async () => {
   const f = fixture();
   Object.assign(f.options, { lostReceipt: true, noInspect: true });

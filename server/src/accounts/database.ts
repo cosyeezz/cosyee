@@ -1425,6 +1425,10 @@ export class AccountDatabase {
         if (row.effective_tag) affected.tags.add(String(row.effective_tag));
         const replaced = this.run(`UPDATE guest_intents SET operation='purge',tx_id=?,metadata=NULL
           WHERE family=? AND account_id=? AND operation='login'`, randomUUID(), key.family, key.id);
+        // 换到虚拟机的登录还没结算时删掉来源，新账号一并清理，否则永远无法发布。
+        for (const intent of this.all(`SELECT tx_id FROM guest_intents WHERE family=? AND operation='login'
+          AND json_extract(metadata,'$.origin.id')=?`, key.family, key.id))
+          this.run("UPDATE guest_intents SET operation='purge',tx_id=?,metadata=NULL WHERE tx_id=?", randomUUID(), String(intent.tx_id));
         if (!replaced && row.guest_generation != null) this.reserveGuest({ engine: row.guest_engine as AccountEngine, vmId: String(row.vm_id), accountId: key.id, txId: randomUUID(), operation: 'purge' });
         this.run(`UPDATE accounts SET removed=?,disabled=0,max_runs=NULL,display_group=NULL WHERE family=? AND id=?`, natural(change.at), ...args);
         this.run('DELETE FROM panel WHERE key=?', keyOf(key));

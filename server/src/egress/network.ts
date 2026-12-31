@@ -93,21 +93,19 @@ export class NamespaceNetworks implements NamespaceNetwork {
   private scheduleExpiry() {
     clearTimeout(this.expiry);
     if (this.closed || !this.spaces.size) return;
+    // 重排会取消已到点但还没执行的定时器，所以每次都先停掉已过期的出口。
+    for (const [id, s] of this.spaces) {
+      const node = this.namespace(id)?.nodeId;
+      if (!node || !s.gateway && s.state === 'blocked' || !expired(this.config(), node)) continue;
+      void this.stop(id, s).catch(() => console.error('[network] expired-stop-failed'));
+      this.publish(id, s, 'blocked');
+    }
     const now = Date.now();
     let next = Infinity;
     for (const { expiresAt } of this.config().subscriptions)
       if (expiresAt != null && expiresAt > now) next = Math.min(next, expiresAt);
     if (!Number.isFinite(next)) return;
-    this.expiry = setTimeout(() => {
-      if (this.closed) return;
-      this.scheduleExpiry();
-      for (const [id, s] of this.spaces) {
-        const node = this.namespace(id)?.nodeId;
-        if (!node || !expired(this.config(), node)) continue;
-        void this.stop(id, s).catch(() => console.error('[network] expired-stop-failed'));
-        this.publish(id, s, 'blocked');
-      }
-    }, Math.min(next - now, 0x7fffffff));
+    this.expiry = setTimeout(() => this.scheduleExpiry(), Math.min(next - now, 0x7fffffff));
     this.expiry.unref();
   }
 
