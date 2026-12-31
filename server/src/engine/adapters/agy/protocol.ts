@@ -316,9 +316,13 @@ export async function quota(ctx: DriverContext, a: DriverAccount, rpc: Rpc, sign
     if (!res.ok || rpc.closed) return null;
     const windows: QuotaWindow[] = [];
     const groups = (await res.json() as Json).response?.groups ?? [];
-    for (const g of groups) for (const b of g.buckets ?? []) {
+    if (!Array.isArray(groups)) return null;
+    for (const g of groups.slice(0, 32)) for (const b of Array.isArray(g?.buckets) ? g.buckets.slice(0, 16) : []) {
       const group = g.displayName ?? '模型';
-      const window = b.window || b.bucketId;
+      const window = b?.window || b?.bucketId;
+      if (typeof group !== 'string' || !/^[\p{L}\p{N} ._·+,:()&/-]{1,80}$/u.test(group)
+        || typeof window !== 'string' || !/^[\w -]{1,64}$/.test(window)
+        || group.includes(csrfToken) || window.includes(csrfToken)) continue;
       const resetsAt = Date.parse(b.resetTime);
       windows.push({ id: group + '.' + window, label: group + ' ' + window, ...(quotaRejected(b) && { rejected: true }),
         usedPercent: Number.isFinite(b.remainingFraction) ? Math.max(0, Math.min(100, Math.round((1 - b.remainingFraction) * 100))) : null,

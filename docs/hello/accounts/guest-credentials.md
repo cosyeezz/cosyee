@@ -3,6 +3,7 @@ paths:
   - server/src/accounts/guestEngines.ts
   - server/src/accounts/guestClaude.ts
   - server/src/accounts/guestCodex.ts
+  - server/src/accounts/guestAgy.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -28,12 +29,12 @@ paths:
 
 ## 接入下一种引擎
 
-清单存在不代表已接入。核实 `engine-host/account-auth.json` 的 files/put、重登合并规则；新增 `server/src/accounts/guest<Engine>.ts`，按 `GuestEngine` 提供 engine、home、sessions、site、probe、hostIdentity 和 method。仓库键与运行名不同时同时核对 ACCOUNT_KIND_ENGINE 及 account_store.py 的 bind 映射（kiro → kirocli）。`guestSessionRoot(ref)` 推导原宿主会话根；`guestRuntimeSite` 只挂载 sessions 声明的非认证子目录，登录 tx 不挂载。ACP/通用 CLI 账号源传 guest 引用和 api 标记，不在宿主打开认证文件。`browser.url` 提取页面，`interactive.authorize` 处理设备码或回调、经 show 展示，`put.write` 只通过 tx.put 发送原件。按 kind 在 guestEngines.ts 汇总，未登记不切换。SQL 和协调器按 familyOfKind(engine) 隔离，同名 ID 不共享意图或引用。登录沙箱沿用 adapters/<engine>.ts 的 vmLogin 命令和端口。
+清单存在不代表已接入。核实 `engine-host/account-auth.json` 的 files/put、重登合并规则；新增 `server/src/accounts/guest<Engine>.ts`，按 `GuestEngine` 提供 engine、home、sessions、site、probe、hostIdentity 和 method。仓库键与运行名不同时同时核对 ACCOUNT_KIND_ENGINE 及 account_store.py 的 bind 映射（kiro → kirocli）。`guestSessionRoot(ref)` 推导原宿主会话根；`guestRuntimeSite` 只挂载 sessions 声明的非认证子目录（首次运行前会话根可能还不存在，迁入会话时由 `directory()` 建好），登录 tx 不挂载。ACP/通用 CLI 账号源传 guest 引用和 api 标记，不在宿主打开认证文件。`browser.url` 提取页面，`interactive.authorize` 处理设备码或回调、经 show 展示，`put.write` 只通过 tx.put 发送原件。按 kind 在 guestEngines.ts 汇总，未登记不切换。SQL 和协调器按 familyOfKind(engine) 隔离，同名 ID 不共享意图或引用。登录沙箱沿用 adapters/<engine>.ts 的 vmLogin 命令和端口。
 
 在账号管理器与引擎适配器中接通运行 site、身份、采集、模型、测试、历史与清理后再注册声明。新增 managerLogin.<engine>.test.ts，验证取消、关闭、丢回执、离线删除、旧账号、同身份冲突及哨兵不落盘。
 
 - Kiro：SQLite 主库及 WAL/SHM 一致性、令牌刷新和代理链。
-- Agy：OAuth 与 ACP 状态配套、语言服务器和额度鉴权。
+- Agy：已接入，仅 OAuth，见[虚拟机账号](../engine/agy.md)。重登时不带旧 ACP 状态，避免新令牌配旧状态。
 - Codex：设备码与 API、会话子目录分离已接入，见[运行和验证](../engine/codex.md)。
 - Pi：多提供方凭据、模型映射与能力快照联动。
 - CodeBuddy：深层认证文件、登出标记与关联主账号。
