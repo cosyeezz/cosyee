@@ -409,7 +409,7 @@ it.each(['codex', 'agy', 'codebuddy', 'pi', 'dsh', 'claude', 'api', 'kiro', 'kir
     observe.mockRestore();
     expect(calls).toEqual([]);
     expect(ref).toBeNull();
-    const requiresLogin = kind in guestEngines && db.selectedPlace(target) === 'vm';
+    const requiresLogin = (kind === 'kirocli' ? 'kiro' : kind) in guestEngines && db.selectedPlace(target) === 'vm';
     expect(rows.find(a => a.id === id)).toMatchObject({ loggedIn: !requiresLogin, active: true });
     expect(db.placeOf(target)).toBeNull();
   };

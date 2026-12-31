@@ -2,18 +2,20 @@
 // 凭据共用 kiro.rs 里的同一份；Kiro CLI 自己的会话 / 设置放在 <kirocliHomeRoot>/<账号 id>（KIRO_HOME）。
 // 登录态：kiro.rs 里凭据 ok / quota = 已登录（quota 只是额度用完）；missing / disabled = 不可用；服务没在跑 = 未知。
 // 旧版独立端口账号（isLegacyKiro）没有 kiro.rs 凭据，不可用。
-// 虚拟机里登录的账号（isVmKiro）不经 kiro.rs，账号目录本身就是 KIRO_HOME；两种账号只能在各自的模式里使用。
+// 虚拟机只用客体引用，不经 kiro.rs，宿主路径仅供会话读写。
 import path from 'node:path';
 import type { KiroCredentialState } from '@cosyee/shared';
 import { kirocliHomeRoot } from '../paths.js';
-import { isLegacyKiro, isVmKiro, readApiConfig, vmKiroLoggedIn } from './api-config.js';
+import { isLegacyKiro, isVmKiro, readApiConfig } from './api-config.js';
 import { isIsolatedDir } from './isolated.js';
 
-type KiroCandidate = { id: string; dir: string; label: string; disabled?: boolean };
-type KiroTarget = { dir: string; generation?: number; label?: string };
+import type { GuestAccount } from '../vm/accountProtocol.js';
+export type KiroCandidate = { id: string; dir: string; label: string; disabled?: boolean; guest?: GuestAccount };
+type KiroTarget = { dir: string; generation?: number; label?: string; guest?: GuestAccount };
 
 interface AcpAccountRef {
   id: string;
+  guest?: GuestAccount;
   /** 创建进程时的账号代次，旧进程的事件不能归到重登后的账号。 */
   generation?: number;
   /** 账号数据目录；null 表示 CLI 自己的默认目录 */
@@ -33,7 +35,7 @@ export interface KirocliAccountDeps {
   /** 全部 Kiro 账号；只有自动选择或旧调用方才需要枚举。 */
   listKiroAccounts(): KiroCandidate[];
   /** 精确查找当前允许执行的账号；停用、移除或正在登录时不返回目标。 */
-  runtimeTarget?(id: string): { dir: string; generation: number } | undefined;
+  runtimeTarget?(id: string): { dir: string; generation: number; guest?: GuestAccount } | undefined;
   /** 该账号在 kiro.rs 里的凭据状态 */
   credentialState(accountId: string, dir: string): KiroCredentialState;
   /** KIRO_HOME 根目录；默认 kirocliHomeRoot() */
@@ -67,6 +69,8 @@ export class KirocliAccountSource implements AcpAccountSource {
   /** 只供列表展示：原址仍是新版 Kiro 账号即可显示，不能凭此执行。 */
   displayHome(row: KiroCandidate): string | null {
     if (!SAFE_ID.test(row.id) || !row.dir || (this.deps.placeOf && !this.deps.placeOf(row.id))) return null;
+    if (row.guest) return row.guest.engine === 'kiro' && row.guest.accountId === row.id ? row.dir : null;
+    if (this.deps.placeOf?.(row.id) === 'vm' || isIsolatedDir(row.dir, 'kirocli')) return null;
     const api = (this.deps.readApi ?? readApiConfig)(row.dir);
     if (!api?.kiro || isLegacyKiro(api.kiro)) return null;
     return isVmKiro(api.kiro) ? path.resolve(row.dir) : kirocliHomeOf(row.id, this.root());
@@ -78,10 +82,10 @@ export class KirocliAccountSource implements AcpAccountSource {
       const target = this.deps.runtimeTarget(id);
       if (!target?.dir || !Number.isSafeInteger(target.generation) || target.generation < 1
         || (candidate && candidate.dir !== target.dir)) return undefined;
-      return { dir: target.dir, generation: target.generation, label: candidate?.label };
+      return { ...target, label: candidate?.label };
     }
     const row = candidate ?? this.deps.listKiroAccounts().find(a => a.id === id);
-    return row?.dir && !row.disabled ? { dir: row.dir, label: row.label } : undefined;
+    return row?.dir && !row.disabled ? { dir: row.dir, label: row.label, guest: row.guest } : undefined;
   }
 
   /** 账号能不能用作 Kiro CLI 子代理：usable true / false / null（未知），reason 给界面 */
@@ -93,13 +97,13 @@ export class KirocliAccountSource implements AcpAccountSource {
     if (!target) return { usable: false, reason: 'Kiro 账号不存在' };
     const place = this.deps.placeOf?.(id);
     if (this.deps.placeOf && !place) return { usable: false, reason: '请先选择运行位置' };
+    if (target.guest) return place === 'vm' && target.guest.engine === 'kiro' && target.guest.accountId === id
+      ? { usable: true, reason: null } : { usable: false, reason: '虚拟机账号需要重新登录' };
+    if (isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: place === 'vm' ? '虚拟机账号需要重新登录' : '这个账号只能在虚拟机里使用' };
+    if (place === 'vm') return { usable: false, reason: '请重新添加账号，在虚拟机里登录' };
     const api = (this.deps.readApi ?? readApiConfig)(target.dir);
     if (!api?.kiro) return { usable: false, reason: '不是 Kiro 账号' };
-    if (isVmKiro(api.kiro)) {
-      if (place !== 'vm' || !isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '这个账号只能在虚拟机里使用' };
-      return vmKiroLoggedIn(target.dir, api.kiro) ? { usable: true, reason: null } : { usable: false, reason: '还没有登录' };
-    }
-    if (place === 'vm' || isIsolatedDir(target.dir, 'kirocli')) return { usable: false, reason: '请重新添加账号，在虚拟机里登录' };
+    if (isVmKiro(api.kiro)) return { usable: false, reason: '这个账号只能在虚拟机里使用' };
     if (isLegacyKiro(api.kiro)) return { usable: false, reason: '旧版独立端口账号：重新登录后才能用于 Kiro CLI' };
     const st = this.deps.credentialState(id, target.dir);
     if (st === 'ok') return { usable: true, reason: null };
@@ -110,6 +114,7 @@ export class KirocliAccountSource implements AcpAccountSource {
   }
 
   private ref(id: string, target: KiroTarget): AcpAccountRef | null {
+    if (target.guest) return { id, dir: target.dir, generation: target.generation, label: target.label, guest: target.guest };
     const dir = isIsolatedDir(target.dir, 'kirocli') ? path.resolve(target.dir) : kirocliHomeOf(id, this.root());
     if (!dir) return null;
     const ref: AcpAccountRef = { id, dir };

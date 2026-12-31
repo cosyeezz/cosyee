@@ -1009,7 +1009,13 @@ export class AccountDatabase {
       check(/^[a-z0-9_-]{1,80}$/.test(data.piProvider));
       metadata.piProvider = data.piProvider;
     }
-    if (data.api) {
+    const intent = this.one('SELECT engine FROM guest_intents WHERE tx_id=?', txId);
+    if (intent?.engine === 'kiro') {
+      const method = data.api?.kiroMethod;
+      check(data.api?.kind === 'kiro' && (method === 'google' || method === 'github' || method === 'builderId' || method === 'idc'));
+      metadata.api = { kind: 'kiro', kiroMethod: method };
+      metadata.identityHash = hash(data.identityHash);
+    } else if (data.api) {
       check(data.api.kind === 'api');
       metadata.api = apiProjection(data.api);
       if (data.identityHash) metadata.identityHash = hash(data.identityHash);
@@ -1054,7 +1060,7 @@ export class AccountDatabase {
         const old = this.one('SELECT * FROM accounts WHERE family=? AND id=?', family, id);
         if (old) {
           check(old.removed == null && old.place === 'vm' && old.vm_id === vm && (!old.guest_engine || old.guest_engine === engine));
-          check(!old.guest_engine && family !== 'claude' || old.kind === (data.api ? 'api' : null));
+          check(!old.guest_engine && family !== 'claude' || old.kind === (data.api?.kind ?? null));
           check(Number(old.guest_generation ?? 0) + 1 === change.generation);
           if (old.dir) this.run('INSERT INTO guest_cleanup VALUES(?,?,?)', engine, id, String(old.dir));
           this.invalidate(key);
@@ -1070,9 +1076,12 @@ export class AccountDatabase {
           this.run('UPDATE accounts SET provider=?,auth_type=?,origin=? WHERE family=? AND id=?', data.piProvider,
             data.api ? (data.api.origin ? 'custom' : 'apiKey') : 'oauth', data.api?.origin ?? null, family, id);
         }
-        if (data.api) this.setApi(id, data.api, family);
+        if (data.api?.kind === 'kiro' && old) {
+          check(engine === 'kiro');
+          this.run('UPDATE accounts SET kiro_method=?,kiro_email=NULL WHERE family=? AND id=?', data.api.kiroMethod!, family, id);
+        } else if (data.api) this.setApi(id, data.api, family);
         const at = Date.now();
-        const observation = mergeObservation(family, undefined, { at, login: { status: 'loggedIn', lastLoginAt: at }, ...(data.api ? { authMode: 'apiKey' as const } : {}) });
+        const observation = mergeObservation(family, undefined, { at, login: { status: 'loggedIn', lastLoginAt: at }, ...(data.api?.kind === 'api' ? { authMode: 'apiKey' as const } : {}) });
         this.run('INSERT INTO observations VALUES(?,?,?)', key.family, id, JSON.stringify(observation));
         // 首次选机和丢回执后的补登记都必须在发布引用的同一事务内停用旧行。
         if (data.origin) {

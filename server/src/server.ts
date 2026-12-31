@@ -91,6 +91,7 @@ import { createLoginStore } from './vault/loginStore.js';
 import { createSnapshotService } from './vault/snapshotService.js';
 import { setBrowserCallerReleaser, setBrowserSessionLookup } from './browser/caller.js';
 import { BrowserManager } from './browser/manager.js';
+import { guestSessionRoot } from './accounts/guestSessions.js';
 import { guestProbe } from './accounts/guestEngines.js';
 import { guestStores } from './accounts/guestStore.js';
 import { assembleAccountManagement, canReceiveGlobal, kiroLoginCommitted } from './accountManagement.js';
@@ -579,6 +580,10 @@ async function assembleServer(
   const executionGeneration = (backend: AccountFamily | 'kirocli', id: string) => executionTarget(backend, id)?.generation;
   const kiroTarget = (id: string) => {
     const row = executionTarget('kirocli', id);
+    if (row?.place === 'vm') {
+      if (row.guest?.engine !== 'kiro' || row.observation?.login.status !== 'loggedIn') return;
+      return { dir: guestSessionRoot(row.guest), guest: row.guest, generation: row.generation };
+    }
     if (row?.dir) return { dir: row.dir, generation: row.generation };
   };
   let kiro: KiroService | null = null;
@@ -637,11 +642,11 @@ async function assembleServer(
     onUpdated: () => { syncCli?.('dsh'); notifyDshChanged(); },
     onChanged: () => notifyDshChanged(),
   });
-  // Kiro CLI：账号就是 Kiro 账号，令牌从 kiro.rs 里同一份凭据取
+  // 本机从 kiro.rs 取令牌；虚拟机只传账号仓库引用。
   let notifyKirocliChanged: () => void = () => {};
   const kirocliAccounts = new KirocliAccountSource({
     runtimeTarget: kiroTarget,
-    listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts() ?? [] : [],
+    listKiroAccounts: () => routesReady() ? accounts?.listKiroAccounts(true) ?? [] : [],
     credentialState: (id, dir) => kiro?.accountState(id, dir).credential ?? 'unknown',
     placeOf: id => store.accountDb.placeOf({ family: 'claude', id }),
   });
@@ -651,7 +656,7 @@ async function assembleServer(
       return kiro.proxy.request(method, pathname, body);
     },
     dataDir: () => kiro?.proxy.dataDir() ?? path.join(cosyeeHome(), 'kiro-rs', 'service'),
-    accountDir: id => kiroTarget(id)?.dir ?? null,
+    accountDir: id => { const target = kiroTarget(id); return target?.guest ? null : target?.dir ?? null; },
     generation: id => kiroTarget(id)?.generation,
   });
   const kirocliCli = new KiroCli({
@@ -985,7 +990,7 @@ async function assembleServer(
       return out;
     }
     if (group === 'kirocli') {
-      for (const a of accounts.listKiroAccounts()) {
+      for (const a of accounts.listKiroAccounts(true)) {
         if (store.isAccountDisabled('claude', a.id) || kirocliAccounts.check(a.id).usable === false || !kirocliAccounts.accountFor(a.id)) continue;
         out.push({ backend: 'kirocli', id: a.id, label: a.label || a.id, group: 'kirocli' });
       }
@@ -1269,7 +1274,7 @@ async function assembleServer(
         ? { accounts: dshAccounts, watch: watchAdapter('dsh'), ...(dshGuest && { install: async () => dshGuest }) }
         : undefined,
       kirocli: kiro ? {
-        listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts() ?? [] : [],
+        listKiroAccounts: () => accountsOpen() ? accounts?.listKiroAccounts(true) ?? [] : [],
         accountSource: kirocliAccounts, tokens: kiroTokens, watch: watchAdapter('kirocli'),
         ...(kiroGuest && { install: async () => kiroGuest }),
         pool: { async resolve(ref) {
@@ -1713,6 +1718,7 @@ async function assembleServer(
       if (!a.id) return null;
       const guest = accounts?.guestAccount(a.id);
       if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
+      if (guest?.source?.engine === 'kiro') throw new HttpError(409, '请通过 Kiro CLI 查询虚拟机账号模型');
       if (guest || isIsolatedDir(a.dir, 'claude')) {
         const provider = providerFor(modelLists, () => new CliModelsProvider({
           id: a.id,
@@ -1815,8 +1821,11 @@ async function assembleServer(
     boundAccount: (sid) => sessionStore.boundClaudeAccount(sid),
     boundClaudeAccountIds: () => sessionStore.boundClaudeAccountIds(),
     hostBlocked: id => accounts?.isKiro(id) ? kiroBlocked(id) : hostGate('claude', id),
-    guestStatus: (id, api, signal) => guestProbe(api ? 'api' : 'claude', 'identity', (command, args) =>
-      dual.local.registry.placement.vmProbe({ machine: 'local', type: 'claude', accountId: id }, command, args, signal)),
+    guestStatus: (id, api, signal) => {
+      const kind = accounts?.isKiro(id) ? 'kiro' : api ? 'api' : 'claude';
+      return guestProbe(kind, 'identity', (command, args) =>
+        dual.local.registry.placement.vmProbe({ machine: 'local', type: ACCOUNT_KIND_ENGINE[kind], accountId: id }, command, args, signal));
+    },
     runTest: o => runAccountTest(accountTestDeps, { ...o, type: 'claude' }),
     vmTestAccount: o => runAccountTest(accountTestDeps, { ...o, type: 'claude', startVm: false }),
     running: claudeRunning,
@@ -1831,8 +1840,8 @@ async function assembleServer(
       dual.opened?.stop('claude', id);
       dual.opened?.stop('kirocli', id);
     },
-    vmTestKiro: (id, timeoutMs) => runAccountTest(accountTestDeps, {
-      type: 'kirocli', id, timeoutMs, prompt: AGY_TEST_PROMPT, model: null,
+    vmTestKiro: (id, timeoutMs, signal) => runAccountTest(accountTestDeps, {
+      type: 'kirocli', id, timeoutMs, signal, startVm: false, prompt: AGY_TEST_PROMPT, model: null,
     }),
     kiroState: (id, dir) => {
       const st = kiro?.accountState(id, dir) ?? { proxy: 'stopped' as const, error: null, credential: 'unknown' as const };
@@ -1924,10 +1933,6 @@ async function assembleServer(
       },
       infoChanged: (id, generation) => accounts!.kiroInfoChanged(id, generation),
       runtimeChanged: targets => notifyProjection?.([], targets ?? 'all'),
-    },
-    vm: {
-      start: (id, signal, args) => dual.local.vmLogin.start('kirocli', id, signal, args),
-      page: vmLoginPage('kirocli'),
     },
   });
   kiro.init();
@@ -2336,10 +2341,10 @@ async function assembleServer(
     },
     kiroRuntime: (id, generation) => {
       const row = accountDb.readable({ family: 'claude', id });
-      const vm = row?.place === 'vm' && isIsolatedDir(row.dir, 'kirocli');
+      const vm = row?.place === 'vm' && row.api?.kind === 'kiro';
       return { ...kiro!.peekAccountState(id, generation), kirocliInstalled: environment.kirocli.installed,
         // 登录流程核实后才写登录状态，这里不再读文件
-        ...(vm && { vm: { loggedIn: row.observation?.login.status === 'loggedIn' } }) };
+        ...(vm && { vm: { loggedIn: !!row.guest && row.observation?.login.status === 'loggedIn' } }) };
     },
     onGenerationChange: (key, identityChanged, kiro) => {
       if (kiro) kiroTokens.forget(key.id);
@@ -3104,6 +3109,7 @@ async function assembleServer(
         accept: change => change.kind === 'session' && change.info.kind === 'automation' });
       bound = bindLocalDelegates(registry, delegateBackends, {
         catalog,
+        isVmKiro: isVmAccount('kirocli'),
         hostDirectory: (type, id, cwd) => {
           const paths = owned?.fleet && isVmAccount(type)(id)
             ? owned.fleet.forAccount({ machine: 'local', type, accountId: id }).routing.sandbox?.paths

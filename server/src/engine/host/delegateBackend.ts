@@ -134,6 +134,7 @@ export interface DelegateBackendsOptions {
     read(backend: string, id: string): DelegateModelList | null;
     load(backend: string, id: string, fresh: boolean, probe: () => Promise<DelegateModelList>): Promise<DelegateModelList>;
   };
+  isVmKiro?(id: string): boolean;
   hostDirectory?(backend: string, id: string, cwd: string): string;
   claude?: Pick<ClaudeBackendOptions, 'apiConfigFor' | 'cliModelList' | 'accountLabel' | 'claudeGeneration' | 'subagentAccountId'> & {
     useAccount(id: string): { release(): void } | null;
@@ -613,7 +614,7 @@ export function normalizeFailureMessage(
   backend: string,
   error: FailureInput,
   now = Date.now(),
-  account?: { id?: string; label?: string },
+  account?: { id?: string; label?: string; vmKiro?: boolean },
 ): string {
   const code = typeof error.code === 'string' ? error.code : '';
   const raw = typeof error.message === 'string' ? error.message.trim() : '';
@@ -641,6 +642,7 @@ export function normalizeFailureMessage(
     const name = account?.label || account?.id;
     if (name) {
       if (backend === 'kirocli') {
+        if (account?.vmKiro) return `虚拟机 Kiro 账号「${name}」登录已失效，请在管理界面重新登录 authentication required`;
         const detail = raw && raw !== '登录已失效，请重新登录' ? raw : 'Kiro 拒绝了令牌，或连不上 Kiro 服务';
         return `Kiro 账号「${name}」的凭据不可用（${detail}）：请在左下角账号菜单「管理账号」里检查这个 Kiro 账号和 kiro.rs authentication required`;
       }
@@ -673,6 +675,7 @@ export interface BackendErrorOptions {
   sessionId?: string;
   accountId?: string;
   accountLabel?: string;
+  isVmKiro?: (id: string) => boolean;
   replyIsError?: boolean;
   now?: number;
 }
@@ -709,6 +712,7 @@ export function toBackendError(error: unknown, backend: string, options: Backend
   const message = normalizeFailureMessage(backend, raw, options.now ?? Date.now(), {
     id: options.accountId,
     label: options.accountLabel,
+    vmKiro: backend === 'kirocli' && raw.code === 'AUTH_REQUIRED' && !!options.accountId && options.isVmKiro?.(options.accountId),
   });
   return new BackendError(message, options.sessionId, options.accountId, {
     replyIsError: options.replyIsError === true, setup: setupIssueOf(raw)?.need,
@@ -1030,7 +1034,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       this.modelCache.set(targetId ?? '', structuredClone(list));
       return list;
     } catch (error) {
-      throw toBackendError(error, this.id, { accountId: targetId, accountLabel: this.accountLabel(targetId) });
+      throw toBackendError(error, this.id, { accountId: targetId, accountLabel: this.accountLabel(targetId), isVmKiro: this.options.isVmKiro });
     }
   }
 
@@ -1707,7 +1711,7 @@ export class GenericDelegateBackend implements DelegateBackend {
       const sid = info?.sessionId ?? o.sessionId;
       const aid = info?.account.accountId ?? o.accountId ?? o.routeAccountId;
       if (o.signal.aborted || stopped) throw new BackendError('已取消', sid, aid);
-      throw toBackendError(error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid) });
+      throw toBackendError(error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid), isVmKiro: this.options.isVmKiro });
     } finally {
       watchdog?.dispose();
       o.signal.removeEventListener('abort', onAbort);
@@ -1757,7 +1761,7 @@ export class GenericDelegateBackend implements DelegateBackend {
     if (turn.outcome === 'error') {
       if (o.signal.aborted || isStopped()) throw new BackendError('已取消', sid, aid);
       const original = turn.error?.message ?? '';
-      const error = toBackendError(turn.error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid) });
+      const error = toBackendError(turn.error, this.id, { sessionId: sid, accountId: aid, accountLabel: this.accountLabel(aid), isVmKiro: this.options.isVmKiro });
       const seen = translator.seenText;
       const replyIsError = toolCalls === 0 && (
         !seen.trim()

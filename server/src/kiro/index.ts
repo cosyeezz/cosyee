@@ -6,9 +6,9 @@ import { fault } from '../engine/contract.js';
 import type { AccountDatabase } from '../accounts/database.js';
 import type { AdapterInspection, AdapterLoginContext, AdapterLoginHandle } from '../accounts/types.js';
 import { isIsolatedDir } from '../accounts/isolated.js';
-import { hashEmail, lstat } from '../accounts/fs.js';
+import { hashEmail } from '../accounts/fs.js';
 import { KiroAttempt } from './loginAttempt.js';
-import { hasKiroCredential, isLegacyKiro, isVmKiro, kiroEmail, KIRO_DB_FILE, readApiConfig } from '../accounts/api-config.js';
+import { hasKiroCredential, isLegacyKiro, isVmKiro, kiroEmail, readApiConfig } from '../accounts/api-config.js';
 import { OBSERVATION_TTL_MS } from '../accounts/account-observation.js';
 import { RunningError } from '../accounts/index.js';
 import { cosyeeHome } from '../paths.js';
@@ -19,7 +19,7 @@ import { KIRO_PROXY_FAILED, KiroProxyManager, type KiroProxyOptions } from './pr
 import { KIRO_ENGINE_MISSING } from './sanitize.js';
 import { KiroAccountAdmin, type KiroAccountAdminOptions } from './service-admin.js';
 import { KiroTailnetKey } from './tailnet.js';
-import { KiroVmLogin, type KiroVmLoginBridge } from './vmLogin.js';
+import type { KiroVmLoginBridge } from './vmLogin.js';
 import { delegateQuota } from '../delegate/quota.js';
 
 type RuntimeTarget = { id: string; generation: number };
@@ -65,7 +65,6 @@ export class KiroService {
   readonly proxy: KiroProxyManager;
   readonly admin: KiroAccountAdmin;
   private readonly login: KiroLogin;
-  private readonly vmLogin?: KiroVmLogin;
   private readonly attempts = new Set<KiroAttempt>();
   /** tailnet 内其它设备访问用的客户端 Key */
   readonly tailnetKey: KiroTailnetKey;
@@ -123,12 +122,6 @@ export class KiroService {
       ...opts.login, engine: this.engine, admin: this.admin, accounts,
       onReloginCommitted: id => this.forgetRuntime(id),
     });
-    if (opts.vm) {
-      this.vmLogin = new KiroVmLogin({
-        accounts,
-        vm: opts.vm, onReloginCommitted: id => this.forgetRuntime(id),
-      });
-    }
     this.unsubscribeProxy = this.proxy.subscribeState(() => {
       this.invalidateCredentials();
       this.accounts.runtimeChanged?.();
@@ -139,7 +132,6 @@ export class KiroService {
 
   /** 只有本机账号需要自动安装和启动 kiro.rs。 */
   init(): void {
-    this.vmLogin?.recover(this.accounts.listKiroAccounts().filter(a => isIsolatedDir(a.dir, 'kirocli')));
     if (!this.hostAccounts().length) return;
     this.engine.maybeAutoInstall();
     this.autoStart();
@@ -452,7 +444,7 @@ export class KiroService {
   }
 
   isLoggingIn(accountId: string): boolean {
-    return this.login.isLoggingIn(accountId) || !!this.vmLogin?.isLoggingIn(accountId);
+    return this.login.isLoggingIn(accountId);
   }
 
   /** 账号登记的运行位置；没选或与目录不一致时报错 */
@@ -466,6 +458,8 @@ export class KiroService {
 
   reloginProblem(id: string): string | null {
     try {
+      const row = this.accounts.accountDb?.get({ family: 'claude', id });
+      if (row?.place === 'vm' && row.api?.kind === 'kiro') return null;
       const dir = this.accounts.existingKiroDir(id);
       const meta = readApiConfig(dir)?.kiro;
       if (!meta) return 'Kiro 账号配置不存在，请重新添加';
@@ -475,24 +469,23 @@ export class KiroService {
   }
 
   async inspectAccountDir(dir: string, place: AdapterLoginContext['route']['place']): Promise<AdapterInspection> {
+    if (place === 'vm' || this.isolated(dir)) return { loggedIn: false, identityHash: null };
     const cfg = readApiConfig(dir);
     const meta = cfg?.kiro;
-    const loggedIn = !!meta && (isVmKiro(meta)
-      ? place === 'vm' && !!meta.loggedIn && !!lstat(path.join(dir, KIRO_DB_FILE))?.isFile()
-      : place === 'host' && hasKiroCredential(meta) && !!cfg.apiKey);
+    const loggedIn = !!meta && !isVmKiro(meta) && hasKiroCredential(meta) && !!cfg.apiKey;
     const emailHint = loggedIn ? kiroEmail(meta) : undefined;
     return { loggedIn, identityHash: hashEmail(emailHint), emailHint };
   }
 
   async beginAccountLogin(ctx: AdapterLoginContext): Promise<AdapterLoginHandle> {
     ctx.signal.throwIfAborted();
-    if (this.login.busy() || this.vmLogin?.active()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
+    if (this.login.busy()) throw fault('CONFLICT', '已有一个登录正在进行，请完成或取消后再试', { retryable: true });
     const db = this.accounts.accountDb;
     if (!db) throw new Error('Kiro 登录未接入账号库');
     const committed = this.accounts.loginCommitted;
     if (!committed) throw new Error('Kiro 登录未接入提交通知');
-    const driver = ctx.route.place === 'vm' ? this.vmLogin : this.login;
-    if (!driver) throw new HttpError(409, '虚拟机不可用');
+    if (ctx.route.place === 'vm') throw new HttpError(409, '请通过管理界面使用虚拟机账号仓库登录');
+    const driver = this.login;
     const relogin = ctx.mode === 'relogin';
     if (relogin && this.placeFor(ctx.accountId, this.accounts.existingKiroDir(ctx.accountId)) !== ctx.route.place) {
       throw new HttpError(409, PLACE_MISMATCH);
@@ -504,9 +497,9 @@ export class KiroService {
     if (ctx.mode === 'relocate') {
       const origin = ctx.originAccountId && db.get({ family: 'claude', id: ctx.originAccountId });
       if (!origin || origin.api?.kind !== 'kiro') throw new HttpError(409, '原账号已变化');
-      const meta = origin.dir ? readApiConfig(origin.dir)?.kiro : undefined;
+      const meta = origin.place === 'host' && origin.dir ? readApiConfig(origin.dir)?.kiro : undefined;
       method ??= origin.api.kiroMethod ?? meta?.method;
-      if (!method || (ctx.route.place === 'vm' && !['google', 'github', 'builderId', 'idc'].includes(method))) {
+      if (!method) {
         throw new HttpError(400, '请选择目标位置支持的登录方式：Google、GitHub、Builder ID 或企业登录');
       }
       if (method === 'apiKey' && !ctx.apiKey?.trim()) throw new HttpError(400, '请选择密钥登录并重新填写密钥');
@@ -574,8 +567,9 @@ export class KiroService {
 
   /** 仅由独占墓碑清理调用，目录及最终提交归清理协调器。 */
   async cleanupRemoved(accountId: string, dir: string, recheck: () => void): Promise<'clean' | 'retry'> {
-    const meta = readApiConfig(dir)?.kiro;
-    if (meta && isVmKiro(meta)) {
+    const isolated = this.isolated(dir);
+    const meta = isolated ? undefined : readApiConfig(dir)?.kiro;
+    if (isolated || meta && isVmKiro(meta)) {
       recheck();
       await this.removeAccount(accountId, dir);
       return 'clean';
@@ -604,7 +598,6 @@ export class KiroService {
     for (const attempt of this.attempts) void attempt.cancel();
     this.engine.dispose();
     this.login.dispose();
-    this.vmLogin?.dispose();
   }
 
   /** 优雅关闭：中止编译 / 登录、停止全部代理 */

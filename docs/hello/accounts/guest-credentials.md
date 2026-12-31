@@ -6,6 +6,9 @@ paths:
   - server/src/accounts/guestAgy.ts
   - server/src/accounts/guestPi.ts
   - server/src/accounts/guestDsh.ts
+  - server/src/accounts/guestKiro.ts
+  - server/src/kiro/vmLogin.ts
+  - server/src/accounts/kirocli-env.ts
   - server/src/accounts/account-state.ts
   - server/src/accounts/guestLogin.ts
   - server/src/accounts/guestStore.ts
@@ -19,6 +22,12 @@ paths:
   - engine-host/sandbox.py
 ---
 # 虚拟机账号仓库：引擎接入接口
+
+## Kiro CLI
+
+`kind=kiro` 属于 Claude 家族，但仓库引擎为 `kiro`、运行名为 `kirocli`，不能给 Claude 用。仅 Google、GitHub、Builder ID 和企业设备授权；客体 `whoami` 返回邮箱哈希，不能核实时拒绝发布。官方 CLI 自行刷新。`listKiroAccounts(true)` 给 CLI 会话根及引用，默认列表只给本机代理。VM 不使用 kiro.rs 余额、模型映射或宿主令牌；模型走 CLI。
+
+`KIRO_HOME=/home/self/.kiro` 仅挂宿主 `sessions`、`session-index`、`cosyee-session-prompts` 子目录。重登用空白暂存，提交独占 live 和 stage 后把库和 WAL/journal 复制到私有快照，重建 SHM，只替换 `auth_kv`，保留历史表。不要直接打开与 live 硬链接的候选库。旧隔离目录不作为认证来源。
 
 ## 概要
 

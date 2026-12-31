@@ -7,6 +7,7 @@ import type { AdapterLoginContext } from './types.js';
 import { agyGuest } from './guestAgy.js';
 import { dshGuest } from './guestDsh.js';
 import { piGuest } from './guestPi.js';
+import { kiroGuest } from './guestKiro.js';
 import { codexGuest } from './guestCodex.js';
 import { claudeGuests } from './guestClaude.js';
 
@@ -17,7 +18,7 @@ export type GuestAuthorization = {
 };
 export type GuestMethod =
   | { login: 'browser'; url(output: string): string | null | undefined }
-  | { login: 'interactive'; args?: string[]; authorize(ctx: GuestAuthorization): Promise<void>; answer?(id: string, value: string): void }
+  | { login: 'interactive'; args?: string[]; metadata?: AccountApi; authorize(ctx: GuestAuthorization): Promise<void>; answer?(id: string, value: string): void }
   | { login: 'put'; verify?: boolean; write(tx: GuestAttempt, input: StartLoginInput, old?: AccountRecord): Promise<AccountApi & { endpointHash?: string }> };
 export interface GuestEngine {
   engine: AccountEngine;
@@ -30,7 +31,7 @@ export interface GuestEngine {
   hostIdentity(row: AccountRecord): string | null | undefined;
   method(input: StartLoginInput, old?: AccountRecord): GuestMethod & { piProvider?: string };
 }
-export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest, pi: piGuest, dsh: dshGuest };
+export const guestEngines: Partial<Record<AccountKind, GuestEngine>> = { ...claudeGuests, codex: codexGuest, agy: agyGuest, pi: piGuest, dsh: dshGuest, kiro: kiroGuest };
 
 function projectProbe(kind: AccountKind, op: ProbeOp, value: unknown): Record<string, unknown> {
   const invalid = () => { throw new Error('虚拟机账号探测失败'); };

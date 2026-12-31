@@ -23,7 +23,8 @@ import { SharedProbe } from './shared-probe.js';
 import { safeModelId } from './model-id.js';
 import type { ClaudeQuotaRunner } from './account-collector.js';
 import { ACCOUNT_ID_RE, HttpError, effectiveDefaultAccount, type StateStore, type StoredAccount } from '../workspaces.js';
-import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, vmKiroLoggedIn, withEffectiveModels, writeApiConfig } from './api-config.js';
+import { guestSessionRoot } from './guestSessions.js';
+import { API_FILE, type ApiConfig, type ApiGroupMaps, apiHost, apiInfo, effectiveApiTag, isLegacyKiro, isVmKiro, joinApiConfig, kiroEmail, normalizeApiKey, normalizeApiTag, normalizeBaseUrl, normalizeModelMap, readApiConfig, readApiConfigAsync, followsGroupModels, withEffectiveModels, writeApiConfig } from './api-config.js';
 import { apiProjection } from './account-migration.js';
 import { mergeObservation, OBSERVATION_TTL_MS, type AccountObservation } from './account-observation.js';
 import { tagOf } from './sources/public-fields.js';
@@ -555,8 +556,7 @@ export class Accounts {
 
   /** Kiro 本机与虚拟机的登录互不通用 */
   private kiroLoggedIn(dir: string | null | undefined, kiro: NonNullable<ApiConfig['kiro']>): boolean {
-    if (!isVmKiro(kiro)) return !isIsolatedDir(dir, 'kirocli');
-    return !!dir && isIsolatedDir(dir, 'kirocli') && vmKiroLoggedIn(dir, kiro);
+    return !isVmKiro(kiro) && !isIsolatedDir(dir, 'kirocli');
   }
 
   private apiLocalInfo(api: ApiConfig | null, dir: string | null): LocalInfo {
@@ -688,7 +688,7 @@ export class Accounts {
   /** 运行层传入主账号目录，不能用另一账号的凭据拼接映射。 */
   resolveApi(accountId: string, dir: string | null): ApiConfig | null {
     const row = this.record(accountId);
-    if (!row?.api || (row.place === 'vm' && row.api.kind === 'api') || row.directoryPlace || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
+    if (!row?.api || row.place === 'vm' || row.directoryPlace || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
     try { assertAccountAvailable(this.db, claudeKey(accountId)); } catch { return null; }
     const cfg = joinApiConfig(readApiConfig(dir), row.api);
     if (!cfg || (cfg.codebuddy && !this.codeBuddySource(cfg.codebuddy.accountId))) return null;
@@ -716,7 +716,7 @@ export class Accounts {
   private isStoredLoggedIn(a: Pick<StoredAccount, 'id' | 'dir'>): boolean {
     const row = this.record(a.id);
     if (!row || row.directoryPlace) return false;
-    if (row?.place === 'vm') return !!row.guest && row.observation?.login.status === 'loggedIn';
+    if (row?.place === 'vm') return row.guest?.engine === 'claude' && row.observation?.login.status === 'loggedIn';
     const meta = row?.api;
     if (!meta) {
       if (readApiConfig(a.dir)) return false;
@@ -748,7 +748,7 @@ export class Accounts {
       return { id: a.id, dir: a.dir };
     }
     for (const row of this.db.snapshot().accounts) {
-      if (row.guest && row.id !== excludeId && !row.disabled && (!opts?.subscriptionOnly || !row.api)
+      if (row.guest?.engine === 'claude' && row.id !== excludeId && !row.disabled && (!opts?.subscriptionOnly || !row.api)
         && row.observation?.login.status === 'loggedIn') return { id: row.id, dir: null };
     }
     return null;
@@ -840,12 +840,12 @@ export class Accounts {
     if (!row || row.directoryPlace || row.disabled || row.generation !== generation) return false;
     if (this.guestAccount(id)) {
       if (!row.guest || !this.deps.guestStatus) return false;
-      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(error => {
+      const status = await this.deps.guestStatus(id, row.api?.kind === 'api', signal).catch(error => {
         if (error instanceof EngineFault && error.code === 'vm_not_running') throw error;
         return null;
       });
       if (!status || signal.aborted || !this.current(id, generation)) return false;
-      const valid = status.loggedIn === true && (row.api || status.identityHash === row.identityHash);
+      const valid = status.loggedIn === true && (row.api?.kind === 'api' || status.identityHash === row.identityHash);
       this.db.write([{ op: 'observe', key: claudeKey(id), generation, value: {
         at: this.now(), login: { status: valid ? 'loggedIn' : 'invalid' },
       } }]);
@@ -953,13 +953,13 @@ export class Accounts {
 
   guestAccount(id: string) {
     const row = this.record(id);
-    if (row?.place !== 'vm' || (row.api && row.api.kind !== 'api')) return;
-    return { source: hasExecutionSource(row) ? row.guest : undefined, disabled: row.disabled, api: !!row.api };
+    if (row?.place !== 'vm' || (row.api && row.api.kind !== 'api' && row.api.kind !== 'kiro')) return;
+    return { source: hasExecutionSource(row) ? row.guest : undefined, disabled: row.disabled, api: row.api?.kind === 'api' };
   }
 
   guestModels(id: string): ApiModelMap | undefined {
     const row = this.record(id);
-    if (!row?.guest || !row.api) return;
+    if (!row?.guest || row.api?.kind !== 'api') return;
     const { tag, modelsCustom, models } = row.api;
     return (tag && !modelsCustom ? this.db.groupModels(tag) : undefined) ?? models;
   }
@@ -972,6 +972,7 @@ export class Accounts {
   /** 校验目标账号是否存在、目录在、已登录（供单会话切换与 pin 解析共用） */
   validateTarget(id: string): { ok: true; dir: string | null } | { ok: false; code: 400 | 404 | 410; error: string } {
     const row = this.record(id);
+    if (row?.place === 'vm' && row.api?.kind === 'kiro') return { ok: false, code: 400, error: VM_KIRO_ONLY };
     if (this.guestAccount(id) && (!row?.guest || row.observation?.login.status !== 'loggedIn'))
       return { ok: false, code: 400, error: '虚拟机账号需要重新登录' };
     const dir = row?.guest ? null : this.dirFor(id);
@@ -1003,7 +1004,7 @@ export class Accounts {
     if (!row || row.disabled || row.hiddenIdentity || this.isLoggingIn(id)) return null;
     try { assertAccountAvailable(this.db, claudeKey(id)); } catch { return null; }
     if (id === DEFAULT_ID) return this.isDefaultVisible() ? { id, dir: null } : null;
-    if (row.guest) return row.observation?.login.status === 'loggedIn' ? { id, dir: null } : null;
+    if (row.guest) return row.guest.engine === 'claude' && row.observation?.login.status === 'loggedIn' ? { id, dir: null } : null;
     const dir = row.dir;
     if (!dir || row.directoryPlace) return null;
     if (row.place === 'vm') return this.isStoredLoggedIn({ id, dir }) ? { id, dir } : null;
@@ -1065,7 +1066,7 @@ export class Accounts {
     const row = this.record(bound);
     if (!row || row.hiddenIdentity || row.disabled || this.isLoggingIn(bound)) return { id: bound, missing: true };
     try { assertAccountAvailable(this.db, claudeKey(bound)); } catch { return { id: bound, missing: true }; }
-    if (row.guest) return { id: bound, missing: row.observation?.login.status !== 'loggedIn' };
+    if (row.guest) return { id: bound, missing: row.guest.engine !== 'claude' || row.observation?.login.status !== 'loggedIn' };
     if (row.directoryPlace === 'pending') return { id: bound, missing: false };
     const dir = bound === DEFAULT_ID ? null : row.dir;
     return { id: bound, missing: (!dir && bound !== DEFAULT_ID) || !this.fileUsable(bound, dir)
@@ -1293,7 +1294,7 @@ export class Accounts {
     const info = buildLocalInfo(null, null, null);
     const vmKiro = row.api?.kind === 'kiro' && (row.place === 'vm' || row.directoryPlace === 'vm');
     info.loggedIn = row.guest ? (row.observation?.login.status ?? 'loggedIn') === 'loggedIn'
-      : (row.place !== 'vm' || !!row.api && row.api.kind !== 'api') && row.observation?.login.status === 'loggedIn' && !(vmKiro && this.isLoggingIn(a.id));
+      : (row.place !== 'vm' || !!row.api && row.api.kind !== 'api') && row.observation?.login.status === 'loggedIn' && !vmKiro;
     info.name = row.observation?.name ?? null;
     info.plan = row.observation?.plan ?? null;
     return { a, api: null, info, stored: row.api, vmKiro };
@@ -1550,6 +1551,7 @@ export class Accounts {
    * 只写 active、更新当前配置目录并通知前端重新拉取账号列表。已经是默认账号时什么都不做。
    */
   setDefaultAccount(id: string): void {
+    if (this.isVmKiroAccount(id)) throw new HttpError(400, VM_KIRO_ONLY);
     const guest = this.guestAccount(id);
     if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
     const dir = guest ? null : this.dirOf(id);
@@ -1675,11 +1677,15 @@ export class Accounts {
     });
   }
 
-  /** 全部 Kiro 账号列表（供 KiroService 管理代理和总状态） */
-  listKiroAccounts(): Array<{ id: string; dir: string; label: string }> {
-    const out: Array<{ id: string; dir: string; label: string }> = [];
+  /** kiro.rs 只看宿主。CLI 额外拿到只用于会话的目录和仓库引用。 */
+  listKiroAccounts(cli = false) {
+    const out: Array<{ id: string; dir: string; label: string; guest?: AccountRecord['guest']; disabled?: boolean }> = [];
     for (const { id } of this.db.byClaudeKind('kiro')) {
       const a = this.record(id);
+      if (a?.place === 'vm') {
+        if (cli && a.guest?.engine === 'kiro') out.push({ id, dir: guestSessionRoot(a.guest), guest: a.guest, label: a.label || 'Kiro', disabled: a.disabled });
+        continue;
+      }
       if (a?.dir && !a.directoryPlace && readApiConfig(a.dir)?.kiro) out.push({ id, dir: a.dir, label: a.label || 'Kiro' });
     }
     return out;
@@ -2543,7 +2549,7 @@ export class Accounts {
         throw new HttpError(400, '该账号还没有登录');
       }
       let res: AccountTestResult & { usage?: UsageInfo | null };
-      if (apiCfg?.kiro && isVmKiro(apiCfg.kiro)) {
+      if (row.guest?.engine === 'kiro') {
         res = this.deps.vmTestKiro
           ? await this.deps.vmTestKiro(id, this.testTimeoutMs, signal)
           : { ok: false, model: '', ms: 0, error: '虚拟机不可用，无法测试该账号' };

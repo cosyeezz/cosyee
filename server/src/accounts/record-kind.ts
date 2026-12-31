@@ -1,4 +1,4 @@
-import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, type AccountFamily, type AccountKind, type AuthClass } from '@cosyee/shared';
+import { ACCOUNT_KIND_FAMILY, type AccountFamily, type AccountKind, type AuthClass } from '@cosyee/shared';
 import type { AccountRecord } from './database.js';
 
 export function loginAuthClass(kind: AccountKind, method?: string | null): AuthClass {
@@ -17,11 +17,13 @@ export function recordAuthClass(kind: AccountKind, row: AccountRecord): AuthClas
 export function hasExecutionSource(row: Pick<AccountRecord, 'family' | 'api' | 'id' | 'dir' | 'place' | 'guest' | 'vmId'>) {
   const { guest } = row;
   if (!guest) {
-    if (row.place === 'vm' && row.family === 'claude' && (!row.api || row.api.kind === 'api')) return false;
+    if (row.place === 'vm' && row.family !== 'codebuddy') return false;
     return row.id === 'default' || !!row.dir;
   }
+  // 仓库按账号类型命名，API 与订阅共用 claude；Kiro 是 kiro，不是运行名 kirocli。
+  const kind = kindOfRecord(row);
   return row.place === 'vm' && row.dir == null && !!row.vmId && guest.vmId === row.vmId
-    && guest.accountId === row.id && guest.engine === ACCOUNT_KIND_ENGINE[kindOfRecord(row)]
+    && guest.accountId === row.id && guest.engine === (kind === 'api' ? 'claude' : kind)
     && Number.isSafeInteger(guest.generation) && guest.generation > 0;
 }
 

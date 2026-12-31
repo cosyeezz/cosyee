@@ -1854,35 +1854,16 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     await h.close();
   });
 
-  it('同一个登录邮箱不能添加两次；重新登录成别的已添加账号时拒绝，原凭据不动', async () => {
+  it('API Key 不查重：同一邮箱可添加多个账号，也可重登成同一邮箱', async () => {
     const h = makeHarness();
     h.server.emailOf = (b) => (String(b.kiroApiKey).includes('_a_') ? 'Same@Example.com' : 'other@example.com');
     const a = await loginApiKey(h, 'ksk_acc_a_0001');
     const b = await loginApiKey(h, 'ksk_acc_b_0001');
-    const credsBefore = [...h.server.creds.keys()];
-
-    // 同邮箱（大小写不同）的另一份凭据：失败，服务里新建的分组 / 凭据 / Key 全部回滚，不留目录
-    const job = h.start({ method: 'apiKey', apiKey: 'ksk_acc_a_0002' });
-    await h.wait(job, 'failed');
-    expect(h.facade.getLogin(job)!).toMatchObject({ status: 'failed', error: '这个账号已经添加过了' });
-    expect([...h.server.creds.keys()]).toEqual(credsBefore);
-    expect(h.server.groups.size).toBe(2);
-    expect(h.server.keys.size).toBe(2);
-    expect(h.accounts.listKiroAccounts().map((x) => x.id).sort()).toEqual([a.id, b.id].sort());
-
-    // 账号 b 重新登录成了 a 的邮箱：拒绝，b 的旧凭据和配置不变
-    const cfgB = fs.readFileSync(path.join(b.dir, 'cosyee-api.json'), 'utf8');
-    const job2 = h.start({ method: 'apiKey', accountId: b.id, apiKey: 'ksk_acc_a_0003' });
-    await h.wait(job2, 'failed');
-    expect(h.facade.getLogin(job2)!.status).toBe('failed');
-    expect(h.facade.getLogin(job2)!.error).toContain('已经添加过了');
-    expect([...h.server.creds.keys()]).toEqual(credsBefore);
-    expect(fs.readFileSync(path.join(b.dir, 'cosyee-api.json'), 'utf8')).toBe(cfgB);
-
-    // 自己用同一个邮箱重新登录可以
-    const job3 = h.start({ method: 'apiKey', accountId: a.id, apiKey: 'ksk_acc_a_0004' });
-    await h.wait(job3, 'done');
-    expect(h.facade.getLogin(job3)!.status).toBe('done');
+    const c = await loginApiKey(h, 'ksk_acc_a_0002');
+    await h.wait(h.start({ method: 'apiKey', accountId: b.id, apiKey: 'ksk_acc_a_0003' }), 'done');
+    expect(h.accounts.listKiroAccounts().map((x) => x.id).sort()).toEqual([a.id, b.id, c.id].sort());
+    expect(h.server.creds.size).toBe(3);
+    expect(h.accounts.list().duplicates).toBeUndefined();
     await h.close();
   });
 
@@ -1966,37 +1947,6 @@ describe('账号与内置服务的映射（添加、回滚、重新登录、移�
     expect(h.server.creds.size).toBe(2);
     expect(h.server.keys.has(1)).toBe(true);
     expect(h.logs.some(msg => msg.includes('需人工核对'))).toBe(true);
-    await h.close();
-  });
-
-  it('历史重复的 Kiro 账号（同一邮箱）：列表隐藏后来的，按类型计数，dedupe 仅软移除', async () => {
-    const h = makeHarness();
-    const a = await loginApiKey(h, 'ksk_acc_a_0001');
-    const b = await loginApiKey(h, 'ksk_acc_b_0001');
-    const c = await loginApiKey(h, 'ksk_acc_c_0001');
-    // 绕过添加时的检查，直接造出同邮箱的两个账号（老版本留下的）
-    for (const [x, email] of [[a, 'dup@example.com'], [b, 'DUP@example.com'], [c, 'c@example.com']] as const) {
-      const cfg = readApiConfig(x.dir)!;
-      writeApiConfig(x.dir, { ...cfg, kiro: { ...cfg.kiro!, email } as typeof cfg.kiro });
-      h.accounts.kiroInfoChanged(x.id);
-    }
-    const l = h.accounts.list();
-    expect(l.list.filter((x) => x.kiro).map((x) => x.id)).toEqual([a.id, c.id]);
-    expect(l.duplicates).toBe(1);
-    expect(l.duplicateKinds).toEqual({ kiro: 1 });
-    h.server.emailOf = () => 'dup@EXAMPLE.com';
-    const duplicate = h.start({ method: 'apiKey', apiKey: 'ksk_acc_d_0001' });
-    expect((await h.wait(duplicate, 'failed')).error).toContain('已经添加过了');
-    h.server.emailOf = () => 'c@example.com';
-    await h.wait(h.start({ method: 'apiKey', accountId: c.id, apiKey: 'ksk_acc_c_0002' }), 'done');
-
-    const bCred = (readApiConfig(b.dir)!.kiro as { credentialId: number }).credentialId;
-    expect(await h.accounts.dedupe()).toEqual({ removed: 1, skipped: 0 });
-    expect(h.server.creds.has(bCred)).toBe(true);
-    expect(h.server.groups.has(b.id)).toBe(true);
-    expect(fs.existsSync(b.dir)).toBe(true);
-    expect(h.store.accountDb.get({ family: 'claude', id: b.id })!.removedAt).not.toBeNull();
-    expect(h.accounts.list().duplicates).toBeUndefined();
     await h.close();
   });
 
