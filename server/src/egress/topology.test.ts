@@ -529,6 +529,18 @@ describe('TopologyService', () => {
     expect(await s.readNetworkBinding(ref)).toEqual({ status: 'none' });
   });
 
+  it.each([false, true])('提交失败前其他账号改过拓扑，仍恢复本账号原线路，原来已绑定=%s', async bound => {
+    const other = refOf('claude', 'other');
+    const { service: s } = await setup({ accounts: [account('claude', 'pending'), account('claude', 'other')] });
+    await applyChanges(s, 0, [...baselineV0, ...(bound ? [{ op: 'assign' as const, member, nodeId: 'n1' }] : [])]);
+    await expect(withNetworkBindingRollback(s, ref, direct, () => {}, async () => {
+      await s.setNetworkBinding(other, direct, { expected: await s.readNetworkBinding(other) });
+      throw new Error('原始登录错误');
+    })).rejects.toThrow('原始登录错误');
+    expect(await s.readNetworkBinding(ref)).toEqual(bound ? { status: 'bound', route: node } : { status: 'none' });
+    expect(await s.readNetworkBinding(other)).toEqual({ status: 'bound', route: direct });
+  });
+
   it('落盘失败不污染旧值，补偿冲突不覆盖并明确报警', async () => {
     const { service: s } = await setup({ accounts: [account('claude', 'pending')] });
     await applyChanges(s, 0, baselineV0);

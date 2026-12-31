@@ -146,6 +146,12 @@ export function sanitizeErrorForThrow(err: unknown, fallback: string): EngineFau
   return fault('INTERNAL', msg);
 }
 
+function sameBinding(a: RawNetworkBinding, b: { status: 'none' | 'unreadable' } | { status: 'bound'; route: Route }) {
+  if (a.status !== 'bound' || b.status !== 'bound') return a.status === b.status;
+  const x: Route = a.route, y = b.route;
+  return x.place === 'vm' && y.place === 'vm' && x.via === y.via && (x.via !== 'node' || y.via !== 'node' || x.nodeId === y.nodeId);
+}
+
 /**
  * 登录提交的网络出口写入与失败回滚助手：
  * 1. 先读原绑定；读取失败或不可读时直接拒绝，绝不覆盖也不清空
@@ -178,6 +184,24 @@ export async function withNetworkBindingRollback<T>(
 
   beforeWrite();
 
+  /** 只撤销本次写入的线路；绑定已被改成别的线路时不覆盖。 */
+  const restoreLatest = async (): Promise<boolean> => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 20 * attempt));
+      const current = await ops.readNetworkBinding(ref);
+      // 其他账号正在落盘时会短暂不可读。
+      if (current.status === 'unreadable') continue;
+      if (sameBinding(current, previous)) return true;
+      if (!sameBinding(current, { status: 'bound', route: targetRoute })) return false;
+      try {
+        if (previous.status === 'bound') await ops.setNetworkBinding(ref, previous.route, { expected: current, permit });
+        else await ops.clearNetworkBinding(ref, { expected: current, permit });
+        return true;
+      } catch { /* 又被其他账号的写入抢先，重新读取 */ }
+    }
+    return false;
+  };
+
   const rollback = async (): Promise<void> => {
     try {
       if (previous.status === 'bound') {
@@ -186,9 +210,8 @@ export async function withNetworkBindingRollback<T>(
         await ops.clearNetworkBinding(ref, { expected: previous, permit, rollback: true });
       }
     } catch {
-      // 未登记账号的清理可能已先解除同一绑定，结果一致就算恢复成功。
-      const current = await Promise.resolve().then(() => ops.readNetworkBinding(ref)).catch(() => undefined);
-      if (previous.status === 'none' && current?.status === 'none') return;
+      // 快照覆盖整份拓扑，其他账号同时改动也会冲突；改按最新状态恢复本账号。
+      if (await restoreLatest().catch(() => false)) return;
       (ops.log ?? console.error)('[network-binding] rollback-failed');
       throw fault('INTERNAL', '操作失败，且原网络出口未能恢复，请检查该账号的网络出口设置');
     }
