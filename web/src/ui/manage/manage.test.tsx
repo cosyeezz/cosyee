@@ -1712,7 +1712,11 @@ describe('管理操作接线', () => {
 describe('接口账号编辑', () => {
   const unchanged = { kind: 'api', accountId: 'acc-api-1', method: 'apiKey', route: { place: 'host' } };
   async function editApi(knownAuth = false) {
-    const base = createMockManageClient('default');
+    const base = createMockManageClient('default', { capabilitiesOverride: { api: {
+      loginMethods: DEFAULT_CAPABILITIES.api.loginMethods.map(m => ({ ...m, fields: [
+        ...m.fields, { name: 'tag', label: '分组标签', type: 'text', required: false, defaultValue: 'team' },
+      ] })),
+    } } });
     if (knownAuth) base.getAccountDisplayMeta = () => ({ row: { api: { authType: 'authToken' } } as AccountRow });
     const startLogin = vi.fn(base.startLogin);
     const previewApiModels = vi.fn(base.previewApiModels);
@@ -1727,6 +1731,7 @@ describe('接口账号编辑', () => {
   it('沿用原设置时预览带编号，提交省略密钥、地址和认证方式', async () => {
     const { startLogin, previewApiModels, secret } = await editApi();
     expect(secret.placeholder).toBe('留空则沿用原密钥');
+    expect(document.querySelector('.cz-mg-login')?.textContent).not.toContain('分组标签');
     expect(bodyText()).toContain('沿用原设置');
     await clickButton('Bearer（多数兼容服务）');
     await clickButton('沿用原设置');
@@ -1790,7 +1795,7 @@ describe('接口账号编辑', () => {
     const edit = page.querySelector<HTMLButtonElement>('[aria-label="修改地址和密钥"]');
     expect(edit).toBeTruthy();
     await act(async () => edit!.click());
-    expect(document.querySelector('.cz-mg-login')?.textContent).toContain('修改 网关备用');
+    expect(document.querySelector('.cz-mg-login')?.textContent).toContain('修改 api.example.test');
     expect(document.querySelector('.cz-mg-login input[type="password"]')).toBeTruthy();
     await clickButton('取消');
     expect(document.querySelector('.cz-mg-login')).toBeNull();
@@ -2934,6 +2939,7 @@ describe('返工 3：窗口与流程归属、脱敏、能力约束、列表失�
     const start = vi.spyOn(client, 'startLogin');
     await openMenu(document.querySelector('[data-row="default"] .cz-am-more')!.getAttribute('aria-label')!);
     await pickMenuItem('重新登录');
+    expect(document.querySelector('.cz-mg-login')?.textContent).toContain(`重新登录 ${client.getAccountDisplayMeta?.('claude', 'default')?.title}`);
     expect(document.querySelector('.cz-mg-login [aria-label="位置"], .cz-mg-login [aria-label="线路"]')).toBeNull();
     if (!start.mock.calls.length) await clickButton('开始登录');
     expect(start.mock.calls[0]?.[0]).toMatchObject({ accountId: 'default', route: { place: 'host' } });

@@ -9,7 +9,7 @@ import { vmServices } from './vmServices';
 vi.mock('../evolve/topology/NetworkTopology', () => ({ NetworkTopology: ({ vmId }: { vmId: string }) => <div data-vm={vmId} /> }));
 const instance: VmInstanceView = {
   id: 'a/b', name: '开发机', distro: 'Linux', status: { kind: 'wsl2', state: 'running' }, manuallyStopped: false,
-  accounts: [{ type: 'codex', accountId: 'demo', name: '工作账号' }], uses: [{ kind: 'session', id: 'task-7' }], directories: [],
+  accounts: [{ type: 'codex', accountId: 'demo', name: '工作账号' }, { type: 'codex', accountId: 'unnamed-2', name: '' }], uses: [{ kind: 'session', id: 'task-7' }], directories: [],
 };
 let root: Root | undefined;
 afterEach(() => {
@@ -67,8 +67,10 @@ it('强删只确认一次，列出任务、账号、凭据与不可恢复后果'
   await act(async () => { document.querySelector('[aria-label="更多操作"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   await click('删除');
   expect(actions).toEqual([]);
-  const confirmation = document.querySelector('[role="alertdialog"]')?.textContent;
-  for (const text of ['会中断 1 个正在进行的任务。', '以下 1 个账号会一起删除：', '工作账号', '虚拟机里的登录信息和文件无法恢复。']) expect(confirmation).toContain(text);
+  const dialog = document.querySelector('[role="alertdialog"]')!;
+  expect([...dialog.querySelectorAll('button')].map(b => b.textContent)).toEqual(expect.arrayContaining(['取消', '确认删除']));
+  const confirmation = dialog.textContent;
+  for (const text of ['会中断 1 个正在进行的任务。', '以下 2 个账号会一起删除：', '工作账号', 'unnamed-2', '虚拟机里的登录信息和文件无法恢复。']) expect(confirmation).toContain(text);
   expect(confirmation).not.toMatch(/task-7|demo/);
   await click('确认删除');
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });

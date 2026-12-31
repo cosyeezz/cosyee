@@ -58,7 +58,8 @@ async function mount(place: 'host' | 'vm' = 'host', followsGroup = false) {
   const account = { ...base, maxRuns: 12, place };
   client.listAccounts = async () => [account];
   client.getAccountDisplayMeta = () => ({ row: {
-    family: 'claude', label: '原备注', apiTag: 'team', api: { followsGroup, models: { fallback: 'old' } },
+    family: 'claude', id: account.id, isDefault: false, login: { status: 'loggedIn' }, running: 0,
+    label: '原备注', apiTag: 'team', api: { followsGroup, models: { fallback: 'old' } },
   } as AccountRow });
   await act(async () => root.render(<ManageDialog client={client} initialKind="api" onClose={close} />));
 }
@@ -98,6 +99,32 @@ it('服务端仍声明标签动作时也不展示分组和类型；Esc 只退出
   expect(document.querySelector('[role="dialog"][aria-label="管理"]')).not.toBeNull();
   expect(close).not.toHaveBeenCalled();
   expect(action).not.toHaveBeenCalled();
+});
+
+it('Esc 依次退出映射编辑和模型与别名，管理弹窗不退出', async () => {
+  await mount();
+  await mapping();
+  await key(input('默认兜底模型'), 'Escape');
+  expect(input('默认兜底模型')).toBeNull();
+  expect(button('账号模型映射')).toBeTruthy();
+  expect(close).not.toHaveBeenCalled();
+  await key(button('账号模型映射'), 'Escape');
+  expect(row()).toBeTruthy();
+  expect(button('账号模型映射')).toBeUndefined();
+  expect(close).not.toHaveBeenCalled();
+});
+
+it('移除确认按一次 Esc 不退出管理，也不提交移除', async () => {
+  await mount();
+  const remove = vi.spyOn(client, 'removeAccount');
+  await openRowMenu(row());
+  await act(async () => menuItem('移除')!.click());
+  expect(document.querySelector('[role="alertdialog"]')).toBeTruthy();
+  await key(button('取消'), 'Escape');
+  expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  expect(row()).toBeTruthy();
+  expect(remove).not.toHaveBeenCalled();
+  expect(close).not.toHaveBeenCalled();
 });
 
 it('并发保存失败后保留输入，重试跳过已保存的备注', async () => {

@@ -20,8 +20,8 @@ paths:
 - 运行时 `joinApiConfig` 核对类型、CodeBuddy 源账号和普通 API 的 `origin`，不符不拼接。托管网关允许端口变化。普通 API 的 `prepareApi` 新增、编辑均不比较其他账号的地址或密钥；同一地址和密钥能建多个独立编号和目录。Kiro 的 `apiKey` 也不按邮箱去重。密钥只用于各自凭据校验，不把计费分类当身份。
 - SQLite 登记为订阅的非本机 Claude 账号，若独立目录里出现未登记且能解析为合法配置的 `cosyee-api.json`，登录检查按未登录处理，不能靠残留订阅凭据执行，也不自动改写私有配置。`observeStatus` 只在采集该目标时异步核对。确认冲突后按未登录更新，旧身份和额度失效，近期实测成功也不能兜底。检查或读取暂时失败、解析失败、符号链接等非普通文件都保留原观测，不据此认定已退出。
 - 类型标签 `ApiConfig.tag`（小写字母数字 - _，≤16）：`normalizeApiTag` 校验，`effectiveApiTag(cfg)` 取生效值。没有 tag 字段时按来源推断：kiro 元数据 → `kiro`，codebuddy 元数据 → `wb`，普通 API 无；写成空字符串 = 用户明确清空，不再推断。下发为 `AccountEntry.apiTag`。
-- `Accounts.apiTagOf(id): string | null` 原供主会话同类型自动换号用；自动换号已移除（见 quota.md），目前服务端没有调用方。tag 只用于展示与组映射，不进入委派分组 `DelegateAccountGroup` 与默认委派账号逻辑。
-- 普通 API 账号新建要求地址和密钥，编辑时地址框留空，保存和取模型时省略地址沿用原值，不把脱敏来源回填为完整路径。填地址就要求重新填密钥。换凭据会换代，同源路径或密钥变化也不能漏。`saveApi` 的 `tag` 不传沿用，空字符串清空。Kiro / CodeBuddy 主账号的 baseUrl / apiKey 由 Cosyee 托管不可改（`saveApi` 拒绝），只改备注（`/api/manage/accounts/:kind/:id/label`）与类型（`POST /api/manage/accounts/:kind/:id/actions/api-tag {tag}` → `Accounts.setApiTag`，卡片「类型」按钮），改标签不动凭据，但若改变生效映射仍须检查运行占用。
+- `Accounts.apiTagOf(id): string | null` 原供主会话同类型自动换号用；自动换号已移除（见 quota.md），目前服务端没有调用方。tag 保留用于组映射，不在账号卡片展示，不进入委派分组 `DelegateAccountGroup` 与默认委派账号逻辑。
+- 普通 API 账号新建要求地址和密钥，编辑时地址框留空，保存和取模型时省略地址沿用原值，不把脱敏来源回填为完整路径。填地址就要求重新填密钥。换凭据会换代，同源路径或密钥变化也不能漏。`saveApi` 的 `tag` 不传沿用，空字符串清空。Kiro / CodeBuddy 主账号的 baseUrl / apiKey 由 Cosyee 托管不可改（`saveApi` 拒绝），管理页可改备注（`/api/manage/accounts/:kind/:id/label`）。前端不再展示或提交分组标签，即使登录能力仍声明 `tag`。服务端保留 `POST /api/manage/accounts/:kind/:id/actions/api-tag {tag}` → `Accounts.setApiTag`，改标签不动凭据，但若改变生效映射仍须检查运行占用。
 - 「用作主代理」：`addCodeBuddyMain` 创建时 baseUrl = 网关实际端口、apiKey = 内部 cbk_ Key、备注取 CodeBuddy 账号备注 / 昵称、tag = `wb`；已存在则复用，不覆盖用户改过的备注与类型。
 - 相同 tag 可共享[组映射](model-map.md)，不等同于管理行的同族展示分组。
 ## 踩坑
