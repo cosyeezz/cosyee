@@ -9,11 +9,10 @@ export type AccountTx = GuestAccount & { txId: string };
 export type AccountRequest =
   | (AccountTx & { op: 'begin'; relogin?: boolean })
   | (AccountTx & { op: 'commit' | 'rollback' | 'purge' })
-  | (AccountTx & { op: 'import'; files: AccountFile[] })
   | (AccountTx & { op: 'put'; file: AccountFile })
   | (GuestAccount & { op: 'inspect'; txId?: string; files?: boolean })
   | { op: 'recover' };
-export type AccountState = 'ready' | 'verified' | 'committed' | 'rolled_back' | 'purged';
+export type AccountState = 'ready' | 'committed' | 'rolled_back' | 'purged';
 export interface AccountReceipt { txId: string; state: AccountState; generation: number }
 export interface AccountInspection {
   exists: boolean;

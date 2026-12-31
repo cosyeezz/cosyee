@@ -330,7 +330,7 @@ class Account:
             yield
 
     def settle(self, tx):
-        if tx['state'] in ('ready', 'verified'):
+        if tx['state'] == 'ready':
             return tx
         with self.unused(tx['state'] in ('building', 'publishing', 'purging')):
             return self.resume(tx)
@@ -385,7 +385,7 @@ class Account:
         tid = ident(req['txId']) if op != 'inspect' or 'txId' in req else None
         with lock(self.mutex):
             tx = read(self.pending)
-            if tx and tx['state'] not in ('ready', 'verified'):
+            if tx and tx['state'] != 'ready':
                 self.settle(tx)
                 tx = None
             generation = read(self.generation, 0)
@@ -413,10 +413,9 @@ class Account:
                 with self.unused():
                     self.save(purge, 'purging')
                     return self.resume(purge)
-            if op in ('begin', 'import'):
+            if op == 'begin':
                 require(not tx and (generation > 0) == os.path.lexists(self.live))
                 require((generation > 0) == (req.get('relogin') is True))
-                require(op != 'import' or not generation)
                 tx = dict(**self.ref, txId=tid, generation=generation + 1)
                 owner = self.records / ('owner-' + tid)
                 with lock(self.records / 'reserve.lock'):
@@ -430,17 +429,8 @@ class Account:
                     # CodeBuddy authenticate revokes the prior grant; re-login from an empty stage.
                     if generation and self.ref['engine'] not in ('agy', 'kiro', 'codebuddy'):
                         copy_auth(self.rule, self.live, stage, True)
-                    if op == 'import':
-                        require(isinstance(req['files'], list) and req['files'])
-                        for item in req['files']:
-                            parts = item['name'].split('/')
-                            require(len(parts) <= 64 and all(p not in ('', '.', '..') and '\\' not in p for p in parts))
-                            dest = stage.joinpath(*parts)
-                            dest.parent.mkdir(parents=True, exist_ok=True)
-                            receive(stream, dest, item)
-                        require(not stream.read(1))
                     verify(stage, self.mid, True, True)
-                    self.save(tx, 'verified' if op == 'import' else 'ready')
+                    self.save(tx, 'ready')
                     return tx
                 except Exception:
                     self.settle(read(self.pending))

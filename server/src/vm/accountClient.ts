@@ -8,7 +8,7 @@ import { accountHeader, type AccountRequest, type AccountResult } from './accoun
 export interface AccountOptions {
   start: boolean;
   timeoutMs?: number;
-  /** put/import only. Use a Readable for large inputs. */
+  /** put only. Use a Readable for large inputs. */
   body?: AsyncIterable<Uint8Array> | Uint8Array;
 }
 
@@ -19,7 +19,7 @@ export function accountClient(vm: VmHost, leases: VmUseTracker, bundle?: string)
   return async function request<R extends AccountRequest>(req: R, options: AccountOptions): Promise<AccountResult<R>> {
     const count = active.get(vm) ?? 0;
     if (count >= 4) return { ok: false, error: 'busy' };
-    if (typeof options.start !== 'boolean' || (!!options.body !== (req.op === 'put' || req.op === 'import')))
+    if (typeof options.start !== 'boolean' || (!!options.body !== (req.op === 'put')))
       return { ok: false, error: 'rejected' };
     active.set(vm, count + 1);
     const controller = new AbortController();
