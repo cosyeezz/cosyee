@@ -1174,7 +1174,7 @@ export function createMockManageClient(
           targetAccountId: input.accountId ?? null,
           accountId: null,
           status: 'node-down',
-          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请重试、更换节点或改用直连。`,
+          error: `代理节点「${node?.name ?? route.nodeId}」暂时连不上，请稍后重试。`,
           createdAt: now,
           updatedAt: now,
         };
@@ -1300,7 +1300,7 @@ export function createMockManageClient(
       if (cur.route.place === 'vm' && cur.route.via === 'node' && nodeDownSet.has(cur.route.nodeId)) {
         return updateFlow(flowId, {
           status: 'node-down',
-          error: '该代理节点依然无法连通，请更换节点或改用直连。',
+          error: '该代理节点依然无法连通，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1321,7 +1321,7 @@ export function createMockManageClient(
         return updateFlow(flowId, {
           route: { ...route },
           status: 'node-down',
-          error: '新选的代理节点暂时连不上，请换一个节点或改用直连。',
+          error: '新选的代理节点暂时连不上，请稍后重试。',
         })!;
       }
       return updateFlow(flowId, {
@@ -1525,7 +1525,7 @@ export function createMockManageClient(
       } else if (route.place === 'vm' && route.via === 'node' && nodeDownSet.has(route.nodeId)) {
         status = 'node-down';
         waiting = undefined;
-        error = '所选代理节点暂时连不上，请重试、换节点或改用直连。';
+        error = '所选代理节点暂时连不上，请稍后重试。';
       }
       const relocateFlow: LoginFlowView = {
         authClass: 'oauth',

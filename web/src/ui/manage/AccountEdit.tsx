@@ -28,6 +28,15 @@ export function AccountEdit({ initial, field = '名称', save, close }: {
   };
   useDismiss(inline, box, finish, { escOnly: true, modal: true });
   useEffect(() => { input.current?.focus(); input.current?.select(); }, []);
+  useEffect(() => {
+    if (!inline) return;
+    // 已提交后外点可立即重开；未提交仍由 blur 保存，失败时保留草稿。
+    const outside = (e: PointerEvent) => {
+      if (lock.current && !box.current?.contains(e.target as Node)) close();
+    };
+    document.addEventListener('pointerdown', outside);
+    return () => document.removeEventListener('pointerdown', outside);
+  }, [inline, close]);
   const submit = async () => {
     if (lock.current) return;
     const text = value.trim();
