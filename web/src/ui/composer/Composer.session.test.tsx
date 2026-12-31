@@ -282,7 +282,7 @@ describe('chipifySessionRefs / readSegments', () => {
     ed.append(`前\ufffc ${A} `, old, '\ufffc');
     expect(chipifySessionRefs(ed, id => titles[id])).toBe(true);
     expect(ed.querySelectorAll('.cz-sref--edit')[1]).toBe(old);
-    expect(readSegments(ed)).toEqual([{ t: 'text', text: `前\ufffc 会话「修复登录」（sessionId: ${A}） 会话「旧」（sessionId: ${A}）\ufffc` }]);
+    expect(readSegments(ed)).toEqual([{ t: 'text', text: `前\ufffc ${A} ${A}\ufffc` }]);
   });
   it('换成芯片后 readSegments 输出还原文字，光标落在芯片之后', () => {
     const ed = document.createElement('div');

@@ -67,7 +67,7 @@ it('附件后会话引用内部的听写落点吸附到引用前', () => {
   const ref = createSessionChip('123', '标题');
   const ed = editor(chip('/a'), ref);
   const snap = scanDictation(ed);
-  const from = snap.text.indexOf('标题');
+  const from = snap.text.indexOf('123') + 1;
   expect(from).toBeGreaterThan(2);
   snap.apply({ from, to: from, insert: '新', caret: from + 1 }, false);
   expect(scanEditor(ed).text).toBe('\ufffc新\ufffc');
