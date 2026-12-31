@@ -4,8 +4,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { AccountRow } from '@cosyee/shared';
 import { createMockManageClient } from '../../dev/manage/mock';
-import { pickSelect } from '../kit/selectTestUtils';
-import { AccountTools } from './AccountTools';
+import { openRowMenu, menuItem } from '../sidebar/managerTestUtils';
+import { ManageDialog } from './ManageDialog';
 import type { ManageClient } from './client';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -13,32 +13,7 @@ let root: Root;
 let host: HTMLElement;
 let client: ManageClient;
 const close = vi.fn();
-const reload = vi.fn();
-
-beforeEach(() => {
-  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
-  host = document.body.appendChild(document.createElement('div'));
-  root = createRoot(host);
-  client = createMockManageClient('default', { capabilitiesOverride: { api: { actions: [
-    { name: 'api-tag', label: '类型' }, { name: 'model-map', label: '映射' },
-  ] } } });
-  client.getAccountDisplayMeta = () => ({ row: {
-    family: 'claude', label: '原备注', apiTag: 'team', api: { models: { fallback: 'old' } },
-  } as AccountRow });
-  close.mockClear(); reload.mockClear();
-});
-afterEach(() => {
-  act(() => root.unmount());
-  host.remove();
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
-
-async function mount(place: 'host' | 'vm' = 'host') {
-  const base = (await client.listAccounts()).find(a => a.kind === 'api')!;
-  const account = { ...base, maxRuns: 12, place };
-  await act(async () => root.render(<AccountTools client={client} account={account} kind="api" family="claude" close={close} reload={reload} />));
-}
+const row = () => document.querySelector('[data-row="acc-api-1"]')!;
 const button = (name: string) => [...document.querySelectorAll('button')].filter(b => b.textContent?.trim() === name).at(-1)!;
 const input = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!;
 const click = async (name: string) => { await act(async () => button(name).click()); };
@@ -49,73 +24,106 @@ async function fill(name: string, value: string) {
     el.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
+async function key(el: Element, key: string) {
+  await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true })); });
+}
+async function edit(name: string) {
+  await openRowMenu(row());
+  await key(menuItem(name)!, 'ArrowRight');
+  expect(input(name)).toBeTruthy();
+}
+async function mapping() {
+  await openRowMenu(row());
+  await act(async () => menuItem('模型与别名')!.click());
+  await click('账号模型映射');
+}
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  host = document.body.appendChild(document.createElement('div'));
+  root = createRoot(host);
+  client = createMockManageClient('default', { capabilitiesOverride: { api: { actions: [
+    { name: 'api-tag', label: '类型' }, { name: 'model-map', label: '映射' },
+  ] } } });
+  client.listLocations = async () => [];
+  close.mockClear();
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+async function mount(place: 'host' | 'vm' = 'host', followsGroup = false) {
+  const base = (await client.listAccounts()).find(a => a.kind === 'api')!;
+  const account = { ...base, maxRuns: 12, place };
+  client.listAccounts = async () => [account];
+  client.getAccountDisplayMeta = () => ({ row: {
+    family: 'claude', label: '原备注', apiTag: 'team', api: { followsGroup, models: { fallback: 'old' } },
+  } as AccountRow });
+  await act(async () => root.render(<ManageDialog client={client} initialKind="api" onClose={close} />));
+}
 
-it('刷新、取消后继续编辑保留备注和并发；重复点击只提交一次，未改的标签不写', async () => {
+it('刷新账号；备注和并发分别保存，重复点击只发一次请求', async () => {
   const refresh = vi.spyOn(client, 'refresh').mockResolvedValue();
   const label = vi.spyOn(client, 'setLabel').mockResolvedValue();
   const action = vi.spyOn(client, 'runAction');
   let finish!: () => void;
   const max = vi.spyOn(client, 'setMaxRuns').mockImplementation(() => new Promise(resolve => { finish = resolve; }));
   await mount();
-  expect(button('保存修改').disabled).toBe(true);
+  await act(async () => row().querySelector<HTMLButtonElement>('[aria-label="刷新账号"]')!.click());
+  expect(refresh.mock.calls).toEqual([['api', 'acc-api-1']]);
+  await edit('备注');
   await fill('备注', ' 新备注 ');
-  await fill('并发上限', '7');
-  await click('刷新账号');
-  expect(refresh).toHaveBeenCalledOnce();
-  await click('取消');
-  expect(button('放弃修改')).toBeTruthy();
-  await click('继续编辑');
-  expect(input('并发上限').value).toBe('7');
-  expect(label).not.toHaveBeenCalled();
-  await act(async () => { button('保存修改').click(); button('保存修改').click(); });
-  expect(button('保存修改').disabled).toBe(true);
-  expect(close).not.toHaveBeenCalled();
-  await act(async () => finish());
+  await click('保存');
   expect(label.mock.calls).toEqual([['api', 'acc-api-1', '新备注']]);
+  await edit('并发上限');
+  expect(input('并发上限').value).toBe('12');
+  await fill('并发上限', '7');
+  await act(async () => { button('保存').click(); button('保存').click(); });
+  expect(input('并发上限').value).toBe('7');
+  await act(async () => finish());
   expect(max.mock.calls).toEqual([['api', 'acc-api-1', 7]]);
   expect(action).not.toHaveBeenCalled();
-  expect(close).toHaveBeenCalledOnce();
+  expect(close).not.toHaveBeenCalled();
 });
 
-it('展示分组与 API 标签统一保存，标签无效时不发出任何写请求', async () => {
-  vi.spyOn(client, 'groups').mockResolvedValue([{ family: 'claude', groupId: 'work', name: '工作' }]);
-  const group = vi.spyOn(client, 'setDisplayGroup').mockResolvedValue();
-  const action = vi.spyOn(client, 'runAction').mockResolvedValue(undefined);
+it('服务端仍声明标签动作时也不展示分组和类型；Esc 只退出备注子面板', async () => {
+  const action = vi.spyOn(client, 'runAction');
   await mount();
-  await pickSelect(document.querySelector('[aria-label="展示分组"]')!, 'g:work');
-  await fill('API 标签', 'bad tag');
-  expect(button('保存修改').disabled).toBe(true);
-  expect(group).not.toHaveBeenCalled();
+  await edit('备注');
+  for (const name of ['类型', '展示分组', '改名', '账号设置']) expect(menuItem(name)).toBeUndefined();
+  await key(input('备注'), 'Escape');
+  expect(input('备注')).toBeNull();
+  expect(document.querySelectorAll('[role="menu"]')).toHaveLength(1);
+  expect(document.querySelector('[role="dialog"][aria-label="管理"]')).not.toBeNull();
+  expect(close).not.toHaveBeenCalled();
   expect(action).not.toHaveBeenCalled();
-  await fill('API 标签', 'new');
-  await click('保存修改');
-  expect(group.mock.calls).toEqual([['api', 'acc-api-1', 'work']]);
-  expect(action.mock.calls).toEqual([['api', 'acc-api-1', 'api-tag', { tag: 'new' }]]);
 });
 
 it('并发保存失败后保留输入，重试跳过已保存的备注', async () => {
   const label = vi.spyOn(client, 'setLabel').mockResolvedValue();
   const max = vi.spyOn(client, 'setMaxRuns').mockRejectedValueOnce(new Error('断线')).mockResolvedValue();
   await mount();
+  await edit('备注');
   await fill('备注', '改名');
+  await click('保存');
+  await edit('并发上限');
   await fill('并发上限', '7');
-  await click('保存修改');
-  expect(close).not.toHaveBeenCalled();
-  expect(document.body.textContent).toContain('并发上限保存失败：断线');
-  expect(input('备注').value).toBe('改名');
+  await click('保存');
+  expect(document.body.textContent).toContain('并发上限保存失败');
   expect(input('并发上限').value).toBe('7');
-  await click('保存修改');
+  await click('保存');
   expect(label).toHaveBeenCalledOnce();
-  expect(max).toHaveBeenCalledTimes(2);
-  expect(close).toHaveBeenCalledOnce();
+  expect(max.mock.calls).toEqual(Array(2).fill(['api', 'acc-api-1', 7]));
+  expect(input('并发上限')).toBeNull();
+  expect(close).not.toHaveBeenCalled();
 });
 
-it.each(['host', 'vm'] as const)('%s：无候选可手填、保存失败重试、恢复跟随，外层草稿不变', async place => {
+it.each(['host', 'vm'] as const)('%s：无候选可手填、保存失败重试、恢复默认，不关闭外层', async place => {
   const list = vi.spyOn(client, 'modelMap').mockRejectedValue(new Error('不可用'));
   const action = vi.spyOn(client, 'runAction').mockRejectedValueOnce(new Error('保存中断')).mockResolvedValue(undefined);
   await mount(place);
-  await fill('备注', '未提交');
-  await click('账号模型映射');
+  await mapping();
   expect(list).toHaveBeenCalledTimes(place === 'vm' ? 0 : 1);
   expect(document.body.textContent).toContain('手动填写');
   expect(input('默认兜底模型').value).toBe('old');
@@ -124,24 +132,24 @@ it.each(['host', 'vm'] as const)('%s：无候选可手填、保存失败重试�
   expect(input('默认兜底模型').value).toBe('manual');
   await click('保存映射');
   expect(action).toHaveBeenLastCalledWith('api', 'acc-api-1', 'model-map', { models: { fallback: 'manual' } });
-  expect(input('备注').value).toBe('未提交');
   await click('账号模型映射');
   expect(input('默认兜底模型').value).toBe('manual');
-  await click('跟随分组');
+  await click('恢复默认');
   expect(action).toHaveBeenLastCalledWith('api', 'acc-api-1', 'model-map', { models: null });
-  expect(input('备注').value).toBe('未提交');
   expect(close).not.toHaveBeenCalled();
 });
 
-it('共享映射在展示成员数量并确认后才写入', async () => {
-  vi.spyOn(client, 'groupModelMap').mockResolvedValue({ tag: 'team', models: null, options: [], members: 3 });
-  const save = vi.spyOn(client, 'saveGroupModelMap').mockResolvedValue();
-  await mount();
-  await click('组模型映射 · team');
-  await fill('默认兜底模型', 'shared');
+it('继承的共享映射不写入个人草稿，个人映射可覆盖，恢复时只清个人映射', async () => {
+  const save = vi.spyOn(client, 'runAction').mockResolvedValue(undefined);
+  await mount('host', true);
+  await mapping();
+  expect(document.body.textContent).not.toMatch(/组模型映射|跟随分组|共享映射/);
+  expect(input('默认兜底模型').value).toBe('');
+  await fill('默认兜底模型', 'own');
   await click('保存映射');
-  expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('涉及 3 个账号');
-  expect(save).not.toHaveBeenCalled();
-  await click('确认');
-  expect(save.mock.calls).toEqual([['team', { fallback: 'shared' }]]);
+  await click('账号模型映射');
+  expect(input('默认兜底模型').value).toBe('own');
+  await click('恢复默认');
+  expect(save.mock.calls).toEqual([['api', 'acc-api-1', 'model-map', { models: { fallback: 'own' } }], ['api', 'acc-api-1', 'model-map', { models: null }]]);
+  expect(client.getAccountDisplayMeta?.('api', 'acc-api-1')?.row).toMatchObject({ api: { followsGroup: true, models: { fallback: 'old' } } });
 });

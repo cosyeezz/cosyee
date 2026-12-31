@@ -36,7 +36,7 @@ async function mount() {
   return { calls, actions };
 }
 async function click(text: string) {
-  const button = [...document.querySelectorAll('button')].find(b => b.textContent?.trim() === text);
+  const button = [...document.querySelectorAll<HTMLElement>('button, [role="menuitem"]')].find(b => b.textContent?.trim() === text);
   expect(button, text).toBeDefined();
   await act(async () => { button!.click(); await new Promise(resolve => setTimeout(resolve, 30)); });
 }
@@ -47,20 +47,30 @@ it('切换机器时重建拓扑，CLI 和策略的读写不回落到默认机器
   await service.vmCli('codex', 'POST');
   expect(calls).toContain('/api/vm-policy?vmId=a%2Fb');
   expect(calls).toContain('/api/vm-cli?vmId=a%2Fb&type=codex');
+  await click('拓扑');
+  const original = document.querySelector('[data-vm="a/b"]')!;
+  expect(original).not.toBeNull();
+  await click('概览');
   calls.length = 0;
   await click('测试机手动停止');
-  expect(document.querySelector('[data-vm="b"]')).not.toBeNull();
-  expect(calls.some(url => url.includes('vm-cli'))).toBe(true);
+  expect(document.body.textContent).toContain('启动虚拟机后可查看版本和安装。');
+  expect(calls.some(url => url.includes('vm-cli'))).toBe(false);
+  expect(calls).toContain('/api/vm-policy?vmId=b');
   expect(calls.every(url => url.includes('?vmId=b'))).toBe(true);
+  await click('拓扑');
+  expect(original.isConnected).toBe(false);
+  expect(document.querySelector('[data-vm="b"]')).not.toBeNull();
   expect(document.body.textContent).not.toContain('打开虚拟机内部');
 });
 it('强删只确认一次，列出任务、账号、凭据与不可恢复后果', async () => {
   const { actions } = await mount();
+  await act(async () => { document.querySelector('[aria-label="更多操作"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
   await click('删除');
   expect(actions).toEqual([]);
   const confirmation = document.querySelector('[role="alertdialog"]')?.textContent;
-  for (const text of ['task-7', '工作账号', 'demo', '隔离凭据', '无法恢复']) expect(confirmation).toContain(text);
-  await click('强制删除');
+  for (const text of ['会中断 1 个正在进行的任务。', '以下 1 个账号会一起删除：', '工作账号', '虚拟机里的登录信息和文件无法恢复。']) expect(confirmation).toContain(text);
+  expect(confirmation).not.toMatch(/task-7|demo/);
+  await click('确认删除');
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
   expect(actions).toEqual([{ id: instance.id, action: 'delete', force: true, expected: { accounts: instance.accounts, uses: instance.uses } }]);
 });
