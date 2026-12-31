@@ -70,6 +70,8 @@ export class GuestStore {
   constructor(private db: AccountDatabase, private vmId: string, private request: GuestRequest, private clearBinding?: ClearBinding) {}
 
   async begin(accountId: string, engine: AccountEngine) {
+    // 虚拟机一直运行时没有启动事件，由下一次登录补做核对。
+    if (this.db.guestIntents(this.vmId).some(i => !this.active.has(i.txId))) await this.recover().catch(() => {});
     const old = this.db.get({ family: familyOfKind(engine), id: accountId });
     if (old && (old.vmId !== this.vmId || old.removedAt != null || old.guest && old.guest.engine !== engine)) throw failure('rejected');
     const intent = { engine, vmId: this.vmId, accountId, txId: randomUUID(), operation: 'login' } as const;

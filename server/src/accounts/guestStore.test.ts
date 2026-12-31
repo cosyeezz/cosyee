@@ -202,6 +202,19 @@ it('同族的 Claude、Kiro 和 API 不互相占用授权身份', async () => {
   expect(db.pendingIdentity('claude', data.identityHash)).toBeFalsy();
 });
 
+it('虚拟机一直运行时，下一次登录先补核对未确认的提交', async () => {
+  const f = fixture();
+  Object.assign(f.options, { lostReceipt: true, noInspect: true });
+  await expect((await f.store.begin(key.id, key.family)).commit(data)).rejects.toThrow('未确认');
+  expect(db.get(key)).toBeUndefined();
+  Object.assign(f.options, { lostReceipt: false, noInspect: false });
+  // 没有任何启动事件，重登同一账号也不会被旧意图挡住。
+  const next = await f.store.begin(key.id, key.family);
+  expect(db.get(key)?.guest?.generation).toBe(1);
+  expect(db.guestIntents(vm)).toHaveLength(1);
+  await next.rollback();
+});
+
 it('reconciles a lost commit response by txId', async () => {
   const f = fixture();
   f.options.lostReceipt = true;
