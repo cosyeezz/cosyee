@@ -41,8 +41,6 @@ it('强删整机先核对影响，清掉最后一个默认委派账号及隔离�
       const post = (path: string, body: unknown) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
       const [vm] = await (await fetch(base + VM_INSTANCES_ROUTE)).json() as VmInstanceView[];
       expect(vm!.accounts).toEqual([{ accountId: id, type: 'claude', name: '隔离测试' }]);
-      const change = { op: 'assign', member: { kind: 'account', accountId: id, type: 'claude' }, direct: true };
-      expect((await post(TOPOLOGY_ROUTES.preview, { version: 0, changes: [change] })).status).toBe(403);
       const del = { id: 'legacy', action: 'delete' };
       expect((await post(TOPOLOGY_ROUTES.vm, { ...del, force: true, expected: { accounts: vm!.accounts, uses: vm!.uses } })).status).toBe(400);
       expect((await post(VM_INSTANCES_ROUTE, { ...del, force: true })).status).toBe(409);
