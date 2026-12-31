@@ -8,13 +8,13 @@ export { snapshotRead };
 export interface AccountSnapshots {
   snapshot(): AccountSnapshot;
   accountUsage?(key: AccountKey): Omit<AccountUsage, 'boundSessions'> | undefined;
-  refresh(key: AccountKey): Promise<boolean>;
+  refresh(key: AccountKey, onStopped?: () => void): Promise<boolean>;
   purge(raw: unknown): Promise<void>;
   result(since: number): AccountMutationResult;
   revision(): number;
 }
 
-export async function refreshAccount(deps: HttpDeps, service: AccountSnapshots, raw: Buffer): Promise<boolean> {
+export async function refreshAccount(deps: HttpDeps, service: AccountSnapshots, raw: Buffer): Promise<boolean | 'vm_not_running'> {
   let body: Record<string, unknown>;
   try {
     body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
@@ -26,7 +26,9 @@ export async function refreshAccount(deps: HttpDeps, service: AccountSnapshots, 
   const key = accountKey(body);
   requireAccount(snapshotRead(() => deps.store.accountDb), key);
   try {
-    return await service.refresh(key);
+    let stopped = false;
+    const refreshed = await service.refresh(key, () => { stopped = true; });
+    return !refreshed && stopped ? 'vm_not_running' : refreshed;
   } catch {
     throw new HttpError(503, '账号刷新失败');
   }

@@ -45,8 +45,10 @@ async function probe(op, kind) {
 probe(...process.argv.slice(1)).then(result => process.stdout.write(JSON.stringify(result)), () => process.exitCode = 1);`;
 
 const home = '/home/self/.claude';
+// Keep the probe/secure-storage path stable. Runtime state belongs to the sandbox, not the account.
+export const claudeSessionHome = '/home/self/.claude-session';
 export const guestClaudeSite: GuestEngine['site'] = (guestAccount, api) => ({ home, guestAccount, mounts: [],
-  env: { CLAUDE_CONFIG_DIR: home, CLAUDE_SECURESTORAGE_CONFIG_DIR: home,
+  env: { CLAUDE_CONFIG_DIR: 'txId' in guestAccount ? home : claudeSessionHome, CLAUDE_SECURESTORAGE_CONFIG_DIR: home,
     CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1', ...(api && { COSYEE_GUEST_API: '1' }) },
   unset: ['CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'] });
 const put: GuestMethod = {

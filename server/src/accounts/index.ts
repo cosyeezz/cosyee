@@ -16,6 +16,7 @@ import { claudeIdentityHash, fileStatStamp, localHash, nameFromOauth, oauthIdent
 import { claudeEnv, findClaude, resolveClaude } from '../claude/bin.js';
 import { spawnSpec, watchProxyChild } from '../cli/process.js';
 import { fetchCliModels, type FetchedModels } from '../cliModels.js';
+import { hasExecutionSource } from './record-kind.js';
 import { accountsRoot, baseClaudeHome, claudeJsonPath, pathKey, setActiveConfigDir } from '../paths.js';
 import { AccountRefusal } from './refusal.js';
 import { SharedProbe } from './shared-probe.js';
@@ -567,7 +568,7 @@ export class Accounts {
     try {
       if (this.disposed || this.isLoggingIn(id)) return;
       const row = this.record(id);
-      if (!row || row.directoryPlace || row.disabled || row.hiddenIdentity || (id !== DEFAULT_ID && !row.dir)
+      if (!row || row.directoryPlace || row.disabled || row.hiddenIdentity || !hasExecutionSource(row)
         || !Number.isSafeInteger(row.generation) || row.generation < 1) return;
       assertAccountAvailable(this.db, claudeKey(id));
       return row;
@@ -687,7 +688,7 @@ export class Accounts {
   /** 运行层传入主账号目录，不能用另一账号的凭据拼接映射。 */
   resolveApi(accountId: string, dir: string | null): ApiConfig | null {
     const row = this.record(accountId);
-    if (!row?.api || row.directoryPlace || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
+    if (!row?.api || (row.place === 'vm' && row.api.kind === 'api') || row.directoryPlace || !dir || !row.dir || pathKey(row.dir) !== pathKey(dir)) return null;
     try { assertAccountAvailable(this.db, claudeKey(accountId)); } catch { return null; }
     const cfg = joinApiConfig(readApiConfig(dir), row.api);
     if (!cfg || (cfg.codebuddy && !this.codeBuddySource(cfg.codebuddy.accountId))) return null;
@@ -786,6 +787,11 @@ export class Accounts {
     return this.firstUsableAccount()?.id ?? '';
   }
 
+  private syncActiveConfig() {
+    const id = this.activeId();
+    setActiveConfigDir(id && this.guestAccount(id) ? undefined : id && id !== DEFAULT_ID ? this.find(id)?.dir ?? null : null);
+  }
+
   /** 与 activeId 一样，旧字符串接口用空串表示没有可选账号，不虚构 default。 */
   subagentClaudeId(): string {
     const id = this.deps.store.state.delegateDefaultAccounts.claude;
@@ -812,6 +818,7 @@ export class Accounts {
   currentUsageGeneration(id: string): number | undefined {
     const row = this.availableAccount(id);
     if (!row) return;
+    if (row.guest) return row.observation?.login.status === 'loggedIn' ? row.generation : undefined;
     if (row.api) {
       // 代理账号只沿用自身的代次，目录里残留的订阅身份与它无关。
       if (id === DEFAULT_ID) return;
@@ -833,7 +840,10 @@ export class Accounts {
     if (!row || row.directoryPlace || row.disabled || row.generation !== generation) return false;
     if (this.guestAccount(id)) {
       if (!row.guest || !this.deps.guestStatus) return false;
-      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(() => null);
+      const status = await this.deps.guestStatus(id, !!row.api, signal).catch(error => {
+        if (error instanceof EngineFault && error.code === 'vm_not_running') throw error;
+        return null;
+      });
       if (!status || signal.aborted || !this.current(id, generation)) return false;
       const valid = status.loggedIn === true && (row.api || status.identityHash === row.identityHash);
       this.db.write([{ op: 'observe', key: claudeKey(id), generation, value: {
@@ -944,7 +954,14 @@ export class Accounts {
   guestAccount(id: string) {
     const row = this.record(id);
     if (row?.place !== 'vm' || (row.api && row.api.kind !== 'api')) return;
-    return { source: row.guest, disabled: row.disabled, api: !!row.api };
+    return { source: hasExecutionSource(row) ? row.guest : undefined, disabled: row.disabled, api: !!row.api };
+  }
+
+  guestModels(id: string): ApiModelMap | undefined {
+    const row = this.record(id);
+    if (!row?.guest || !row.api) return;
+    const { tag, modelsCustom, models } = row.api;
+    return (tag && !modelsCustom ? this.db.groupModels(tag) : undefined) ?? models;
   }
 
   dirFor(id: string): string | null | undefined {
@@ -1090,7 +1107,7 @@ export class Accounts {
     }
     for (const g of ['claude', 'api', 'kiro', 'kirocli'] as const) {
       const subId = this.deps.store.state.delegateDefaultAccounts[g];
-      if (!subId || subId === DEFAULT_ID) continue;
+      if (!subId || subId === DEFAULT_ID || this.record(subId)?.guest) continue;
       const subMainDir = this.dirFor(subId);
       if (!subMainDir || !present(subId, subMainDir)) {
         changes.push({ op: 'delegate', group: g, id: null });
@@ -1106,7 +1123,7 @@ export class Accounts {
       activeDirs: activeLoginDirs,
       isProtected: id => this.isDirProtected(id),
     });
-    setActiveConfigDir(this.activeDir());
+    this.syncActiveConfig();
     // 启动时所有账号都还没有进程：逐个补链接并同步 MCP（不只当前账号，并行运行的账号早就可能与主文件漂移）
     const initIds = [...(this.isDefaultVisible() ? [DEFAULT_ID] : []), ...this.s.list.map((a) => a.id)];
     for (const id of initIds) {
@@ -1534,6 +1551,7 @@ export class Accounts {
    */
   setDefaultAccount(id: string): void {
     const guest = this.guestAccount(id);
+    if (guest && !guest.source) throw new HttpError(409, '旧虚拟机账号需要重新登录');
     const dir = guest ? null : this.dirOf(id);
     if (this.deps.store.isAccountDisabled('claude', id)) throw new HttpError(400, '该账号已停用，先启用再使用');
     const place = this.db.placeOf(claudeKey(id));
@@ -1542,7 +1560,7 @@ export class Accounts {
     if (id === this.activeId() && (this.s.active || DEFAULT_ID) === id) return;
     if (guest ? !this.isAccountAvailable(id) : !this.fileUsable(id, dir)) throw new HttpError(400, '该账号还没有登录');
     this.db.write([{ op: 'active', family: 'claude', id: id === DEFAULT_ID ? null : id }]);
-    setActiveConfigDir(dir);
+    setActiveConfigDir(guest ? undefined : dir);
     this.notifyChange({ notify: 'refresh' });
   }
 
@@ -1595,14 +1613,17 @@ export class Accounts {
     this.notifyChange({ reset: id, notify: 'refresh' });
   }
 
-  /** 某个类型下的 API 接入账号（含停用的）：id、目录与配置 */
-  private apiGroupMembers(tag: string): Array<{ id: string; dir: string; cfg: ApiConfig }> {
-    const out: Array<{ id: string; dir: string; cfg: ApiConfig }> = [];
+  private apiGroupMembers(tag: string) {
+    const out: Array<{ id: string; cfg: ApiConfig } | { id: string; models?: ApiModelMap }> = [];
     for (const key of this.db.byTag(tag)) {
       const a = this.db.get(key);
-      if (!a?.dir) continue;
+      if (a?.guest) {
+        out.push({ id: a.id, models: a.api?.models });
+        continue;
+      }
+      if (!a?.dir || a.place === 'vm' || a.directoryPlace || this.noHost(a.dir)) continue;
       const cfg = joinApiConfig(readApiConfig(a.dir), a.api);
-      if (cfg) out.push({ id: a.id, dir: a.dir, cfg });
+      if (cfg) out.push({ id: a.id, cfg });
     }
     return out;
   }
@@ -1614,7 +1635,12 @@ export class Accounts {
     const members = this.apiGroupMembers(tag);
     const options = new Set<string>();
     await mapLimited(members, 4, async (m) => {
-      if (signal?.aborted || this.noHost(m.dir)) return;
+      if (signal?.aborted) return;
+      if (!('cfg' in m)) {
+        for (const target of [...Object.values(m.models?.alias ?? {}), ...m.models?.extra ?? []]) options.add(target.id);
+        if (m.models?.fallback) options.add(m.models.fallback);
+        return;
+      }
       try {
         const src = this.modelMapSourceOf(m.cfg);
         const list = src ? await src.list(m.id, signal) : (await this.modelList({ id: m.id }, signal)).models;
@@ -2104,7 +2130,7 @@ export class Accounts {
       const live = new Set(this.s.list.map(a => a.dir));
       for (const dir of this.pendingSync) if (!live.has(dir)) this.pendingSync.delete(dir);
     }
-    setActiveConfigDir(this.activeDir());
+    this.syncActiveConfig();
     ids.forEach((reset, i) => this.notifyChange({ reset, ...(i === ids.length - 1 ? { notify: 'refresh' } : {}) }));
   }
 

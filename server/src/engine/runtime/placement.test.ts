@@ -1,6 +1,7 @@
 import { connect, createServer, type AddressInfo, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { withVmStart } from '../../vm/startScope.js';
 import { LoginTargets } from '../../accounts/loginTargets.js';
 import { loginSandbox } from '../../accounts/loginSandbox.js';
 import { join } from 'node:path';
@@ -103,6 +104,24 @@ function setup(pair: readonly Link[] = memoryPair()) {
   return { ...f, registry, change, setEnsure(fn: typeof ensureNetwork) { ensureNetwork = fn; }, open, mount, close, site, hostFetch, hostSpawn, hostDriver, vmFetch, vmSpawn,
     release, starts, guest, extra, resource, p: registry.placement };
 }
+
+it('后台作用域不能由内层开机请求放宽，停机止于租约，运行时网络和沙箱也不申请开机', async () => {
+  const { registry, p, change, open } = setup();
+  const sandbox = registry.options.sandbox!;
+  const stage = sandbox.host.stageBootMounts = vi.fn(async () => () => {});
+  const acquire = vi.spyOn(sandbox.vmUse, 'acquire').mockRejectedValueOnce(fault('vm_not_running', '虚拟机未运行'));
+  const ensure = vi.spyOn(sandbox.network!, 'ensure');
+  const read = () => withVmStart(false, () => withVmStart(true, () => p.driver(ref, { startVm: true })));
+  change('idle');
+  await expect(read()).rejects.toMatchObject({ code: 'vm_not_running' });
+  expect(open).not.toHaveBeenCalled();
+  expect(ensure).not.toHaveBeenCalled();
+  await read();
+  expect(acquire.mock.calls.map(([, opts]) => opts.start)).toEqual([false, false]);
+  expect(stage).not.toHaveBeenCalled();
+  expect(ensure).toHaveBeenCalledWith('space', { startVm: false });
+  expect(open).toHaveBeenCalledWith(expect.objectContaining({ startVm: false }));
+});
 
 it('仅前台开机申请本次账号挂载，同一 key 打开，换线时撤销并拒绝旧请求', async () => {
   const { registry, p, change, open, hostFetch } = setup();

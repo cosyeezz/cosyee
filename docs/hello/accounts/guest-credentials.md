@@ -9,6 +9,7 @@ paths:
   - server/src/accounts/guestStore.ts
   - server/src/accounts/guestSessions.ts
   - server/src/accounts/loginSandbox.ts
+  - server/src/vm/startScope.ts
   - server/src/vm/accountClient.ts
   - server/src/vm/accountProtocol.ts
   - engine-host/account-auth.json
@@ -27,6 +28,13 @@ paths:
 - 未绑定旧目录首次显式选 VM（含旧库 `place=vm` 但缺 `vm_id`）用新 ID 全新登录，不把原目录或认证文件交给客体。`origin` 只记原 ID 和代次；正常发布和恢复补登记均在同一事务校验代次及未绑定状态、写入新引用、标记旧行 `moved_to` 并登记清理。旧行在发布前不变。清理只认标准根目录及实际归属，拒绝链接和非普通文件；Claude、Codex 也核对本机账号根目录。
 - 账号库 `guest_intents` 只接受白名单投影。先准备非敏感元数据，再提交客体，最后同一 SQLite 事务发布引用并删除意图。启动及 VM 进入 running 后用 `recover`、`inspect(txId)` 对账：已提交且代次一致才补登记，未提交回滚。运行中的事务不由恢复器接管。移除时同事务登记 `purge`，停机保留意图；删除整机不为清理开机。
 - 身份走 `placement.vmProbe`，额度与模型走原驱动桥，测试走 `runAccountTest(startVm:false)`。后台探测不启动 VM；不可用时保留样本。探测只允许返回有界、白名单化数据，不新增读凭据协议。
+
+## 会话、采集与辅助任务
+
+- 正式 Claude 的认证挂载和 `CLAUDE_SECURESTORAGE_CONFIG_DIR` 保持 `/home/self/.claude`，运行目录 `CLAUDE_CONFIG_DIR` 是同级 `.claude-session`。只把宿主共享 `projects/<宿主 cwd 编码>` 读写挂到运行目录的 `projects/<客体 cwd 编码>`，不放宽认证挂载保护。历史、恢复、压缩、分叉、删除和换号接续共用项目文件；运行目录其余内容（如 `todos`、`shell-snapshots`、`file-history`）没有独立持久挂载，不保证跨沙箱保留。挂载点按目标文件系统身份创建。
+- 模型、清单、账本、委派默认按账号引用判断，不靠个人目录存在性。API 分组用库中非敏感映射。客体只扫描项目技能与代理，不借宿主个人目录或其 cwd 缓存。执行前核对账号、VM、引擎映射和仓库代次；旧 VM 不从宿主取证，额度绑定以客体代次为准。
+- 探测按操作重建白名单字段。停机手动刷新不启动 VM，保留旧观测；只有明确的 `vm_not_running` 回执显示“虚拟机未运行”，其他失败不展示内部错误。
+- 辅助文本默认禁止开机，候选先过滤停机 VM；模型缓存区分开机许可。手动翻译可显式授权，后台标题、邮件、触发评估、预热和定时任务不授权。`withVmStart` 约束查询、会话、续接和重试，嵌套不能放宽；普通交互不改变。
 
 ## 接入下一种引擎
 

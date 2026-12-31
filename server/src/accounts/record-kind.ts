@@ -1,4 +1,4 @@
-import { ACCOUNT_KIND_FAMILY, type AccountFamily, type AccountKind, type AuthClass } from '@cosyee/shared';
+import { ACCOUNT_KIND_ENGINE, ACCOUNT_KIND_FAMILY, type AccountFamily, type AccountKind, type AuthClass } from '@cosyee/shared';
 import type { AccountRecord } from './database.js';
 
 export function loginAuthClass(kind: AccountKind, method?: string | null): AuthClass {
@@ -11,6 +11,18 @@ export function loginAuthClass(kind: AccountKind, method?: string | null): AuthC
 
 export function recordAuthClass(kind: AccountKind, row: AccountRecord): AuthClass {
   return loginAuthClass(kind, kind === ACCOUNT_KIND_FAMILY.pi ? row.authType : kind === 'kiro' ? row.api?.kiroMethod : row.observation?.authMode);
+}
+
+/** 目录与客体引用是两种互斥的执行来源；空目录本身不代表默认账号。 */
+export function hasExecutionSource(row: Pick<AccountRecord, 'family' | 'api' | 'id' | 'dir' | 'place' | 'guest' | 'vmId'>) {
+  const { guest } = row;
+  if (!guest) {
+    if (row.place === 'vm' && row.family === 'claude' && (!row.api || row.api.kind === 'api')) return false;
+    return row.id === 'default' || !!row.dir;
+  }
+  return row.place === 'vm' && row.dir == null && !!row.vmId && guest.vmId === row.vmId
+    && guest.accountId === row.id && guest.engine === ACCOUNT_KIND_ENGINE[kindOfRecord(row)]
+    && Number.isSafeInteger(guest.generation) && guest.generation > 0;
 }
 
 export function kindOfRecord(record: { family: AccountFamily; api?: { kind: string } }): AccountKind {

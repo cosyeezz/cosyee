@@ -35,9 +35,12 @@ export function configuredClaudeAccount(active: string | null, accounts: {
   /** undefined 表示不存在或已隐藏，null 表示内置默认账号 */
   dirFor(id: string): string | null | undefined;
   disabled(id: string): boolean;
+  guestAccount?(id: string): { source?: unknown } | undefined;
 }): DefaultInventoryScope['defaultAccount'] {
   const id = active ?? DEFAULT_ID;
   if (accounts.disabled(id)) return;
+  const guest = accounts.guestAccount?.(id);
+  if (guest) return guest.source ? { id } : undefined;
   const dir = accounts.dirFor(id);
   if (dir === undefined || (dir !== null && !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory())) return;
   return { id, claudeJsonPath: claudeJsonPath(dir) };

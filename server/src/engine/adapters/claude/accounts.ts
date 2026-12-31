@@ -67,7 +67,7 @@ export interface AccountOptions {
   isIsolatedDir(dir: string): boolean;
 }
 
-import { guestClaudeSite } from '../../../accounts/guestClaude.js';
+import { claudeSessionHome, guestClaudeSite } from '../../../accounts/guestClaude.js';
 export { guestClaudeSite };
 
 export class AccountSites {
@@ -229,13 +229,28 @@ export class AccountSites {
     return site;
   }
 
+  async historyHome(id: string) {
+    if (!this.o.accounts.guestAccount?.(id)) return (await this.resolve(id)).home;
+    await this.site(id, 'sandbox');
+    return this.base;
+  }
+
+  sessionConfigDir(id: string): string | undefined {
+    if (!isSafeId(id)) return;
+    const guest = this.o.accounts.guestAccount?.(id);
+    if (!guest) return this.o.accounts.dirFor(id) === undefined ? undefined : config;
+    if (guest.source?.engine !== 'claude' || guest.source.accountId !== id)
+      throw fault('ACCOUNT_UNAVAILABLE', '旧虚拟机账号需要重新登录');
+    return claudeSessionHome;
+  }
+
   projectMounts(id: string, p: { hostCwd: string; guestCwd: string }): SandboxMount[] {
     this.checkSandbox();
-    if (this.o.accounts.guestAccount?.(id)) return [];
-    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    const runtime = this.sessionConfigDir(id);
+    if (!runtime) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (!path.isAbsolute(p.hostCwd) || !path.posix.isAbsolute(p.guestCwd)) throw fault('INVALID_ARGUMENT', '需要绝对项目路径');
     return [{ host: path.join(this.base, 'projects', encodeCwd(p.hostCwd)),
-      guest: config + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
+      guest: runtime + '/projects/' + encodeCwd(p.guestCwd), mode: 'rw', create: true }];
   }
 
   /** 只允许客体返回规范化身份摘要。 */
@@ -245,7 +260,10 @@ export class AccountSites {
 
   // 登录的交互、账号闸门和完成后刷新列表仍由账号服务处理。
   async login(id: string, o?: { signal?: AbortSignal; mode?: string }) {
-    if (!isSafeId(id) || this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    if (!isSafeId(id)) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
+    // 客体重登只能经账号门面的 txId 暂存，不能直接改正式仓库。
+    if (this.o.accounts.guestAccount?.(id)) throw fault('UNSUPPORTED', '请在账号管理中重新登录虚拟机账号');
+    if (this.o.accounts.dirFor(id) === undefined) throw fault('ACCOUNT_NOT_FOUND', 'Claude 账号不存在');
     if (o?.mode !== undefined) throw fault('UNSUPPORTED', 'Claude 不支持该登录方式');
     if (!this.o.placement) throw fault('UNSUPPORTED', '尚未接入 Claude 登录服务');
     const placement = this.o.placement();

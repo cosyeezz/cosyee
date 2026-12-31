@@ -55,6 +55,7 @@ export interface TranslateRunner {
 }
 
 export interface TranslateCreateOptions {
+  startVm?: boolean;
   /** 不要用这些账号（本次请求里已因额度用尽失败过的） */
   exclude?: readonly string[];
   systemPrompt?: string;
@@ -393,13 +394,13 @@ export class TranslateEngine {
   }
 
   /** 占用运行器：首候选且待命的没被占用且账号没被排除就用它，否则另起临时运行器（create 抛错原样抛出） */
-  private acquire(step: TextRouteStep, useStandby: boolean, exclude: readonly string[]): Lease {
+  private acquire(step: TextRouteStep, useStandby: boolean, exclude: readonly string[], startVm: boolean): Lease {
     const s = useStandby ? this.standby : null;
     if (s && !s.taken) {
       if (!accountCurrent(s.runner)) this.discardStandby(s);
       else if (!(s.runner.accountId && exclude.includes(s.runner.accountId))) return this.take(s);
     }
-    const opts: TranslateCreateOptions = {};
+    const opts: TranslateCreateOptions = startVm ? { startVm } : {};
     if (exclude.length) opts.exclude = exclude;
     if (step.effort) opts.effort = step.effort;
     const runner = this.o.factory.create(step, Object.keys(opts).length ? opts : undefined);
@@ -460,7 +461,7 @@ export class TranslateEngine {
    * - 当前候选启动或执行失败（且未取消、未输出任何非空译文）时自动切到下一个候选；
    * - 已输出非空增量后失败不切换，避免半截拼接。
    */
-  async translate(req: TranslateEngineRequest): Promise<TranslateOutcome> {
+  async translate(req: TranslateEngineRequest, startVm = false): Promise<TranslateOutcome> {
     if (proxyPending()) await waitProxyReady();
     const route = this.config.route;
     if (!route) throw new Error('请先在右侧「辅助模型」里为翻译选择账号类型与模型');
@@ -483,7 +484,7 @@ export class TranslateEngine {
       let lease: Lease;
       try {
         if (proxyPending()) await waitProxyReady();
-        lease = this.acquire(step, i === 0, tried);
+        lease = this.acquire(step, i === 0, tried, startVm);
       } catch (e) {
         if (req.signal.aborted || this.disposed) throw e;
         lastError = e;
@@ -530,7 +531,7 @@ export class TranslateEngine {
           let next: Lease;
           try {
             if (proxyPending()) await waitProxyReady();
-            next = this.acquire(step, i === 0, tried);
+            next = this.acquire(step, i === 0, tried, startVm);
           } catch {
             break;
           }

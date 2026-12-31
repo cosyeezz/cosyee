@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { EngineFault } from '../engine/contract.js';
 import { SharedProbe } from './shared-probe.js';
 import type { Scheduler } from '../scheduler/engine.ts';
 import type { AccountKey, AccountRecord } from './database.ts';
@@ -27,6 +28,7 @@ export type QuotaRunner = (id: string, generation: number, manual: boolean,
 export type ClaudeQuotaRunner = (id: string, generation: number, signal?: AbortSignal, started?: () => void) => Promise<boolean>;
 
 interface Work {
+  stopped?: boolean;
   controller: AbortController;
   periodic?: AbortController;
   immediate?: (signal: AbortSignal) => Promise<boolean>;
@@ -85,9 +87,15 @@ export class AccountCollector {
     this.sync(key);
   }
 
-  refresh(key: AccountKey): Promise<boolean> {
+  refresh(key: AccountKey, onStopped?: () => void): Promise<boolean> {
     const entry = this.sync(key);
-    return (entry && this.request(entry, true)?.probe.wait()) ?? Promise.resolve(false);
+    const work = entry && this.request(entry, true);
+    if (!work) return Promise.resolve(false);
+    const answer = work.probe.wait();
+    if (onStopped) void answer.then(ok => {
+      if (!ok && work.stopped && !work.controller.signal.aborted) onStopped();
+    });
+    return answer;
   }
 
   /** 即时查询与调度使用同一代次、队列和在途工作，另有自己的时效策略。 */
@@ -271,7 +279,11 @@ export class AccountCollector {
     const startedAt = this.now();
     const signal = AbortSignal.any([work.controller.signal, AbortSignal.timeout(TIMEOUT)]);
     const request = (async () => work.immediate ? work.immediate(signal) : this.deps.refresh(key, generation, signal, work.manual))()
-      .catch(() => false); // 原始异常可能含有身份信息。
+      .catch(error => {
+        // 仅在本轮共享任务中记录明确的停机原因，绝不外传异常文本。
+        work.stopped = !signal.aborted && error instanceof EngineFault && error.code === 'vm_not_running';
+        return false;
+      });
     const aborted = new Promise<false>(done => signal.addEventListener('abort', () => done(false), { once: true }));
     await this.settle(entry, work, startedAt, Promise.race([request, aborted]), current);
     this.drain();
