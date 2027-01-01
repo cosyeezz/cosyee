@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-09",
+  "updated": "2027-01-01",
   "devices": [
     {
       "id": "google_pixel_11_pro_fold",
@@ -4778,6 +4778,91 @@
         }
       ],
       "source": "https://www.gsmarena.com/motorola_edge_50_pro-12909.php"
+    },
+    {
+      "id": "redmi_redmi_note_18_pro_max_china",
+      "brand": "Redmi",
+      "model": "Redmi Note 18 Pro Max (China)",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.83,
+          "width": 1280,
+          "height": 2772,
+          "ppi": 447
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_note_18_pro_max_5g-15163.php"
+    },
+    {
+      "id": "redmi_redmi_pad_3",
+      "brand": "Redmi",
+      "model": "Redmi Pad 3",
+      "year": 2026,
+      "kind": "tablet",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 11,
+          "width": 2560,
+          "height": 1600,
+          "ppi": 274
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_redmi_pad_3-15145.php"
+    },
+    {
+      "id": "xiaomi_18",
+      "brand": "小米",
+      "model": "Xiaomi 18",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.4,
+          "width": 1120,
+          "height": 2436,
+          "ppi": 419
+        }
+      ],
+      "source": "https://www.gsmarena.com/xiaomi_18_5g-15118.php"
+    },
+    {
+      "id": "huawei_mate_80_pro_max_wind",
+      "brand": "华为",
+      "model": "Huawei Mate 80 Pro Max Wind",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.9,
+          "width": 1320,
+          "height": 2848,
+          "ppi": 455
+        }
+      ],
+      "source": "https://www.gsmarena.com/huawei_mate_80_pro_max_wind_5g-14555.php"
+    },
+    {
+      "id": "oppo_reno17_f",
+      "brand": "OPPO",
+      "model": "Oppo Reno17 F",
+      "year": 2026,
+      "kind": "phone",
+      "screens": [
+        {
+          "label": "主屏",
+          "inches": 6.57,
+          "width": 1080,
+          "height": 2372,
+          "ppi": 397
+        }
+      ],
+      "source": "https://www.gsmarena.com/oppo_reno17_f_5g-15180.php"
     }
   ]
 }
